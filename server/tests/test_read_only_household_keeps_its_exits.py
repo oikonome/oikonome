@@ -10,7 +10,7 @@ refused.
 
 The exits are one declared table of exact (method, path) pairs
 (permissions.READ_ONLY_EXITS). The inventory half below pins that every
-mutating route the old path-family allowlist used to wave through is now
+mutating route under the path families that hold the exits is
 either in that table or deliberately left gated, so a new door under a
 family can never skip the read-only gate without somebody deciding it
 should.
@@ -30,8 +30,8 @@ from .util import _ensure_db, all_routes
 PW = "correct-horse-battery"
 MEMBER_PW = "family-member-pass"
 
-# Mutating doors under the families the read-only gate used to admit
-# wholesale that are NOT exits, each with the reason. Empty today: every
+# Mutating doors under the families that hold the exits
+# that are NOT exits themselves, each with the reason. Empty today: every
 # door under those families is listed in the table on purpose. A new door
 # lands in neither and fails the inventory below.
 DELIBERATELY_GATED: dict[str, str] = {}
@@ -157,8 +157,8 @@ class ReadOnlyExitInventoryTests(unittest.TestCase):
                 continue
             listed = (method, path) in permissions.READ_ONLY_EXITS
             self.assertTrue(listed or f"{method} {path}" in DELIBERATELY_GATED,
-                            f"{method} {path} is under a family the "
-                            "read-only gate used to admit; list it in "
+                            f"{method} {path} is under a family that "
+                            "holds read-only exits; list it in "
                             "permissions.READ_ONLY_EXITS or gate it here")
 
     def test_matching_is_exact(self):

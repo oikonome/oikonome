@@ -2,12 +2,12 @@
 and the request helpers more than one area uses (who is asking, their
 household connection, their household's day, may they edit).
 
-web/api.py was one module; it is split by area into web/api_<area>.py
+The API is split by area into web/api_<area>.py
 (specs/api-routers.md). Each area module imports from HERE and never from
 another area module or from api.py, so there is no import cycle and no area
-depends on another. api.py imports the area modules in the order their
-routes used to appear, which keeps the route table — and so which pattern
-Starlette tries first — exactly as it was.
+depends on another. api.py imports the area modules in a fixed order,
+which fixes the route table — and so which pattern Starlette tries
+first.
 """
 
 from __future__ import annotations
@@ -410,6 +410,19 @@ def _ck_year(y: int | None, field: str = "y") -> None:
     turns year=0 or year=99999 into an opaque 500 instead of a 400."""
     if y is not None and not 1900 <= y <= 2100:
         raise HTTPException(400, f"{field} out of range")
+
+
+def _stamp_people(conn, out) -> None:
+    """Each row's `people`: whose the charge is, decided and worded by the
+    server (attribution.row_people), so no client computes a share. Below
+    two active people nothing is stamped: rows carry no `people` at all,
+    exactly as before there were people."""
+    from ..engine import attribution, people as _people
+    if not out or not _people.shown(conn):
+        return
+    got = attribution.row_people(conn, [o["id"] for o in out])
+    for o in out:
+        o["people"] = got.get(o["id"])
 
 
 def _stamp_recurring(conn, rows: list[dict]) -> None:

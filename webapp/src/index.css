@@ -347,7 +347,7 @@ button:where(:not(:disabled)):hover,.btn:hover{background:var(--hover);border-co
 button:where(:not(:disabled)):active,.btn:active{transform:translateY(1px)}
 /* Button hierarchy: .pri is a card's ONE main constructive action (save,
    add, search, connect). A choice between options is a SegmentedControl,
-   never a row of .pri/plain buttons — the chosen option used to wear
+   never a row of .pri/plain buttons, where the chosen option would wear
    exactly the fill of the action beside it. */
 button.pri,.btn.pri{background:var(--btn);color:#fff;border-color:var(--btn)}
 button.pri:where(:not(:disabled)):hover,.btn.pri:hover{background:#5ea8e0;border-color:#5ea8e0}
@@ -844,8 +844,8 @@ h2.ssec{margin:0 0 .2rem;padding-left:.55rem;border-left:3px solid var(--blue);
   /* One stacked row, ~64px: line 1 = merchant (+its pills) · amount;
      line 2 = the date (only where no day header above already says it)
      and the category as a compact chip. The checkbox and ⋯ span both
-     lines at the edges. It used to be 100–130px: a repeated date, then a
-     full-width 40px category select on a line of its own. */
+     lines at the edges. No repeated date, and no full-width category
+     select on a line of its own. */
   .txn-table tr{
     display:grid;
     grid-template-columns:max-content max-content minmax(0,1fr) max-content max-content;
@@ -913,6 +913,11 @@ h2.ssec{margin:0 0 .2rem;padding-left:.55rem;border-left:3px solid var(--blue);
    restack puts them on the chip's line (display:none hides the other from
    screen readers too) */
 .txn-pills-narrow{display:none}
+/* on a wide screen the pills take a line of their own under the name and
+   the order summary, so a long name never wraps around them */
+.txn-table .txn-pills-wide{display:block;margin-top:.2rem}
+.txn-table .txn-pills-wide:empty{display:none}
+.txn-table .txn-pills-wide>:first-child{margin-left:0!important}
 @media(max-width:620px){
   .txn-table .txn-pills-wide{display:none}
   .txn-table .txn-pills-narrow{display:inline}
@@ -1145,6 +1150,23 @@ h2.ssec{margin:0 0 .2rem;padding-left:.55rem;border-left:3px solid var(--blue);
   .pairs-table td.c-dep::before{content:"paid back by "}
   .pairs-table td.c-act{grid-area:act}
   .pairs-table td[colspan]{grid-column:1 / -1}
+  /* charges waiting for their money back, as the matched pairs: four
+     columns leave a phone too little width for the merchant, so a row
+     stacks — the merchant and its wait on a full line with the amount,
+     the date under it, match… and ⋯ at the right of both */
+  .waiting-table thead{display:none}
+  .waiting-table tr:not(.tr-expand){display:grid;align-items:center;
+    column-gap:.6rem;row-gap:.15rem;padding:.5rem 0;
+    border-bottom:1px solid var(--line);
+    grid-template-columns:minmax(0,1fr) max-content max-content;
+    grid-template-areas:"merch amt act" "date date act"}
+  .waiting-table td{border:0;padding:0;min-width:0}
+  .waiting-table td.c-merch{grid-area:merch;overflow-wrap:break-word}
+  .waiting-table td.c-amt{grid-area:amt}
+  .waiting-table td.c-date{grid-area:date;font-size:12.5px}
+  .waiting-table td.c-act{grid-area:act}
+  .waiting-table tr.tr-expand{display:block}
+  .waiting-table tr.tr-expand td{display:block}
 }
 
 /* ==== Net Worth P/L tables (<=620px): account · value, then P/L ·
@@ -1890,6 +1912,9 @@ main:focus{outline:none}
      that height and width drew the chosen one as a tall circle: a
      rounded box instead, inside a track rounded to match */
   .segctl>button:not(.linkish):not(.as-link){border-radius:12px}
+  /* a pill that is a button (a line item's "+ tag") keeps the fingertip
+     size too; fully rounded at that size it drew as a circle */
+  button.pill:not(.linkish):not(.as-link){border-radius:12px}
   .note .dismiss,.pill .chip-x{min-height:2.75rem;min-width:2.75rem}
   input[type=checkbox],input[type=radio]{min-width:1.4rem;min-height:1.4rem}
 }

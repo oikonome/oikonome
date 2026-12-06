@@ -116,6 +116,8 @@ class IntegrationSummary(Shape):
     date: str
     version: str
     verdict: str
+    budget_mode: str = "categories"
+    """categories, or one_number: `pace` is then the one-number sentence"""
     pace: str
     today: IntegrationToday
     month: IntegrationMonth

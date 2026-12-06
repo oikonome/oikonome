@@ -1,9 +1,8 @@
--- Every tax or income document stored is now a row of its own, with the
+-- Every tax or income document stored is a row of its own, with the
 -- figures it wrote, so the Import page can list each one and remove it
 -- (specs/tax-documents.md, "Stored documents and what each one wrote").
--- Until now an upload merged its columns into income_annual and left
--- nothing behind but a free-text `source`: a later document overwrote a
--- column silently, and nothing could be taken back.
+-- An upload merged into income_annual with nothing but a free-text
+-- `source` cannot be listed or taken back.
 --
 --   income_uploads        one stored document: its kind, file name, when
 --                         and by whom; removed_at marks one taken back

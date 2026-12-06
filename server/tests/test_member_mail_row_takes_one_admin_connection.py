@@ -2,12 +2,12 @@
 connection.
 
 The row is the mailer's own answer (`worker._recipient_lists`) plus the
-grid's facts for the member's address (`_recipient_status`), and each of
-those used to open its own unpooled admin connection — the recipient list
-one, the invitation read nested in it another, the grid's invitation read a
-third, and the entry-consent read a fourth. The app shell fetches settings
+grid's facts for the member's address (`_recipient_status`), and none of
+those opens its own unpooled admin connection — not the recipient list,
+the invitation read nested in it, the grid's invitation read or the
+entry-consent read. The app shell fetches settings
 on every mount and focus, and an unpooled admin connect is a fresh TCP and
-auth round trip, so the row now takes one connection and hands it down.
+auth round trip, so the row takes one connection and hands it down.
 The owner's read is not touched by this, and is pinned so it stays so."""
 
 import contextlib

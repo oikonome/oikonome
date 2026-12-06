@@ -114,6 +114,9 @@ ACCOUNT_REFS = (
     # through the move's record, and to none once that record cannot say
     # which of two cards it meant
     ("account_sources", "account_id"),
+    # who uses the card: folded onto the staying row first where both
+    # accounts hold one cardholder (_fold_card_users)
+    ("card_users", "account_id"),
     # what the cash forecast said each night names the checking account it
     # walked: a night left on the old id is graded against an account that
     # no longer exists (specs/forecast-grading.md, "An account that moves").
@@ -135,8 +138,43 @@ NOT_ACCOUNT_REFS = {
         "the store membership the receipt was collected under, not an "
         "account row",
     ("forecast_nights", "start_checking"): "a balance, not an id",
+    ("transactions", "card_user"):
+        "the token of the cardholder who made the charge, not an account",
     ("plaid_link_sessions", "manage_accounts"): "a flag, not an id",
 }
+
+
+def _fold_card_users(conn, old_id: str, new_id: str) -> None:
+    """A cardholder both accounts know is one row on the account that
+    stays, before the rest move: its person is the staying row's answer
+    unless that one was never given, then the moving row's (the two
+    columns as one pair), and it was first seen when either first saw it.
+    The caller holds the people lock."""
+    conn.execute(
+        "UPDATE card_users n SET "
+        "member_id = CASE WHEN n.named_at IS NULL THEN o.member_id "
+        "ELSE n.member_id END, "
+        "named_at = CASE WHEN n.named_at IS NULL THEN o.named_at "
+        "ELSE n.named_at END, "
+        "first_seen = LEAST(n.first_seen, o.first_seen) "
+        "FROM card_users o WHERE n.account_id = %s AND o.account_id = %s "
+        "AND o.token = n.token", (new_id, old_id))
+    conn.execute(
+        "DELETE FROM card_users o WHERE o.account_id = %s AND EXISTS "
+        "(SELECT 1 FROM card_users n WHERE n.account_id = %s "
+        "AND n.token = o.token)", (old_id, new_id))
+
+
+def _carry_loan_links(conn, old_id: str, new_id: str) -> None:
+    """A bill names the loan it pays down inside its raw document
+    (bills.LOAN_LINK_KEY), where no foreign key reaches: the move carries
+    it as it carries `bills.account_id`, or the Debt page silently stops
+    walking that loan at the bill's pace."""
+    from ..engine.bills import LOAN_LINK_KEY
+    conn.execute(
+        "UPDATE bills SET raw = jsonb_set(raw, %s, to_jsonb(%s::text)) "
+        "WHERE raw->>%s = %s",
+        ([LOAN_LINK_KEY], new_id, LOAN_LINK_KEY, old_id))
 
 
 def _carry_forecast_nights(conn, old_id: str, new_id: str) -> None:
@@ -559,18 +597,21 @@ def _rewrite_account_id(conn, old_id: str, new_id: str,
                    official_name, type, subtype, type_user_set, mask,
                    balance_current, balance_available, balance_limit,
                    currency, updated_at, raw, entity_id, user_removed_at,
-                   owner)
+                   owner, default_member_id, default_member_set_at)
                SELECT %s, %s, name, display_name, official_name, type,
                       subtype, type_user_set, mask, balance_current,
                       balance_available, balance_limit, currency, now(),
-                      raw, entity_id, user_removed_at, owner
+                      raw, entity_id, user_removed_at, owner,
+                      default_member_id, default_member_set_at
                  FROM accounts WHERE id = %s""",
             (new_id, new_item_id, old_id))
+        _fold_card_users(conn, old_id, new_id)
         for table, col in ACCOUNT_REFS:
             conn.execute(
                 f"UPDATE {table} SET {col} = %s WHERE {col} = %s",
                 (new_id, old_id))
         _carry_forecast_nights(conn, old_id, new_id)
+        _carry_loan_links(conn, old_id, new_id)
         # a file row's note that a feed set its copy aside names the feed
         # account by id inside raw, where no foreign key reaches
         from .base import carry_stood_in_accounts
@@ -724,7 +765,7 @@ def _rewrite_txn_slice(conn, run) -> list[bool]:
     cols, refs = _txn_shape(conn)
     collist = ", ".join(cols)
     from_old = ", ".join(f"t.{c}" for c in cols)
-    from .reanchor import hold_pairing_lock
+    from .reanchor import hold_pairing_and_people_locks
     moved: set[str] = set()
     with conn.transaction():
         # The pairing lock first, before any row, as every carry takes it
@@ -732,8 +773,9 @@ def _rewrite_txn_slice(conn, run) -> list[bool]:
         # charge" onto the new id and deletes the old row, and a receipt
         # matcher running meanwhile — which read the refusal under the old
         # id — must either finish before the move or start after it, never
-        # pair the receipt with the new id in between.
-        hold_pairing_lock(conn)
+        # pair the receipt with the new id in between. The people lock
+        # next: the copy carries each row's people and its lines' people.
+        hold_pairing_and_people_locks(conn)
         # A held merchant-wide undo that names any of these rows is locked
         # BEFORE the rows, the order the undo door keeps (its own row, then
         # the rows it restores): the carry below rewrites that undo in this
@@ -844,7 +886,7 @@ def _adopt_one(conn, old: dict, new_id: str, item_id: str):
     link-exchange path. Taking it last keeps that wait to the
     read-modify-write it protects.
     """
-    from .reanchor import hold_pairing_lock
+    from .reanchor import hold_pairing_and_people_locks
     for attempt in range(_SETTINGS_TRIES):
         in_order = attempt == _SETTINGS_TRIES - 1
         touched: list[str] = []
@@ -852,8 +894,10 @@ def _adopt_one(conn, old: dict, new_id: str, item_id: str):
             with conn.transaction():
                 # the pending sweep below retires rows; the pairing lock
                 # comes first, before the rename touches any of them (see
-                # reanchor.hold_pairing_lock)
-                hold_pairing_lock(conn)
+                # reanchor.hold_pairing_lock), then the people lock — the
+                # rename copies the account's person — and only then the
+                # settings row
+                hold_pairing_and_people_locks(conn)
                 if in_order:
                     _settings_row_lock(conn, wait=True)
                 # The floor is where the FEED's own restored rows begin, not
@@ -1001,7 +1045,7 @@ def dedupe_twins(conn, account_id: str, *, apply: bool = True) -> list[dict]:
     rows = conn.execute(
         """SELECT id, date, amount, name, merchant_name, pending,
                   category_override, override_source, owner_override,
-                  entity_id, merchant_id
+                  people_override, entity_id, merchant_id
              FROM transactions
             WHERE account_id = %s AND removed = 0 AND amount IS NOT NULL
             ORDER BY date, amount, id""", (account_id,)).fetchall()
@@ -1060,9 +1104,10 @@ def _retire_twin(conn, keep_id: str, lose_id: str) -> None:
     One transaction under the pairing lock, taken before either row is
     written: a link being made on the retired row either commits first or
     waits and finds it retired, never lands on it afterwards."""
-    from .reanchor import hold_pairing_lock
+    from .reanchor import hold_pairing_and_people_locks
     with conn.transaction():
-        hold_pairing_lock(conn)
+        # the people lock next: the retire carries the twin's people
+        hold_pairing_and_people_locks(conn)
         _retire_twin_locked(conn, keep_id, lose_id)
 
 
@@ -1104,7 +1149,8 @@ def _pick_survivor(a: dict, ta: set, b: dict, tb: set) -> tuple[dict, dict]:
         # an empty pin wearing a kind is "use automatic" — a person's answer
         # as much as a category is, so it counts as state
         state = int(bool(r["category_override"] or r["override_source"]
-                         or r["owner_override"] or r["entity_id"]))
+                         or r["owner_override"] or r["people_override"]
+                         or r["entity_id"]))
         return (0 if r["pending"] else 1,          # posted beats pending
                 -opaque,                           # cleaner name wins
                 state,                             # user state wins
@@ -2172,10 +2218,12 @@ def _move_account_children(conn, old_id: str, new_id: str) -> None:
         " (SELECT 1 FROM account_sources n WHERE n.account_id = %s"
         "    AND n.door = o.door AND n.source_hmac = o.source_hmac)",
         (old_id, new_id))
+    _fold_card_users(conn, old_id, new_id)
     for table, col in ACCOUNT_REFS:
         conn.execute(f"UPDATE {table} SET {col} = %s WHERE {col} = %s",
                      (new_id, old_id))
     _carry_forecast_nights(conn, old_id, new_id)
+    _carry_loan_links(conn, old_id, new_id)
     from .base import carry_stood_in_accounts
     carry_stood_in_accounts(conn, old_id, new_id)
 
@@ -2187,13 +2235,15 @@ def _merge_one(conn, restored: dict, live: dict) -> dict | None:
     from psycopg.types.json import Jsonb
 
     from .base import FILE_IMPORT_ID_PREFIXES
-    from .reanchor import hold_pairing_lock
+    from .reanchor import hold_pairing_and_people_locks
     rid, lid = restored["id"], live["id"]
     with conn.transaction():
-        # pairing lock, then the settings row, then account rows: the order
-        # every writer of these uses (see `_adopt_one`), taken up front —
-        # this runs in the restore job, not on a request path
-        hold_pairing_lock(conn)
+        # pairing lock, the people lock (the merge moves the account's
+        # person and its rows' people), then the settings row, then
+        # account rows: the order every writer of these uses (see
+        # `_adopt_one`), taken up front — this runs in the restore job,
+        # not on a request path
+        hold_pairing_and_people_locks(conn)
         _settings_row_lock(conn, wait=True)
         held = conn.execute(
             "SELECT id FROM accounts WHERE id = ANY(%s) ORDER BY id"
@@ -2240,7 +2290,18 @@ def _merge_one(conn, restored: dict, live: dict) -> dict | None:
                                   THEN r.type ELSE l.type END,
                    subtype = CASE WHEN r.type_user_set AND NOT l.type_user_set
                                   THEN r.subtype ELSE l.subtype END,
-                   type_user_set = l.type_user_set OR r.type_user_set
+                   type_user_set = l.type_user_set OR r.type_user_set,
+                   -- the account's person and when it was answered move
+                   -- as one pair, onto a live account never answered
+                   default_member_id = CASE
+                       WHEN l.default_member_id IS NULL
+                        AND l.default_member_set_at IS NULL
+                       THEN r.default_member_id ELSE l.default_member_id END,
+                   default_member_set_at = CASE
+                       WHEN l.default_member_id IS NULL
+                        AND l.default_member_set_at IS NULL
+                       THEN r.default_member_set_at
+                       ELSE l.default_member_set_at END
               FROM accounts r WHERE l.id = %s AND r.id = %s""", (lid, rid))
         _move_account_children(conn, rid, lid)
         # The live row survives each pair: it wears the id the bank's later
@@ -2317,9 +2378,13 @@ def merge_restored_onto_live(conn, restored_ids) -> tuple[list[dict],
     Returns (merged, notes). Each merge is its own transaction, so one
     that fails leaves the others and the restore itself in place; the
     notes name every account that may now appear twice."""
+    from ..engine import people as _people
     pairs, ambiguous = _restored_twins(conn, restored_ids)
     merged: list[dict] = []
     notes: list[str] = []
+    # a merge folds two copies' card users into one, the earlier first
+    # sighting kept: their letters can move, and the notes say on which card
+    letters = _people.card_letters(conn) if pairs else {}
     left: list[dict] = list(ambiguous)
     for restored, live in pairs:
         try:
@@ -2347,6 +2412,9 @@ def merge_restored_onto_live(conn, restored_ids) -> tuple[list[dict],
             f"{'s were' if len(merged) != 1 else ' was'} already linked "
             f"here and merged into the live connection, history and notes "
             f"included")
+    if merged:
+        notes.extend(_people.renumbered_notes(letters,
+                                              _people.card_letters(conn)))
     if left:
         notes.append(
             "these restored accounts look like ones already linked here but "

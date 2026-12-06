@@ -1,8 +1,8 @@
 """A bill row's amount with its fees is one figure, decided on the server.
 
 The Bills page on the web and on the phone print each bill as what one
-payment charges: the bill's amount plus the fees that ride with it. Each
-client used to add `amount + fee_total` itself. The sum is
+payment charges: the bill's amount plus the fees that ride with it.
+Neither client adds `amount + fee_total` itself. The sum is
 `bills.amount_with_fees`, sent as the row's `amount_with_fees`, and both
 clients print it (specs/shown-figures.md, "A bill row's amount with its
 fees").

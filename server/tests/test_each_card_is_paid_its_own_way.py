@@ -134,7 +134,10 @@ class EachCard(unittest.TestCase):
         self.assertTrue(auto and auto <= dues, (auto, dues))
         rounds = {p for _d, _a, p in w["card_rows"]
                   if p.endswith("paid after payday")}
-        self.assertEqual(rounds, {"Harbor card — paid after payday"})
+        # a round pays the balance the card will hold by then, charges
+        # still to come included, and its row says so
+        self.assertEqual(rounds, {"Harbor card — projected balance, "
+                                  "paid after payday"})
         # the note is written in sentences
         from oikonome.web import todayview
         note = todayview.card_timing_note(f)

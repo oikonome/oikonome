@@ -1,10 +1,10 @@
 """The never-confirmed freeze is a HOUSEHOLD's, in its dates and its exit.
 
 * The freeze date is decided on the household's first signup, and the
-  app's own nudge shows that date. The day-7 reminder used to compute it
-  from each person's OWN signup, so a member who joined on day 10 was told
-  they had until day 40 when the household froze on day 30.
-* Reopening a frozen household used to write its stored prior status
+  app's own nudge shows that date. The day-7 reminder never computes it
+  from each person's OWN signup, which would tell a member who joined on
+  day 10 they have until day 40 when the household freezes on day 30.
+* Reopening a frozen household does not write its stored prior status
   straight back. The installed gate is the one that knows where a tenant
   lands when it comes back — a trial that ran out during the freeze lands
   in its lockout, not in free access — so the reopen asks it, the way the

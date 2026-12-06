@@ -198,8 +198,10 @@ class TheBreakdownAddsUpTests(unittest.TestCase):
         # the Bills page's tile is the still-due figure, under its label
         self.assertEqual((r.tile["label"], r.tile["amount"]),
                          ("Still due", _still(text)))
-        # the Year row: the same figure in the same words
-        self.assertEqual(r.year_row["status"]["text"], text)
+        # the Year row: the same figure in the same words, then what lies
+        # between its posted figure and the year's plan
+        self.assertEqual(r.year_row["status"]["text"],
+                         f"{text} · $12 under plan")
         # the daily email's plain text and the monthly email print it,
         # and no table
         self.assertIn(text, r.plain)
@@ -300,6 +302,46 @@ class UnderAndOverTests(unittest.TestCase):
         self.assertEqual(bb.row_status(yr)["kind"], "over")
         _invariants(self, yr)
 
+    def test_a_running_year_names_what_lies_between_its_two_figures(self):
+        """The Year's row prints posted against the whole year's plan, so
+        the part of the plan neither posted nor still due is a gap the
+        reader sees; it is named, and the printed figures add up."""
+        from oikonome.web import bills_breakdown as bb
+        jun = dict(bb.from_parts("closed", plan=900.0, posted=860.0),
+                   y=2026, m=6)
+        jul = dict(bb.from_parts("running", plan=900.0, posted=500.0,
+                                 due=380.0), y=2026, m=7)
+        yr = bb.year([jun, jul])
+        self.assertFalse(yr["settled"])
+        self.assertEqual(yr["text"], "$380 still due · $60 under plan")
+        self.assertEqual(yr["posted"] + yr["still_due"] + 60, yr["total"])
+        # a bill an earlier month did not pay is its own part, in the
+        # table's words and figure, never folded into under plan
+        jun = dict(bb.from_parts("closed", plan=900.0, posted=780.0,
+                                 unpaid=[("Kestrel Power", 80.0,
+                                          "2026-06-14")]), y=2026, m=6)
+        yr = bb.year([jun, jul])
+        self.assertEqual(yr["text"], "$380 still due · $80 not paid in "
+                                     "earlier months · $60 under plan")
+        rows = {r["label"]: r["amount"] for r in bb.table(yr)["rows"]}
+        self.assertEqual((rows["Not paid in earlier months"],
+                          rows["Under plan"]), (80, 60))
+        _invariants(self, yr)
+        # a running Year over plan still names what earlier months did not
+        # pay, before by how much it is over
+        over = dict(bb.from_parts("running", plan=900.0, posted=870.0,
+                                  due=230.0), y=2026, m=7)
+        yr = bb.year([jun, over])
+        self.assertEqual(yr["text"], "$230 still due · $80 not paid in "
+                                     "earlier months · over plan by $160")
+        _invariants(self, yr)
+        # nothing to name once the two figures meet the plan
+        jul = dict(bb.from_parts("running", plan=900.0, posted=500.0,
+                                 due=400.0), y=2026, m=7)
+        jun = dict(bb.from_parts("closed", plan=900.0, posted=900.0),
+                   y=2026, m=6)
+        self.assertEqual(bb.year([jun, jul])["text"], "$400 still due")
+
 
 def _pool(conn, *, spent=(), payee="Namehost", pool=660.0):
     """A yearly envelope of `pool`, spent on each (date, amount)."""
@@ -367,15 +409,17 @@ class AnEnvelopeIsNotOnTheBillsRowTests(unittest.TestCase):
                 self.assertEqual(labels.index("Envelopes"),
                                  labels.index("Everything else") + 1)
                 # nothing past the pool, nothing settled: no words; the
-                # caption's one figure is the envelopes half of the
-                # month-end figure
+                # caption says the envelopes half of the month-end figure
+                # and the plan's twelfth of the pool, as the plan's
                 self.assertIsNone(words)
                 self.assertEqual(_pair(r.month_env), _pair(r.today_env))
                 self._no_pool_on_bills(r.today, r.month_row, r.year_row)
+                self.assertEqual(r.today_env["breakdown"]["set_aside"], 55)
                 self.assertEqual(
                     r.today_env["caption"],
                     f"${r.st['month_end_parts']['envelopes']:,} still "
-                    "expected this month · not counted in the verdict")
+                    "expected this month · set aside in the plan $55 · "
+                    "not counted in the verdict")
 
     def test_a_pool_paid_in_december_is_never_over(self):
         """$660 paid on Dec 10: the running December, the closed one, the
@@ -1178,7 +1222,11 @@ class TheRowSaysTwoFiguresTests(unittest.TestCase):
             late=[("Kestrel Power", 70.0, dt.date(2026, 5, 20))]),
             y=2026, m=7)
         yr = bb.year([june, july])
-        self.assertEqual(july["text"], yr["text"])
+        # the still-due phrase is the month's; the running Year then names
+        # its table's under-plan part, the figure that row prints
+        under = _parts(bb.table(yr))["under"]
+        self.assertGreater(under, 0)
+        self.assertEqual(yr["text"], f"{july['text']} · ${under:,} under plan")
         self.assertEqual(_caption(bb.caption(july))[0], (400, "posted"))
         self.assertEqual(_caption(bb.caption(yr))[0],
                          (1280, "posted this year"))
@@ -1251,7 +1299,18 @@ def _invariants(case, bd, *, row=None):
         said.append(f"over plan by ${-bd['under']:,}")
     elif bd["settled"] and bd["under"] > 0:
         said.append(f"${bd['under']:,} under plan")
-    case.assertEqual(bd["text"], " · ".join(said[:2]) or None)
+    elif yr and not bd["settled"] and bd["under"] > 0:
+        # a running Year names the table's parts between its two figures,
+        # each the figure its table row prints
+        said.append(f"${bd['under']:,} under plan")
+        case.assertEqual(parts.get("under"), bd["under"])
+    if yr and not bd["settled"] and bd["not_paid"] > 0:
+        case.assertEqual(parts.get("not_paid"), bd["not_paid"])
+        said.insert(1 if bd["still_due"] > 0 else 0,
+                    f"${bd['not_paid']:,} not paid in earlier months")
+    case.assertEqual(bd["text"], " · ".join(said[:3] if yr and not
+                                             bd["settled"] else said[:2])
+                     or None)
     # the bar's right figure: posted + still due running, else the plan
     case.assertEqual(bd["total"], bd["posted"] + bd["still_due"]
                      if bd["kind"] == "running" else bd["plan"])

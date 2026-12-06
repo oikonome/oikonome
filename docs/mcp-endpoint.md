@@ -68,7 +68,18 @@ Two tools:
 - **`get_overview`** — every account (name, institution, type, last four
   digits, balance and when it was last updated, the first and last
   transaction date held for it, its owner, whether you hid it) and the
-  owner labels in use. A hidden account's rows stay out of searches
+  owners in use: the people of your household once it lists two or more
+  (people you archived too, then Shared), otherwise your owner labels. With people, an account's owner is its
+  person (or Shared), and a search by owner finds the charges that are
+  that person's, as the Transactions page's person filter does. Such a
+  search takes one person's name (someone you archived still works) or
+  Shared, and needs a start and an end date at most 366 days apart — the
+  assistant is told so if it leaves them out. Its totals count each
+  matched charge whole, so a charge divided between two people counts in
+  full for each — the reply says how many of the matched charges are
+  divided that way, so the assistant can tell you the total is more than
+  that person's own part; with a category as well, a split charge counts only when
+  a line in that category is that person's. A hidden account's rows stay out of searches
   unless the assistant asks for that account. An account whose money the
   totals do not count (a business's, one you excluded) is marked so.
 - **`search_transactions`** — transactions by date range, text, category,

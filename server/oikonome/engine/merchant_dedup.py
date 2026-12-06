@@ -348,7 +348,7 @@ _NOBIND = _STOP | {"cd", "st", "rd", "dr", "ln", "wy", "hwy", "ave", "blvd",
 # rather than a name: what a bank appends ("Sample Diner Springfield IL",
 # "Blue Kettle 5th St", "Prairie Brewing Co"). Consulted only for a TRAILING
 # token, because leading, the same two letters are the business itself
-# ("NW Bank", "NV Dmv Renewal") — position decides, not the word.
+# ("QZ Bank", "NV Dmv Renewal") — position decides, not the word.
 _SHORT_TAIL_NOISE = _NOBIND | {
     "id", "dd", "ck", "wd", "tr", "py", "of", "on", "to", "by", "as", "is",
     "it", "an", "my", "up", "we", "he", "me", "be", "do", "go", "if", "no",
@@ -361,9 +361,9 @@ _SHORT_TAIL_NOISE = _NOBIND | {
 _SHORT_CODE_NOISE = {"sq", "cc", "ck", "cd", "dd", "wd", "tr", "py", "po",
                      "xx", "zz"}
 # A leading two-letter token is an initialism far more often than a word,
-# so it keeps its capitals ('NW Bank', 'QX Fuel', 'JT Outfitters') — except
+# so it keeps its capitals ('QZ Bank', 'QX Fuel', 'QJ Outfitters') — except
 # for the words that really are words at the front of a name ('At Home',
-# 'La Palma', 'In N Grill'). 'us' is deliberately NOT one of them: no
+# 'La Qorvana', 'In N Grill'). 'us' is deliberately NOT one of them: no
 # merchant is called "Us".
 _LEADING_WORD = {"at", "in", "on", "to", "by", "of", "la", "le", "el", "il",
                  "du", "de", "di", "da", "my", "no", "so", "up", "we", "he",
@@ -389,7 +389,7 @@ def _short_tokens_kept(toks: list[tuple[str, bool]]) -> list[str]:
     descriptor shapes banks produce, position is what predicts meaning:
 
     * LEADING, two letters are an initialism and usually the whole point of
-      the name — 'NW Bank', 'JT Outfitters', 'QX Appliances', 'La Palma',
+      the name — 'QZ Bank', 'QJ Outfitters', 'QX Appliances', 'La Qorvana',
       'QB Fish Market', 'ZR Licensing Office'. A blanket three-letter floor would
       delete the brand and keep the generic half ('Bank', 'Outfitters').
     * MID-DESCRIPTOR, they are bank shorthand — 'Withdrawal Kiosk QX
@@ -398,19 +398,25 @@ def _short_tokens_kept(toks: list[tuple[str, bool]]) -> list[str]:
       Market Gr', 'Sample Optical Pr', 'Maple Fitness Cl') — except on a
       two-word name, where the second word IS the product: 'Nova Fi'.
 
+    "Leading" means first among the WORDS: an ordinal kept in front ("1ST
+    QZ BANK") does not take the initialism's place.
+
     So: keep a leading one; keep a trailing one only on a two-token name and
     only when it is not a known locality/street/shorthand word; drop the
     rest. Under-naming is the safe failure here — a dropped word merges two
     spellings of one payee, an invented one splits a payee in two."""
     out: list[str] = []
+    words = 0               # kept so far, not counting a kept head token
     for i, (tok, short) in enumerate(toks):
         if not short:
             out.append(tok)
+            words += not tok.startswith(_NAME_MARK)
         elif tok.lower() in _SHORT_CODE_NOISE:
             continue                        # processor/bank shorthand
-        elif not out:                       # leading initialism
+        elif not words:                     # leading initialism
             out.append(tok)
-        elif (i == len(toks) - 1 and len(out) == 1
+            words += 1
+        elif (i == len(toks) - 1 and words == 1
                 and tok.lower() not in _SHORT_TAIL_NOISE):
             out.append(tok)                 # 'Nova Fi'
     return out
@@ -422,10 +428,12 @@ def _short_tokens_kept(toks: list[tuple[str, bool]]) -> list[str]:
 _SPELLED_BRANDS = ((re.compile(r"^\s*(?:seven|7)\s*-?\s*eleven\b", re.I),
                     "7-ELEVEN"),)
 # A short number at the very front, then a word: the shape of a numbered
-# brand ("7 ELEVEN", "99 RANCH MARKET") — or of a street address when the
+# brand ("7 ELEVEN", "99 RANCH MARKET", and "76 - SPRINGFIELD", the dash a
+# bank spaces out, spelled the same as "76 SPRINGFIELD") — or of a street address when the
 # word is followed by a street suffix ("12 MAIN ST").
 _LEADING_NUMBER = re.compile(
-    r"\s*([1-9]\d?)(?:\s+|-)([A-Za-z]{3,})(?=[\s#]|$)\s*([A-Za-z]+)?")
+    r"\s*([1-9]\d?)(?:\s*[-\u2013]\s*|\s+)([A-Za-z]{3,})(?=[\s#]|$)"
+    r"\s*([A-Za-z]+)?")
 _STREET_SUFFIX = {"st", "street", "rd", "road", "dr", "ln", "ave", "av",
                   "blvd", "hwy", "way", "pkwy", "ct", "pl", "cir"}
 
@@ -480,6 +488,222 @@ def _edge_token_is_brand(tok: str, word: str, leading: bool) -> bool:
                                  else _NUMBERED_BRAND_WORDS | {"super"}))
 
 
+# What a leading token that carries a digit may be. Most digits a bank
+# writes are references (a store, terminal or order number, a date, a time,
+# a mask), and the rule below stays as narrow as the harm it answers: two
+# businesses fused, or a name cut to nothing or to one kind-of-business word.
+#   * An ORDINAL before the first word is the name ("2ND STREET CAFE",
+#     "1ST BANK"): an order or terminal number is never written as one.
+#   * A short LETTER-AND-DIGIT code before the first word ("A1", "3M",
+#     "B2B") is kept only when canonical_merchant would otherwise leave an
+#     empty name or a lone kind-of-business word.
+#   * Pure numbers keep the rules they had: _bind_leading_number, and the
+#     edge rule beside a lone generic word.
+_ORDINAL = re.compile(r"^[1-9]\d{0,2}(?:st|nd|rd|th)$", re.I)
+_CODE_TOKEN = re.compile(r"^[A-Za-z0-9]{2,6}$")
+_RUNS = re.compile(r"[A-Za-z]+|\d+")
+# A token kept by the head rule. The mark rides through the scrub and the
+# letter split, which would otherwise cut the digits away.
+_NAME_MARK = "\x02"
+# Before one of these words a number is the bank's reference ("12TH
+# PAYMENT"), not a brand.
+_MECHANICS = _STOP | (_GENERIC_ALONE - _NUMBERED_BRAND_WORDS)
+# Before one of these an ordinal counts a letter, a period or an attempt
+# ("2ND NOTICE", "1ST QTR", "3RD PARTY", "21ST NOV"), not a business.
+_ORDINAL_REFERENCE = _MECHANICS | {
+    "notice", "qtr", "quarter", "party", "installment", "instalment",
+    "attempt", "reminder", "jan", "january", "feb", "february", "mar",
+    "march", "apr", "april", "may", "jun", "june", "jul", "july", "aug",
+    "august", "sep", "sept", "september", "oct", "october", "nov",
+    "november", "dec", "december"}
+# One word that names a kind of business, not one business: a name cut to
+# it fuses every such business ("A1 STORAGE", "B2 STORAGE" -> "Storage").
+_KIND_ALONE = _GENERIC_ALONE | {
+    "storage", "fitness", "gym", "nails", "grooming", "towing", "plumbing",
+    "bakery", "kitchen", "grocery", "salon", "spa", "dental", "medical",
+    "insurance", "rental", "rentals", "repair", "cleaners", "laundry",
+    "tire", "tires", "hardware", "glass", "electric", "roofing", "moving",
+    "locksmith", "pets", "vet", "florist", "printing", "signs"}
+
+
+def is_code_token(tok: str) -> bool:
+    """A short run of letters and digits that can be a sign ("A1", "3M",
+    "B2B", "4EVER"): both kinds of character, at most three runs, no digit
+    run of four or more and none led by zero (those are references)."""
+    if not _CODE_TOKEN.match(tok) or not re.search(r"[A-Za-z]", tok) \
+            or not re.search(r"\d", tok):
+        return False
+    runs = _RUNS.findall(tok)
+    return len(runs) <= 3 and all(len(r) < 4 and r[0] != "0"
+                                  for r in runs if r.isdigit())
+
+
+def is_ordinal(tok: str) -> bool:
+    return bool(_ORDINAL.match(tok))
+
+
+def _letters_of(tok: str) -> str:
+    return re.sub(r"[^A-Za-z]", "", tok).lower()
+
+
+def _is_word(tok: str) -> bool:
+    """Does `tok` end the head of the line: two letters or more and no
+    digit, not a stop word or processor shorthand, or a hyphen-bound brand
+    with a letter in it ("U-HAUL", "7-ELEVEN")?"""
+    if "\x00" in tok:
+        return bool(re.search(r"[A-Za-z]", tok))
+    if re.search(r"\d", tok):
+        return False
+    letters = _letters_of(tok)
+    return (len(letters) >= 2 and letters not in _STOP
+            and letters not in _SHORT_CODE_NOISE)
+
+
+def _mark_head(s: str, code: bool) -> str:
+    """`s` with the head tokens the rule above keeps written in their
+    printed form behind _NAME_MARK: every ordinal before the first word
+    (not before a reference or bank word), and, when `code`, the first
+    letter-and-digit code there. Everything else is left to the scrub, as
+    before. A processor wrapper already cut from the front changes
+    nothing: what follows it is the merchant's own name."""
+    toks = s.split()
+    first = next((i for i, t in enumerate(toks) if _is_word(t)), len(toks))
+    out = list(toks)
+    took_code = False
+    for i in range(first):
+        # a bank shorthand the wrapper cut does not know leaves its
+        # asterisk glued to the name ("DD *2ND STREET CAFE")
+        tok = re.sub(r"^[^A-Za-z0-9]+", "", toks[i])
+        nxt = next((_letters_of(t) for t in toks[i + 1:]
+                    if not re.search(r"\d", t) and len(_letters_of(t)) >= 2),
+                   "")
+        if is_ordinal(tok):
+            # a name, before a word; with no word at all it is still all
+            # the name the line has
+            if (first < len(toks) and nxt not in _ORDINAL_REFERENCE) \
+                    or (code and first == len(toks) and not took_code):
+                out[i] = _NAME_MARK + tok.lower()
+                took_code = took_code or first == len(toks)
+        elif code and not took_code and is_code_token(tok):
+            # printed the way its hyphen spelling already cleans ("A1" is
+            # "A-1"): a bank prints one sign both ways
+            out[i] = _NAME_MARK + "\x00".join(_RUNS.findall(tok)).title()
+            took_code = True
+    return " ".join(out)
+
+
+def _other_words(s: str) -> bool:
+    """Does the prepared line carry anything beside its first token that
+    holds a digit — a bank's own words ("AUTO PMT") or a number ("W2
+    2025")? Only a line that IS the bare sign (its locators already cut)
+    has nothing."""
+    toks = s.split()
+    at = next((i for i, t in enumerate(toks) if re.search(r"\d", t)), None)
+    return any(re.search(r"[A-Za-z0-9]", t)
+               for i, t in enumerate(toks) if i != at)
+
+
+def _clean(s: str) -> str:
+    """The name the scrub and the letter split leave of a prepared line —
+    before the last-resort fallbacks of canonical_merchant."""
+    # an apostrophe joins the letters it sits between instead of breaking
+    # them apart — see _APOSTROPHE
+    s = _APOSTROPHE.sub("", s)
+    s = _DOT_INITIALS.sub(lambda m: m.group(0).replace(".", ""), s)
+    s = _AMP_RUN.sub(
+        lambda m: "\x01".join(re.split(r"\s?&\s?", m.group(0))), s)
+    s = re.sub(r"[^A-Za-z0-9 \x00\x01\x02]+", " ", s)
+    words = s.split()
+    toks = []
+    for t in words:
+        if t.startswith(_NAME_MARK):
+            # kept by the head rule, already in its printed form
+            toks.append((t.replace("\x00", "-"), False))
+            continue
+        if "\x01" in t:
+            # an ampersand-joined name ("Q&X"), kept whole and in capitals
+            t = t.replace("\x01", "&").replace("\x00", "-").upper()
+            if len(t) >= 3:
+                toks.append((t, False))
+            continue
+        if "\x00" in t and re.search(r"[A-Za-z]", t):
+            # a hyphenated word with a letter in it is a name, however
+            # short its halves ("A-1", "7-11") — the hyphen counts
+            t = t.replace("\x00", "-")
+            if len(t) >= 3 and t.lower() not in _STOP:
+                toks.append((t, False))
+            continue
+        # A whole two-letter WORD can be the name ("QZ Bank", "QJ Outfitters",
+        # "Nova Fi"); a two-letter FRAGMENT never is. They
+        # are told apart by where they came from: digits are noise that
+        # SPLITS the token ("2K3JD9" is not a word "KJD", "29TH" is not
+        # "Th"), so the letter runs a split leaves behind still need three
+        # letters, while a token that was nothing but letters counts from
+        # two. A lone letter is not name evidence unless a hyphen binds it
+        # (Q-Pack) — banks prefix bare letters to descriptors.
+        whole_word = t.isalpha()
+        for piece in re.split(r"[^A-Za-z]+", t):
+            if piece.lower() in _STOP:
+                continue
+            if len(piece) >= 3:
+                toks.append((piece, False))
+            elif len(piece) == 2 and whole_word:
+                toks.append((piece, True))
+    kept = _short_tokens_kept(toks)
+    # the initialism slot is the first WORD's, after any head token kept in
+    # front of it ("1ST QZ BANK" is "1st QZ Bank")
+    lead = next((i for i, t in enumerate(kept)
+                 if not t.startswith(_NAME_MARK)), None)
+    printed = []
+    for i, t in enumerate(kept):
+        if t.startswith(_NAME_MARK):
+            printed.append(t[1:])
+        elif "&" in t:
+            printed.append(t)
+        elif (i == lead and len(t) == 2 and t.isalpha()
+              and t.lower() not in _LEADING_WORD):
+            printed.append(t.upper())
+        else:
+            printed.append(t.title())
+    out = " ".join(printed).strip()
+    # A lone word with one letter or a short number beside it in the line is
+    # that word plus the token, on either edge ("Q DEPOT", "HOOPLA Q",
+    # "88 GAS 0123", "MOTEL 9"): cut to the word alone, every business of
+    # that word fuses into one merchant. Leading edge first; a name that
+    # already took a token is no longer a lone word.
+    if out and " " not in out:
+        at = next((i for i, w in enumerate(words)
+                   if w.lower() == out.lower()), None)
+        if at is not None:
+            prev = words[at - 1] if at > 0 else ""
+            nxt = words[at + 1] if at + 1 < len(words) else ""
+            if _edge_token_is_brand(prev, out, leading=True):
+                out = f"{prev.upper()} {out}"
+            elif _edge_token_is_brand(nxt, out, leading=False):
+                out = f"{out} {nxt.upper()}"
+    return out
+
+
+# The clean marks tokens with control characters of its own (\x00 a bound
+# hyphen, \x01 an ampersand, _NAME_MARK a kept head), so one arriving in a
+# descriptor would pass as already cleaned and reach the name verbatim — a
+# name every merchant endpoint refuses. Every control character is read as
+# a word break, as it was before the clean had marks: a file that declares
+# Latin-1 while sending Windows bytes delivers its en dash as U+0096, and
+# "SHELL\x96OIL" is Shell Oil. That encoding's apostrophe (U+0092) is an
+# apostrophe, so "JOE\x92S PIZZA" joins like "JOE'S PIZZA"; its quote marks
+# break like the quote marks they are.
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x91\x93-\x9f]")
+
+
+def without_controls(text: str | None) -> str:
+    """`text` with each C0 and C1 control character as a space, and the
+    Windows apostrophe read as Latin-1 as an apostrophe."""
+    if not text:
+        return text or ""
+    return _CONTROL.sub(" ", text).replace("\x92", "'")
+
+
 def canonical_merchant(name: str, cities=()) -> str:
     """Deterministic Layer-1 canonical form. Safe: strips known noise, never
     reduces a name to a lone shared word, so it under-merges rather than
@@ -491,6 +715,7 @@ def canonical_merchant(name: str, cities=()) -> str:
     # regexes whose cost grows faster than linearly on long runs of one
     # character, so the label is cut first — nothing a real merchant name
     # carries lives past this point.
+    name = without_controls(name)
     s = ascii_fold(strip_lead_in((name or "")[:_MAX_LABEL]))
     s = _NOISE.sub("", s)
     s = _PROC.sub("", s)
@@ -516,65 +741,19 @@ def canonical_merchant(name: str, cities=()) -> str:
     # still splits. Digits survive ONLY inside such a hyphenated word that
     # also carries letters — a bare phone number or date is still noise.
     s = _HYPHEN_RUN.sub(_bind_hyphens, s)
-    # an apostrophe joins the letters it sits between instead of breaking
-    # them apart — see _APOSTROPHE
-    s = _APOSTROPHE.sub("", s)
-    s = _DOT_INITIALS.sub(lambda m: m.group(0).replace(".", ""), s)
-    s = _AMP_RUN.sub(
-        lambda m: "\x01".join(re.split(r"\s?&\s?", m.group(0))), s)
-    s = re.sub(r"[^A-Za-z0-9 \x00\x01]+", " ", s)
-    words = s.split()
-    toks = []
-    for t in words:
-        if "\x01" in t:
-            # an ampersand-joined name ("Q&X"), kept whole and in capitals
-            t = t.replace("\x01", "&").replace("\x00", "-").upper()
-            if len(t) >= 3:
-                toks.append((t, False))
-            continue
-        if "\x00" in t and re.search(r"[A-Za-z]", t):
-            # a hyphenated word with a letter in it is a name, however
-            # short its halves ("A-1", "7-11") — the hyphen counts
-            t = t.replace("\x00", "-")
-            if len(t) >= 3 and t.lower() not in _STOP:
-                toks.append((t, False))
-            continue
-        # A whole two-letter WORD can be the name ("NW Bank", "JT Outfitters",
-        # "Nova Fi"); a two-letter FRAGMENT never is. They
-        # are told apart by where they came from: digits are noise that
-        # SPLITS the token ("2K3JD9" is not a word "KJD", "29TH" is not
-        # "Th"), so the letter runs a split leaves behind still need three
-        # letters, while a token that was nothing but letters counts from
-        # two. A lone letter is not name evidence unless a hyphen binds it
-        # (Q-Pack) — banks prefix bare letters to descriptors.
-        whole_word = t.isalpha()
-        for piece in re.split(r"[^A-Za-z]+", t):
-            if piece.lower() in _STOP:
-                continue
-            if len(piece) >= 3:
-                toks.append((piece, False))
-            elif len(piece) == 2 and whole_word:
-                toks.append((piece, True))
-    out = " ".join(t if "&" in t else t.title()
-                   for t in _short_tokens_kept(toks)).strip()
-    if out and len(first := out.split(" ", 1)[0]) == 2 and first.isalpha() \
-            and first.lower() not in _LEADING_WORD:
-        out = first.upper() + out[2:]
-    # A lone word with one letter or a short number beside it in the line is
-    # that word plus the token, on either edge ("Q DEPOT", "HOOPLA Q",
-    # "88 GAS 0123", "MOTEL 9"): cut to the word alone, every business of
-    # that word fuses into one merchant. Leading edge first; a name that
-    # already took a token is no longer a lone word.
-    if out and " " not in out:
-        at = next((i for i, w in enumerate(words)
-                   if w.lower() == out.lower()), None)
-        if at is not None:
-            prev = words[at - 1] if at > 0 else ""
-            nxt = words[at + 1] if at + 1 < len(words) else ""
-            if _edge_token_is_brand(prev, out, leading=True):
-                out = f"{prev.upper()} {out}"
-            elif _edge_token_is_brand(nxt, out, leading=False):
-                out = f"{out} {nxt.upper()}"
+    out = _clean(_mark_head(s, code=False))
+    # A short letter-and-digit code in front ("A1", "3M", "B2B") is kept
+    # only where dropping it breaks the promise above: the name left empty,
+    # or a lone word that names a kind of business ("A1 STORAGE" is not
+    # "Storage"). Beside a distinctive name it stays what it usually is, a
+    # ticket, lane or reference code ("T1 BLUE KETTLE", "K2 ACME").
+    if not out or (" " not in out and out.lower() in _KIND_ALONE):
+        kept = _clean(_mark_head(s, code=True))
+        # ...but never as the whole name of a line that has other words,
+        # all of them a bank's ("1ST AUTO PMT", "A1 WEB"): that line keeps
+        # its old reading. The bare sign ("3M", "A1 #0042") is its name.
+        if kept and (" " in kept or not _other_words(s)):
+            out = kept
     if len(out) <= 2 and " " not in out:
         # two letters standing ALONE are not a name (the same judgement
         # _keepable makes about a city strip): a descriptor that shrank to
@@ -926,6 +1105,12 @@ def rename(conn, display: str, to: str) -> dict:
     # request the person sees a 500. Same lock, same order, everywhere.
     from . import merchant_identity
     merchant_identity._lock_identity(conn)
+    # A rename may carry person rules with its merchants: the people lock
+    # comes now, after identity and before anything is read or written.
+    # Unbounded, as a worker (the split repair) waits; the request door
+    # took it bounded before calling, so this costs it nothing.
+    from . import people as _people
+    _people._lock(conn)
     # Rename and merge being one act means the target must be matched the
     # way a person means it: typing "northwind" when "Northwind" exists is a merge
     # into that bucket, not a second bucket differing only in case. Reuse
@@ -1377,15 +1562,50 @@ def rekey_orphaned_rules(conn, *, apply: bool = False) -> list[dict]:
     return out
 
 
+def _rule_follows_undo(conn, raw: str, left) -> None:
+    """A string an undo just took back from merchant `left`: the merchant
+    it went to gets a copy of the person rule the store it left has today,
+    wherever that store lives now (`merged_into` followed, a nightly fold
+    included). The store it left keeps its rule; no rule is deleted or
+    re-pointed, and a merchant with a rule of its own keeps it. A paused
+    rule is copied paused. When that store has no rule, nothing is copied (specs/person-attribution.md,
+    "Undoing a merge")."""
+    from . import merchant_identity
+    if left is None:
+        return
+    held = merchant_identity._survivor(conn, left)
+    home = conn.execute(
+        f"SELECT t.merchant_id FROM transactions t WHERE t.removed = 0 "
+        f"AND {merchant_sql.RAW_KEY} = %s AND t.merchant_id IS NOT NULL "
+        "LIMIT 1", (raw,)).fetchone()
+    if held is None or home is None or str(home["merchant_id"]) == str(held):
+        return
+    # a paused rule is copied paused, so the restored store has it to
+    # switch on; one a merge set aside (it carries the reason) is not the
+    # store's rule and stays where it is
+    conn.execute(
+        "INSERT INTO person_rules (kind, key, shares, enabled) "
+        "SELECT 'merchant', %s, shares, enabled FROM person_rules "
+        "WHERE kind = 'merchant' AND key = %s "
+        "AND (disabled_reason IS NULL OR NOT starts_with(disabled_reason, "
+        "'merged into ')) "
+        "ON CONFLICT (tenant_id, kind, key) DO NOTHING",
+        (str(home["merchant_id"]), str(held)))
+
+
 def undo(conn, change_id: int) -> dict:
     """Replay one journalled change backwards.
 
     A change that was the FIRST mapping for its raw string is undone by
     deleting the row outright, not by writing an empty one — layer1 owns
     the unmapped case and recomputes it on the next sync."""
-    # Same lock, same order as rename() — see there.
+    # Same lock, same order as rename() — see there. The people lock
+    # next: the string's rows change merchant, and a person rule the
+    # merchant holds follows them (reconcile_raws).
     from . import merchant_identity
     merchant_identity._lock_identity(conn)
+    from . import people as _people
+    _people._lock(conn)
     row = conn.execute(
         "SELECT raw_merchant, from_canonical, to_canonical, rules "
         "FROM merchant_renames WHERE id=%s", (change_id,)).fetchone()
@@ -1428,7 +1648,15 @@ def undo(conn, change_id: int) -> dict:
     conn.execute("SELECT 1 FROM bills WHERE raw ? 'merchant_merges' "
                  "ORDER BY id FOR UPDATE")
     from . import merchant_identity
-    merchant_identity.reconcile_raws(conn, [row["raw_merchant"]])
+    # the merchant the string leaves, read before it moves
+    left = conn.execute(
+        f"SELECT t.merchant_id FROM transactions t WHERE t.removed = 0 "
+        f"AND {merchant_sql.RAW_KEY} = %s AND t.merchant_id IS NOT NULL "
+        "LIMIT 1", (row["raw_merchant"],)).fetchone()
+    merchant_identity.reconcile_raws_back(conn, [row["raw_merchant"]])
+    # and the person rule that store has today goes with it as a copy
+    _rule_follows_undo(conn, row["raw_merchant"],
+                       left["merchant_id"] if left else None)
     # and the bills the rename re-pointed go back with the string
     from . import bills
     bills.unfollow_merchant_rename(conn, row["raw_merchant"],
@@ -1736,7 +1964,8 @@ _MOVE_SQL = "(" + ", ".join(f"'{c}'" for c in MOVE_CATEGORIES) + ")"
 def listing(conn, q: str = "", limit: int = 200,
             order: str = "count", *, sort: str | None = None,
             filter: str = "all", offset: int = 0,
-            today: dt.date | None = None) -> list[dict]:
+            today: dt.date | None = None,
+            only: list[str] | None = None) -> list[dict]:
     """Merchants as the ledger shows them: name, how many rows, how much,
     and the raw strings feeding each — the variants are the whole point,
     since a merchant looking wrong is usually several strings underneath.
@@ -1758,9 +1987,11 @@ def listing(conn, q: str = "", limit: int = 200,
     first). `filter`: "all", "oneoff" (one personal row), "unnamed" (a
     bank string for a name, see _UNNAMED_SQL) or "month" (seen on or after
     the first of the household's current month; `today` overrides the
-    household's day). `offset` pages past the cap. The search (`q`), the
-    filter and the sort all apply BEFORE the limit, so matches are never
-    starved by the cap."""
+    household's day). `offset` pages past the cap. `only`, when given,
+    keeps the merchants whose display name is in it (a person's stores,
+    attribution.store_spend_by_person). The search (`q`), the filters and
+    the sort all apply BEFORE the limit, so matches are never starved by
+    the cap."""
     key = sort if sort is not None else order
     if key not in LISTING_SORTS:
         raise ValueError("sort must be one of " + ", ".join(LISTING_SORTS))
@@ -1800,6 +2031,11 @@ def listing(conn, q: str = "", limit: int = 200,
         args.append(f"%{esc}%")
     if filter == "unnamed":
         conds.append(_UNNAMED_SQL)
+    if only is not None:
+        if not only:
+            return []
+        conds.append(f"{DISPLAY_MERCHANT} = ANY(%s::text[])")
+        args.append(list(only))
     where = ("WHERE " + " AND ".join(conds)) if conds else ""
     # the aggregate filters read the grouped figures, after the WHERE
     if filter == "oneoff":

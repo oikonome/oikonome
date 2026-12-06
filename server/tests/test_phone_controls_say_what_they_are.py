@@ -92,7 +92,10 @@ class PhoneControlsSayWhatTheyAre(unittest.TestCase):
         # the row's own target closes itself: nothing nests inside it
         self.assertIn("style={({ pressed }) => [s.billPress", press[0].attrs)
         self.assertEqual(press[0].children, "")
-        self.assertIn("accessibilityLabel={`${b.payee}, ${amountText}", press[0].attrs)
+        # the row says its name, whose its payments are (when shown), then
+        # its amount
+        self.assertIn("accessibilityLabel={`${b.payee}${b.people_tag", press[0].attrs)
+        self.assertIn(", ${amountText}", press[0].attrs)
         names = sorted(e.attr("accessibilityLabel") for e in press[1:])
         self.assertEqual(names, ['"Dismiss this hint"', '"Dismiss"', '"Restore this flag"'])
         for e in press[1:]:

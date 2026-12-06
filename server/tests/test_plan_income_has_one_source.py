@@ -1,9 +1,9 @@
 """The plan's income is decided once, on the server, and says where it
 came from.
 
-The Budget page's header and its planner used to plan on two incomes: the
-header counted this month's paychecks while the planner counted the figure
-typed in its box, so "excess" differed between them. Now month_status
+The Budget page's header and its planner never plan on two incomes — a
+header counting this month's paychecks while the planner counts the figure
+typed in its box, so that "excess" differs between them. month_status
 names the source of the one income it counts, and the planner shows that
 figure — letting it be typed only when it IS the typed figure. A source
 that disagrees with the income would put the two back on different

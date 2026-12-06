@@ -5,7 +5,7 @@ import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef,
 import { Link, Navigate, NavLink, Route, Routes, useLocation,
   useNavigate, useNavigationType } from "react-router";
 import { WEB_HOMES, abortRequestEpoch, api, assistant as assistantApi, AuthError, errText, mmdd, type Me } from "./api/client";
-import { saveSettings } from "./api/cache";
+import { useQueuedSettingsSave } from "./api/cache";
 import { rebindBrowserPush, signOut } from "./push";
 import { HOME_KEY, forgetLaunchHome } from "./launchhome";
 import { THEME_EVENT, type Theme } from "./components/themeChoice";
@@ -255,6 +255,8 @@ const ICON: Record<string, React.ReactNode> = {
 
 export default function App() {
   const qc = useQueryClient();
+  // two theme picks a moment apart commit in the order they were made
+  const saveQueued = useQueuedSettingsSave(qc);
   const loc = useLocation();
   const nav = useNavigate();
   const me = useQuery({ queryKey: ["me"], queryFn: api.me, retry: false });
@@ -552,7 +554,7 @@ export default function App() {
     if (perDeviceTheme) return;         // localStorage IS the persistence
     // the save returns the full settings view — seed it, instead of
     // refetching to learn the value just written
-    saveSettings(qc, { theme: next }).catch(() => {});
+    saveQueued({ theme: next }).catch(() => {});
   };
   const cycleTheme = () => pickTheme(theme === "auto" ? "light"
     : theme === "light" ? "dark" : "auto");
@@ -1340,8 +1342,8 @@ const AppRoutes = memo(function AppRoutes({ me, homeWeb, homeKnown, homeOk }: {
           already mounted keeps its content up through a transition to a
           page whose chunk is still arriving, where a boundary mounted by
           that navigation commits its fallback and React then holds the
-          resolved page for its fallback throttle — the 300 ms every
-          first click out of Today used to pay */}
+          resolved page for its fallback throttle — 300 ms on every
+          first click out of Today */}
       <Route path="/" element={lazyRoute(
         wantsWizard ? <Navigate to="/welcome" replace />
         : <HomeGate homeWeb={homeWeb} homeKnown={homeKnown}

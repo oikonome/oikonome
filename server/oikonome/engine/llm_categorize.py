@@ -465,8 +465,8 @@ def resolve_role(cfg: dict, role: str = "categorize"):
         return "env", None
     bid = str((cfg.get("llm_roles") or {}).get(role) or "")
     if bid == "bundled" and not bundled_available():
-        # a route that outlived its backend (`llm off`, a restore or a
-        # mirror carrying it in, hosted) reads as unset — never as the
+        # a route that outlived its backend (`llm off`, a restore
+        # carrying it in, hosted) reads as unset — never as the
         # operator's env backend standing in for the household's own
         bid = ""
     if bid and bid != "bundled":

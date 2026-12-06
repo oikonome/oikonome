@@ -18,11 +18,25 @@ import { useViewer } from "../lib/viewer";
 import { C } from "../lib/theme";
 import { billToggleNote, cadenceChoices, catLabel, missedBillPill, parseMoneyDraft }
   from "../lib/pure";
-import { errText, takeBillPrefill } from "../lib/api";
+import { ApiError, errText, takeBillPrefill } from "../lib/api";
 import { fieldA11y } from "../components/field";
+import { BillPerson, useBillPerson } from "../components/person-rules";
+import { billRefusedWords, billSavePlan } from "../lib/person-rules";
 
 // the server refuses a fee's words past this length (POST /api/bills/save)
 const FEE_WORDS_MAX = 80;
+
+/** The bill's own fields, as the form holds them, in one fixed order: the
+ *  one Save compares them with the seeded bill's to know whether the bill
+ *  itself changed. */
+const fieldsOf = (f: { name: string; amount: string; cadence: string;
+                       nextDue: string; cap: string; category: string;
+                       matchCat: boolean; showToday: boolean; txnCat: string;
+                       fees: { tokens: string; amount: string;
+                               window_days: string }[];
+                       merchants: string[]; loan: string; part: string }) =>
+  [f.name, f.amount, f.cadence, f.nextDue, f.cap, f.category, f.matchCat,
+   f.showToday, f.txnCat, f.fees, f.merchants, f.loan, f.part];
 
 export default function BillEdit() {
   // only the payee comes from the route: a ledger fit ("edit with these
@@ -89,6 +103,17 @@ export default function BillEdit() {
   // the transaction category stamped on matched charges (web: "matched
   // charges are …") — a merchant that is several things
   const [txnCat, setTxnCat] = useState("");
+  // the loan this bill pays down (web: "This bill pays down"): the Debt
+  // screen walks that loan at the bill's pace. Only sent when changed.
+  const [loan, setLoan] = useState("");
+  // of each payment, what goes to the loan itself (web: the box beside
+  // the loan); the box may start with the server's suggestion (prefill:
+  // the bill's amount for a loan with no escrow, a mortgage's bill less
+  // its reported escrow), stored only when this form is saved
+  const [part, setPart] = useState("");
+  // sent only when the person touched the picker or the box in this
+  // edit: a prefill shown in the box is not a statement until then
+  const [loanTouched, setLoanTouched] = useState(false);
   const isIncome = !!d?.income;
   // the picker's chips only render inside the non-income section below —
   // an income bill never shows them, so it never needs the fetch
@@ -114,6 +139,10 @@ export default function BillEdit() {
   // name edit leaves the date to the server, which may have rolled it on
   // since this copy was read
   const seededDue = useRef("");
+  // the bill's own fields as stored when the form was seeded (a ledger-fit
+  // prefill differs from them, so it counts as a change): the one Save
+  // sends the bill only when one of them moved
+  const [fieldsAtSeed, setFieldsAtSeed] = useState<string | null>(null);
   useEffect(() => {
     if (!d || seededPayee.current === payee) return;
     seededPayee.current = String(payee);
@@ -135,7 +164,44 @@ export default function BillEdit() {
     setFeesDirty(false);
     setMerchants(d.merchants ?? []);
     setMerchantsDirty(false);
+    // older-server path: stands in for `loan_account_id` (no link)
+    setLoan(d.loan_account_id ?? "");
+    setLoanTouched(false);
+    // older-server path: stands in for `loan_part` and `prefill` (empty)
+    const seedPart = d.loan_part != null ? String(d.loan_part)
+      : String((d.loans ?? []).find((l) => l.id === d.loan_account_id)?.prefill ?? "");
+    setPart(seedPart);
+    setFieldsAtSeed(JSON.stringify(fieldsOf({
+      name: d.payee, amount: String(d.amount),
+      cadence: cadencePick(d.cadence, d.by_month_day ?? null),
+      nextDue: d.next_due ?? "", cap: d.cap !== null ? String(d.cap) : "",
+      category: d.category ?? "", matchCat: d.match_category,
+      showToday: d.show_today, txnCat: d.txn_category ?? "",
+      fees: (d.companions ?? []).map((c) => ({ tokens: c.tokens,
+        amount: String(c.amount), window_days: String(c.window_days) })),
+      merchants: d.merchants ?? [], loan: d.loan_account_id ?? "",
+      part: seedPart })));
   }, [d, payee]);
+  const fieldsNow = JSON.stringify(fieldsOf({ name, amount, cadence, nextDue,
+    cap, category, matchCat, showToday, txnCat, fees, merchants, loan, part }));
+  const billChanged = fieldsAtSeed !== null && fieldsNow !== fieldsAtSeed;
+  // whose the bill is: picked and counted here, saved by the same Save;
+  // held while an unsaved field moves what a pick would name
+  const bp = useBillPerson(String(payee), fieldsAtSeed !== null && d
+    ? { merchants: d.merchants ?? [],
+        cadence: cadencePick(d.cadence, d.by_month_day ?? null),
+        matchCat: d.match_category, category: d.category ?? "" } : null,
+    { merchants, cadence, matchCat, category });
+  const plan = billSavePlan(billChanged, bp.counted);
+  const partSaved = d?.loan_part != null ? String(d.loan_part) : "";
+  const loanDirty = !!d && loanTouched;
+  const pickLoan = (id: string) => {
+    setLoanTouched(true);
+    setLoan(id);
+    // a new loan starts from its own suggestion, never the old loan's part
+    setPart(id === (d?.loan_account_id ?? "") && partSaved ? partSaved
+      : String((d?.loans ?? []).find((l) => l.id === id)?.prefill ?? ""));
+  };
   const isEnv = cadence.startsWith("ENVELOPE");
 
   // every write here reaches the schedule, the calendar and Today — and
@@ -147,6 +213,8 @@ export default function BillEdit() {
     qc.invalidateQueries({ queryKey: ["bills"], refetchType: "none" });
     qc.invalidateQueries({ queryKey: ["calendar"], refetchType: "none" });
     qc.invalidateQueries({ queryKey: ["today"], refetchType: "none" });
+    // a bill's loan link moves that loan's payment on the Debt screen
+    qc.invalidateQueries({ queryKey: ["debt-plan"], refetchType: "none" });
     qc.invalidateQueries({ queryKey: ["payee-history", payee] });
     if (o.gone || (o.renamedTo && o.renamedTo !== payee))
       qc.removeQueries({ queryKey: ["bill", payee] });
@@ -158,10 +226,9 @@ export default function BillEdit() {
     refreshAround(o);
     router.back();
   };
-  const save = useMutation({
-    // category + its pool flag only travel on envelope saves, so an
-    // occurrence edit can never strip detection's category from the row
-    mutationFn: () => client!.billsSave({
+  // category + its pool flag only travel on envelope saves, so an
+  // occurrence edit can never strip detection's category from the row
+  const saveBill = () => client!.billsSave({
       payee: name.trim() || d!.payee, orig_payee: d!.payee,
       amount, ...cadenceFields(cadence, d!.by_month_day, days, nextDue),
       ...(nextDue && nextDue !== seededDue.current
@@ -177,11 +244,13 @@ export default function BillEdit() {
       ...(txnCat !== (d!.txn_category ?? "") ? { txn_category: txnCat } : {}),
       // only sent when edited, so a save from elsewhere keeps the identity
       ...(merchantsDirty ? { merchants } : {}),
+      ...(loanDirty ? { loan_account_id: loan,
+                        ...(loan ? { loan_part: part } : {}) } : {}),
       ...(feesDirty ? { companions: fees
           .filter((f) => f.tokens.trim() && f.amount.trim())
           .map((f) => ({ tokens: f.tokens.trim(), amount: parseMoneyDraft(f.amount) ?? NaN,
-                         window_days: Number(f.window_days || 3) })) } : {}) }),
-    onSuccess: (r) => {
+                         window_days: Number(f.window_days || 3) })) } : {}) });
+  const showSaved = (r: { payee: string }) => {
       // the screens behind this one show the saved values at once; the
       // refetches that follow only confirm them
       if (r.payee === d!.payee) {
@@ -192,6 +261,8 @@ export default function BillEdit() {
           ...(nextDue && nextDue !== seededDue.current
             ? { next_due: nextDue } : {}),
           show_today: showToday, txn_category: txnCat,
+          ...(loanDirty ? { loan_account_id: loan || null,
+                            loan_part: loan && part !== "" ? Number(part) : null } : {}),
           ...(isEnv ? { category: category.trim() || null,
                         match_category: matchCat && !!category.trim() }
                     : { cap: cap === "" ? null : Number(cap) }) });
@@ -203,7 +274,29 @@ export default function BillEdit() {
             ...(nextDue && nextDue !== seededDue.current
               ? { due_on: nextDue } : {}) } } : old);
       }
-      done({ renamedTo: r.payee });
+  };
+  // the one Save: the bill's own fields when one changed, then the
+  // counted person calls — a bill refused sends no call
+  const save = useMutation({
+    mutationFn: async () => {
+      const bill = plan.bill ? await saveBill() : null;
+      return { bill, ...(await bp.send(plan.rules)),
+               rulesSent: plan.rules.length > 0 };
+    },
+    onMutate: () => { setErr(null); setNote(null); },
+    onSuccess: (r) => {
+      if (r.bill) showSaved(r.bill);
+      if (r.rulesSent) bp.saved();
+      if (r.why === null) { done({ renamedTo: r.bill?.payee }); return; }
+      // a person call refused: the screen stays with the one line saying
+      // what was saved. The bill's own changes that went are now the
+      // form's starting point, so the next Save does not send them again.
+      setErr(billRefusedWords(r.why, r.saved, !!r.bill));
+      if (r.bill) {
+        refreshAround({ renamedTo: r.bill.payee });
+        if (r.bill.payee !== payee) router.setParams({ payee: r.bill.payee });
+        else setFieldsAtSeed(fieldsNow);
+      }
     },
     onError: (e) => setErr(errText(e)),
   });
@@ -221,7 +314,13 @@ export default function BillEdit() {
       setNote(billToggleNote(r.disabled));
       refreshAround();
     },
-    onError: (e) => setErr(errText(e)),
+    onError: (e) => {
+      setErr(errText(e));
+      // renamed or deleted elsewhere: reload the list behind this screen
+      // so the stale row goes
+      if (e instanceof ApiError && e.status === 404)
+        qc.invalidateQueries({ queryKey: ["bills"] });
+    },
   });
   const del = useMutation({
     mutationFn: (mode: "archive" | "purge") =>
@@ -346,6 +445,39 @@ export default function BillEdit() {
                 ))}
               </View>
             </>)}
+            {/* older-server path: stands in for `loans` (no picker) */}
+            {!d.income && !isEnv && (d.loans ?? []).length > 0 && (<>
+              <Text style={s.lbl}>This bill pays down</Text>
+              <Text style={{ color: C.mut, fontSize: 12, marginBottom: 6 }}>
+                The Debt page plans that loan at this bill&apos;s pace when it
+                pays more than the minimum.
+              </Text>
+              <View style={s.cadRow}>
+                <Pressable accessibilityRole="button" style={[s.cad, !loan && s.cadOn]}
+                           onPress={() => pickLoan("")}>
+                  <Text style={{ color: C.text, fontSize: 13 }}>none</Text>
+                </Pressable>
+                {(d.loans ?? []).map((l) => (
+                  <Pressable accessibilityRole="button"
+                             key={l.id} style={[s.cad, loan === l.id && s.cadOn]}
+                             onPress={() => pickLoan(l.id)}>
+                    <Text style={{ color: C.text, fontSize: 13 }}>
+                      {l.name}{l.mask ? ` ···${l.mask}` : ""}</Text>
+                  </Pressable>
+                ))}
+              </View>
+              {loan !== "" && (<>
+                <Text style={s.lbl}>
+                  Of each payment, how much goes to this loan itself (not
+                  escrow, tax, insurance or another loan)?
+                </Text>
+                <TextInput {...fieldA11y("Of each payment, how much goes to this loan itself")}
+                           style={s.input} keyboardType="decimal-pad"
+                           placeholder="$" placeholderTextColor={C.mut}
+                           value={part}
+                           onChangeText={(v) => { setPart(v); setLoanTouched(true); }} />
+              </>)}
+            </>)}
             {!d.income && (
             <View style={s.switchRow}>
               <Text style={{ color: C.text, fontSize: 14, flex: 1 }}>
@@ -449,22 +581,10 @@ export default function BillEdit() {
               )}
             </View>
             )}
-            {err ? (
-              <Note bad style={{ color: C.bad, fontSize: 12 }}
-                    onPress={() => setErr(null)}>{err}</Note>
-            ) : null}
-            {note ? (
-              <Note style={{ color: C.mut, fontSize: 12 }}
-                    onPress={() => setNote(null)}>{note}</Note>
-            ) : null}
+            {!viewer && <BillPerson bp={bp} busy={busy} />}
             {!viewer && (<>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8,
                            marginTop: 12 }}>
-              <Pressable accessibilityRole="button" style={[s.btn, busy && { opacity: 0.5 }]}
-                         disabled={busy}
-                         onPress={() => save.mutate()}>
-                <Text style={s.btnText}>Save</Text>
-              </Pressable>
               <Pressable accessibilityRole="button" style={[s.btn, s.btnQuiet,
                            busy && { opacity: 0.5 }]}
                          disabled={busy}
@@ -489,11 +609,32 @@ export default function BillEdit() {
                 </Text>
               </Pressable>
             </View>
-            <OfflineNote />
             <Text style={[s.footer, { textAlign: "left", marginTop: 8 }]}>
               Disable excludes the bill from the budget while keeping it
               here. Archive keeps a restorable copy under Bills.
             </Text>
+            </>)}
+            {err ? (
+              <Note bad style={{ color: C.bad, fontSize: 12, marginTop: 8 }}
+                    onPress={() => setErr(null)}>{err}</Note>
+            ) : null}
+            {note ? (
+              <Note style={{ color: C.mut, fontSize: 12, marginTop: 8 }}
+                    onPress={() => setNote(null)}>{note}</Note>
+            ) : null}
+            {/* the screen's one Save — the bill and its person — last, at
+                the right */}
+            {!viewer && (<>
+            <OfflineNote />
+            <View style={{ flexDirection: "row", justifyContent: "flex-end",
+                           marginTop: 12 }}>
+              <Pressable accessibilityRole="button"
+                         style={[s.btn, (busy || !plan.ready) && { opacity: 0.5 }]}
+                         disabled={busy || !plan.ready}
+                         onPress={() => save.mutate()}>
+                <Text style={s.btnText}>Save</Text>
+              </Pressable>
+            </View>
             </>)}
           </Card>
         </>

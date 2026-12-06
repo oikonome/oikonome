@@ -8,8 +8,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router";
-import { api, catLabel, money, type Change, type SpendingReport,
-         type SpendingWindow } from "../api/client";
+import { api, catLabel, money, type Change, type SpendingPerson,
+         type SpendingReport, type SpendingWindow } from "../api/client";
 import { changeLook, EMPTY_LINES } from "../moneymath";
 import AreaChart from "../components/AreaChart";
 import MerchantAvatar from "../components/MerchantAvatar";
@@ -17,6 +17,7 @@ import { RangePicker, rangeCaption, type Range } from "../components/RangePicker
 import PageSkeleton from "../components/PageSkeleton";
 import { FailedLine, NoAccountsLine, useNoAccounts } from "../components/Loaded";
 import EmptyState from "../components/EmptyState";
+import PersonPicker, { PersonDot, partKey } from "../components/PersonPicker";
 
 
 /** "+$2,410 (+12%)", colored by whether the move is good — the server's
@@ -30,7 +31,7 @@ export function Delta({ ch, downIsGood }: {
   if (!c) return null;
   if (c.unchanged) return <span className="mut">unchanged</span>;
   return (
-    // nowrap: "(+11%)" used to fall onto a second line of its own; in a
+    // nowrap: "(+11%)" must not fall onto a second line of its own; in a
     // phone-width table the percentage steps aside instead (index.css
     // .dl-pct) and the dollar change stays on one line
     <span className={c.good ? "pos" : "neg"}
@@ -66,8 +67,14 @@ const DRILL_LINK = { textDecoration: "none", color: "inherit" } as const;
 export default function SpendingSection({ range, setRange }: {
   range: Range; setRange: (v: Range) => void;
 }) {
-  const wq = useQuery({ queryKey: ["report", "spending-window", range],
-                        queryFn: () => api.reportSpendingWindow(range),
+  // by person is asked for only while the people list (as cached, never
+  // waited for) says it is shown; its parts then ride the same reply as
+  // the figures they cut
+  const peopleQ = useQuery({ queryKey: ["people"], queryFn: api.people });
+  const byPerson = peopleQ.data?.shown === true;
+  const wq = useQuery({ queryKey: ["report", "spending-window", range,
+                                   byPerson ? "by-person" : ""],
+                        queryFn: () => api.reportSpendingWindow(range, byPerson),
                         placeholderData: (prev) => prev });
   // Every range but "This month" holds complete months only, so a ledger
   // that begins this month reads empty on the default 1y until the month
@@ -219,6 +226,14 @@ export default function SpendingSection({ range, setRange }: {
         )}
       </div>
 
+      {byPerson && w.by_person && w.by_person.length > 0 && (
+        <SpendingByPerson w={w} parts={w.by_person} />)}
+      {/* a range longer than a year is not cut by person: the server's
+          words say so */}
+      {byPerson && w.by_person_note && (
+        <div className="card"><h2>By person</h2>
+          <p className="sub" style={{ margin: 0 }}>{w.by_person_note}</p></div>)}
+
       {movers.length > 0 && (
         <div className="card">
           <h2>What changed <span className="sub" style={{ fontWeight: 400 }}>
@@ -329,6 +344,67 @@ export default function SpendingSection({ range, setRange }: {
 
       <Records />
     </>
+  );
+}
+
+/** Each person's part of the window: everyone's totals, or one person's
+ *  part of every category. The parts are the server's cuts of the printed
+ *  figures (each figure's people and Shared add up to it); nothing here
+ *  divides. */
+function SpendingByPerson({ w, parts }: {
+  w: SpendingWindow; parts: SpendingPerson[];
+}) {
+  const [pick, setPick] = useState("");
+  const one = parts.find((p) => partKey(p) === pick);
+  const top = Math.max(...parts.map((p) => p.total), 1);
+  return (
+    <div className="card">
+      <div style={{ display: "flex", alignItems: "baseline", gap: ".8rem",
+                    flexWrap: "wrap" }}>
+        <h2 style={{ margin: 0 }}>By person</h2>
+        <PersonPicker parts={parts} value={one ? pick : ""} onChange={setPick} />
+      </div>
+      {!one ? (
+        <table style={{ marginTop: ".4rem" }}>
+          <tbody>
+            {parts.map((p) => (
+              <tr key={partKey(p)}>
+                <td><PersonDot colour={p.colour} />{p.name}
+                  {p.note && <span className="sub" style={{ fontSize: 11 }}>
+                    {" "}— {p.note}</span>}</td>
+                <td className="c-sharebar" style={{ width: "34%" }}>
+                  <span style={{ display: "inline-block", height: 9,
+                                 borderRadius: 3,
+                                 background: p.colour ?? "var(--mut)",
+                                 verticalAlign: "middle",
+                                 width: `${Math.max(2, (100 * Math.max(p.total, 0)) / top)}%` }} />
+                </td>
+                <td className="num">{money(p.total)}</td>
+              </tr>))}
+          </tbody>
+        </table>
+      ) : (
+        <>
+          <p className="sub" style={{ margin: ".4rem 0" }}>
+            {one.name}'s part <b style={{ color: "var(--ink)" }}>
+              {money(one.total)}</b> of {money(w.total)}
+            {one.note && <> — {one.note}</>}</p>
+          <table>
+            <tbody>
+              {w.categories.map(([c, v], i) => ({ c, v, mine: one.categories[i] }))
+                .filter((r) => r.mine)
+                .map(({ c, v, mine }) => (
+                  <tr key={c}>
+                    <td>{catLabel(c)}</td>
+                    <td className="num">{money(mine)}</td>
+                    <td className="num mut" style={{ fontSize: 12 }}>
+                      of {money(v)}</td>
+                  </tr>))}
+            </tbody>
+          </table>
+        </>
+      )}
+    </div>
   );
 }
 

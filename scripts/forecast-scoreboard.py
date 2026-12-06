@@ -38,7 +38,9 @@ ADMIN = os.environ.get("OIKONOME_TEST_ADMIN_DSN",
                        "postgresql://postgres:devpass@127.0.0.1:5433")
 SHOWN = ("nmae_7", "nmae_14", "nmae_30", "nmae_45", "nmae_60", "bias_30",
          "low_amt", "low_days", "sf_precision", "sf_recall",
-         "heavy_below_usual_30", "heavy_below_usual_60")
+         "heavy_below_usual_30", "heavy_below_usual_60",
+         # the cautious path (the quoted low's), beside the drawn line
+         "firm_nmae_30", "firm_bias_30", "firm_low_amt", "firm_sf_recall")
 
 
 def git(*args, cwd=ROOT) -> str:

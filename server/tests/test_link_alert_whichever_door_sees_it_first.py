@@ -1,15 +1,15 @@
 """A connection's break (and its recovery) is announced once, whichever
 door saw it first.
 
-The hourly sweep sends the "connection needs attention" mail and push, and
-it used to decide there was an edge by comparing what this pass saw with
-the item status it read at the start of the same pass. But every door that
-pulls a bank writes that status itself — a bank-webhook pull, a one-bank
-refresh. When one of those met the expired login first, it stamped
-'error:ITEM_LOGIN_REQUIRED' and sent nothing; the next sweep then read the
-error as the OLD status, saw the same error again, found no edge, and the
-household was never told. A recovery seen first by another door was lost
-the same way.
+The hourly sweep sends the "connection needs attention" mail and push. It
+cannot decide there is an edge by comparing what this pass saw with
+the item status it read at the start of the same pass, because every door
+that pulls a bank writes that status itself — a bank-webhook pull, a
+one-bank refresh. When one of those meets the expired login first, it stamps
+'error:ITEM_LOGIN_REQUIRED' and sends nothing; the next sweep would then read
+the error as the OLD status, see the same error again, find no edge, and the
+household would never be told. A recovery seen first by another door would
+be lost the same way.
 
 Pinned here: the sweep compares against what it last ANNOUNCED for the
 item, not against whatever the row happened to say when the pass began.

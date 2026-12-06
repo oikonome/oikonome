@@ -15,6 +15,7 @@ from typing import Literal
 from pydantic import Field
 
 from . import Shape
+from .people import RowPeople
 
 
 class SplitPart(Shape):
@@ -67,6 +68,9 @@ class Txn(Shape):
     """free-text per-transaction note"""
     owner: str | None = None
     """household owner (per-txn override else the account's)"""
+    people: RowPeople | None = None
+    """whose the charge is: the people and their shares, the source that
+    decided it and the words to print (specs/person-attribution.md)"""
     recurring_bill: str | None = None
     """the active bill whose matcher counts this row (⟳)"""
     item_summary: str | None = None
@@ -198,6 +202,10 @@ class TxnPage(Shape):
     day's rows in the result, pages and "show more" chunks not yet shown
     included, by the rule each row's spend_amount follows: the figure a
     day divider prints."""
+    day_rows: dict[str, int] = {}
+    """How many rows each listed day (ISO date) holds in the whole result,
+    pages and "show more" chunks not yet shown included: a divider whose
+    day shows fewer rows says it shows only part of them."""
     # search
     total: int = 0
     amount_sum: float = 0.0
@@ -223,7 +231,8 @@ class TxnPage(Shape):
     out_sum: float = 0.0
     listed_spend: float = 0.0
     """What the listed rows spent (their spend_amount summed): the line a
-    month narrowed by a lens prints. When every listed row is a
+    month narrowed by a lens prints. Under a person filter, that person's
+    part of each listed row, the same cut Spending by person makes. When every listed row is a
     business's, that business spending instead (see listed_scope)."""
     listed_scope: Literal["household", "business"] = "household"
     """Whose spending listed_spend counts: "business" when every listed row
@@ -268,11 +277,25 @@ class TxnCategorySet(Shape):
 
 class SplitInput(Shape):
     parts: list[SplitPart]
+    dry_run: bool | None = None
+    """check the parts and say whose lines the split would drop; save
+    nothing"""
+
+
+class SplitDrop(Shape):
+    """An old line whose people a re-split drops."""
+    line: int
+    category: str
+    amount: float
+    words: str
+    """whose the line was, in words"""
 
 
 class SplitSaved(Shape):
     ok: Literal[True]
     split: list[SplitPart] | None
+    drops: list[SplitDrop] | None = None
+    """with dry_run: the lines whose people the split would drop"""
 
 
 class Owners(Shape):
@@ -377,6 +400,10 @@ class CatalogMerchant(Shape):
     """the rows it counts that are transfers or card/loan payments"""
     interest_rows: int | None = None
     """the rows it counts that are a bank's interest lines"""
+    person_spend: float | None = None
+    """with a person filter: that person's part of the store's spending
+    over the last 13 months (the Spending tab's rows, one sign); the
+    store's parts for every person and Shared add up to its figure"""
 
 
 class MerchantRename(Shape):
@@ -453,11 +480,25 @@ class MergeProposal(Shape):
     """what any other offer says before its reason — merged one at a time"""
 
 
+class CatalogPerson(Shape):
+    """The person a Merchants list is filtered by."""
+    member: str
+    """the person's id, or the word shared"""
+    name: str
+    since: str
+    """the first day of the 13-month window (ISO date)"""
+    label: str
+    """the heading of the person's figure, e.g. "Sam's spending, last 13
+    months" """
+
+
 class MerchantCatalog(Shape):
     """GET /api/merchants/catalog."""
     merchants: list[CatalogMerchant]
     recent: list[MerchantRename]
     merges: list[MergeProposal]
+    person: CatalogPerson | None = None
+    """with `person=`: the person the list is filtered by"""
 
 
 class MerchantLocation(Shape):

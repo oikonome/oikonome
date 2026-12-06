@@ -34,7 +34,8 @@ from fastapi.testclient import TestClient
 
 from oikonome.db import tenancy
 
-from .lock_order_util import Gate, Side, deadlocks, deadlocks_since
+from .lock_order_util import (THIS_SUITES_BACKENDS, Gate, Side, deadlocks,
+                              deadlocks_since)
 from .util import _ensure_db, seed_accounts
 
 PW = "correct-horse-battery"
@@ -57,7 +58,8 @@ def _advisory_waiter(other_than: int, timeout: float = 10.0) -> bool:
         while time.monotonic() < end:
             if admin.execute(
                     "SELECT 1 FROM pg_locks WHERE locktype = 'advisory'"
-                    " AND NOT granted AND pid <> %s",
+                    " AND NOT granted AND pid <> %s"
+                    " AND pid IN " + THIS_SUITES_BACKENDS,
                     (other_than,)).fetchone():
                 return True
             time.sleep(0.02)

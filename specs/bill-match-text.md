@@ -44,16 +44,16 @@ checks the SQL forms select exactly what the Python matcher accepts.
 
 A chain's fuel arm is a merchant of its own (see `merchant-identity.md`):
 the aggregator names the pump and the warehouse alike, and the outlet is
-what tells them apart. The month plan and the Bills page have always read
-the row that way. The history page, the category stamp, detection and the
-SQL pre-filters read the aggregator's name instead, so for a fuel-arm row
-they saw different words:
+what tells them apart. The month plan, the Bills page, the history page,
+the category stamp, detection and the SQL pre-filters all read the row
+that way. A reader that took the aggregator's name instead would see
+different words for a fuel-arm row:
 
-* a text-matched bill on the pump ("Northwind Club Fuel") was counted paid
-  on the Bills page and listed no charges on its own history page;
-* its category never reached the rows it paid;
+* a text-matched bill on the pump ("Northwind Club Fuel") would count
+  paid on the Bills page and list no charges on its own history page;
+* its category would never reach the rows it paid;
 * a pre-filter built on the narrower text could drop a row the Python
-  matcher, given the row, would have kept — and a pre-filter is only
+  matcher, given the row, would keep — and a pre-filter is only
   correct while it admits a SUPERSET of what the matcher accepts.
 
 For every row without an outlet the two readings are the same string, so

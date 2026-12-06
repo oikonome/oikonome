@@ -28,6 +28,10 @@ key the save takes that the read never echoes, is classified here:
   * ``sealed`` — the value is stored encrypted under the household's key
     and read decrypted by the roles ``read`` names (``readable``, on the
     stored document before the view is built).
+  * ``masked`` — a credential the owner may know is there but not read:
+    the owner gets a masked form (the last four at most) and
+    ``<key>_set``, and the save keeps the stored value when the masked
+    form comes back exactly (``echoes``).
   * ``door`` — the key points somewhere the household's mail or data goes
     (relay, recipients, AI endpoint, the consent to send a tax form to a
     remote model). These are the keys a demo instance must never take,
@@ -49,6 +53,7 @@ class Exposure(NamedTuple):
     export: bool = True       # rides the export ZIP (after the deep scrub)
     door: bool = False        # where mail/data is sent: demo never writes it
     sealed: bool = False      # stored encrypted, read decrypted
+    masked: bool = False      # the owner reads a masked form + <key>_set
 
 
 _ALL = Exposure()
@@ -64,8 +69,8 @@ TABLE: dict[str, Exposure] = {
         "retirement_saving", "income_biweekly_saving",
         "income_biweekly_not_saving", "excluded_accounts",
         "occurrence_caps", "disabled_bills", "dismissed_hints",
-        "paycheck_payers", "manual_assets", "theme", "home_web", "home_mobile", "timezone",
-        "today_view", "feedback_enabled", "merchant_logos",
+        "paycheck_payers", "paycheck_ss_withheld", "manual_assets", "theme", "home_web", "home_mobile", "timezone",
+        "today_view", "budget_mode", "feedback_enabled", "merchant_logos",
         "advisory_fees", "advisory_fee_exempt_masks",
         "investment_basis_override", "history_months", "setup_mode",
         "bill_detection_auto", "biz_wizard_steps", "ret_wizard_steps",
@@ -88,6 +93,8 @@ TABLE: dict[str, Exposure] = {
     # the version of each whole-list setting as read, for the save's
     # compare-and-swap; derived from the stored lists, never stored itself
     "list_versions": Exposure(export=False),
+    # the save's reply only: overrides a loan-name save cleared, in words
+    "loan_override_notes": Exposure(export=False),
     # ---- who gets the mail. The recipient list is the household's own
     # roster of addresses; the mute list and per-address status are cut to
     # the caller's own row for anyone but the owner by the settings door's
@@ -108,11 +115,13 @@ TABLE: dict[str, Exposure] = {
     # Postmark takes the server API token as both the username and the
     # password (notify/delivery reads it as the token). Owner only, the
     # others learn that one is set; and it never rides the export, like the
-    # password beside it, and is stored encrypted like it.
+    # password beside it, and is stored encrypted like it. Even the owner
+    # reads it masked: a stolen session must not walk off with the relay's
+    # token, any more than with the password.
     "smtp_host": Exposure(read="owner", door=True),
     "smtp_port": Exposure(read="owner", door=True),
     "smtp_user": Exposure(read="owner", below="set", door=True,
-                          export=False, sealed=True),
+                          export=False, sealed=True, masked=True),
     "smtp_from": Exposure(read="owner", door=True),
     "smtp_starttls": Exposure(read="owner", door=True),
     "smtp_password": Exposure(read="never", door=True, export=False),
@@ -200,6 +209,32 @@ def _mask_urls(v):
     return v
 
 
+_MASK = "\u2022" * 4
+
+
+def masked(value) -> str:
+    """What the owner reads for a masked credential: dots, and the last
+    four characters only when they are a small part of a long value."""
+    value = str(value or "")
+    if not value:
+        return ""
+    return _MASK + (value[-4:] if len(value) >= 12 else "")
+
+
+def is_masked(posted) -> bool:
+    """Whether a posted value starts with the mask's dots, so is no login
+    a person typed: either the masked form sent back, or something typed
+    on after it (``echoes`` tells the two apart)."""
+    return str(posted or "").startswith(_MASK)
+
+
+def echoes(posted, stored: str) -> bool:
+    """Whether `posted` is exactly the masked form the read prints for the
+    stored (decrypted) value — the one thing a save reads as "keep it".
+    Text typed after the dots is not: it meant a new value."""
+    return bool(stored) and str(posted or "") == masked(stored)
+
+
 def view_for(role: str, view: dict) -> dict:
     """The settings view (api._settings_view's output) as `role` may see
     it. Unclassified keys are withheld from everyone but the owner: a key
@@ -217,6 +252,9 @@ def view_for(role: str, view: dict) -> dict:
         if have < _ROLE_RANK[e.read]:
             if e.below == "set":
                 out[f"{k}_set"] = bool(v)
+            continue
+        if e.masked:
+            out[k], out[f"{k}_set"] = masked(v), bool(v)
             continue
         out[k] = _mask_urls(v) if e.url else v
     return out

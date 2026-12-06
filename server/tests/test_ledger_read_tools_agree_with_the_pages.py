@@ -171,8 +171,9 @@ class CostTests(Seeded):
     # get_overview's accounts, the search's id list, its count, the page
     # and its accounts, Cash Flow's two halves, the two month halves, the
     # categories, the merchants, the count of rows the totals leave out,
-    # and the config / exclusion / combined-view lookups they each make
-    PINNED = 26
+    # whether owners read as people, and the config / exclusion /
+    # combined-view lookups they each make
+    PINNED = 27
 
     def _count(self) -> int:
         # the first call after the ledger changes also reloads what the

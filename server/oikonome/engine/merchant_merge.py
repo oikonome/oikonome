@@ -22,6 +22,7 @@ alias would see it, with today's aliases kept aside as the labels).
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 import statistics
@@ -423,6 +424,36 @@ def signals(a: dict, b: dict, cities: list[str]) -> list[str]:
     return out
 
 
+@functools.lru_cache(maxsize=4096)
+def _number_head(name: str) -> tuple[str, str]:
+    """(head, rest): the ordinal or short letter-and-digit code a name
+    leads with, as the string clean keeps it ("2nd", "a1"), and the
+    normalised rest of the name; ("", norm(name)) when it leads with
+    neither. The clean keeps those heads because they tell businesses apart
+    ("2nd Street Cafe", "A-1 Storage"), so norm, which drops every code,
+    must not be the last word on them."""
+    toks = (name or "").split()
+    if toks:
+        head = re.sub(r"[^a-z0-9]", "", toks[0].lower())
+        if merchant_dedup.is_ordinal(head) or merchant_dedup.is_code_token(head):
+            # only a head the clean itself keeps: "X9loaf Bakery" cleans to
+            # "Loaf Bakery", so its code tells nothing apart
+            kept = merchant_dedup.canonical_merchant(name).split()
+            if kept and re.sub(r"[^a-z0-9]", "", kept[0].lower()) == head:
+                return head, norm(" ".join(toks[1:]))
+    return "", norm(name)
+
+
+def _told_apart_by_number_head(a: str, b: str) -> bool:
+    """One name is the other with a different leading ordinal or code, or
+    with one added: "2nd Street Cafe" / "4th Street Cafe" / "Street Cafe",
+    "A-1 Storage" / "Storage"."""
+    ha, ra = _number_head(a)
+    hb, rb = _number_head(b)
+    return (ha != hb and bool(ra)
+            and (ra == rb or _tight(ra) == _tight(rb)))
+
+
 def _same_name(na: str, nb: str) -> bool:
     """The two names are one name spelled differently — exact once
     apostrophes, spacing, a trailing s and bank noise are ignored. Such a
@@ -438,6 +469,8 @@ def vetoes(a: dict, b: dict, lead_counts: Counter,
     cities = cities or []
     if a["entity"] and b["entity"] and a["entity"] != b["entity"]:
         out.append("two different Plaid entities")
+    if _told_apart_by_number_head(a["name"], b["name"]):
+        out.append("a number in front of the name tells them apart")
     if a["parent"] or b["parent"]:
         out.append("an outlet is its own merchant")
     la, lb = lead_token(a["name"]), lead_token(b["name"])
@@ -731,10 +764,28 @@ def propose(cands: list[dict], cities: list[str],
             x = parent[x]
         return x
 
-    for a_id, b_id in edges:
-        ra, rb = find(a_id), find(b_id)
-        if ra != rb:
+    # A name that leads with an ordinal or code the clean keeps is its own
+    # business ("1st Bramble Bakery"): it is never gathered onto a different
+    # head, or onto the headless name, through a third member. Pairs that
+    # share a head join first; a pair across heads (the vetoes already let
+    # it through, "K-9 Grooming" / "K Grooming") stands only as a family of
+    # its own two, and the families beside it keep their offers.
+    head = {x: _number_head(by_id[x]["name"])[0] for k in edges for x in k}
+    size: dict[str, int] = defaultdict(lambda: 1)
+    kept = []
+    for cross in (False, True):
+        for a_id, b_id in sorted(k for k in edges
+                                 if (head[k[0]] != head[k[1]]) == cross):
+            ra, rb = find(a_id), find(b_id)
+            if ra == rb:
+                kept.append((a_id, b_id))
+                continue
+            if cross and (size[ra] > 1 or size[rb] > 1):
+                continue
             parent[ra] = rb
+            size[rb] += size[ra]
+            kept.append((a_id, b_id))
+    edges = {k: edges[k] for k in kept}
     fams: dict[str, list] = defaultdict(list)
     for key in edges:
         for x in key:
@@ -1517,8 +1568,14 @@ def decide(conn, pid: str, action: str, *, bulk: bool = False,
         # the household identity lock FIRST — the clash check below is a
         # read, and rename() takes this same lock later; taken here it
         # cannot see a merchant that lands between the check and the act
+        # — bounded, as this is a person's decision at a door (a restore
+        # holding it answers busy)
         from . import merchant_identity
-        merchant_identity._lock_identity(conn)
+        merchant_identity.lock_identity_for_request(conn)
+        # a merge may carry person rules: the people lock next, bounded
+        # (this is a person's decision at a door)
+        from . import people as _people
+        _people.lock_for_request(conn)
         p = conn.execute(
             "SELECT * FROM merchant_merge_proposals WHERE id=%s FOR UPDATE",
             (pid,)).fetchone()

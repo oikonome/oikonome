@@ -706,7 +706,7 @@ class UnreliableBalanceSuppressesPlainCashTests(unittest.TestCase):
 
 class NothingToSpendTodayIsOneLineTests(unittest.TestCase):
     """A bucket with nothing to hand out today and nothing spent today
-    used to render a big "$0", "of $0 today · nothing spent yet" and an
+    must not render a big "$0", "of $0 today · nothing spent yet" and an
     empty bar — three lines restating one zero. It folds to one line on
     every surface, and the flag that decides it is computed once."""
 

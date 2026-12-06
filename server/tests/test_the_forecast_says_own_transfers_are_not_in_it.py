@@ -52,6 +52,8 @@ class OwnTransfers(unittest.TestCase):
 
     def test_a_household_that_moved_money_out_is_told(self):
         _move(self.conn, D(2026, 6, 2), 720.0)
+        # month starts, but no balance-above-a-figure pattern: moves by
+        # hand, not the bank's month-start transfer
         _move(self.conn, D(2026, 7, 1), 640.0)
         # before the window: not counted
         _move(self.conn, D(2026, 5, 1), 3000.0)

@@ -94,6 +94,11 @@ log = logging.getLogger(__name__)
 #      for the first time once a transaction row is held: a rename holds
 #      identity while it moves rows, so a writer that restated a row and
 #      then asked for identity would wait on a rename waiting on that row;
+#   2.5 the household people lock (engine.people._lock; a person's door
+#      takes it through people.lock_for_request), after identity and
+#      before every row it guards and the bill-ceiling lock: a restore
+#      takes it when its people land, holding the three above; a charge's
+#      people door takes it after the pairing lock;
 #   2a. the bill-ceiling lock (engine.bills.lock_active_bills), after
 #      identity and before the settings row: a restore takes it when its
 #      bills land, holding the three above, and merges the settings later;

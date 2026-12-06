@@ -1169,6 +1169,21 @@ def _sync_pass(conn, tenant_id: str, since_days: int, progress,
         conn, tenant_id,
         [it for it in items if it["aggregator"] == "plaid"], results,
         mark=lambda merge: _progress_mark(conn, None, merge))
+    # once per card: who used it, read again for the charges stored
+    # before the sync kept that (sync/card_user_history.py). A few cards
+    # a pass, only on connections that just synced cleanly; best-effort,
+    # a card that could not be read is tried on a later pass.
+    try:
+        from ..sync import card_user_history
+        from ..web import demoguard
+        # never the demo household: its connections are invented
+        if not demoguard.is_demo(tenant_id):
+            card_user_history.after_sync(conn, [
+                it["id"] for it in items if it["aggregator"] == "plaid"
+                and (results.get(it["id"]) or "").startswith("ok:")])
+    except Exception as e:                   # noqa: BLE001
+        log.warning("card-user history failed tenant=%s: %s",
+                    tenant_id, type(e).__name__)
     # categorize what we just pulled — classify any new unknown
     # merchants (the sparse-SimpleFIN case) and apply the cached map, so
     # rows are categorized within the hour and by the time onboarding's
@@ -1397,6 +1412,105 @@ def sync_tenant(tenant_id: str, since_days: int = 30, progress=None) -> dict:
                 log.warning("post-release nudge check failed for %s: %s", tenant_id, e)
         if conn is not None:
             conn.close()
+
+
+def _store_goal_state(read: dict, live: dict, computed: dict) -> None:
+    """Store `computed` — the savings-goal state worked out from the
+    settings `read` at the start of the milestone step — into `live`, the
+    settings as they are now under the row lock.
+
+    A restore or a settings save can commit while the step runs (it mails
+    over SMTP between its read and this write). A stored state that is no
+    longer the one the step read was written by one of them — a restore's
+    own state, or the settings door dropping it with the last goal — and
+    stands. Otherwise entries are kept only for goals `live` still
+    carries: tonight's where the goal's plan terms are those the step
+    judged, the stored one where the goal was edited since, none for a
+    goal deleted since (a goal re-created under its name must not inherit
+    its milestones) unless it was renamed."""
+    from ..engine import savings as _savings
+    stored = live.get("savings_goal_state")
+    if (stored or {}) != (read.get("savings_goal_state") or {}):
+        return
+    stored = stored if isinstance(stored, dict) else {}
+    judged = {str(g["name"]): _savings._plan_terms(g)
+              for g in _savings.goals(read)}
+    out: dict = {}
+    for g in _savings.goals(live):
+        name = str(g["name"])
+        if name in computed and judged.get(name) == _savings._plan_terms(g):
+            out[name] = computed[name]
+        elif name in stored:
+            out[name] = stored[name]
+    # a goal renamed meanwhile finds its plan under the old name the next
+    # night (`savings._stored_plan`), so that entry stays while a goal
+    # with no entry of its own still has its terms
+    unplaced = [_savings._plan_terms(g) for g in _savings.goals(live)
+                if str(g["name"]) not in out]
+    for name, entry in computed.items():
+        if name not in out and judged.get(name) in unplaced:
+            out[name] = entry
+    live["savings_goal_state"] = out
+
+
+def _savings_milestones(conn, tenant_id: str) -> None:
+    """Savings-goal milestones — edge-triggered (25/50/75/100% crossings +
+    on→off pace flips), state in config, email best-effort."""
+    from ..engine import budget as _budget
+    from ..engine import savings as _savings
+    cfg = _budget.load_config(conn)
+    if _savings.goals(cfg):
+        msgs, new_state = _savings.check_milestones(conn, cfg)
+        # the crossing is recorded only once its mail went out (or
+        # there was nobody / no relay to send it to): recorded
+        # first, a relay that refused every recipient lost the
+        # milestone for good, since the next night finds no edge
+        delivered = True
+        if msgs:
+            from ..web import report as _report
+            recipients = _recipients(conn, tenant_id, "alerts")
+            if recipients:
+                plain = "Savings goals:\n\n  " + "\n  ".join(msgs)
+                import html as _html
+                html = ("<p>Savings goals:</p><ul>"
+                        + "".join(f"<li>{_html.escape(m)}</li>"
+                                  for m in msgs) + "</ul>")
+                smtp = _report.resolve_smtp(conn)
+                sent = _report.send_each(
+                    "Oikonome: savings goal update", plain, html,
+                    recipients, smtp=smtp, unsubscribe=tenant_id)
+                delivered = (
+                    not isinstance(smtp, dict)
+                    or smtp.get("configured") is False
+                    or any(r.get("ok") for r in sent or []))
+                if not delivered:
+                    log.warning("savings milestone mail not "
+                                "delivered to anyone tenant=%s; "
+                                "retrying next night", tenant_id)
+        if delivered and new_state != (cfg.get("savings_goal_state")
+                                       or {}):
+            # `config_txn` exists for exactly this call site — "the
+            # settings page saving while the nightly worker seeds
+            # budgets" is the sentence in its own docstring. `cfg`
+            # was read at the top of a sweep that has since run the
+            # LLM categorizer, the merchant dedup and the receipt
+            # parser, so writing the whole document back would
+            # revert anything the owner changed during those
+            # minutes.
+            with _budget.config_txn(conn) as live:
+                _store_goal_state(cfg, live, new_state)
+        elif not delivered:
+            # the milestones and the off-pace falls wait for the
+            # retry, but a goal's plan and a verdict that mailed
+            # nothing are not news to deliver: left unstored, a
+            # relay that is down for a week would start every new
+            # plan from next week's balance, and a stale verdict
+            # would swallow the next real fall
+            kept = _savings.undelivered_state(
+                cfg.get("savings_goal_state") or {}, new_state)
+            if kept != (cfg.get("savings_goal_state") or {}):
+                with _budget.config_txn(conn) as live:
+                    _store_goal_state(cfg, live, kept)
 
 
 def nightly_tenant(tenant_id: str) -> dict:
@@ -1709,64 +1823,7 @@ def nightly_tenant(tenant_id: str) -> dict:
         # savings-goal milestones — edge-triggered (25/50/75/100%
         # crossings + on→off pace flips), state in config, email best-effort
         try:
-            from ..engine import budget as _budget
-            from ..engine import savings as _savings
-            cfg = _budget.load_config(conn)
-            if _savings.goals(cfg):
-                msgs, new_state = _savings.check_milestones(conn, cfg)
-                # the crossing is recorded only once its mail went out (or
-                # there was nobody / no relay to send it to): recorded
-                # first, a relay that refused every recipient lost the
-                # milestone for good, since the next night finds no edge
-                delivered = True
-                if msgs:
-                    from ..web import report as _report
-                    recipients = _recipients(conn, tenant_id, "alerts")
-                    if recipients:
-                        plain = "Savings goals:\n\n  " + "\n  ".join(msgs)
-                        import html as _html
-                        html = ("<p>Savings goals:</p><ul>"
-                                + "".join(f"<li>{_html.escape(m)}</li>"
-                                          for m in msgs) + "</ul>")
-                        smtp = _report.resolve_smtp(conn)
-                        sent = _report.send_each(
-                            "Oikonome: savings goal update", plain, html,
-                            recipients, smtp=smtp, unsubscribe=tenant_id)
-                        delivered = (
-                            not isinstance(smtp, dict)
-                            or smtp.get("configured") is False
-                            or any(r.get("ok") for r in sent or []))
-                        if not delivered:
-                            log.warning("savings milestone mail not "
-                                        "delivered to anyone tenant=%s; "
-                                        "retrying next night", tenant_id)
-                if delivered and new_state != (cfg.get("savings_goal_state")
-                                               or {}):
-                    # `config_txn` exists for exactly this call site — "the
-                    # settings page saving while the nightly worker seeds
-                    # budgets" is the sentence in its own docstring. `cfg`
-                    # was read at the top of a sweep that has since run the
-                    # LLM categorizer, the merchant dedup and the receipt
-                    # parser, so writing the whole document back would
-                    # revert anything the owner changed during those
-                    # minutes.
-                    with _budget.config_txn(conn) as live:
-                        live["savings_goal_state"] = new_state
-                elif not delivered:
-                    # the milestones and the off-pace falls wait for the
-                    # retry, but a goal's plan and a verdict that mailed
-                    # nothing are not news to deliver: left unstored, a
-                    # relay that is down for a week would start every new
-                    # plan from next week's balance, and a stale verdict
-                    # would swallow the next real fall
-                    kept = _savings.undelivered_state(
-                        cfg.get("savings_goal_state") or {}, new_state)
-                    if kept != (cfg.get("savings_goal_state") or {}):
-                        with _budget.config_txn(conn) as live:
-                            live["savings_goal_state"] = (
-                                _savings.undelivered_state(
-                                    live.get("savings_goal_state") or {},
-                                    new_state))
+            _savings_milestones(conn, tenant_id)
         except Exception as e:                   # noqa: BLE001
             log.warning("savings milestone sweep failed: %s", e)
         # the heartbeat is what Doctor reads as "nightly detection works":
@@ -2446,7 +2503,9 @@ def email_tenant(tenant_id: str, send_it: bool = True,
             # which would mail "Over budget" on the app's own guess. The
             # manual "email me now" button (force_email) still sends, so
             # nothing here becomes unreachable.
-            if not force_email and not _budget.budgets_set(conn):
+            # (a one-number household that has lost its income source
+            # still gets its mail, with the ask: budget.plan_chosen)
+            if not force_email and not _budget.plan_chosen(conn):
                 # the skip is the day's decision, so the day is stamped
                 # with it: unstamped, the cadence came due every hour and
                 # Doctor read the silence as a relay that never sent

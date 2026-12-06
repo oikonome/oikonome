@@ -28,7 +28,8 @@ from oikonome.auth import reset as reset_mod
 from oikonome.db import tenancy
 from oikonome.notify import outbound_pause
 
-from .lock_order_util import Gate, backend_pid, deadlocks, deadlocks_since
+from .lock_order_util import (THIS_SUITES_BACKENDS, Gate, backend_pid,
+                              deadlocks, deadlocks_since)
 from .util import _ensure_db
 
 PW = "correct-horse-battery"
@@ -44,9 +45,8 @@ def _another_backend_waits(not_pid: int, timeout: float = 20.0) -> bool:
         while time.monotonic() < end:
             if admin.execute(
                     "SELECT 1 FROM pg_locks l"
-                    "  JOIN pg_stat_activity a ON a.pid = l.pid"
                     " WHERE NOT l.granted AND l.pid <> %s"
-                    "   AND a.datname = current_database()",
+                    "   AND l.pid IN " + THIS_SUITES_BACKENDS,
                     (not_pid,)).fetchone():
                 return True
             time.sleep(0.02)
@@ -151,6 +151,9 @@ class ReclaimMeetsARotationTests(unittest.TestCase):
         finally:
             gate.go.set()
             try:
+                # the timeout was set for the session: a pooled connection
+                # would carry it to its next borrower
+                rot["conn"].execute("RESET lock_timeout")
                 rot["conn"].close()
             except Exception:                            # noqa: BLE001
                 pass

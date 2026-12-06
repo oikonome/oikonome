@@ -97,7 +97,10 @@ The Settings list and the cadence editor show each email's schedule with
 who it actually reaches. **daily 9am · nobody receiving it** means it is
 switched on but nothing would arrive anywhere: every address is muted,
 unconfirmed or has turned it off, no browser or phone takes its push, and
-no verified number takes a text. **(no mail relay)** means no mail relay
+no verified number takes a text. The line then says why, for the
+channels that cadence uses: "daily 9am · nobody receiving it — your
+address is muted, an invite is not accepted yet", or "— no browser or
+phone takes its push" when only its push is on. **(no mail relay)** means no mail relay
 is set up, so no address receives mail at all (Settings → Email, or the
 instance's `OIKONOME_SMTP_*`); *mail relay held until you confirm it*
 means a relay saved in Settings is paused after a credential change until
@@ -144,7 +147,10 @@ deleted, from before a deleted charge took its movement along. It still
 counts on the business's capital account. The **Unlinked capital** card lists
 each one with its date, business and amount; the household owner removes the
 wrong ones with **Remove**. Nothing is removed automatically. The card shows
-on hosted instances too, at /doctor.
+on hosted instances too, at /doctor. An entry shown greyed as *Not counted*
+under Owner equity is a different thing: it is not on this list and is not
+counted until you answer that a matching transfer is the same money — see
+[the business guide](guides/business.md).
 
 ### merchant logos aren't showing
 Three ordinary reasons, in the order worth checking. **Show merchant

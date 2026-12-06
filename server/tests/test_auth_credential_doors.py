@@ -61,7 +61,7 @@ class DeleteWithEncryptedSeedTests(unittest.TestCase):
 
     def setUp(self):
         os.environ["OIKONOME_DEV"] = "1"
-        # the bug only bites when the seed actually encrypts — run this
+        # the failure only shows when the seed actually encrypts — run this
         # whole class WITH a master key, unlike most of the suite
         self._prev = os.environ.get("OIKONOME_MASTER_KEY")
         os.environ["OIKONOME_MASTER_KEY"] = Fernet.generate_key().decode()
@@ -87,7 +87,7 @@ class DeleteWithEncryptedSeedTests(unittest.TestCase):
         secret = _enroll(client)
         # sanity: the seed really is ciphertext at rest — otherwise this
         # test silently degrades to the plaintext passthrough path and
-        # would pass even with the bug present
+        # would pass even with the defect present
         with psycopg.connect(tenancy.APP_DSN, row_factory=dict_row,
                              autocommit=True) as conn:
             raw = conn.execute("SELECT totp_secret FROM users WHERE email=%s",

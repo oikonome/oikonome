@@ -129,6 +129,11 @@ _SETTINGS_FIELDS = ("food_monthly", "other_monthly", "custom_buckets",
                     # email's face is the separate email_schedule.daily
                     # .summary setting (decoupled)
                     "today_view",
+                    # how the household budgets: "one_number" (income
+                    # less bills less savings is the one figure to stay
+                    # under) or absent = by category. Written only by the
+                    # Budget style switch.
+                    "budget_mode",
                     # SMTP delivery via the web UI (password is
                     # write-only — GET reports only smtp_password_set)
                     "smtp_host", "smtp_port", "smtp_user", "smtp_from",
@@ -230,14 +235,25 @@ def _llm_is_local(url: str) -> bool:
     return True
 
 
-def _keep_masked_llm_url(sent: str, cfg: dict) -> str:
+def _keep_masked_llm_url(sent: str, cfg: dict,
+                         backend_id: str | None = None) -> str:
     """A saved LLM endpoint URL with any masked credential restored from
     the stored config (GET masks them — see _settings_view), or a 400 when
-    the mask no longer matches anything stored."""
+    the mask no longer matches anything stored.
+
+    Restored only from the SAME endpoint's stored URL: the single endpoint
+    for the single endpoint (`backend_id` None), else the backend of that
+    id ("legacy" is also the single endpoint it folds in from). Matched
+    against every stored URL, a mask copied into another backend would
+    restore that backend's password, and two URLs masking alike would
+    trade theirs."""
     from ..engine.llm_categorize import unredact_url
-    stored = [str(cfg.get("llm_url") or "")] + [
-        str(b.get("url") or "") for b in (cfg.get("llm_backends") or [])
-        if isinstance(b, dict)]
+    stored = ([str(cfg.get("llm_url") or "")]
+              if backend_id in (None, "legacy") else [])
+    if backend_id is not None:
+        stored += [str(b.get("url") or "")
+                   for b in (cfg.get("llm_backends") or [])
+                   if isinstance(b, dict) and str(b.get("id")) == backend_id]
     try:
         return unredact_url(sent, stored)
     except ValueError as e:
@@ -762,6 +778,69 @@ def _email_reach(conn, user: dict, cfg: dict, admin=None) -> dict | None:
         return None
 
 
+def _kept_off(row: dict, cad: str, hosted: bool) -> str | None:
+    """What keeps one recipient-grid address off cadence `cad`, in words,
+    by the senders' rules (worker._recipient_lists), or None."""
+    own = bool(row.get("owner"))
+    inv = row.get("invite")
+    if row.get("delivery"):
+        return f"{'your' if own else 'an'} address is not arriving"
+    if own and hosted and row.get("verified") is False:
+        return "confirm your address"
+    if not own and inv in ("invited", "expired", "declined"):
+        return {"invited": "an invite is not accepted yet",
+                "expired": "an invite expired",
+                "declined": "an invite was declined"}[inv]
+    if not own and not inv and row.get("via") == "invited":
+        return "an address is not invited yet"
+    if row.get("muted"):
+        return f"{'your' if own else 'an'} address is muted"
+    if not (row.get("prefs") or {}).get(cad, True):
+        return ("you turned this email off" if own
+                else "an address turned this email off")
+    return None
+
+
+def _with_why(reach_: dict | None, rows: list[dict],
+              cfg: dict) -> dict | None:
+    """`reach_` with each cadence nobody receives given `why`, one reason
+    per channel the cadence uses: for its email, what keeps the addresses
+    on the recipient grid off it ("your address is muted, an invite is
+    not accepted yet"); for its push, that no browser or phone takes it;
+    for its texts, what keeps the number from them (reach.sms_kept_off).
+    No `why` when there is no relay to mail with (the line already says
+    so) or nothing to name."""
+    if not reach_:
+        return reach_
+    from ..jobs import worker
+    from ..notify import reach
+    from ..notify.schedule import effective_email_schedule
+    sched = effective_email_schedule(cfg)
+    hosted = env_flag("OIKONOME_HOSTED")
+    relay = (reach.NO_RELAY, reach.RELAY_HELD, reach.RELAY_REFUSED)
+    for cad, r in reach_.items():
+        if not r.get("warn") or any(w in r.get("text", "") for w in relay):
+            continue
+        entry = worker._sched_entry(sched, cad)
+        out: list[str] = []
+        if entry.get("on"):
+            for row in rows:
+                why = _kept_off(row, cad, hosted)
+                if why and why not in out:
+                    out.append(why)
+        if entry.get("push") and not r.get("push"):
+            out.append(reach.NO_PUSH_TARGET)
+        if entry.get("sms") and not r.get("sms"):
+            # the plan is read on a connection this has not got: by the
+            # time every other test passes, the plan is what is left
+            phone = cfg.get("notify_phone")
+            out.append(reach.sms_kept_off(
+                phone if isinstance(phone, dict) else {}, lambda: False))
+        if out:
+            r["why"] = ", ".join(out)
+    return reach_
+
+
 def _status_rows(user: dict, cfg: dict, admin=None) -> list[dict]:
     """The recipient grid as this caller's view carries it, built from the
     settings `cfg` the door already read, with NO tenant connection held:
@@ -1050,7 +1129,7 @@ def settings_get(user: dict = Depends(_user())):
         if admin is not None:
             admin.close()
     if reach is not None:
-        view["email_reach"] = reach
+        view["email_reach"] = _with_why(reach, view["email_recipient_status"], cfg)
     _hide_people(view, user)
     view = settings_exposure.view_for(user.get("role"), view)
     if demoguard.is_demo(user["tenant_id"]):
@@ -1087,12 +1166,17 @@ def _secret_values(conn, cfg: dict) -> set[str]:
     return {crypto.decrypt(conn, v) or "" for v in stored if v} - {""}
 
 
-def _llm_urls(cfg: dict) -> set[str]:
-    urls = {str(cfg.get("llm_url") or "").strip()}
+def _llm_routes(cfg: dict) -> set[tuple[str, str]]:
+    """Each AI endpoint as (backend id, URL). Compared as pairs, not as a
+    set of URLs: ids are the caller's to name, so the same URLs under
+    swapped ids send each backend's data (and its key) to the other's
+    host. The single endpoint counts as "legacy", the id it folds into the
+    list under, so the fold itself is no repoint."""
+    routes = {("legacy", str(cfg.get("llm_url") or "").strip())}
     for b in cfg.get("llm_backends") or []:
         if isinstance(b, dict):
-            urls.add(str(b.get("url") or "").strip())
-    return urls - {""}
+            routes.add((str(b.get("id")), str(b.get("url") or "").strip()))
+    return {r for r in routes if r[1]}
 
 
 def _outbound_repointed(conn, before: dict, after: dict) -> list[str]:
@@ -1131,7 +1215,7 @@ def _outbound_repointed(conn, before: dict, after: dict) -> list[str]:
                 str(c.get("smtp_password") or ""))
     if after.get("smtp_host") and _relay(before) != _relay(after):
         changed.append("smtp")
-    if _llm_urls(after) - _llm_urls(before):
+    if _llm_routes(after) - _llm_routes(before):
         changed.append("llm_url")
     llm_secret_keys = ("llm_api_key", "llm_extra_body", "llm_backends")
     if any(before.get(k) != after.get(k) for k in llm_secret_keys) and (
@@ -1223,6 +1307,71 @@ def _yes_word(fields: Fields, key: str) -> bool:
     raise HTTPException(400, f"{key} must be true or false")
 
 
+# The named lists the settings save keeps, and how many rows each holds
+# (the restore cleaners hold an archive to the same caps). A name is a
+# row's key: the lists are matched to their stored rows by name, so a
+# name is never cut — two long names cut to one would merge two rows.
+_NAMED_LIST_CAP = {"income_scenarios": 20, "savings_goals": 30,
+                   "manual_assets": 30}
+_NAMED_LIST_WORDS = {"income_scenarios": "income scenarios",
+                     "savings_goals": "savings goals",
+                     "manual_assets": "assets"}
+_ROW_NAME_MAX = 60
+
+
+def _same_llm_destination(stored_url, url) -> bool:
+    """Whether `url` is the endpoint a credential stored beside
+    `stored_url` was given for, by the rule restore and the connections
+    bundle apply (sync.restore._destination): scheme, host, port, user,
+    path and query. A stored key, extra body or URL password rides along
+    only then; anywhere else it is typed again."""
+    from ..sync.restore import _destination
+    return _destination(stored_url) == _destination(url)
+
+
+def _relay_moved(was: dict, host: str, port: int, fields: Fields) -> bool:
+    """Whether a save points the stored relay's credentials somewhere they
+    were not given for (report.relay_moved, the rule restore and the
+    connections bundle apply too). Nothing stored, nothing moves."""
+    from .report import relay_moved
+    if not str(was.get("smtp_host") or "").strip():
+        return False
+    now = {"smtp_host": host, "smtp_port": port}
+    if fields.present("smtp_starttls"):
+        now["smtp_starttls"] = bool(fields.flag("smtp_starttls",
+                                                default=False))
+    return relay_moved(was, now)
+
+
+def _capped_rows(rows: list, key: str) -> list:
+    """`rows` when they fit the list's cap, else a 400 that names it: a
+    save keeping the first rows and answering "saved" would lose what the
+    person typed without a word. The plan's own Savings goal is not one
+    of the savings goals counted: the planner and the wizard post it
+    beside every named goal with the rest of the budget, and a full goals
+    card must not lock the budget out."""
+    cap = _NAMED_LIST_CAP[key]
+    counted = rows
+    if key == "savings_goals":
+        from ..engine.savings import counts_toward_goal_cap
+        counted = [g for g in rows if counts_toward_goal_cap(g)]
+    if len(counted) > cap:
+        raise HTTPException(
+            400, f"at most {cap} {_NAMED_LIST_WORDS[key]} can be kept — "
+                 f"remove one before adding another")
+    return rows
+
+
+def _row_name(raw, what: str) -> str:
+    """A list row's name as stored: trimmed, and refused past the length
+    every editor allows rather than cut."""
+    name = str(raw or "").strip()
+    if len(name) > _ROW_NAME_MAX:
+        raise HTTPException(
+            400, f"{what} name is at most {_ROW_NAME_MAX} characters")
+    return name
+
+
 # One save per few seconds, sustained, from one address is well past any
 # person at the settings page or the wizard (each step posts once); the
 # limit is the backstop for a script, not a pace a person can reach.
@@ -1276,6 +1425,8 @@ def settings_set(user: dict = Depends(_user()),
     # set inside the lock when the wizard's connect step is left; the pin
     # itself takes the same lock, so it runs after this one is let go
     pin_primary_after = False
+    # what a loan-name save cleared, said on the page that saved it
+    loan_override_notes: list[str] = []
     try:
         # The whole 500-line body is one read-modify-write
         # of the settings document, so a second save that read before
@@ -1337,6 +1488,8 @@ def settings_set(user: dict = Depends(_user()),
             import copy as _copy
             _cfg_was = _copy.deepcopy(cfg)
             _smtp_from_missing = _smtp_user_given = False
+            _smtp_creds_stale = False
+            _llm_creds_stale = False
             def _num(v, field):
                 # A blank box is an answer of 0. A JSON null is not: it is
                 # what a client's NaN becomes on the wire, so a field the
@@ -1725,6 +1878,31 @@ def settings_set(user: dict = Depends(_user()),
                     if sm == "manual" and was != "manual" \
                             and not fields.present("bill_detection_auto"):
                         cfg["bill_detection_auto"] = False
+            if fields.present("budget_mode"):
+                # the target state, never a flip: a repeat is a no-op, and
+                # no other save (the planner, Fine-tune, the wizard) sends
+                # this key, so a tab opened before the switch cannot undo it
+                bm = fields.one_of(
+                    "budget_mode", budget.BUDGET_MODES, default="categories",
+                    msg="budget_mode must be one_number or categories")
+                if bm == "one_number":
+                    if budget.budget_mode(cfg) != "one_number" \
+                            and not budget.plan_in_use(
+                                {**cfg, budget.BUDGET_MODE_KEY: "one_number"},
+                                conn, _today(conn)):
+                        # one number is income less bills less savings:
+                        # without an income there is no number, and the
+                        # daily email would stop without a word
+                        raise HTTPException(
+                            400, "One number needs an income to start "
+                                 "from. Add your paycheck under Bills & "
+                                 "Income, then switch.")
+                    cfg[budget.BUDGET_MODE_KEY] = "one_number"
+                    # choosing a budget style is the household having a
+                    # plan of its own
+                    budget.mark_saved_by_user(cfg)
+                else:
+                    cfg.pop(budget.BUDGET_MODE_KEY, None)  # absent = by category
             if fields.present("today_view"):
                 tv = fields.one_of(
                     "today_view", ("summary", "detail", "advanced", "simple"),
@@ -1781,7 +1959,52 @@ def settings_set(user: dict = Depends(_user()),
                         raise HTTPException(400, "smtp_port out of range")
                     cfg["smtp_port"] = port
                     from . import report as _report
-                    if fields.present("smtp_user"):
+                    # The stored login and password were given for one
+                    # relay, under one protection. A new host, or a drop
+                    # from an encrypted connection to a plain one, must not
+                    # inherit them: the masked login and the blank password
+                    # the form sends back would otherwise hand them to a
+                    # server the caller chose. Both are typed again for it
+                    # (refused after the step-up check below).
+                    if _relay_moved(_cfg_was, host, port, fields) and (
+                            _report.relay_user(conn, cfg)
+                            or cfg.get("smtp_password")):
+                        _typed_user = (fields.text("smtp_user")
+                                       if fields.present("smtp_user")
+                                       else None)
+                        _typed_pw = fields.text("smtp_password")
+                        if (_typed_user is None
+                                or settings_exposure.is_masked(_typed_user)
+                                or (_typed_user and not _typed_pw)):
+                            _smtp_creds_stale = True
+                        elif not _typed_pw:
+                            # no login for the new relay: the old one's
+                            # password goes with it
+                            cfg.pop("smtp_password", None)
+                    # the read carries the login masked; sent back, the
+                    # masked form keeps the stored one. With none stored
+                    # (cleared since the form read it) the mask stands for
+                    # nothing, and saving the relay without its login
+                    # would fail every send with no word here
+                    _user_echo = (fields.present("smtp_user")
+                                  and settings_exposure.is_masked(
+                                      fields.text("smtp_user")))
+                    _stored_user = (_report.relay_user(conn, cfg)
+                                    if _user_echo else "")
+                    if _user_echo and not _stored_user:
+                        raise HTTPException(
+                            400, "the relay username is no longer stored "
+                                 "— type the relay username again")
+                    # dots with more typed after them (or a mask of a login
+                    # since replaced) are not the stored login and not a
+                    # login anyone typed whole
+                    if _user_echo and not settings_exposure.echoes(
+                            fields.text("smtp_user"), _stored_user):
+                        raise HTTPException(
+                            400, "the username box still holds the hidden "
+                                 "login — clear the box and type the "
+                                 "username")
+                    if fields.present("smtp_user") and not _user_echo:
                         cfg["smtp_user"] = _report.seal_relay_user(
                             conn, cfg.get("smtp_user"),
                             fields.text("smtp_user"))
@@ -2053,14 +2276,15 @@ def settings_set(user: dict = Depends(_user()),
             # named income scenarios (one active). Saving the list form
             # supersedes the legacy pair — drop it so there's one source.
             if fields.present("income_scenarios"):
-                # the cleaner below keeps the first 20; "" or null is none
-                scen_in = fields.opaque_rows(
-                    "income_scenarios", _BODY_ROWS_MAX, blank_ok=True) or []
+                # over the cap is refused; "" or null is none
+                scen_in = _capped_rows(fields.opaque_rows(
+                    "income_scenarios", _BODY_ROWS_MAX, blank_ok=True) or [],
+                    "income_scenarios")
                 scen, names = [], set()
-                for s in scen_in[:20]:
+                for s in scen_in:
                     if not isinstance(s, dict):
                         raise HTTPException(400, "each scenario must be an object")
-                    name = str(s.get("name") or "").strip()[:60]
+                    name = _row_name(s.get("name"), "a scenario")
                     if not name:
                         raise HTTPException(400, "every scenario needs a name")
                     if name.lower() in names:
@@ -2106,8 +2330,9 @@ def settings_set(user: dict = Depends(_user()),
                         cfg.pop(k, None)
             # savings goals with targets (ledger-driven progress)
             if fields.present("savings_goals"):
-                goals_in = fields.opaque_rows(
-                    "savings_goals", _BODY_ROWS_MAX, blank_ok=True) or []
+                goals_in = _capped_rows(fields.opaque_rows(
+                    "savings_goals", _BODY_ROWS_MAX, blank_ok=True) or [],
+                    "savings_goals")
                 out_goals, names = [], set()
                 # the stored goals by name, for the match-words rule below:
                 # both editors and the balance planner post the WHOLE list,
@@ -2116,10 +2341,10 @@ def settings_set(user: dict = Depends(_user()),
                     str(sg.get("name") or "").strip().lower(): sg
                     for sg in (cfg.get("savings_goals") or [])
                     if isinstance(sg, dict)}
-                for g in goals_in[:30]:
+                for g in goals_in:
                     if not isinstance(g, dict):
                         raise HTTPException(400, "each goal must be an object")
-                    name = str(g.get("name") or "").strip()[:60]
+                    name = _row_name(g.get("name"), "a goal")
                     if not name:
                         raise HTTPException(400, "every goal needs a name")
                     if name.lower() in names:
@@ -2204,9 +2429,10 @@ def settings_set(user: dict = Depends(_user()),
                 # reads: nothing revalues an asset on its own, so any other
                 # key would be stored unchecked. A value edit arrives with
                 # as_of cleared and gets stamped today.
-                # the cleaner keeps the first 30; "" or null is none
-                assets_in = fields.opaque_rows(
-                    "manual_assets", _BODY_ROWS_MAX, blank_ok=True) or []
+                # over the cap is refused; "" or null is none
+                assets_in = _capped_rows(fields.opaque_rows(
+                    "manual_assets", _BODY_ROWS_MAX, blank_ok=True) or [],
+                    "manual_assets")
                 # acquired_on is the month the item enters the net-worth
                 # trend: the owner's "owned since", else the day it was
                 # first recorded. A value edit restamps as_of and must not
@@ -2215,10 +2441,21 @@ def settings_set(user: dict = Depends(_user()),
                 # never sends it), and a new row is acquired today.
                 from ..engine.compat import asset_day
                 stored_acq = {}
+                # a typed-in mortgage the household marked a separate loan
+                # from its linked one. The editors send the mark on every
+                # mortgage row, and it is stored as sent. A row without the
+                # key (a client that predates it) keeps the stored mark
+                # only when the name tells the row apart — one stored
+                # mortgage row and one sent row of that name; otherwise it
+                # is saved unmarked, never given another row's mark
+                stored_mort: dict[str, list[bool]] = {}
                 for was in cfg.get("manual_assets") or []:
                     if not isinstance(was, dict):
                         continue
                     key = str(was.get("name") or "").strip()[:60].lower()
+                    if was.get("kind") == "mortgage":
+                        stored_mort.setdefault(key, []).append(
+                            was.get("separate_loan") is True)
                     for k in ("acquired_on", "as_of"):
                         try:
                             day = asset_day(was[k]) if was.get(k) else None
@@ -2227,11 +2464,16 @@ def settings_set(user: dict = Depends(_user()),
                         if day is not None:
                             stored_acq.setdefault(key, day)
                             break
+                sent_names: dict[str, int] = {}
+                for a in assets_in:
+                    if isinstance(a, dict):
+                        k = str(a.get("name") or "").strip()[:60].lower()
+                        sent_names[k] = sent_names.get(k, 0) + 1
                 out_assets = []
-                for a in assets_in[:30]:
+                for a in assets_in:
                     if not isinstance(a, dict):
                         raise HTTPException(400, "each asset must be an object")
-                    name = str(a.get("name") or "").strip()[:60]
+                    name = _row_name(a.get("name"), "an asset")
                     if not name:
                         raise HTTPException(400, "every asset needs a name")
                     # as_of is read back as a date by the net-worth report,
@@ -2251,12 +2493,36 @@ def settings_set(user: dict = Depends(_user()),
                         except (TypeError, ValueError):
                             raise HTTPException(
                                 400, "asset acquired_on must be YYYY-MM-DD")
-                    entry = {"name": name,
-                             "kind": str(a.get("kind") or "other").strip()[:30],
-                             "value": round(_num(a.get("value", 0), "value"), 2),
+                    kind = str(a.get("kind") or "other").strip()[:30]
+                    value = round(_num(a.get("value", 0), "value"), 2)
+                    # a mortgage is owed whatever sign was typed
+                    # (reporting._manual_value reads it the same way)
+                    entry = {"name": name, "kind": kind,
+                             "value": (-abs(value) or 0.0) if kind == "mortgage"
+                             else value,
                              "as_of": as_of.isoformat(),
                              "acquired_on": acquired.isoformat()}
+                    sep = a.get("separate_loan")
+                    if sep is not None and not isinstance(sep, bool):
+                        raise HTTPException(
+                            400, "asset separate_loan must be true or false")
+                    if sep is None:
+                        was = stored_mort.get(name.lower(), [])
+                        sep = (len(was) == 1 and was[0]
+                               and sent_names.get(name.lower()) == 1)
+                    # only a mortgage row carries the mark, and only when set
+                    if sep and entry["kind"] == "mortgage":
+                        entry["separate_loan"] = True
                     out_assets.append(entry)
+                # the debt plan keys a typed-in loan by its name: two loans
+                # of one name could not be told apart there
+                from ..engine.debt import shared_loan_names, shared_loan_words
+                dup = shared_loan_names(out_assets)
+                if dup:
+                    raise HTTPException(400, shared_loan_words(dup[0]))
+                from ..engine.debt import drop_shared_name_overrides
+                loan_override_notes = drop_shared_name_overrides(
+                    cfg, cfg.get("manual_assets"))
                 if out_assets:
                     cfg["manual_assets"] = out_assets
                 else:
@@ -2456,6 +2722,17 @@ def settings_set(user: dict = Depends(_user()),
                             raise HTTPException(400, str(e))
                     if not model:
                         raise HTTPException(400, "llm_model is required with llm_url")
+                    # the stored key and extra body were given for the
+                    # stored URL: moved, they are typed again (or cleared
+                    # with null), never carried along
+                    if not _same_llm_destination(cfg.get("llm_url"), url):
+                        for _k in ("llm_api_key", "llm_extra_body"):
+                            if not cfg.get(_k) or (
+                                    fields.json_type(_k) == "null"):
+                                continue
+                            if fields.text(_k):
+                                continue
+                            _llm_creds_stale = True
                     cfg["llm_url"], cfg["llm_model"] = url, model
                     # optional dedicated vision model for receipts —
                     # the chat model is often text-only
@@ -2565,6 +2842,9 @@ def settings_set(user: dict = Depends(_user()),
                                      ("extra_body",
                                       str(cfg.get("llm_extra_body") or "")))
                         if v}
+                    # where those were given for: the fold-in inherits them
+                    # only at that URL, like any other entry
+                    prior_bk["legacy"]["url"] = str(cfg.get("llm_url") or "")
                 entries, seen_bk = [], set()
                 for e in raw_bk:
                     if not isinstance(e, dict):
@@ -2577,7 +2857,7 @@ def settings_set(user: dict = Depends(_user()),
                             400, "llm_backends: reserved or duplicate id")
                     seen_bk.add(bid)
                     b_url = _keep_masked_llm_url(
-                        str(e.get("url") or "").strip(), cfg)
+                        str(e.get("url") or "").strip(), cfg, bid)
                     b_model = str(e.get("model") or "").strip()
                     if not b_url or not b_model:
                         raise HTTPException(
@@ -2621,13 +2901,22 @@ def settings_set(user: dict = Depends(_user()),
                         # decrypt unchanged)
                         ent["extra_body"] = _enc_key(eb)
                     elif prior_bk.get(bid, {}).get("extra_body"):
-                        ent["extra_body"] = prior_bk[bid]["extra_body"]
+                        if _same_llm_destination(prior_bk[bid].get("url"),
+                                                 b_url):
+                            ent["extra_body"] = prior_bk[bid]["extra_body"]
+                        else:
+                            # given for another URL: never carried to this
+                            _llm_creds_stale = True
                     if "api_key" in e:
                         k = str(e.get("api_key") or "").strip()
                         if k:
                             ent["api_key"] = _enc_key(k)
                     elif prior_bk.get(bid, {}).get("api_key"):
-                        ent["api_key"] = prior_bk[bid]["api_key"]
+                        if _same_llm_destination(prior_bk[bid].get("url"),
+                                                 b_url):
+                            ent["api_key"] = prior_bk[bid]["api_key"]
+                        else:
+                            _llm_creds_stale = True
                     entries.append(ent)
                 if entries:
                     cfg["llm_backends"] = entries
@@ -2756,6 +3045,14 @@ def settings_set(user: dict = Depends(_user()),
             if demoguard.is_shared_login(user) and \
                     _scheduled_channels_switched_on(_cfg_was, cfg):
                 demoguard.deny_shared_grant(user)
+            if _llm_creds_stale:
+                raise HTTPException(
+                    400, "the endpoint changed — enter its key again (and "
+                         "its extra request fields, or clear them)")
+            if _smtp_creds_stale:
+                raise HTTPException(
+                    400, "the relay changed — type its username and "
+                         "password again")
             if _smtp_from_missing:
                 raise HTTPException(
                     400, "smtp_from: enter the From address mail is sent "
@@ -2815,7 +3112,9 @@ def settings_set(user: dict = Depends(_user()),
     # built once the save's connection is back in the pool, as on the read
     view["email_recipient_status"] = _status_rows(user, cfg)
     if reach is not None:
-        view["email_reach"] = reach
+        view["email_reach"] = _with_why(reach, view["email_recipient_status"], cfg)
+    if loan_override_notes:
+        view["loan_override_notes"] = loan_override_notes
     return settings_exposure.view_for(user.get("role"),
                                       _hide_people(view, user))
 

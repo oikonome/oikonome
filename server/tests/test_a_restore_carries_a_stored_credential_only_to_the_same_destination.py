@@ -50,12 +50,25 @@ def _zip(config: dict) -> bytes:
     return buf.getvalue()
 
 
+def _forget_relay(conn) -> None:
+    """Take the test household's relay away. The instance's mail health
+    probe dials every active household's relay on the shared test
+    database, so a relay left behind (an implicit-TLS one above all) is
+    dialled by every later probe test."""
+    cfg = budget.load_config(conn)
+    for k in ("smtp_host", "smtp_port", "smtp_user", "smtp_password",
+              "smtp_from", "smtp_starttls"):
+        cfg.pop(k, None)
+    budget.save_config(conn, cfg)
+
+
 class ACredentialFollowsOnlyItsOwnDestination(unittest.TestCase):
 
     def setUp(self):
         self.conn = make_db()
         write_config(self.conn, **json.loads(json.dumps(STORED)))
         self.addCleanup(self.conn.close)
+        self.addCleanup(_forget_relay, self.conn)
 
     def _restore(self, **archive) -> dict:
         restore.restore_zip(self.conn, _zip(archive))
@@ -119,6 +132,23 @@ class ACredentialFollowsOnlyItsOwnDestination(unittest.TestCase):
                             smtp_from="books@example.test")
         self.assertEqual(cfg["smtp_password"], "pw-invented")
         self.assertEqual(cfg["smtp_user"], "relay-login-invented")
+
+    def test_the_same_relay_over_a_plain_connection_drops_them(self):
+        # stored on implicit TLS with STARTTLS off (an archive never
+        # carries that switch): the archive's port makes the connection
+        # plain, so the password would cross the network in the clear
+        cfg = budget.load_config(self.conn)
+        cfg.update(smtp_port=465, smtp_starttls=False)
+        budget.save_config(self.conn, cfg)
+        cfg = self._restore(smtp_host="mail.example.test", smtp_port=587,
+                            smtp_from="books@example.test")
+        self.assertNotIn("smtp_password", cfg)
+        self.assertNotIn("smtp_user", cfg)
+
+    def test_the_same_relay_on_another_encrypted_port_keeps_them(self):
+        cfg = self._restore(smtp_host="mail.example.test", smtp_port=465,
+                            smtp_from="books@example.test")
+        self.assertEqual(cfg["smtp_password"], "pw-invented")
 
     def test_an_archive_naming_no_destination_keeps_every_credential(self):
         cfg = self._restore(food_monthly=444)

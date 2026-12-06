@@ -94,10 +94,29 @@ class AMonthTests(unittest.TestCase):
         self.assertEqual(printed(closed)[:3], (62.0, 85.0, "$23 unspent"))
         run = month([env("Pet care", 85.0, months=1, used=62.0)],
                      kind="running", reserve=23)
-        # still expected to month end: the caption's one figure
+        # still expected to month end, and the plan's share of the pools
         self.assertEqual(printed(run)[:3], (62.0, 85.0, None))
         self.assertEqual(printed(run)[4], "$23 still expected this month · "
+                                          "set aside in the plan $85 · "
                                           "not counted in the verdict")
+
+    def test_a_running_month_names_the_plans_set_aside_beside_its_pools(self):
+        """The bar's right figure holds a yearly pool's whole remaining
+        year; the plan sets aside a twelfth of it. Two quantities, so the
+        caption names the plan's as the plan's — the figure the plan line's
+        month total is made of — and the bar keeps the pools' own."""
+        run = month([env("Garden", 960.0, prior=200.0),
+                     env("Pet care", 85.0, months=1, used=60.0)],
+                    kind="running", m=7, reserve=25)
+        left, right, _w, _t, cap = printed(run)
+        self.assertEqual((left, right), (60.0, 845.0))
+        self.assertEqual(cap, "$25 still expected this month · "
+                              "set aside in the plan $165 · "
+                              "not counted in the verdict")
+        # nothing still expected: the set-aside alone
+        quiet = month([env("Garden", 960.0)], kind="running", m=7)
+        self.assertEqual(printed(quiet)[4], "set aside in the plan $80 · "
+                                            "not counted in the verdict")
 
     def test_two_pools_one_spent_one_untouched_are_one_row_of_both(self):
         bd = month([env("Garden", 960.0, used=410.0),

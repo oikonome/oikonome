@@ -272,6 +272,12 @@ def read_header(text: str) -> list[str]:
             f"{MAX_HEADER_CHARS // 1024} KB — that is not a column header; "
             f"export the transactions as your bank or app produces them"
         ) from None
+    except csv.Error:
+        # a malformed first record is a file to export again, said in a
+        # sentence, not an unexpected failure
+        raise ValueError(
+            "the first line of this file is not a CSV header row; export "
+            "the transactions as your bank or app produces them") from None
     check_width(header)
     return header
 

@@ -21,6 +21,8 @@ import { useMemo, useRef, useState } from "react";
 import { useRefetchWhenShown } from "../../lib/focus";
 import { onSeveralDays } from "../../lib/monthdays";
 import { useSession } from "../../lib/session";
+import { usePeople } from "../../lib/people";
+import { PartsChip } from "../../components/people-editor";
 
 const BILLS_KEY = ["bills"];
 
@@ -170,10 +172,17 @@ function BillRow({ b, onPress, onHint, past }: {
                    pressed && onPress ? { backgroundColor: C.hover } : null]}
                  onPress={onPress} disabled={!onPress}
                  accessibilityRole="button"
-                 accessibilityLabel={`${b.payee}, ${amountText}${b.fee_total
+                 accessibilityLabel={`${b.payee}${b.people_tag
+                   ? `, ${b.people_tag.label}` : ""}, ${amountText}${b.fee_total
                    ? ` incl. ${money(b.fee_total)} fee` : ""}, ${when}`} />
       <View style={s.billTop} pointerEvents="none" {...hidden}>
-        <Text style={s.payee} numberOfLines={1}>{b.payee}</Text>
+        {/* the name truncates, the people tag beside it stays whole:
+            whose the bill's payments are, in the server's words */}
+        <View style={s.nameLine}>
+          <Text style={s.payee} numberOfLines={1}>{b.payee}</Text>
+          {b.people_tag && (
+            <PartsChip parts={b.people_tag.parts} words={b.people_tag.label} />)}
+        </View>
         <Text style={[s.amount, b.income && { color: C.good }]}>
           {amountText}
           {b.fee_total
@@ -580,7 +589,12 @@ export default function Bills() {
     // no setUndoAct(null) here: with arming moved to onSuccess a failed
     // disable never armed anything, and clearing would wipe an unrelated
     // "Accepted $X" Undo still on screen (the web card keeps it too)
-    onError: (e) => Alert.alert("Couldn't disable", errText(e)),
+    onError: (e) => {
+      Alert.alert("Couldn't disable", errText(e));
+      // renamed or deleted elsewhere: reload so the stale row goes
+      if (e instanceof ApiError && e.status === 404)
+        qc.invalidateQueries({ queryKey: ["bills"] });
+    },
   });
 
   const add = useMutation({
@@ -724,6 +738,7 @@ export default function Bills() {
                 tone="warn" />)}
         </Card>
       )}
+      {d && <BillsByPerson month={isPast ? ym! : ""} />}
       {/* the triage queue (mirrors the web's Bills banner): one line per
           flagged bill — the story the ledger tells plus the ONE action the
           server's evidence supports (`suggestion`, rendered verbatim). A
@@ -1011,8 +1026,8 @@ export default function Bills() {
 
       <Sheet visible={adding} onClose={() => setAdding(false)}
              title="Add a bill">
-            {/* the draft's own fields live here (keyed on `adding`) — a
-                keystroke used to re-render the whole tab behind the sheet */}
+            {/* the draft's own fields live here (keyed on `adding`), so a
+                keystroke never re-renders the whole tab behind the sheet */}
             {adding && (
               <AddBillFields pending={add.isPending}
                              error={add.isError ? errText(add.error) : null}
@@ -1223,6 +1238,75 @@ function AddBillFields({ pending: sending, error, archived, onAdd, onCancel }: {
   );
 }
 
+/** The month's bills by person (the web's By person card): pick a person
+ *  (or Shared) and the server lists the bills with a payment or fee of
+ *  theirs, each with that person's part of what it paid — whose each
+ *  payment is comes from the rules that decide every charge, never from
+ *  the bill. Shown with two or more people; the screen divides nothing. */
+function BillsByPerson({ month }: { month: string }) {
+  const { client } = useSession();
+  const router = useRouter();
+  const peopleQ = usePeople();
+  const byPerson = peopleQ.data?.shown === true;
+  const live = (peopleQ.data?.people ?? []).filter((p) => !p.archived);
+  const [pick, setPick] = useState("");
+  const q = useQuery({ queryKey: ["bills", "person", pick, month],
+                       queryFn: () => client!.bills(month || undefined, pick),
+                       enabled: !!client && byPerson && !!pick });
+  if (!byPerson) return null;
+  const d = q.data;
+  const row = (b: Bill) => (
+    <Pressable key={b.payee} accessibilityRole="button"
+               onPress={() => router.push({ pathname: "/bill-history",
+                                            params: { payee: b.payee } } as never)}>
+      <KV k={b.payee} v={b.person_text ?? ""} />
+    </Pressable>);
+  return (
+    <Card>
+      <H>By person</H>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {[...live.map((p) => ({ id: p.id, name: p.name })),
+          { id: "shared", name: "Shared" }].map((o) => (
+          <Pressable accessibilityRole="button" key={o.id}
+                     accessibilityState={{ selected: pick === o.id }}
+                     style={[s.chip, pick === o.id && s.chipOn]}
+                     onPress={() => setPick(pick === o.id ? "" : o.id)}>
+            <Text style={{ color: pick === o.id ? C.accent : C.mut,
+                           fontSize: 12 }}>{o.name}</Text>
+          </Pressable>))}
+      </View>
+      {pick && q.isPending ? <Text style={s.mut}>Loading…</Text> : null}
+      {pick && d === undefined && q.isError ? (
+        <FailedLine q={q} what="bills" />) : null}
+      {pick && d?.person ? (
+        <>
+          <Text style={[s.mut, { marginTop: 6, color: C.text }]}>
+            {d.person.total_text}</Text>
+          {/* the person's part of the month's income, in the server's
+              words (an older server sends none) */}
+          {d.person.income_text ? (
+            <Text style={[s.mut, { color: C.text }]}>
+              {d.person.income_text}</Text>) : null}
+          {d.bills.length === 0 ? (
+            <Text style={s.mut}>{BY_PERSON_NONE}</Text>
+          ) : null}
+          {d.bills.filter((b) => !b.income).map(row)}
+          {/* income rows carry the person's part too: listed after the
+              bills, under the heading the screen gives income */}
+          {d.bills.some((b) => b.income) ? (
+            <>
+              <Text style={[s.mut, { marginTop: 6, fontWeight: "600" }]}>
+                Income</Text>
+              {d.bills.filter((b) => b.income).map(row)}
+            </>) : null}
+        </>
+      ) : null}
+    </Card>);
+}
+
+// the empty line of a person's bills (the web prints the same words)
+const BY_PERSON_NONE = "No bill paid this month carries a share of theirs.";
+
 const s = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: C.bg },
   center: { color: C.mut, textAlign: "center", padding: 20 },
@@ -1231,6 +1315,8 @@ const s = StyleSheet.create({
   // the row's press target, under the row's content
   billPress: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 },
   billTop: { flexDirection: "row", justifyContent: "space-between", gap: 8 },
+  nameLine: { flexDirection: "row", alignItems: "center", gap: 6,
+              flexShrink: 1, minWidth: 0 },
   // the status and its pills, which pass a press through to the row
   passRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   billSub: { flexDirection: "row", justifyContent: "space-between",

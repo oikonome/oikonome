@@ -1,10 +1,10 @@
 """Both clients print three figures the server decides, and work none out.
 
 An income scenario's month ("Active now: $X/mo"), an envelope's bar and a
-merge offer's "After merge" box each used to be arithmetic in the client:
-a cadence table, a division by a client-picked divisor, two sides added
+merge offer's "After merge" box are never arithmetic in the client: no
+cadence table, no division by a client-picked divisor, no two sides added
 with a "+" typed in front of a change that can be below zero. The server
-now sends `monthly`, `period_frac` and `merged`; a client that is handed
+sends `monthly`, `period_frac` and `merged`; a client that is handed
 none prints nothing rather than a second answer of its own.
 """
 

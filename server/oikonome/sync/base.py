@@ -163,6 +163,9 @@ class Transaction:
     category_plaid_detailed: str | None = None
     category_plaid_confidence: str | None = None
     raw: dict = dataclasses.field(default_factory=dict)
+    # the token of the cardholder the bank says made the charge (Plaid's
+    # account owner, keyed under the household's secret: never the name)
+    card_user: str | None = None
 
 
 class Aggregator(Protocol):
@@ -352,25 +355,54 @@ def release_fronted_movements(conn, txn_ids: list[str], actor: str) -> int:
     and the books stop holding that cost when the row goes. The foreign key's
     SET NULL would keep it, unlinked: capital counts money for a cost that is
     gone, and neither the one-per-charge check nor its unique index sees a
-    NULL link, so booking the same row after a re-import counts it twice. A
-    draw or distribution that merely names a row is an entry of its own, and
-    keeps only losing the link. So does a movement on a business no longer
-    active: its books are retention records only delete-forever may destroy,
-    and it takes no new booking that could double the cost. FOR SHARE on the
-    business orders this look against an archive committing at the same
-    moment. Each removal is written to the activity log with what it was, so
-    it is never silent (as equity.release_withdrawn_fronted). Returns how
-    many went."""
+    NULL link, so booking the same row after a re-import counts it twice.
+
+    Every other record is the person's own entry and is never deleted
+    here; it only loses its link. A draw or distribution that names a row.
+    A contribution the person typed by hand and confirmed as the record of
+    an owner transfer (`stands_alone` on a linked movement). A contribution
+    recorded with the button on an owner transfer: it sits on money in,
+    where no cost is (equity.RECORDS_A_TRANSFER_IN). And any movement on a
+    business no longer active: its books are retention records only
+    delete-forever may destroy, and it takes no new booking that could
+    double the cost. Unlinked from a live row they go on counting, since
+    the money did move, and are asked about again when the transfer comes
+    back. Unlinked from a row that was already off the ledger they are
+    kept stopped by the database itself as the row goes
+    (transactions_stop_their_records): out of capital until a matching
+    transfer is there and the person answers that it is the same money. That is said in the activity log here,
+    one line a record, so a record never stops silently.
+
+    One record of a pair on a LIVE row is stopped here too. A hand record
+    that repeats the transfer's record, the person not having answered,
+    counts once with it: one of the two is left out of capital
+    (books.uncounted_movements: the transfer's record, or the hand record
+    when the transfer's record is a confirmed answer). With the row gone
+    both would be unlinked and both would count, with no transfer left to
+    ask about. So the half already left out is stopped, the other goes on
+    counting, and the question comes back with the transfer. Not when the
+    hand record is itself stopped: it counts nothing, the transfer's
+    record is the one that counts, and goes on counting unlinked as the
+    one record of money that did move. The pairs are read under the
+    caller's pairing lock. Neither half is stopped on a business no
+    longer active.
+
+    FOR SHARE on the business orders this look against an archive
+    committing at the same moment. Each removal is written to the activity
+    log with what it was, so it is never silent (as
+    equity.release_withdrawn_fronted). Returns how many went."""
     from ..engine import activity, equity
     ids = [i for i in dict.fromkeys(txn_ids) if i]
     if not ids:
         return 0
     rows = conn.execute(
-        """SELECT m.*, e.name AS entity_name, t.name AS txn_name
+        f"""SELECT m.*, e.name AS entity_name, t.name AS txn_name
              FROM equity_movement m
              JOIN transactions t ON t.id = m.txn_id
              JOIN business_entity e ON e.id = m.entity_id
             WHERE m.txn_id = ANY(%s) AND m.kind = ANY(%s)
+              AND NOT m.stands_alone
+              AND NOT {equity.RECORDS_A_TRANSFER_IN}
               AND e.status = 'active'
               FOR UPDATE OF m FOR SHARE OF e""",
         (ids, list(equity.FRONTED_KINDS))).fetchall()
@@ -382,7 +414,64 @@ def release_fronted_movements(conn, txn_ids: list[str], actor: str) -> int:
                    f"{r['entity_name']} on "
                    f"{r['txn_name'] or 'a charge'} deleted from the ledger"),
             detail={"movement": equity._row(r)})
+    # what is left on a row already off the ledger is about to be stopped
+    # by the database; the left-out half of an unanswered pair is stopped
+    # here, before its live row goes
+    kept = conn.execute(
+        """SELECT m.*, e.name AS entity_name, t.removed AS row_removed,
+                  e.status AS entity_status
+             FROM equity_movement m
+             JOIN transactions t ON t.id = m.txn_id
+             JOIN business_entity e ON e.id = m.entity_id
+            WHERE m.txn_id = ANY(%s)
+            ORDER BY m.created_at, m.id
+              FOR UPDATE OF m FOR SHARE OF e""", (ids,)).fetchall()
+    left_out = _left_out_of_a_waiting_pair(conn, [
+        r for r in kept if not r["row_removed"]
+        and r["entity_status"] == "active"
+        and r["kind"] in ("contribution", "draw", "distribution")])
+    stopped_here = conn.execute(
+        """UPDATE equity_movement m
+              SET txn_id = NULL, stopped_at = now()
+             FROM business_entity e
+            WHERE m.id::text = ANY(%s) AND e.id = m.entity_id
+              AND e.status = 'active'
+        RETURNING m.*, e.name AS entity_name""",
+        (sorted(left_out),)).fetchall() if left_out else []
+    # the line names the row the record was about, as the others do
+    for r in [r for r in kept if r["row_removed"]] + [
+            {**r, "txn_id": left_out[str(r["id"])]} for r in stopped_here]:
+        activity.record(
+            conn, actor, "business", "kept_stopped", target=r["txn_id"],
+            label=(f"{r['kind']} of {activity.money(r['amount'])} for "
+                   f"{r['entity_name']}"),
+            detail={"movement": equity._row(r)})
     return len(rows)
+
+
+def _left_out_of_a_waiting_pair(conn, linked: list[dict]) -> dict[str, str]:
+    """For `linked` (movements on live rows about to be deleted): {id:
+    the transfer's id} of the half capital leaves out in each repeats pair nobody has
+    answered whose transfer's record is one of them — that record, or
+    the hand record when that record is a confirmed answer. A pair whose
+    hand record is already stopped gives none. A business's history is
+    read only when it holds a hand record, not stopped, that could be
+    the other half."""
+    from ..engine import books
+    out: dict[str, str] = {}
+    for ent in sorted({str(r["entity_id"]) for r in linked}):
+        counting = {m["id"] for m in books.pairable_movements(conn, ent)
+                    if m["stopped_at"] is None}
+        if not counting:
+            continue
+        here = {str(r["id"]) for r in linked if str(r["entity_id"]) == ent}
+        rows = books.entity_transactions(conn, ent, None)
+        for hand, p in books.owner_pairing(rows).items():
+            if (p["state"] == "repeats" and hand in counting
+                    and p["recorded_id"] in here):
+                out[hand if p["recorded_confirmed"]
+                    else p["recorded_id"]] = p["txn_id"]
+    return out
 
 
 def release_matched_receipts(conn, txn_ids: list[str]) -> int:
@@ -800,9 +889,17 @@ def mark_type_user_set(conn, account_id: str, type_: str,
     per-account contribution kept, so it cannot be recomputed; it is also
     never read back (only `total` feeds the trend) and the nightly
     snapshot files the corrected account correctly from its next run.
-    Proved in tests/test_account_type_change_resigns_history.py."""
+    Proved in tests/test_account_type_change_resigns_history.py.
+
+    A hand-made account's balance was typed, and is stored as its type
+    reads it (bulk_import.typed_balance): crossing the debt boundary
+    stores it again through that one reading. An account made a card or a
+    loan owes the figure whatever its sign and keeps no available figure;
+    a card or loan made anything else keeps the figure as it is stored
+    (a kind picked by mistake and put right keeps what was typed)."""
     row = conn.execute(
-        "SELECT a.type, i.aggregator FROM accounts a "
+        "SELECT a.type, a.item_id, a.balance_current, i.aggregator "
+        "FROM accounts a "
         "JOIN items i ON i.id = a.item_id WHERE a.id=%s",
         (account_id,)).fetchone()
     flip = (row is not None
@@ -815,6 +912,17 @@ def mark_type_user_set(conn, account_id: str, type_: str,
         "balance_available = CASE WHEN %s THEN -balance_available "
         "                         ELSE balance_available END "
         "WHERE id=%s", (type_, subtype, flip, flip, account_id))
+    if (row is not None and row["item_id"] == "manual"
+            and row["balance_current"] is not None
+            and row["type"] not in DEBT_TYPES and type_ in DEBT_TYPES):
+        # made a card or a loan later: the typed figure is read as owed,
+        # as it would have been typed on a card. The other way round the
+        # figure stays as typed (a kind picked by mistake and put right
+        # must not turn typed cash into an overdraft), and either way the
+        # balance is no fresher than when it was typed.
+        from ..web.bulk_import import set_manual_balance
+        set_manual_balance(conn, account_id,
+                           abs(float(row["balance_current"])), stamp=False)
 
 
 def user_set_types(conn) -> dict[str, str]:
@@ -1113,28 +1221,43 @@ MAX_DESCRIPTOR = 600
 # strings, and goes back for a fresh resolve (name in, set-aside cleared,
 # merchant dropped) the moment the feed says something new. A door that wrote
 # merchant_name alone would leave the name in BOTH columns.
-MERCHANT_NAME_ON_CONFLICT = """merchant_name = CASE
-    WHEN transactions.merchant_name_set_aside IS NOT NULL
+_SET_ASIDE_REPEATED = """transactions.merchant_name_set_aside IS NOT NULL
          AND EXCLUDED.name
              IS NOT DISTINCT FROM transactions.name
          AND EXCLUDED.merchant_name IS NOT DISTINCT FROM
-             transactions.merchant_name_set_aside
-    THEN NULL ELSE EXCLUDED.merchant_name END,
-merchant_name_set_aside = CASE
-    WHEN transactions.merchant_name_set_aside IS NOT NULL
-         AND EXCLUDED.name
-             IS NOT DISTINCT FROM transactions.name
-         AND EXCLUDED.merchant_name IS NOT DISTINCT FROM
-             transactions.merchant_name_set_aside
-    THEN transactions.merchant_name_set_aside
-    ELSE NULL END,
-merchant_id = CASE
-    WHEN transactions.merchant_name_set_aside IS NOT NULL
-         AND NOT (EXCLUDED.name
-                      IS NOT DISTINCT FROM transactions.name
-                  AND EXCLUDED.merchant_name IS NOT DISTINCT FROM
-                      transactions.merchant_name_set_aside)
-    THEN NULL ELSE transactions.merchant_id END"""
+             transactions.merchant_name_set_aside"""
+MERCHANT_NAME_ASSIGNMENTS = (
+    ("merchant_name", "CASE WHEN " + _SET_ASIDE_REPEATED +
+     " THEN NULL ELSE EXCLUDED.merchant_name END"),
+    ("merchant_name_set_aside", "CASE WHEN " + _SET_ASIDE_REPEATED +
+     " THEN transactions.merchant_name_set_aside ELSE NULL END"),
+    ("merchant_id", "CASE WHEN transactions.merchant_name_set_aside IS NOT NULL"
+     " AND NOT (EXCLUDED.name IS NOT DISTINCT FROM transactions.name"
+     " AND EXCLUDED.merchant_name IS NOT DISTINCT FROM"
+     " transactions.merchant_name_set_aside)"
+     " THEN NULL ELSE transactions.merchant_id END"),
+)
+MERCHANT_NAME_ON_CONFLICT = ",\n".join(
+    f"{col} = {expr}" for col, expr in MERCHANT_NAME_ASSIGNMENTS)
+
+
+def set_when_changed(table: str, assignments) -> str:
+    """The SET of an ON CONFLICT DO UPDATE on `table`, and a WHERE that
+    skips the write when every assigned column would come out as it is.
+
+    A feed re-sends its whole recent window every pull; rewriting an
+    identical row gives it a new row version, and everything keyed on row
+    versions or on the transactions that wrote the ledger (the forecast's
+    history stamp, the Cash Flow month stamps and probe) then recomputes
+    what nothing changed. A row the WHERE skips is not counted in the
+    statement's rowcount. `assignments` is (column, expression) pairs; an
+    expression may read `table` (the stored row) and EXCLUDED, and must not
+    carry a query parameter, since it is spelled twice."""
+    cols = [c for c, _ in assignments]
+    exprs = [e for _, e in assignments]
+    return ("SET " + ",\n".join(f"{c} = {e}" for c, e in assignments) +
+            "\nWHERE (" + ", ".join(f"{table}.{c}" for c in cols) +
+            ") IS DISTINCT FROM (" + ",\n".join(exprs) + ")")
 
 
 def _descriptor(v):
@@ -1929,10 +2052,94 @@ ENRICHED_RAW_KEYS = ("_enriched_at", "merchant_name", "website", "logo_url",
                      "personal_finance_category")
 
 
+
+def _coalesced(col: str) -> tuple[str, str]:
+    return col, f"COALESCE(EXCLUDED.{col}, transactions.{col})"
+
+
+# What a row the source sends again does to the stored one. Plaid fields
+# are overwritten only when the importer supplied them (Plaid); CSV/OFX
+# leave them NULL on EXCLUDED, which keeps the prior value.
+# category_primary is still refreshed from the importer when present (a
+# Plaid re-sync), then seed/LLM/user-merchant apply() re-refines;
+# category_override is never written here.
+_UPSERT_ASSIGNMENTS = (
+    ("date", "EXCLUDED.date"),
+    ("amount", "EXCLUDED.amount"),
+    ("name", "EXCLUDED.name"),
+    ("merchant_outlet", "EXCLUDED.merchant_outlet"),
+    _coalesced("category_primary"),
+    # the source follows the primary: a re-sync that brings a category
+    # re-stamps who decided it; one that brings none keeps both
+    ("category_source", "CASE WHEN EXCLUDED.category_primary IS NULL"
+     " THEN transactions.category_source ELSE EXCLUDED.category_source END"),
+    *(_coalesced(c) for c in (
+        "check_number", "payment_channel", "payment_processor",
+        "location_city", "location_region", "location_address",
+        "location_postal", "location_lat", "location_lon", "location_store",
+        "mcc", "authorized_date", "category_detailed", "category_plaid",
+        "category_plaid_detailed", "category_plaid_confidence")),
+    # a known card user stays when a re-sent row says nobody
+    _coalesced("card_user"),
+    ("pending", "EXCLUDED.pending"),
+    # a row the aggregator re-reports comes back — unless it was retired by
+    # a decision (a person's stuck hold, a dedup's twin), which the feed
+    # re-reporting it every hour must not undo. Every importer's upsert
+    # reads it the same way (sync/coinbase.py, sync/plan_csv.py).
+    ("removed", "CASE WHEN transactions.retired_at IS NOT NULL"
+     " THEN 1 ELSE 0 END"),
+    # Setting the aggregator's name aside (engine/merchant_identity) MOVED
+    # it to merchant_name_set_aside and left merchant_name NULL, on a
+    # judgement about the two strings this row then carried. So a feed
+    # re-sending exactly those two strings — which is what every hourly
+    # sync does for every row it has — must not hand the name back; the
+    # name it was compared against is the set-aside one, not the NULL now
+    # standing in merchant_name.
+    #
+    # A feed that restates EITHER string has said something new about the
+    # payee: the judgement lapses, the new name lands in merchant_name, and
+    # the row goes back for a fresh resolve under what it now reads — which
+    # means dropping the merchant too, since keeping it would file the row
+    # under a merchant its own key no longer points at. A row that was
+    # never set aside takes the feed's name and keeps its merchant, as it
+    # always did.
+    *MERCHANT_NAME_ASSIGNMENTS,
+    # What Enrich learned about the row survives the source sending the row
+    # again: a re-imported overlapping file and a feed that re-sends its
+    # window both rewrite raw, and without its marker the row is offered to
+    # Enrich, and billed, a second time.
+    #
+    # The same holds for the mark left on a row whose Enrich request may
+    # have been billed with the answer lost (sync/plaid): it holds the row
+    # out of Enrich for a day, and a feed re-sending its window every hour
+    # would otherwise wipe it and have the row paid for again on the next
+    # run. Only the mark is carried — the row was never enriched, so the
+    # rest of raw is still the source's to restate.
+    ("raw", "CASE WHEN jsonb_typeof(transactions.raw) = 'object'"
+     " AND transactions.raw ? '_enriched_at'"
+     " AND jsonb_typeof(EXCLUDED.raw) = 'object'"
+     " AND NOT EXCLUDED.raw ? '_enriched_at'"
+     " THEN EXCLUDED.raw || COALESCE(("
+     "SELECT jsonb_object_agg(e.key, e.value)"
+     " FROM jsonb_each(transactions.raw) e"
+     " WHERE e.key IN (" + ", ".join(f"'{k}'" for k in ENRICHED_RAW_KEYS) +
+     ")), '{}'::jsonb)"
+     " WHEN jsonb_typeof(transactions.raw) = 'object'"
+     " AND transactions.raw ? '_enrich_unknown_at'"
+     " AND jsonb_typeof(EXCLUDED.raw) = 'object'"
+     " AND NOT EXCLUDED.raw ? '_enrich_unknown_at'"
+     " THEN EXCLUDED.raw || jsonb_build_object("
+     "'_enrich_unknown_at', transactions.raw->'_enrich_unknown_at')"
+     " ELSE EXCLUDED.raw END"),
+)
+# a row that would come out as it is stays as it is (set_when_changed)
+_UPSERT_SET = set_when_changed("transactions", _UPSERT_ASSIGNMENTS)
+
 def _write_rows(conn, txns: list[Transaction], hidden: set,
                 cards: set) -> int:
     """Insert or refresh each row of a sync page; the count written."""
     n = 0
+    seen: set[tuple[str, str]] = set()
     for t in txns:
         if t.account_id in hidden:
             continue
@@ -2034,11 +2241,7 @@ def _write_rows(conn, txns: list[Transaction], hidden: set,
         # 098): every source's raw record is read the same way, so an
         # importer that has none of it simply writes NULLs
         en = enrichment_from_raw(t.raw)
-        # Plaid fields: only overwrite when the importer supplied them
-        # (Plaid). CSV/OFX leave them NULL on EXCLUDED → keep prior.
-        # category_primary: still refreshed from the importer when present
-        # (Plaid re-sync), then seed/LLM/user-merchant apply() re-refines;
-        # category_override is never written here.
+        # what a row sent again does to the stored one: _UPSERT_ASSIGNMENTS
         cur = conn.execute(
             """INSERT INTO transactions (id, account_id, date, amount, name,
                    merchant_name, merchant_outlet,
@@ -2048,99 +2251,11 @@ def _write_rows(conn, txns: list[Transaction], hidden: set,
                    category_source, check_number, payment_channel,
                    payment_processor, location_city, location_region,
                    location_address, location_postal, location_lat,
-                   location_lon, location_store, mcc, authorized_date)
+                   location_lon, location_store, mcc, authorized_date,
+                   card_user)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,
-                       %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (tenant_id, id) DO UPDATE SET
-                   date=EXCLUDED.date, amount=EXCLUDED.amount,
-                   name=EXCLUDED.name,
-                   merchant_outlet=EXCLUDED.merchant_outlet,
-                   category_primary=COALESCE(EXCLUDED.category_primary,
-                                             transactions.category_primary),
-                   -- the source follows the primary: a re-sync that brings
-                   -- a category re-stamps who decided it; one that brings
-                   -- none keeps both
-                   category_source=CASE WHEN EXCLUDED.category_primary IS NULL
-                                        THEN transactions.category_source
-                                        ELSE EXCLUDED.category_source END,
-                   check_number=COALESCE(EXCLUDED.check_number, transactions.check_number),
-                   payment_channel=COALESCE(EXCLUDED.payment_channel, transactions.payment_channel),
-                   payment_processor=COALESCE(EXCLUDED.payment_processor, transactions.payment_processor),
-                   location_city=COALESCE(EXCLUDED.location_city, transactions.location_city),
-                   location_region=COALESCE(EXCLUDED.location_region, transactions.location_region),
-                   location_address=COALESCE(EXCLUDED.location_address, transactions.location_address),
-                   location_postal=COALESCE(EXCLUDED.location_postal, transactions.location_postal),
-                   location_lat=COALESCE(EXCLUDED.location_lat, transactions.location_lat),
-                   location_lon=COALESCE(EXCLUDED.location_lon, transactions.location_lon),
-                   location_store=COALESCE(EXCLUDED.location_store, transactions.location_store),
-                   mcc=COALESCE(EXCLUDED.mcc, transactions.mcc),
-                   authorized_date=COALESCE(EXCLUDED.authorized_date, transactions.authorized_date),
-                   category_detailed=COALESCE(EXCLUDED.category_detailed,
-                                              transactions.category_detailed),
-                   category_plaid=COALESCE(EXCLUDED.category_plaid,
-                                           transactions.category_plaid),
-                   category_plaid_detailed=COALESCE(
-                       EXCLUDED.category_plaid_detailed,
-                       transactions.category_plaid_detailed),
-                   category_plaid_confidence=COALESCE(
-                       EXCLUDED.category_plaid_confidence,
-                       transactions.category_plaid_confidence),
-                   pending=EXCLUDED.pending,
-                   -- a row the aggregator re-reports comes back — unless it
-                   -- was retired by a decision (a person's stuck hold, a
-                   -- dedup's twin), which the feed re-reporting it every
-                   -- hour must not undo. Every importer's upsert reads it
-                   -- the same way (sync/coinbase.py, sync/plan_csv.py).
-                   removed=CASE WHEN transactions.retired_at IS NOT NULL THEN 1 ELSE 0 END,
-                   -- Setting the aggregator's name aside (engine/
-                   -- merchant_identity) MOVED it to
-                   -- merchant_name_set_aside and left merchant_name NULL,
-                   -- on a judgement about the two strings this row then
-                   -- carried. So a feed re-sending exactly those two
-                   -- strings — which is what every hourly sync does for
-                   -- every row it has — must not hand the name back; the
-                   -- name it was compared against is the set-aside one,
-                   -- not the NULL now standing in merchant_name.
-                   --
-                   -- A feed that restates EITHER string has said something
-                   -- new about the payee: the judgement lapses, the new
-                   -- name lands in merchant_name, and the row goes back for
-                   -- a fresh resolve under what it now reads — which means
-                   -- dropping the merchant too, since keeping it would file
-                   -- the row under a merchant its own key no longer points
-                   -- at. A row that was never set aside takes the feed's
-                   -- name and keeps its merchant, as it always did.
-                   """ + MERCHANT_NAME_ON_CONFLICT + """,
-                   -- What Enrich learned about the row survives the source
-                   -- sending the row again: a re-imported overlapping file
-                   -- and a feed that re-sends its window both rewrite raw,
-                   -- and without its marker the row is offered to Enrich,
-                   -- and billed, a second time.
-                   --
-                   -- The same holds for the mark left on a row whose
-                   -- Enrich request may have been billed with the answer
-                   -- lost (sync/plaid): it holds the row out of Enrich for
-                   -- a day, and a feed re-sending its window every hour
-                   -- would otherwise wipe it and have the row paid for
-                   -- again on the next run. Only the mark is carried — the
-                   -- row was never enriched, so the rest of raw is still
-                   -- the source's to restate.
-                   raw=CASE WHEN jsonb_typeof(transactions.raw) = 'object'
-                                 AND transactions.raw ? '_enriched_at'
-                                 AND jsonb_typeof(EXCLUDED.raw) = 'object'
-                                 AND NOT EXCLUDED.raw ? '_enriched_at'
-                            THEN EXCLUDED.raw || COALESCE((
-                                 SELECT jsonb_object_agg(e.key, e.value)
-                                   FROM jsonb_each(transactions.raw) e
-                                  WHERE e.key = ANY(%s)), '{}'::jsonb)
-                            WHEN jsonb_typeof(transactions.raw) = 'object'
-                                 AND transactions.raw ? '_enrich_unknown_at'
-                                 AND jsonb_typeof(EXCLUDED.raw) = 'object'
-                                 AND NOT EXCLUDED.raw ? '_enrich_unknown_at'
-                            THEN EXCLUDED.raw || jsonb_build_object(
-                                 '_enrich_unknown_at',
-                                 transactions.raw->'_enrich_unknown_at')
-                            ELSE EXCLUDED.raw END""",
+                       %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               ON CONFLICT (tenant_id, id) DO UPDATE """ + _UPSERT_SET,
             (t.id, t.account_id, t.date, t.amount, line, merchant, outlet,
              cat_primary, cat_detailed,
              t.category_plaid, t.category_plaid_detailed,
@@ -2152,9 +2267,24 @@ def _write_rows(conn, txns: list[Transaction], hidden: set,
              en["payment_processor"], en["location_city"], en["location_region"],
              en["location_address"], en["location_postal"], en["location_lat"],
              en["location_lon"], en["location_store"], en["mcc"],
-             en["authorized_date"], list(ENRICHED_RAW_KEYS)))
+             en["authorized_date"], t.card_user))
+        # a row the feed re-sent unchanged is skipped by the upsert's WHERE
+        # and not counted: this is the rows inserted or changed
         n += cur.rowcount
+        if t.card_user and t.account_id:
+            seen.add((t.account_id, t.card_user))
         # category_override deliberately untouched — sacred, never synced
+    if seen:
+        # each card user a card has shown, once: first seen now. No letter
+        # is stored (readers letter a card's users in the order first
+        # seen), so two syncs seeing one token at once have nothing to
+        # race over. Nothing here names a person: no people lock.
+        pairs = sorted(seen)
+        conn.execute(
+            "INSERT INTO card_users (account_id, token) SELECT * FROM "
+            "unnest(%s::text[], %s::text[]) ON CONFLICT (tenant_id, "
+            "account_id, token) DO NOTHING",
+            ([a for a, _t in pairs], [t for _a, t in pairs]))
     return n
 
 
@@ -2204,6 +2334,10 @@ def _settle_pendings(conn, links: list[tuple[str, str]]) -> None:
         from ..web.data import _REIMB_LOCK
         with conn.transaction():
             conn.execute(_REIMB_LOCK)
+            # the people lock next, before any row: the carry moves the
+            # hold's people and its lines' people onto the posted row
+            from ..engine import people as _people
+            _people._lock(conn)
             pairs = list(dict.fromkeys(links))     # a replayed page repeats pairs
             new_ids = [p[0] for p in pairs]
             old_ids = [p[1] for p in pairs]
@@ -2235,6 +2369,9 @@ def _settle_pendings(conn, links: list[tuple[str, str]]) -> None:
                             THEN p.override_source ELSE t.override_source END,
                        owner_override = COALESCE(t.owner_override,
                                                  p.owner_override),
+                       people_override = COALESCE(t.people_override,
+                                                  p.people_override),
+                       card_user = COALESCE(t.card_user, p.card_user),
                        entity_id = COALESCE(t.entity_id, p.entity_id)
                    FROM unnest(%s::text[], %s::text[]) AS v(new_id, old_id)
                    JOIN transactions p ON p.id = v.old_id
@@ -2535,9 +2672,13 @@ def upsert_transactions(conn, txns: list[Transaction]) -> int:
         # accounts the rows point at (the foreign-key check would otherwise
         # take them mid-page, after transaction rows, the reverse of the
         # classify doors), then the rows themselves.
-        from ..web.data import _REIMB_LOCK, _settle_pairs_locked
+        from ..web.data import _settle_pairs_locked
+        from .reanchor import hold_pairing_and_people_locks
         with conn.transaction():
-            conn.execute(_REIMB_LOCK)
+            # the people lock straight after pairing, before any row: the
+            # settlement below carries holds' people onto their posted
+            # rows, and a person's door holding the lock writes those rows
+            hold_pairing_and_people_locks(conn)
             conn.execute(
                 "SELECT 1 FROM accounts WHERE id = ANY(%s)"
                 " ORDER BY id FOR KEY SHARE",
@@ -3445,9 +3586,12 @@ def _hold_account_for_move(conn, account_id: str) -> bool:
     to the account — a hand-entered row, a door that does not take the
     household's sync lock — wait for the move (its foreign-key check
     needs a share of the row) and then find the account gone, instead of
-    landing a row in between that the move carries across unproved."""
-    from .reanchor import hold_pairing_lock
-    hold_pairing_lock(conn)
+    landing a row in between that the move carries across unproved.
+
+    The people lock comes straight after pairing: the move copies the
+    account's person, and its rows' people when it re-ids them."""
+    from .reanchor import hold_pairing_and_people_locks
+    hold_pairing_and_people_locks(conn)
     return conn.execute(
         "SELECT 1 FROM accounts WHERE id = %s FOR UPDATE",
         (account_id,)).fetchone() is not None
@@ -4769,9 +4913,11 @@ def mark_removed(conn, txn_ids: list[str]) -> int:
     # being made on one of these rows either commits first, and its pair is
     # then here for the re-anchor below to carry, or waits and finds the
     # row retired — never lands on it after the re-anchor has looked
-    from ..web.data import _REIMB_LOCK
+    from .reanchor import hold_pairing_and_people_locks
     with conn.transaction():
-        conn.execute(_REIMB_LOCK)
+        # and the people lock next, before any row: the re-anchor below
+        # carries the retired rows' people
+        hold_pairing_and_people_locks(conn)
         for tid in txn_ids:
             # Stamped as the feed's own withdrawal. Merges, file restates
             # and full-replace pushes retire rows with removed=1 as well,
@@ -4901,9 +5047,11 @@ def reconcile_vanished_pendings(conn, account_ids: list[str],
     if stale:
         # under the pairing lock, as mark_removed: a link in flight on a
         # hold commits before the retire or sees the row gone
-        from ..web.data import _REIMB_LOCK
+        from .reanchor import hold_pairing_and_people_locks
         with conn.transaction():
-            conn.execute(_REIMB_LOCK)
+            # the people lock next, before the rows: the re-anchor below
+            # carries the holds' people
+            hold_pairing_and_people_locks(conn)
             conn.execute("UPDATE transactions SET removed=1"
                          " WHERE id = ANY(%s) AND removed = 0",
                          ([r["id"] for r in stale],))

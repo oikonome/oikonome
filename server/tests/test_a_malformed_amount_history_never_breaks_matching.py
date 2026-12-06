@@ -3,9 +3,9 @@
 `raw.amount_history` is read by every bill matcher in the household, and
 a restore ZIP hands raw over verbatim. A history that is an object rather
 than a list, or an entry whose amount is infinite or too large for a
-float, used to raise out of the band builder (one bad bill, every match
+float, must not raise out of the band builder (one bad bill, every match
 500s) or — worse, for an infinite amount — build a band of infinite
-tolerance that claimed every charge at the payee. Entries that are not a
+tolerance that claims every charge at the payee. Entries that are not a
 real past price are dropped, by the reader and by the restore alike.
 """
 

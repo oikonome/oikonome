@@ -498,8 +498,10 @@ def import_ofx(conn, account_id: str, data: bytes,
     # Before the first ledger row, in the order every writer takes them;
     # re-entrant for a caller that already holds them. Imported lazily:
     # the sync package carries no load-time dependency on the web layer.
-    from ..web.bulk_import import hold_ledger_write_locks
-    hold_ledger_write_locks(conn)
+    # Waited on as the caller chose: bounded at a person's upload,
+    # unbounded under the folder-import worker.
+    from ..web.bulk_import import hold_importer_ledger_locks
+    hold_importer_ledger_locks(conn)
     # rows a build that dated by the printed day wrote without the note
     # (the released app keeps serving while the one-shot backfill runs)
     # are noted before the matcher reads which rows are printed

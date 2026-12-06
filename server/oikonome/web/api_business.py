@@ -12,12 +12,14 @@ from fastapi import Depends, HTTPException, Query, Request
 
 from . import data, demoguard
 from ..engine import activity as _activity
+from ..engine import paychecks as _paychecks
 from .api_common import (_ck_year, _conn, _csv_safe, _csv_writer,
                          _filename_safe, _may_edit, _owner_only, router,
                          _same_site_download, _ser, _today, _user)
 from .fields import Fields, json_fields
 from .schemas import documented, Ok
-from .schemas.business import (AccountEntitySet, BalanceSheet, BizData,
+from .schemas.business import (AccountEntitySet, PairingAnswer,
+                               PairingAnswered, BalanceSheet, BizData,
                                BizTxns, BusinessSummary, Combine, Combined,
                                Created, Entities, Entity, EntityAssign,
                                EntityCreate, EntityDeleteForever,
@@ -25,6 +27,7 @@ from .schemas.business import (AccountEntitySet, BalanceSheet, BizData,
                                EntityInput, EntityMember, EntityStatus,
                                EquityInput, EquityMovement, EquityPage,
                                EquityReimburse, EstimatedTax, FlagsImported,
+                               PaycheckSeriesAnswer, PaycheckSeriesAnswered,
                                LineSuggestions, MemberInput, Mileage,
                                ObligationInput, Obligations,
                                OwnerTransferInput, Pnl, TripInput,
@@ -522,7 +525,12 @@ def equity_list(entity_id: str, user: dict = Depends(_user())):
     try:
         _require_business(conn)
         lifetime = books.entity_transactions(conn, entity_id, None)
-        return {"movements": equity.list_movements(conn, entity_id),
+        # each movement recorded by hand that a nearby owner transfer of
+        # the same amount may be carries that pair's question
+        asks = equity.pairings(lifetime)
+        return {"movements": [{**m, "pairing": asks.get(m["id"])}
+                              for m in equity.list_movements(
+                                  conn, entity_id, lifetime)],
                 "capital": equity.capital_summary(conn, entity_id,
                                                   lifetime=lifetime),
                 "owner_transfers": books.owner_transfers(lifetime)}
@@ -545,20 +553,27 @@ def equity_record(entity_id: str, user: dict = Depends(_user()),
         except ValueError as _e:
             raise HTTPException(409 if "archived" in str(_e) else 404, str(_e))
         try:
-            with _entity_write(conn, entity_id):
-                # an amount missing or blank reaches the engine as None,
-                # which it refuses as "amount must be a number"
-                return equity.record_movement(
-                    conn, entity_id, kind=body.text("kind", strip=False),
-                    amount=body.money("amount"),
-                    date=body.text("date") or None,
-                    member_id=body.text("member_id") or None,
-                    form=body.text("form") or None,
-                    note=body.text("note") or None)
+            # the pairing lock first, then the business row held FOR SHARE
+            # (equity.record_by_hand): a transfer's "Record as a
+            # contribution" pressed meanwhile waits for this and then sees
+            # it. An amount missing or blank reaches the engine as None,
+            # which it refuses as "amount must be a number"
+            return equity.record_by_hand(
+                conn, entity_id, request=True,
+                kind=body.text("kind", strip=False),
+                amount=body.money("amount"),
+                date=body.text("date") or None,
+                member_id=body.text("member_id") or None,
+                form=body.text("form") or None,
+                note=body.text("note") or None)
         except equity.FrontedExpenseConflict as e:
             raise HTTPException(409, str(e))
         except (ValueError, TypeError) as e:
-            raise HTTPException(400, str(e))
+            msg = str(e)
+            # an archive that landed after the early check above
+            raise HTTPException(409 if "archived" in msg
+                                else 404 if msg == "no such entity"
+                                else 400, msg)
     finally:
         conn.close()
 
@@ -682,7 +697,7 @@ def equity_owner_transfer(entity_id: str, user: dict = Depends(_user()),
     demoguard.deny(user)
     _may_edit(user)
     _require_entity_id(entity_id)
-    from ..engine import equity
+    from ..engine import entities, equity
     conn = _conn(user)
     try:
         _require_business(conn)
@@ -690,8 +705,63 @@ def equity_owner_transfer(entity_id: str, user: dict = Depends(_user()),
         if not txn_id:
             raise HTTPException(400, "txn_id required")
         try:
-            with _entity_write(conn, entity_id):
-                return equity.record_owner_transfer(conn, entity_id, txn_id)
+            # The early answer only, outside any transaction: the write
+            # takes the pairing lock first and checks the business again
+            # under it, the one order every pairing writer keeps. Held
+            # from here, the business row would be waited on by a
+            # delete-forever that holds that lock.
+            entities.require_active(conn, entity_id)
+            return equity.record_owner_transfer(conn, entity_id, txn_id)
+        except equity.TransferMayBeRecorded as e:
+            # an older client shows the words; a newer one asks the
+            # question the pairing carries
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=409, content={
+                "detail": str(e), "pairing": e.pairing})
+        except equity.FrontedExpenseConflict as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            msg = str(e)
+            raise HTTPException(409 if "archived" in msg
+                                else 404 if msg.startswith("no such")
+                                else 400, msg)
+    finally:
+        conn.close()
+
+
+@router.post("/business/entities/{entity_id}/equity/{movement_id}/pairing")
+@documented(response=PairingAnswered, body=PairingAnswer)
+def equity_pairing_answer(entity_id: str, movement_id: str,
+                          user: dict = Depends(_user()),
+                          body: Fields = Depends(json_fields)):
+    """The person's answer to "is this movement recorded by hand the same
+    money as this owner transfer?" (equity.answer_owner_pairing). A pair
+    that changed since the page was read answers 409 with the movement's
+    question as it stands now, and nothing is written."""
+    _require_entity_id(entity_id)
+    demoguard.deny(user)
+    _may_edit(user)
+    from ..engine import entities, equity
+    conn = _conn(user)
+    try:
+        _require_business(conn)
+        try:
+            entities.require_active(conn, entity_id)
+        except ValueError as _e:
+            raise HTTPException(409 if "archived" in str(_e) else 404, str(_e))
+        txn_id = body.text("txn_id")
+        if not txn_id:
+            raise HTTPException(400, "txn_id required")
+        try:
+            return equity.answer_owner_pairing(
+                conn, entity_id, _require_record_id(movement_id, "movement"),
+                txn_id, body.text("expect", strip=False) or "",
+                body.text("answer", strip=False) or "", actor=user,
+                request=True, recorded_id=body.text("recorded_id", 64).lower() or None)
+        except equity.PairingChanged as e:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=409, content={
+                "detail": str(e), "pairing": e.pairing})
         except equity.FrontedExpenseConflict as e:
             raise HTTPException(409, str(e))
         except ValueError as e:
@@ -919,15 +989,12 @@ def _year_end_sheet(conn, entity_id: str, year: int | None,
             assets.append({"name": r["name"], "amount": round(bal, 2)})
             ta += bal
     from ..engine import equity
-    # the same movements the live capital account counts: one fronted for
-    # a charge the bank feed withdrew explains a cost the books skip
-    by = {m["kind"]: float(m["s"]) for m in conn.execute(
-        f"""SELECT m.kind, COALESCE(SUM(m.amount), 0) AS s
-              FROM equity_movement m
-             WHERE m.entity_id = %s AND m.date <= %s
-               AND {equity.COUNTS_IN_CAPITAL}
-             GROUP BY m.kind""",
-        (entity_id, as_of)).fetchall()}
+    # the same movements the live capital account counts, dated by the
+    # year end (equity.counted_movements)
+    by: dict = {}
+    for m in equity.counted_movements(conn, entity_id, as_of=as_of,
+                                      rows=lifetime):
+        by[m["kind"]] = by.get(m["kind"], 0.0) + m["amount"]
     upto = [t for t in lifetime
             if (books._row_date(t) or as_of) <= as_of]
     # the same retained earnings the live capital account counts, start-up
@@ -1313,7 +1380,114 @@ def se_estimated_tax(entity_id: str, user: dict = Depends(_user()),
         est = selfemploy.estimated_tax(conn, entity_id, year,
                                        today=_today(conn))
         est["set_aside"] = selfemploy.tax_set_aside(conn, entity_id, est)
+        from ..engine import people as _people
+        by = _people.wages_by_person(conn, int(est["year"]), _today(conn),
+                                     in_progress=True)
+        if by is not None:
+            est["wages_by_person"] = by
         return est
+    finally:
+        conn.close()
+
+
+# the bound on stored paycheck answers, the one the restore keeps too
+SERIES_ANSWERS_MAX = _paychecks.ANSWERS_MAX
+
+
+@router.post("/business/paycheck-series")
+@documented(response=PaycheckSeriesAnswered, body=PaycheckSeriesAnswer)
+def se_paycheck_series(user: dict = Depends(_user()),
+                       body: Fields = Depends(json_fields)):
+    """The household's answer on one paycheck series: it is the primary
+    earner's or the spouse's job pay with Social Security withheld, it is
+    not ("no"), or forget the answer ("none"). Only a person's "yes"
+    counts toward their self-employment estimate (specs/business-books.md,
+    "This year's pay with Social Security withheld"). One series per call,
+    so a stale tab cannot overwrite another series' answer. An answer is
+    stored with the facts of the deposits the row holds now and covers
+    only deposits proven of the same stream (specs/w2-wages.md, "Before
+    the W-2: an answer records what it was given for"): a fold's row
+    answers the members it showed (`members`) that are still in it; a key
+    a tab showed before its one-off descriptions folded it answers that
+    stream alone and the reply names the fold; a key that is now one of
+    several steady streams in a fold is refused (409). A key of the first
+    keying, or one no row holds now, is a tab loaded before the list
+    changed: refused (409, a forget of a vanished key changes nothing),
+    and both clients reload the list."""
+    from ..engine import budget, paychecks
+    key = body.text("key")
+    answer = body.text("answer")
+    if not paychecks.key_shaped(key):
+        raise HTTPException(400, "key must be a paycheck series key")
+    shown = body.list_of("members", str, paychecks.COVERS_MAX,
+                         msg="members must be the paycheck series keys "
+                             "the row showed")
+    if shown is not None and not all(map(paychecks.key_shaped, shown)):
+        raise HTTPException(400, "members must be the paycheck series "
+                                 "keys the row showed")
+    if answer not in (*paychecks.SS_ANSWERS, "none"):
+        raise HTTPException(400, "answer must be primary, spouse, no, "
+                                 "joint or none")
+    year = body.int_in("year", 1900, 2100) if body.present("year") else None
+    demoguard.deny(user)
+    _may_edit(user)
+    # a tab loaded before the current keying names keys of the first one:
+    # one such key may now be two streams, so which row it meant cannot be
+    # told, and the person is asked to answer the list as it is now
+    if paychecks.stale_key(key) or any(map(paychecks.stale_key,
+                                           shown or ())):
+        raise HTTPException(409, "this list changed — reload it")
+    conn = _conn(user)
+    try:
+        # read before the settings lock: placing a key reads the ledger
+        today = _today(conn)
+        if year is not None and year > today.year:
+            raise HTTPException(400, "year must be a year that has begun")
+        series = paychecks.series_members(conn, year or today.year, today)
+        with budget.config_txn(conn) as cfg:
+            got = paychecks.ss_stored(cfg)
+            try:
+                target = paychecks.answer_target(series, key)
+            except paychecks.SeriesMoved:
+                if answer != "none":
+                    raise HTTPException(
+                        409, "this pay now arrives with other pay as one "
+                             "series — reload and answer it there")
+                target = key
+            had = paychecks.stored_count(got)
+            try:
+                paychecks.place_answer(
+                    got, series, key, None if answer == "none" else answer,
+                    shown=None if shown is None else frozenset(shown))
+            except paychecks.SeriesGone:
+                if answer != "none":
+                    raise HTTPException(409, "this list changed — reload it")
+            except paychecks.TooManyAnswers:
+                raise HTTPException(
+                    409, "too many answers are kept for this pay — forget "
+                         "one first")
+            except paychecks.SeriesChanged:
+                raise HTTPException(
+                    409, "this pay changed since the list was shown — "
+                         "reload it")
+            # a post that only changes or forgets answers is never refused;
+            # one that would add answers past the bound is
+            count = paychecks.stored_count(got)
+            if (answer != "none" and count > had
+                    and count > SERIES_ANSWERS_MAX):
+                raise HTTPException(
+                    409, f"at most {SERIES_ANSWERS_MAX} paycheck series can "
+                         "carry an answer — forget some first")
+            if got:
+                cfg[paychecks.SS_KEY] = got
+            else:
+                cfg.pop(paychecks.SS_KEY, None)
+            info = series.get(target)
+            answers = paychecks.resolved(got, series)
+            shown = (paychecks.series_answer(answers, {}, target,
+                                             info["members"])
+                     if info else answers.get(target))
+        return {"ok": True, "key": target, "answer": shown}
     finally:
         conn.close()
 

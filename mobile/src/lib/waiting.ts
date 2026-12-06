@@ -9,6 +9,7 @@ import { useMutation, useQuery, useQueryClient, type QueryClient }
 import { discardPicked } from "./api";
 import type { TodayFull, Txn, TxnPage, WaitingReceipts } from "./api";
 import { patchQueries } from "./cache";
+import { receiptTooLarge } from "./pure";
 import { useSession } from "./session";
 
 export const WAITING_KEY = ["receipts-waiting"] as const;
@@ -149,9 +150,14 @@ export function useSnapReceipt() {
   const { client } = useSession();
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ uri, name, type }: { uri: string; name?: string;
-                                         type?: string }) =>
-      client!.receiptSnap(uri, name, type),
+    // a file past the server's cap is refused here, in the cap's words,
+    // rather than sent whole to be refused (onSettled still discards it)
+    mutationFn: async ({ uri, name, type, size }: {
+        uri: string; name?: string; type?: string; size?: number }) => {
+      const big = receiptTooLarge(size);
+      if (big) throw new Error(big);
+      return client!.receiptSnap(uri, name, type);
+    },
     // the door answers with the whole waiting list — seed it, so the new
     // receipt (and its "reading…" state) is on screen now
     onSuccess: (r) => {

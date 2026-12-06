@@ -1,8 +1,8 @@
 """A hosted instance says how it bills, or does not start.
 
-A hosted image built without the billing add-on used to come up in the
+A hosted image built without the billing add-on must not come up in the
 documented no-add-on shape and bill nobody, with nothing to tell the
-operator. Now a hosted instance with no add-on must say
+operator. A hosted instance with no add-on must say
 OIKONOME_HOSTED_BILLING=none; anything else refuses at import. Self-host
 is untouched, and a registered add-on that failed to load stays the
 fail-closed gate's business."""

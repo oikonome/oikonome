@@ -494,15 +494,25 @@ def row_status(bd: dict) -> dict | None:
 
 
 def caption(bd: dict) -> str | None:
-    """The row's one figure under the gauge: what the pools are still
-    expected to pay out to month end ("$R still expected this month ·
-    not counted in the verdict", the envelopes half of the month-end
-    figure); None when nothing is (the row says nothing it has no figure
-    for). The plan's set-aside is the pool list's total line."""
-    if bd["reserve"] <= 0:
+    """The row's words under the gauge: what the pools are still expected
+    to pay out to month end ("$R still expected this month", the
+    envelopes half of the month-end figure) and, on a running month, the
+    plan's share of the pools ("set aside in the plan $S"), then "not
+    counted in the verdict"; None when it has neither figure. The bar's
+    right figure is what the pools hold — a yearly pool's whole remaining
+    year — and the set-aside is a twelfth of it, so the plan's figure is
+    named as the plan's, the part the plan line's month total adds from
+    beside the Bills caption's plan (specs/today-figures.md, "Three
+    envelope figures"). The set-aside is also the pool list's total
+    line."""
+    bits = []
+    if bd["reserve"] > 0:
+        bits.append(f"{_money(bd['reserve'])} still expected this month")
+    if bd["kind"] == "running" and bd["set_aside"] > 0:
+        bits.append(f"set aside in the plan {_money(bd['set_aside'])}")
+    if not bits:
         return None
-    return (f"{_money(bd['reserve'])} still expected this month · "
-            "not counted in the verdict")
+    return " · ".join(bits + ["not counted in the verdict"])
 
 
 def _line(it: dict, kind: str) -> str:

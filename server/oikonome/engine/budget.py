@@ -18,6 +18,7 @@ Amount sign follows Plaid: positive = money out.
 import calendar
 import contextlib
 import datetime as dt
+import functools
 import json
 import math
 import re
@@ -26,6 +27,7 @@ from .. import localtime
 from ..sync import card_number
 from .compat import MAX_AMOUNT, as_date, as_dict, jsonb
 from . import merchant_sql
+from . import recurrence as _recurrence
 from . import categories as _cats
 
 # effective category (override wins) so a manual recategorization to/away
@@ -174,9 +176,10 @@ def account_counts_as_spending(account_type: str | None) -> bool:
     take out, so it is what decides whether the switch is offered."""
     return (account_type or "") not in NON_SPEND_ACCOUNT_TYPES
 
-STOP_TOKENS = {"the", "and", "for", "inc", "llc", "corp", "com", "www", "payment",
-               "pmt", "pmts", "online", "web", "bill", "billpay", "ach", "achdw",
-               "auto", "pay", "des", "tran", "future", "amount"}
+STOP_TOKENS = frozenset({
+    "the", "and", "for", "inc", "llc", "corp", "com", "www", "payment",
+    "pmt", "pmts", "online", "web", "bill", "billpay", "ach", "achdw",
+    "auto", "pay", "des", "tran", "future", "amount"})
 
 DEFAULT_CONFIG = {"food_monthly": 0.0, "other_monthly": 0.0,
                   "dynamic_variable_budget": True}
@@ -498,8 +501,7 @@ def snapshot_month(conn, today: dt.date, *,
     if not budgets_set(conn):
         return False
     cfg = load_config(conn)
-    if not ((cfg.get("food_monthly") or 0) > 0
-            or (cfg.get("other_monthly") or 0) > 0):
+    if not plan_in_use(cfg, conn, today):
         return False
     if unchanged_since is not None:
         # read AFTER the config: a save landing between the two reads then
@@ -553,8 +555,7 @@ def backfill_snapshots(conn, today: dt.date) -> int:
     if not budgets_set(conn):
         return 0
     cfg = load_config(conn)
-    if not ((cfg.get("food_monthly") or 0) > 0
-            or (cfg.get("other_monthly") or 0) > 0):
+    if not plan_in_use(cfg, conn, today):
         return 0
     row = conn.execute("SELECT MIN(date) AS d FROM transactions "
                        "WHERE removed = 0").fetchone()
@@ -667,6 +668,36 @@ def snapshot_bill_rows(conn, year: int, month: int) -> list | None:
             and isinstance(r.get("raw"), dict)
             and isinstance(r.get("merchant"), (str, type(None)))
             and isinstance(r.get("category"), (str, type(None)))]
+
+
+def snapshot_config_once(conn, year: int, month: int,
+                         memo: dict | None) -> dict | None:
+    """snapshot_config for (year, month), read once per request: every
+    reader of a closed month must see the SAME frozen settings, and a year
+    page asks for them month by month."""
+    key = ("lens_snapshot_config", year, month)
+    if memo is not None and key in memo:
+        return memo[key]
+    snap = snapshot_config(conn, year, month)
+    if memo is not None:
+        memo[key] = snap
+    return snap
+
+
+def closed_month_status(conn, year: int, month: int, *,
+                        memo: dict | None = None) -> tuple:
+    """The ONE reading of a month that is over, as (status, frozen config,
+    frozen bill rows): judged as of its last day under the settings and
+    the bill schedule frozen at its close, the live ones where the month
+    was never frozen. The Month lens and a past day of the Today page
+    both come here, so a household that has changed how it budgets since
+    is never told two things about the same month."""
+    snap = snapshot_config_once(conn, year, month, memo)
+    frozen = snapshot_bill_rows(conn, year, month)
+    as_of = dt.date(year, month, calendar.monthrange(year, month)[1])
+    st = month_status(conn, as_of, historical=False, cfg=snap,
+                      bill_rows=frozen, memo=memo, closed=True)
+    return st, snap, frozen
 
 
 def snapshot_bills_monthly(conn, year: int, month: int) -> float | None:
@@ -1216,7 +1247,9 @@ def _recurring_bills_load(conn, caps, disabled, income,
                 raw, None if raw.get("lastDueOn") else anchor),
             # what the bill costs a month, the plan's figure
             "monthly": _bill_monthly(r),
-            "recurrence": raw.get("recurrence") or {},
+            # held to what the engine can mean (recurrence.clean): a row
+            # stored before the rule was bounded reads like a clean one
+            "recurrence": _recurrence.of(raw),
             "show_today": bool(raw.get("show_today")),
             # the fees that ride with the payment — planned on top of the
             # main charge, matched to the same occurrence (bills.companions_of)
@@ -1496,23 +1529,30 @@ def _envelope_year_claims(conn, envelopes, annual, year: int,
     # in this pass, whoever ends up claiming it, so it is passed over before
     # its words are tokenised — the year is thousands of rows and an
     # annual envelope wants a handful of them. An annual envelope that
-    # matches on text cannot be ruled out without the words, so every row
-    # takes the full claim then.
-    annual_text = any(e.get("ids") is None for e in annual)
+    # matches on text is ruled out the same way once the row's words are
+    # read (its own test, _bill_matches, as the claimer runs it), before
+    # the whole envelope list is tried on the row.
+    annual_text = [e for e in annual if e.get("ids") is None]
     annual_ids = [e["ids"] for e in annual if e.get("ids") is not None]
     annual_cats = {e["match_cat"] for e in annual if e.get("match_cat")}
     out: list[tuple] = []
     for i, r in enumerate(rows):
         if i in claimed:
             continue
-        if not annual_text:
-            mid = row_merchant_id(r)
-            if not ((mid is not None and any(mid in ids for ids in annual_ids))
-                    or (annual_cats and r.get("category")
-                        and _cat_norm(r["category"]) in annual_cats)):
+        mid = row_merchant_id(r)
+        if not ((mid is not None and any(mid in ids for ids in annual_ids))
+                or (annual_cats and r.get("category")
+                    and _cat_norm(r["category"]) in annual_cats)):
+            if not annual_text:
                 continue
-        txt = f"{r['payee'] or ''} {r['name'] or ''}".lower()
-        toks = _tokens(txt) if by_words else set()
+            txt = f"{r['payee'] or ''} {r['name'] or ''}".lower()
+            toks = _tokens(txt)
+            if not any(_bill_matches(e, toks, txt, mid)
+                       for e in annual_text):
+                continue
+        else:
+            txt = f"{r['payee'] or ''} {r['name'] or ''}".lower()
+            toks = _tokens(txt) if by_words else set()
         e = _claim_envelope(envelopes, r, toks, txt)
         if e is not None and e["period_months"] > 1:
             out.append((as_date(r["date"]), e["payee"], r["amount"]))
@@ -1860,23 +1900,22 @@ def _occurrences_in_month(bill: dict, year: int, month: int) -> list[dt.date]:
 
 
 def _rule_dates_in_month(bill: dict, year: int, month: int) -> list[dt.date]:
+    # raw can arrive verbatim from a restore ZIP or a row stored before the
+    # rule was bounded: every field is read through recurrence's accessors,
+    # once, so the lists' stored lengths never set the cost
     rec, anchor = bill["recurrence"], bill["anchor"]
     if not anchor:
         return []
+    rec = rec if isinstance(rec, dict) else {}
     last_day = calendar.monthrange(year, month)[1]
     first, last = dt.date(year, month, 1), dt.date(year, month, last_day)
 
-    if not rec.get("frequency"):
+    freq = _recurrence.frequency(rec)
+    if freq is None:
         # no recurrence = one-time scheduled bill: occurs on its due date only
         return [anchor] if first <= anchor <= last else []
 
-    freq = rec["frequency"].upper()
-    try:
-        interval = int(rec.get("interval") or 1)
-    except (TypeError, ValueError):
-        interval = 1
-    if interval < 1:
-        interval = 1
+    interval = _recurrence.interval(rec)
     end_on = rec.get("endOn")
     if end_on:
         try:
@@ -1902,22 +1941,20 @@ def _rule_dates_in_month(bill: dict, year: int, month: int) -> list[dt.date]:
         if months_diff % interval:  # phase check only; past/future both valid
             return []
         if rec.get("byDay"):  # nth-weekday pattern, e.g. FR + bySetPos [1,2,3]
-            wd = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+            positions = _recurrence.set_positions(rec) or [1, 2, 3, 4, 5]
             out = []
-            for code in _codes(rec.get("byDay")):
-                target = wd.get(code)
-                if target is None:
-                    continue
+            for code in _recurrence.week_days(rec):
+                target = _recurrence.WEEKDAYS[code]
                 first_occ = 1 + (target - dt.date(year, month, 1).weekday()) % 7
                 last_occ = last_day - (dt.date(year, month, last_day).weekday() - target) % 7
-                for n in _ints(rec.get("bySetPos"), [1, 2, 3, 4, 5]):
+                for n in positions:
                     day = (first_occ + 7 * (n - 1)) if n > 0 else (last_occ + 7 * (n + 1))
                     if 1 <= day <= last_day and (day - first_occ) % 7 == 0:
                         out.append(dt.date(year, month, day))
             return sorted(set(out))
-        # raw can arrive verbatim from a restore ZIP — a malformed day
-        # list falls back to the anchor, never a crash on every Today load
-        days = _ints(rec.get("byMonthDay"), [anchor.day])
+        # a malformed day list falls back to the anchor, never a crash on
+        # every Today load
+        days = _recurrence.month_days(rec) or [anchor.day]
         out = []
         for d in days:
             if d < 0:  # iCal convention: -1 = last day of month
@@ -1927,7 +1964,7 @@ def _rule_dates_in_month(bill: dict, year: int, month: int) -> list[dt.date]:
         return sorted(set(out))
 
     if freq == "YEARLY":
-        months = _ints(rec.get("byMonth"), [anchor.month])
+        months = _recurrence.months(rec) or [anchor.month]
         if month not in months or (year - anchor.year) % interval:
             return []
         return [dt.date(year, month, min(anchor.day, last_day))]
@@ -2101,6 +2138,16 @@ def suggested_savings(left: float | None) -> int | None:
     if left is None:
         return None
     return max(0, int(round(left)))
+
+
+def savings_basis_words(income: float | None) -> str | None:
+    """The planner's words beside its suggested savings, naming the income
+    it is measured on: an ordinary month's sits well above this month's
+    excess when this month's income is short, and without its basis the
+    suggestion reads as a mistake. None with no income to name."""
+    if income is None or income <= 0:
+        return None
+    return f"Suggested from an ordinary month's income of ${round(income):,}."
 
 
 def suggest_budgets(conn, today: dt.date, *,
@@ -2354,6 +2401,9 @@ def suggest_budgets(conn, today: dt.date, *,
         suggestions["savings_monthly"] = suggested_savings(
             inc - avg_bills - suggestions["food_monthly"]
             - suggestions["other_monthly"] - other_goals)
+        if suggestions.get("income_monthly") == inc:
+            # history's income is named; a typed take-home is the box's own
+            suggestions["savings_basis"] = savings_basis_words(inc)
     # the history behind the suggestions, for the planner's one line:
     # finished days of ledger inside the window, and whether no complete
     # month was there to median (every figure is a partial month scaled up)
@@ -2391,33 +2441,12 @@ def envelope_months(raw: dict) -> int:
         return 1
 
 
-def _ints(seq, default: list[int]) -> list[int]:
-    """A recurrence list (byMonthDay/byMonth/bySetPos) as ints, dropping
-    what does not parse; the default when nothing survives."""
-    if not isinstance(seq, (list, tuple)):
-        return default
-    out = []
-    for v in seq:
-        try:
-            out.append(int(v))
-        except (TypeError, ValueError):
-            continue
-    return out or default
-
-
-def _codes(seq) -> list[str]:
-    """A byDay list as weekday codes — strings only; anything else (a
-    restore-planted dict, a number) is dropped rather than looked up."""
-    if not isinstance(seq, (list, tuple)):
-        return []
-    return [str(c) for c in seq if isinstance(c, str)]
-
-
 # Function words, for the short-token fallback only: two letters that carry
 # no identity even when they are all a string has left.
-_SHORT_FILLER = {"of", "at", "on", "in", "to", "by", "or", "as", "is", "it",
-                 "an", "my", "no", "so", "up", "we", "he", "me", "be", "do",
-                 "go", "if", "st", "us"}
+_SHORT_FILLER = frozenset({
+    "of", "at", "on", "in", "to", "by", "or", "as", "is", "it",
+    "an", "my", "no", "so", "up", "we", "he", "me", "be", "do",
+    "go", "if", "st", "us"})
 
 
 # An apostrophe JOINS the letters around it; it is never a word break.
@@ -2451,7 +2480,28 @@ def apostrophes_joined_sql(expr: str) -> str:
 
 
 def _match_words(text: str) -> list[str]:
+    """The words a bill and a ledger row are matched on (_words_of)."""
+    return list(_words_of(text or ""))
+
+
+def _words_of(text: str) -> tuple[str, ...]:
+    """_cached_words, keyed by the word lists in force as well as the text:
+    a list rebound to another set (a test's patch) is a different key, so
+    no answer cached under one list is read under another. Both lists are
+    frozensets, whose hash Python keeps, so the key costs nothing extra."""
+    return _cached_words(text, frozenset(STOP_TOKENS),
+                         frozenset(_SHORT_FILLER))
+
+
+@functools.lru_cache(maxsize=16384)
+def _cached_words(text: str, stop_tokens: frozenset,
+                  short_filler: frozenset) -> tuple[str, ...]:
     """The words a bill and a ledger row are matched on.
+
+    Cached by the text alone: the answer reads nothing but the string and
+    the fixed word lists, so it cannot go stale, and a household's ledger
+    spells the same few hundred payees over and over — the year's claim
+    pass and the occurrence match read every row of a year each.
 
     Four letters and up — a floor that stops 'card'-class filler proving a
     match — with a fallback to the SHORT words when a string has no long
@@ -2461,23 +2511,23 @@ def _match_words(text: str) -> list[str]:
     fall back independently, and only when they have nothing else, so a
     payee with a real word still never matches on 'of' or 'at'."""
     low = join_apostrophes((text or "").lower())
-    long_ = [t for t in re.findall(r"[a-z]{4,}", low) if t not in STOP_TOKENS]
+    long_ = [t for t in re.findall(r"[a-z]{4,}", low) if t not in stop_tokens]
     if long_:
-        return long_
+        return tuple(long_)
     short = [t for t in re.findall(r"[a-z]{2,}", low)
-             if t not in STOP_TOKENS and t not in _SHORT_FILLER]
+             if t not in stop_tokens and t not in short_filler]
     if short:
-        return short
+        return tuple(short)
     # last resort for a name punctuation has shredded: 'AT&T' tokenizes to
     # 'at' + 't', both worthless, while the ledger spells the same payee
     # 'ATT'. Collapsing to letters recovers it, and only ever runs on a
     # string that produced no usable word at all.
     letters = re.sub(r"[^a-z]", "", low)
-    return [letters] if len(letters) >= 3 else []
+    return (letters,) if len(letters) >= 3 else ()
 
 
 def _tokens(text: str) -> set[str]:
-    return set(_match_words(text))
+    return set(_words_of(text or ""))
 
 
 def _key_token(payee: str) -> str | None:
@@ -2762,7 +2812,9 @@ def bill_refs(raw) -> list[dict]:
                 rid = r.get("id")
                 out.append({"id": str(rid) if rid else None, "name": r["name"]})
         return out
-    return [{"id": None, "name": n} for n in (raw.get("merchant_names") or [])
+    names = raw.get("merchant_names")
+    return [{"id": None, "name": n}
+            for n in (names if isinstance(names, list) else [])
             if isinstance(n, str) and n]
 
 
@@ -2820,7 +2872,7 @@ def resolve_refs(conn, refs: list[dict]) -> list[dict]:
     merchant it names today — its current name, the survivor of a merge
     chain — and every nameless-id ref given the id of the live merchant
     of that exact name, when one exists. An id no merchant here answers
-    to (a bill mirrored or restored from another instance) keeps its name
+    to (a bill restored from another instance) keeps its name
     and no id. Deduplicated on the live id (else the name), sorted by
     name. Pure: writes nothing."""
     current, by_name = _resolve_lookup(conn, refs)
@@ -2863,7 +2915,7 @@ def _refs_by_bill(conn, bills) -> dict[str, list]:
 def bill_merchant_ids(conn, bills) -> dict[str, frozenset | None]:
     """Each bill's identity as the matcher reads it: payee -> the ids of
     the live merchants its refs resolve to (resolve_refs: an id follows a
-    merge chain to its survivor; a name-only ref — a bill mirrored or
+    merge chain to its survivor; a name-only ref — a bill copied or
     restored from another instance — takes the id of the merchant of that
     exact name here, else nothing). None for a bill with NO identity — no
     refs, nothing pinned, nothing offered — which matches by text; a
@@ -3368,6 +3420,7 @@ def match_occurrences(rows, occurrences) -> tuple[set[int], list]:
     occs_of: dict[int, list[tuple[int, dict]]] = {}
     for oidx, occ in enumerate(occurrences):
         occs_of.setdefault(id(occ["bill"]), []).append((oidx, occ))
+    word_fit: dict[tuple, bool] = {}
     for ridx, (r, _) in enumerate(cands):
         amt = r["amount"]
         a = abs(float(amt or 0))
@@ -3396,13 +3449,21 @@ def match_occurrences(rows, occurrences) -> tuple[set[int], list]:
                 # _bill_matches' identity branch, inline (see above)
                 fits[bid] = txn_mid is not None and txn_mid in ids
                 continue
-            if txn_tokens is None:
-                txn_tokens = _tokens(txn_text)
             # every token of the bill's canonical merchant must appear in
             # the txn — 'harbor refresh' won't swallow 'Alder Harbor' —
             # unless the ledger already displays the row under the bill's
-            # merchant (a rename the words no longer carry)
-            fits[bid] = _bill_matches(bill, txn_tokens, txn_text, txn_mid)
+            # merchant (a rename the words no longer carry). The answer
+            # reads only the bill, the row's text and its merchant id, and
+            # a year of rows spells the same payees over and over, so it is
+            # decided once per spelling for this call
+            wkey = (bid, txn_text, txn_mid)
+            ok = word_fit.get(wkey)
+            if ok is None:
+                if txn_tokens is None:
+                    txn_tokens = _tokens(txn_text)
+                ok = word_fit[wkey] = _bill_matches(
+                    bill, txn_tokens, txn_text, txn_mid)
+            fits[bid] = ok
         for bid, ok in fits.items():
             if not ok:
                 continue
@@ -3450,6 +3511,7 @@ def match_occurrences(rows, occurrences) -> tuple[set[int], list]:
     from . import bills as _bills
     import bisect
     fee_rows = None
+    fee_tokens: dict[int, set] = {}
     for occ in occurrences:
         comps = occ["bill"].get("companions") or []
         if occ["txn"] is None or not comps:
@@ -3470,10 +3532,19 @@ def match_occurrences(rows, occurrences) -> tuple[set[int], list]:
                 if ridx in matched_rows:
                     continue
                 r = rows[ridx]
-                gap = abs((day - paid_on).days)
-                text = f"{r['payee'] or ''} {r['name'] or ''}".lower()
-                if not _bills.companion_matches(c, _tokens(text), r["amount"]):
+                # companion_matches' amount half first: a fee is cents
+                # to a few dollars, so it turns away nearly every row of
+                # the window before its words are read, and a row's words
+                # are tokenised once however many windows it falls in
+                if not _bills.companion_amount_fits(c, r["amount"]):
                     continue
+                toks = fee_tokens.get(ridx)
+                if toks is None:
+                    toks = fee_tokens[ridx] = _tokens(
+                        f"{r['payee'] or ''} {r['name'] or ''}".lower())
+                if not _bills.companion_matches(c, toks, r["amount"]):
+                    continue
+                gap = abs((day - paid_on).days)
                 # the nearest; on equal gaps the earliest row, as before
                 if best is None or (gap, ridx) < best:
                     best = (gap, ridx)
@@ -4770,6 +4841,43 @@ def latest_deposit_amount(conn, today: dt.date, bill: dict,
     return round(float(last), 2)
 
 
+def regular_check_amount(conn, today: dt.date, bill: dict, *,
+                         claims: dict[str, list[dict]]) -> float | None:
+    """latest_deposit_amount, less the bonus that deposit carried: the
+    size of the series' next REGULAR check. The month's income sizes the
+    checks still due by it (_month_income_parts, for every reader),
+    because a bonus paid with (or inside) the last check is not coming
+    again in the next one.
+
+    What is a bonus is forecast.check_overages' answer and no other rule:
+    the series' days (same-day deposits merged, within the half-to-twice
+    band latest_deposit_amount accepts) are its checks, and the newest
+    one's part beyond the checks before it is left out. A raise is told
+    apart as it is there: the first check at a new pay well above the old
+    is sized at the old, the second is the new pay. Every payday is taken
+    to have had its check, so a catch-up paying two periods at once is
+    not the next check's size either; and the money is left out whichever
+    series might have claimed it (the careful side for a spending
+    allowance). None when latest_deposit_amount is None."""
+    from . import bills as _bills, forecast as _forecast
+    last = latest_deposit_amount(conn, today, bill, claims=claims)
+    if last is None:
+        return None
+    planned = float(bill.get("amount") or 0)
+    checks = [{"id": e["date"].isoformat(), "date": e["date"],
+               "amount": float(e["amount"])}
+              for e in _bills._events(
+                  [r for r in claims.get(bill["payee"], [])
+                   if r["date"] <= today])
+              if planned <= 0
+              or 0.5 * planned <= e["amount"] <= 2 * planned]
+    if not checks:
+        return last
+    over = _forecast.check_overages(
+        checks, {c["id"]: c["date"] for c in checks}, [], lambda _d: True)
+    return round(last - over.get(checks[-1]["id"], 0.0), 2)
+
+
 def expected_income_remaining(conn, cfg: dict, today: dt.date,
                               memo: dict | None = None) -> float:
     """The paychecks still due before `today`'s month ends — the month
@@ -4849,9 +4957,44 @@ def _pending_landed(conn, cfg: dict):
     return landed
 
 
+def _budget_income_series(conn, cfg: dict, *, memo: dict | None = None,
+                          bill_rows: list | None = None
+                          ) -> tuple[list[dict], list[dict], set[str]]:
+    """(every income series with a cadence, the ones in the budget, the
+    switched-off payees in lower case): the ONE reading of "does the
+    budget track an income series", shared by the month's income
+    (_month_income_parts) and by whether a one-number plan has an income
+    to stand on (plan_in_use), so the two can never disagree. A series is
+    out of the budget when its payee is in `disabled_bills`, any case."""
+    every = [b for b in _recurring_bills(
+                 conn, caps=cfg.get("occurrence_caps"), income=True,
+                 memo=memo, rows=bill_rows)
+             if (b["recurrence"] or {}).get("frequency")]
+    off = {(p or "").lower() for p in (cfg.get("disabled_bills") or [])
+           if isinstance(p, str)}
+    return every, [b for b in every if b["payee"].lower() not in off], off
+
+
+# How long a paycheck that has not arrived stays expected in the one
+# number's income: its due day plus this many business days.
+LATE_PAYCHECK_GRACE_DAYS = 3
+
+
+def business_days_late(due: dt.date, today: dt.date) -> int:
+    """The business days (Monday to Friday) after `due` up to and
+    including `today`; 0 when `today` is not after `due`."""
+    n, d = 0, due
+    while d < today:
+        d += dt.timedelta(days=1)
+        if d.weekday() < 5:
+            n += 1
+    return n
+
+
 def _month_income_parts(conn, cfg: dict, today: dt.date, *, closed: bool,
                         memo: dict | None = None,
-                        bill_rows: list | None = None) -> dict | None:
+                        bill_rows: list | None = None,
+                        late_grace_days: int = 0) -> dict | None:
     """The month's income in two halves, split at `today`: what had landed
     by the end of `today` (`received`; the whole month when `closed`) and
     the paychecks still due from `today` to month end (`expected`; nothing
@@ -4888,17 +5031,22 @@ def _month_income_parts(conn, cfg: dict, today: dt.date, *, closed: bool,
         included) has not failed to come until the day is over. One whose
         day has passed is not expected: a late paycheck is not owed, and a
         biweekly series' back-projected occurrence would otherwise add a
-        phantom check. Each is sized at the series' latest deposit
-        (latest_deposit_amount; the planned amount without one).
+        phantom check. Each is sized at the series' regular check
+        (regular_check_amount: its latest deposit less any bonus that
+        deposit carried; the planned amount without one), for every
+        reader of the figure — a bonus is not coming again in the next
+        check.
 
-    `bill_rows`: the frozen schedule a closed month is judged under."""
+    `bill_rows`: the frozen schedule a closed month is judged under.
+
+    `late_grace_days` (the one-number plan's income, 0 everywhere else):
+    an enabled check that no deposit matched and whose day has passed by
+    no more than that many business days is sized like a due one and
+    returned apart, as `late` — never inside `expected`, which every
+    other reader keeps as it was."""
     from . import reporting as _reporting
-    caps, disabled = cfg.get("occurrence_caps"), cfg.get("disabled_bills")
-    every = [b for b in _recurring_bills(conn, caps=caps, income=True,
-                                         memo=memo, rows=bill_rows)
-             if (b["recurrence"] or {}).get("frequency")]
-    off = {(p or "").lower() for p in (disabled or [])}
-    series = [b for b in every if b["payee"].lower() not in off]
+    every, series, off = _budget_income_series(conn, cfg, memo=memo,
+                                               bill_rows=bill_rows)
     if not series:
         return None
     month_start = today.replace(day=1)
@@ -4960,6 +5108,7 @@ def _month_income_parts(conn, cfg: dict, today: dt.date, *, closed: bool,
     paid = 0.0
     any_paid = False
     due: list[dict] = []
+    late: list[dict] = []
     pending_due: list[tuple[dict, float]] = []
     for k, occ in enumerate(occs[n_prev:n_cur], start=n_prev):
         on = occ["bill"]["payee"].lower() not in off
@@ -4978,30 +5127,39 @@ def _month_income_parts(conn, cfg: dict, today: dt.date, *, closed: bool,
         d = occ["due"]
         if d > today or (d == today and occ["bill"]["anchor"] <= today):
             due.append(occ)
+        elif (late_grace_days and d < today
+              and business_days_late(d, today) <= late_grace_days):
+            late.append(occ)
     other = sum(float(r["net"] or 0) for r in deposits
                 if r["counted"] and r["txn_id"] not in taken
                 and month_start <= r["date"] < upto)
     received = (round(paid + other, 2) if known or any_paid else None)
 
-    expected = 0.0
-    if due:
-        claims = _income_claims(conn, today, [o["bill"] for o in due],
+    expected = late_total = 0.0
+    if due or late:
+        claims = _income_claims(conn, today,
+                                [o["bill"] for o in due + late],
                                 memo=memo, excluded=excluded)
-        latest: dict[str, float | None] = {}
-        for o in due:
+        regular: dict[str, float | None] = {}
+        for is_late, o in ([(False, o) for o in due]
+                           + [(True, o) for o in late]):
             bill = o["bill"]
-            if bill["payee"] not in latest:
-                latest[bill["payee"]] = latest_deposit_amount(
+            if bill["payee"] not in regular:
+                regular[bill["payee"]] = regular_check_amount(
                     conn, today, bill, claims=claims)
-            amt = latest[bill["payee"]]
-            expected += amt if amt is not None else o["planned"]
+            reg = regular[bill["payee"]]
+            worth = reg if reg is not None else o["planned"]
+            if is_late:
+                late_total += worth
+            else:
+                expected += worth
     expected += sum(w for _o, w in pending_due)
     # the dates of the checks `expected` counts — Today's "paychecks still
     # due" prints them beside this same figure
     dates = sorted([o["due"].isoformat() for o in due]
                    + [o["due"].isoformat() for o, _w in pending_due])
     return {"received": received, "expected": round(expected, 2),
-            "expected_dates": dates}
+            "expected_dates": dates, "late": round(late_total, 2)}
 
 
 def _month_income(conn, cfg: dict, today: dt.date, *, closed: bool,
@@ -5019,14 +5177,29 @@ def _month_income(conn, cfg: dict, today: dt.date, *, closed: bool,
     judged config's disabled list. Reading today's table for a frozen
     month would let archiving a series today flip a past month between
     what landed and the budgeted figure."""
+    return _month_income_and_late(conn, cfg, today, closed=closed,
+                                  memo=memo, bill_rows=bill_rows)[:3]
+
+
+def _month_income_and_late(conn, cfg: dict, today: dt.date, *, closed: bool,
+                           memo: dict | None = None,
+                           bill_rows: list | None = None,
+                           late_grace_days: int = 0) -> tuple:
+    """_month_income's (income, received, expected) and, fourth, what the
+    one-number plan's income differs from it by: the paychecks a day or a
+    few late that it still counts (`late`, _month_income_parts). 0.0
+    unless `late_grace_days` is asked for, and never part of the first
+    three."""
     parts = _month_income_parts(conn, cfg, today, closed=closed, memo=memo,
-                                bill_rows=bill_rows)
+                                bill_rows=bill_rows,
+                                late_grace_days=late_grace_days)
     if parts is None:
-        return active_monthly_income(cfg), None, None
+        return active_monthly_income(cfg), None, None, 0.0
     received, expected = parts["received"], parts["expected"]
     if received is None and not expected:
-        return active_monthly_income(cfg), None, None
-    return round((received or 0.0) + expected, 2), received, expected
+        return active_monthly_income(cfg), None, None, parts["late"]
+    return (round((received or 0.0) + expected, 2), received, expected,
+            parts["late"])
 
 
 def income_source(cfg: dict, received: float | None,
@@ -5119,6 +5292,8 @@ def month_occurrence_pass(conn, bills: list[dict], today: dt.date, *,
                     charge back
       settled_fees — {payee: fees dated in this month that rode with an
                     occurrence homed in another month}
+      settled_fee_rows — {payee: [the fee rows those sums add]}, for a
+                    reader that cuts a bill's paid figure over its rows
     """
     month_start = today.replace(day=1)
     here = (today.year, today.month)
@@ -5149,6 +5324,7 @@ def month_occurrence_pass(conn, bills: list[dict], today: dt.date, *,
         return month_start <= as_date(r["date"]) <= today
 
     settled_fees: dict[str, float] = {}
+    settled_fee_rows: dict[str, list] = {}
 
     def _match(bill_list, candidate_rows):
         occs = []
@@ -5161,11 +5337,13 @@ def month_occurrence_pass(conn, bills: list[dict], today: dt.date, *,
         # it is counted here it is counted in no month at all.
         for o in occs:
             if o["txn"] is not None and occurrence_home(o) != here:
-                fee = sum(c["amount"] for c in o.get("companions") or []
-                          if _dated_here(c))
+                here_fees = [c for c in o.get("companions") or []
+                             if _dated_here(c)]
+                fee = sum(c["amount"] for c in here_fees)
                 if fee:
                     payee = o["bill"]["payee"]
                     settled_fees[payee] = settled_fees.get(payee, 0.0) + fee
+                    settled_fee_rows.setdefault(payee, []).extend(here_fees)
         return matched, occs
 
     matched_all, candidates = _match(bills, match_rows)
@@ -5187,7 +5365,8 @@ def month_occurrence_pass(conn, bills: list[dict], today: dt.date, *,
             "matched_idx": {pos[i] for i in matched_all if i in pos},
             "candidates": candidates,
             "occs": occurrences_homed_in(occs, *here),
-            "settled_fees": settled_fees}
+            "settled_fees": settled_fees,
+            "settled_fee_rows": settled_fee_rows}
 
 
 def month_reached(bills: list[dict], envelopes: list[dict],
@@ -5317,6 +5496,246 @@ def schedule_first_payments(rows: list[dict], bills: list[dict],
     return out
 
 
+# ---- the one-number budget ------------------------------------------------
+# A household may judge the month against ONE number instead of category
+# budgets: this month's income less this month's bills less the savings
+# plan is what there is for everything else (specs/one-number-budget.md).
+# `budget_mode` is the stored key; absent, or anything unknown, is the
+# category plan.
+BUDGET_MODE_KEY = "budget_mode"
+BUDGET_MODES = ("categories", "one_number")
+
+# What the hero says in place of a number while there is no income to
+# subtract the bills from.
+ONE_NUMBER_ASK = ("Add your paycheck under Bills & Income to see what's "
+                  "left to spend.")
+
+
+def budget_mode(cfg: dict | None) -> str:
+    """How the household budgets: "one_number" or "categories". The one
+    reader of the stored key."""
+    return ("one_number" if (cfg or {}).get(BUDGET_MODE_KEY) == "one_number"
+            else "categories")
+
+
+def standing_income(conn, cfg: dict, today: dt.date, *,
+                    memo: dict | None = None,
+                    bill_rows: list | None = None) -> float | None:
+    """What an ordinary month brings in, for a plan that needs an income
+    whatever this month's deposits did: the income series' monthly figure
+    (income_monthly_figure) when the budget tracks one, else the active
+    scenario's take-home, else the typed monthly income. None when there
+    is none of the three, or the figure is not above zero — a plan cannot
+    stand on that."""
+    if _budget_income_series(conn, cfg, memo=memo, bill_rows=bill_rows)[1]:
+        fig = income_monthly_figure(conn, cfg, today, memo=memo,
+                                    bill_rows=bill_rows)["monthly"]
+        if fig and fig > 0:
+            return round(float(fig), 2)
+    m = active_monthly_income(cfg)
+    try:
+        m = None if isinstance(m, bool) or m is None else float(m)
+    except (TypeError, ValueError):
+        m = None
+    return round(m, 2) if m is not None and math.isfinite(m) and m > 0 \
+        else None
+
+
+def plan_in_use(cfg: dict, conn, today: dt.date | None = None, *,
+                memo: dict | None = None,
+                bill_rows: list | None = None) -> bool:
+    """Is there a plan a month can be judged against? By category: a food
+    or an everything-else budget above zero. With one number: the mode is
+    on and there is an income to subtract from (standing_income). The one
+    predicate behind budgets_set and both snapshot writers."""
+    if budget_mode(cfg) == "one_number":
+        # a typed income or a scenario answers from the settings alone;
+        # only a household whose income is its paychecks needs the
+        # schedule read (standing_income is not None exactly when either
+        # is above zero)
+        m = active_monthly_income(cfg)
+        try:
+            if (m is not None and not isinstance(m, bool)
+                    and math.isfinite(float(m)) and float(m) > 0):
+                return True
+        except (TypeError, ValueError):
+            pass
+        if today is None:
+            from .. import localtime
+            today = localtime.now_local(cfg).date()
+        return standing_income(conn, cfg, today, memo=memo,
+                               bill_rows=bill_rows) is not None
+
+    def amount(v) -> float:
+        try:
+            return 0.0 if isinstance(v, bool) else float(v or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return amount(cfg.get("food_monthly")) > 0 \
+        or amount(cfg.get("other_monthly")) > 0
+
+
+def one_number_bills(candidates: list[dict], env_states: list[dict],
+                     year: int, month: int, dated_here,
+                     settled_fees: float = 0.0) -> float:
+    """This month's bills as the one number subtracts them, from the
+    month's own occurrence pass and envelope states:
+
+    - every occurrence DUE in the month that is an obligation: what was
+      actually paid (the payment plus the fees that rode with it, each fee
+      only when dated in the month) once paid, its planned amount until
+      then. A bill paid above its plan takes what it cost, once: the
+      payment is a bill's, never everyday spending;
+    - every monthly pool: its whole monthly share (use is capped at the
+      pool and the spill is everyday spending);
+    - every longer pool (a yearly one): what was used from it this month
+      and nothing in a month that used none;
+    - `settled_fees`: the fees dated in this month that rode with a bill
+      homed in another month (the occurrence pass's). They are a bill's
+      cost in the month they are dated and no row of everyday spending,
+      so without this leg they would be in neither.
+    """
+    total = settled_fees
+    here = (year, month)
+    for o in candidates:
+        if (o["due"].year, o["due"].month) != here:
+            continue
+        if o["txn"] is not None:
+            # (a payment homed in another month has its fees dated here
+            # in `settled_fees` already)
+            total += o["txn"]["amount"] + (sum(
+                c.get("amount", 0.0) for c in o.get("companions") or []
+                if dated_here(c)) if occurrence_home(o) == here else 0.0)
+        elif not o["floored"]:
+            total += o["planned"]
+    for st in env_states:
+        bill = st["bill"]
+        total += (st["used"] if (bill.get("period_months") or 1) > 1
+                  else bill["monthly"])
+    return total
+
+
+def _dollars(v: float) -> str:
+    return f"${v:,.0f}"
+
+
+def one_number_month(income: float | None, income_source: str | None,
+                     bills: float, saved: float, spent: float,
+                     share: float = 1.0, pace_start: dt.date | None = None,
+                     *, days_left: int | None = None,
+                     spent_today: float = 0.0) -> dict:
+    """The one-number month, decided here and nowhere else. Pure.
+
+    `income` is the month's income leg (None: there is no income to plan
+    on), `bills` this month's bills (one_number_bills), `saved` the
+    monthly savings plan, `spent` the month's everyday spending. `share`
+    below 1 is a ledger that began inside the month: the number is the
+    share of the month from `pace_start` on. `days_left` (today included)
+    gives the per-day line; None for a month that is over.
+
+    Returns the block every surface prints from:
+      state      ok | over | no_room | no_income
+      legs       {income, bills, saved, allowed} in whole dollars that add
+                 up as printed (the month's figure, before `share`)
+      allowed    whole dollars for everything else, never below 0; None
+                 with no income
+      spent, left, over_by   whole dollars; left and over_by never
+                 negative, and a negative "left" is never printed
+      short_by   no_room only: how far bills and savings exceed income
+      paced_from the ISO day the number is paced from, or None
+      per_day, days_left, day_line   what is left over the days left
+      headline   the sentence where the verdict sits
+      note       the second sentence some states carry, or None
+      line       "income − bills − savings = for everything else"
+    """
+    from .reporting import shown_dollars, whole_dollars
+    spent = float(spent or 0)
+    saved = float(saved or 0)
+    bills = float(bills or 0)
+    has_saved = saved > 0.005
+    share = share if share and 0 < share < 1 else 1.0
+    paced_from = pace_start.isoformat() if pace_start and share < 1 else None
+    out = {"state": None, "legs": None, "allowed": None,
+           "spent": whole_dollars(spent), "left": 0, "over_by": 0,
+           "short_by": None, "paced_from": paced_from,
+           "per_day": None, "days_left": days_left, "day_line": None,
+           "headline": None, "note": None, "line": None,
+           "income_source": income_source,
+           # the cents behind the printed figures, for the month's
+           # status (never sent)
+           "raw": {"allowed": None, "month_allowed": None, "spent": spent}}
+    if income is None:
+        out.update(
+            state="no_income",
+            legs={"income": None, "bills": whole_dollars(bills),
+                  "saved": whole_dollars(saved) if has_saved else None,
+                  "allowed": None},
+            headline=ONE_NUMBER_ASK,
+            note=f"Spent {_dollars(out['spent'])} this month")
+        return out
+    month_raw = income - bills - saved
+    if month_raw <= 0:
+        legs = {"income": whole_dollars(income),
+                "bills": whole_dollars(bills),
+                "saved": whole_dollars(saved) if has_saved else None,
+                "allowed": 0}
+        short = max(0, legs["bills"] + (legs["saved"] or 0) - legs["income"])
+        out["raw"].update(allowed=0.0, month_allowed=0.0)
+        out.update(
+            state="no_room", legs=legs, allowed=0, left=0,
+            over_by=out["spent"], short_by=short,
+            headline=(f"Over by {_dollars(out['spent'])} this month"
+                      if out["spent"] >= 1 else "Nothing left this month"),
+            note=(f"Bills and savings take {_dollars(short)} more than "
+                  "this month's income" if short >= 1 else
+                  "Bills and savings take all of this month's income"),
+            line=(f"{_dollars(legs['income'])} in − "
+                  f"{_dollars(legs['bills'])} bills"
+                  + (f" − {_dollars(legs['saved'])} savings"
+                     if has_saved else "")
+                  + " leaves nothing for everything else"))
+        return out
+    terms = [income, -bills] + ([-saved] if has_saved else [])
+    d = shown_dollars(terms, month_raw)
+    legs = {"income": d[0], "bills": -d[1],
+            "saved": -d[2] if has_saved else None,
+            "allowed": whole_dollars(month_raw)}
+    allowed_raw = month_raw * share
+    allowed = whole_dollars(allowed_raw)
+    out["raw"].update(allowed=allowed_raw, month_allowed=month_raw)
+    over_by = max(0, out["spent"] - allowed)
+    left = max(0, allowed - out["spent"])
+    line = (f"{_dollars(legs['income'])} in − {_dollars(legs['bills'])} "
+            "bills"
+            + (f" − {_dollars(legs['saved'])} savings" if has_saved else "")
+            + f" = {_dollars(legs['allowed'])} for everything else")
+    if paced_from:
+        line += (f" · {_dollars(allowed)} of it from "
+                 f"{pace_start.month:02d}/{pace_start.day:02d} on")
+    out.update(legs=legs, allowed=allowed, left=left, over_by=over_by,
+               line=line)
+    if over_by >= 1:
+        out.update(state="over",
+                   headline=f"Over by {_dollars(over_by)} this month")
+    else:
+        out.update(state="ok",
+                   headline=(f"{_dollars(left)} of {_dollars(allowed)} "
+                             "left this month"))
+        if days_left and days_left > 0 and left > 0:
+            # "a day" is today's allowance as daily_rate fixes it at
+            # midnight — what was left then over the days left, today
+            # included — the figure the tiles and the widget hand out
+            # today, so the line and the widget's "left today" never
+            # name two different days' worth
+            per_day = int(daily_rate(allowed_raw, spent, spent_today,
+                                     days_left)["allowance"])
+            out["per_day"] = per_day
+            out["day_line"] = (
+                f"{_dollars(per_day)} a day for the {days_left} "
+                f"day{'' if days_left == 1 else 's'} left")
+    return out
+
+
 def plan_line(income, bills, to_spend, saved, excess) -> dict | None:
     """The plan line "in − bills − to spend − saved = excess" in the whole
     dollars every surface prints, so the terms as printed produce the
@@ -5371,6 +5790,46 @@ def plan_legs(income, bills, to_spend, saved, excess) -> dict:
                        else None)}
 
 
+def bill_payment_names(occs: list[dict]) -> dict[str, str | dict]:
+    """{row id: name} for the month's matched bill payments: the payment
+    under the bill's name, and each fee the matcher attached to that
+    payment from the bill's own companions as {"fee_of": bill} — the
+    relation the match made. A fee shared by two bills' payments belongs to
+    the payment it was attached to first; a row that is itself a payment
+    is that payment, whatever else it rode with."""
+    out: dict[str, str | dict] = {}
+    for o in occs:
+        if o["txn"] is None:
+            continue
+        payee = o["bill"]["payee"]
+        for c in o.get("companions") or ():
+            if c.get("txn_id"):
+                out.setdefault(c["txn_id"], {"fee_of": payee})
+        if o["txn"].get("txn_id"):
+            out[o["txn"]["txn_id"]] = payee
+    return out
+
+
+def payment_payee(row, bill_payments: dict | None) -> str:
+    """The name a month's row prints under on every list that shows it: a
+    bill's payment under the bill's name, as the Bills page lists it
+    (month_status's `bill_payments`); every other row as the ledger names
+    it — the raw descriptor is only in the opened transaction. The one
+    reader, so the month's biggest transactions, its bills paid and Today's
+    paid rows can never name the same payment two ways.
+
+    A fee the matcher attached to a payment prints as "<bill> fee · <its
+    own name>": the attachment is a guess (words, an amount band, a
+    window), so a coincidental charge keeps the name it would print under
+    on its own beside the bill it was read as riding with."""
+    own = merchant_sql.shown_payee(row)
+    named = (bill_payments or {}).get(row.get("txn_id"))
+    if isinstance(named, dict):
+        fee = f"{named.get('fee_of')} fee"
+        return f"{fee} · {own}" if own else fee
+    return named or own
+
+
 def month_status(conn, today: dt.date, *, historical: bool = False,
                  cfg: dict | None = None, memo: dict | None = None,
                  bill_rows: list | None = None,
@@ -5402,6 +5861,13 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
     keeps its live reading (None)."""
     if cfg is None:
         cfg = load_config(conn, memo=memo)
+    # the one number is income less the month's bills: a month read
+    # without its bills would print "$0 bills" and count the rent as
+    # everyday spending, so this mode always reads the schedule — the
+    # month's frozen rows when the caller has them (`bill_rows`), else the
+    # live table, whose floors keep a bill out of months before it began
+    if historical and budget_mode(cfg) == "one_number":
+        historical = False
     month_start = today.replace(day=1)
     days_in_month = calendar.monthrange(today.year, today.month)[1]
     # The month is paced by pace_window (specs/short-ledger-pacing.md):
@@ -5638,9 +6104,17 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
     # with no income series keeps its budgeted figure: with nothing to
     # expect, a half-landed month would read as half an income and
     # squeeze every variable budget to nothing.
-    income, income_received, income_expected = _month_income(
-        conn, cfg, today, closed=closed or historical, memo=memo,
-        bill_rows=bill_rows)
+    one_number = budget_mode(cfg) == "one_number"
+    # (the one-number plan also counts a paycheck a few days late; the
+    # month's own income below does not — `income_late` is that
+    # difference)
+    income, income_received, income_expected, income_late = \
+        _month_income_and_late(
+            conn, cfg, today, closed=closed or historical, memo=memo,
+            bill_rows=bill_rows,
+            late_grace_days=(LATE_PAYCHECK_GRACE_DAYS
+                             if one_number and not (closed or historical)
+                             else 0))
     scale = None
     if cfg.get("dynamic_variable_budget", True) and income:
         available = income - scheduled_month
@@ -6112,7 +6586,7 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
     overdue_unpaid.sort(key=lambda o: (
         str(o["bill"].get("payee") or "").casefold(), o["due"],
         str(o["bill"].get("uid") or "")))
-    return {
+    out = {
         "verdict": verdict, "variance": variance, "tolerance": tolerance,
         "variable_scale": scale, "scheduled_month": scheduled_month,
         "irregular_bills": irregular,
@@ -6158,10 +6632,10 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
                               and (o["due"].year, o["due"].month) == here}),
         # which bill each of this month's matched payments paid, by the
         # payment's row id: a list that prints the payment names it as the
-        # Bills page names the bill
-        "bill_payments": {o["txn"]["txn_id"]: o["bill"]["payee"]
-                          for o in occs if o["txn"] is not None
-                          and o["txn"].get("txn_id")},
+        # Bills page names the bill — and each fee that rode with one (the
+        # bill's own companions, matched to that payment) as that bill's
+        # fee (bill_payment_names)
+        "bill_payments": bill_payment_names(occs),
         "avg_bills": avg_bills, "avg_bills_parts": avg_bills_parts,
         "plan_surplus": plan_surplus, "income": income,
         # the configured variable budgets — the plan's own "to spend",
@@ -6238,7 +6712,135 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
             dict(p, next_due=p["next_due"].isoformat()
                  if p["next_due"] else None)
             for p in sorted(pinned.values(), key=lambda p: p["payee"])],
+        # how the month is budgeted, and the one-number block when it is
+        # by one number (None by category)
+        "budget_mode": "one_number" if one_number else "categories",
+        "one_number": None,
+        # the month's everyday spending against where its plan expects it
+        # by today, in BOTH modes: what a sum over months adds (a year
+        # that changed modes adds each month's own plan)
+        "variable": {"actual": variable_actual,
+                     "expected": variable_expected},
+        # the plan figures the forecast and the savings sweep read, and
+        # the only ones they read: the month's variable plan, the plan's
+        # surplus, and how far spending sits from its pace. The same in
+        # either mode's words, so nothing printed above can move a walk.
+        "forecast_plan": {
+            "variable_month": (b["food"]["month_budget"]
+                               + b["other"]["month_budget"]),
+            "surplus": plan_surplus, "pace_variance": variance,
+            # the surplus is this month's own, built on this month's
+            # income (forecast.standing_surplus swaps in the average)
+            "surplus_fixed": False},
     }
+    if not one_number:
+        return out
+
+    # ---- one number: every printed plan figure comes from the block ----
+    # (specs/one-number-budget.md). The category figures above were
+    # computed and are now replaced wherever a reader prints them; the
+    # rows, the bills, the income and the pace are the month's own in
+    # either mode.
+    std_income = standing_income(conn, cfg, today, memo=memo,
+                                 bill_rows=bill_rows)
+    src = out["income_source"]
+    if std_income is None:
+        leg, leg_src = None, None
+    elif share < 1 or src != "paychecks":
+        # a ledger that began inside the month saw only part of the
+        # month's deposits, and a month with nothing landed or due has
+        # none to read: both stand on the ordinary month's income
+        leg = std_income
+        leg_src = src if src in ("scenario", "typed") else "standing"
+    else:
+        leg, leg_src = (income or 0.0) + income_late, "paychecks"
+    bills_leg = one_number_bills(
+        occ_pass["candidates"], env_states, today.year, today.month,
+        _dated_here, settled_fees)
+    block = one_number_month(
+        leg, leg_src, bills_leg, goals_plan, variable_actual, share,
+        pace["pace_start"],
+        days_left=None if closed else max(1, pace["days_left"]),
+        spent_today=0.0 if closed else spent_on_today(
+            b["food"]["rows"] + b["other"]["rows"]))
+    raw = block.pop("raw")
+    in_use = raw["allowed"] is not None
+    # with no income there is no number: nothing reads as over or left
+    allowed = raw["allowed"] if in_use else variable_actual
+    month_allowed = raw["month_allowed"] if in_use else 0.0
+    all_rows = b["food"]["rows"] + b["other"]["rows"]
+    is_over = in_use and block["over_by"] >= 1
+    v_var = variable_actual - allowed
+    expected_td = (to_date(month_allowed, variable_actual, all_rows)
+                   if in_use else variable_actual)
+    pace_variance = variable_actual - expected_td
+    for k in ("food", "other"):
+        b[k].update(month_budget=0.0, expected=0.0,
+                    variance=b[k]["actual"], judged=False, children=[],
+                    display_actual=b[k]["actual"], remaining_budget=0.0,
+                    display_expected=0.0)
+    # the one pool: `month_budget` is the month's figure before the
+    # short-ledger share, as every bucket's is (readers pace it)
+    b["variable"] = {"actual": variable_actual,
+                     "month_budget": month_allowed, "expected": allowed,
+                     "variance": v_var, "rows": all_rows, "judged": True}
+    top = _spenders(all_rows)
+    dr = daily_rate(allowed, variable_actual,
+                    0.0 if closed else spent_on_today(all_rows),
+                    days_left_m)
+    if not in_use:
+        entries = []
+    else:
+        text = ((f"is ${block['over_by']:,} past this month's "
+                 f"${block['allowed']:,}"
+                 + (f" — {_top_text(top)}" if top else "") + ".")
+                if is_over else
+                (f"has ${block['left']:,} of ${block['allowed']:,} left"
+                 + (f". Biggest: {_top_text(top[:2])}." if top else ".")))
+        entries = [{"name": ONE_NUMBER_LABEL,
+                    "tone": "over" if is_over else "on", "text": text,
+                    "spent": round(variable_actual, 2),
+                    "budget": round(month_allowed, 2),
+                    "spendable": round(allowed, 2),
+                    "rate": math.floor(dr["rate"] * 100 + 1e-6) / 100,
+                    "rate_days": dr["rate_days"],
+                    "variance": round(v_var, 2), "top": top[:4]}]
+    out.update({
+        "verdict": "OVER BUDGET" if is_over else "ON BUDGET",
+        "variance": v_var, "tolerance": 0.0, "variable_scale": None,
+        "variable_expected": allowed,
+        "variable_budget_paced": allowed,
+        "month_remaining_paced": allowed - variable_actual,
+        "total_expected": allowed + b["fixed"]["expected"],
+        "plan_variable": month_allowed,
+        "plan_surplus": None, "plan_line": None,
+        "plan_legs": {"income": block["legs"]["income"],
+                      "bills": block["legs"]["bills"],
+                      "to_spend": block["legs"]["allowed"],
+                      "saved": block["legs"]["saved"], "excess": None},
+        "sweep_available": (round(max(0.0, -pace_variance), 2)
+                            if in_use and sweep_plan > 0.005 else None),
+        "reasons": ([{"bucket": "variable", "variance": v_var,
+                      "pace": (f"spent ${variable_actual:,.0f} of "
+                               f"${allowed:,.0f}"),
+                      "detail": [f"{t['payee']} ${t['amount']:,.0f}"
+                                 + (f" ({t['count']}×)"
+                                    if t["count"] > 1 else "")
+                                 for t in top]}]
+                    if is_over else []),
+        "why": {"headline": (f"Biggest this month: {_top_text(top)}."
+                             if top else "Nothing spent yet this month."),
+                "entries": entries, "recovery": None},
+        "one_number": block,
+        "variable": {"actual": variable_actual, "expected": expected_td},
+        "forecast_plan": {
+            "variable_month": month_allowed,
+            # the number already takes everything income leaves after
+            # bills and savings, in every month
+            "surplus": 0.0 if in_use else None,
+            "pace_variance": pace_variance, "surplus_fixed": True},
+    })
+    return out
 
 
 def paced_daily(st: dict) -> float | None:
@@ -6265,25 +6867,21 @@ def paced_daily(st: dict) -> float | None:
 # behind this number" therefore cannot re-derive the set from a category
 # name; it has to ask the same pass that produced the number.
 BUCKET_LABELS = {"food": "Food", "other": "Everything else"}
+# ...and the one-number plan's single row: all of the month's everyday
+# spending (bucket "variable")
+ONE_NUMBER_LABEL = "Everything else"
+# the same pool on a Year that also ran months by category, where
+# "Everything else" is already a category row
+ONE_NUMBER_MIXED_LABEL = "Everything else (one number)"
 
 
-def bucket_ledger(status: dict, bucket: str) -> dict | None:
-    """The ledger rows behind ONE bucket tile of a month_status result.
-
-    `bucket` is 'food', 'other', 'fixed' (the Bills row: the month's bill
-    payments), 'envelopes' (the Envelopes row: the swipes the pools
-    took), or a custom bucket's configured name. Returns {"bucket", "label", "amount",
-    "txn_ids"} — or None when the name is not a bucket of this month's
-    plan, which is the caller's 400.
-
-    A parent tile with carve-outs shows its DISPLAY number (its own rows
-    minus the children's), because the children have tiles of their own;
-    the row set matches, so the listing and the number stay the same
-    money. Envelope overflow contributes the purchase it was carved from:
-    the slice has no row of its own, and the ledger lists whole
-    transactions — so a split purchase's full amount appears there while
-    the tile counts only the part beyond the envelope.
-    """
+def bucket_rows(status: dict, bucket: str
+                ) -> tuple[list[dict], float, str] | None:
+    """The rows behind ONE bucket tile of a month_status result, the
+    figure they make and its label (bucket_ledger's set, as rows: a
+    slice carved from a purchase stays the slice, with `overflow_of`), or
+    None when the name is not a bucket of this month's plan. What a
+    figure is cut by person over (Budget's "Spent by person")."""
     b = status["buckets"]
     if bucket == "fixed":
         # the Bills row: the due-dated bills' payments (its rows and its
@@ -6303,6 +6901,15 @@ def bucket_ledger(status: dict, bucket: str) -> dict | None:
         amount = sum(e.get("used") or 0.0
                      for e in b["fixed"].get("envelopes") or ())
         label = "Envelopes"
+    elif bucket == "variable" or (bucket == "other" and "variable" in b):
+        # all of the month's everyday spending: the food rows and the
+        # rest, the one-number plan's row and the verdict's own figure.
+        # In a one-number month "other" is the same pool: it is the slot
+        # a client from before the one number is handed the pool in
+        # (todayview.allowances), and that client builds the link itself
+        rows = list(b["food"]["rows"]) + list(b["other"]["rows"])
+        amount = status["variable_actual"]
+        label = ONE_NUMBER_LABEL
     elif bucket in ("food", "other"):
         v = b[bucket]
         kids = v.get("children") or []
@@ -6317,6 +6924,30 @@ def bucket_ledger(status: dict, bucket: str) -> dict | None:
         if c is None:
             return None
         rows, amount, label = c["rows"], c["actual"], c["name"]
+    return rows, amount, label
+
+
+def bucket_ledger(status: dict, bucket: str) -> dict | None:
+    """The ledger rows behind ONE bucket tile of a month_status result.
+
+    `bucket` is 'food', 'other', 'fixed' (the Bills row: the month's bill
+    payments), 'envelopes' (the Envelopes row: the swipes the pools
+    took), or a custom bucket's configured name. Returns {"bucket", "label", "amount",
+    "txn_ids"} — or None when the name is not a bucket of this month's
+    plan, which is the caller's 400.
+
+    A parent tile with carve-outs shows its DISPLAY number (its own rows
+    minus the children's), because the children have tiles of their own;
+    the row set matches, so the listing and the number stay the same
+    money. Envelope overflow contributes the purchase it was carved from:
+    the slice has no row of its own, and the ledger lists whole
+    transactions — so a split purchase's full amount appears there while
+    the tile counts only the part beyond the envelope.
+    """
+    got = bucket_rows(status, bucket)
+    if got is None:
+        return None
+    rows, amount, label = got
     ids: list[str] = []
     seen: set[str] = set()
     for r in rows:
@@ -6375,17 +7006,36 @@ def budgets_saved_by_user(conn) -> bool:
         return False
 
 
-def budgets_set(conn) -> bool:
+def plan_chosen(conn) -> bool:
+    """Has the household a budget of its own, or chosen the one-number
+    style? The daily email's gate. A one-number household whose income
+    source has since gone (the paycheck removed, the typed income cleared)
+    has no number, but it did choose a plan: its mail keeps coming and
+    carries the one sentence that says what to add (ONE_NUMBER_ASK),
+    rather than stopping without a word."""
+    if budgets_set(conn):
+        return True
+    row = conn.execute("SELECT config->>'budget_mode' AS mode "
+                       "FROM tenant_settings").fetchone()
+    return bool(row) and row["mode"] == "one_number"
+
+
+def budgets_set(conn, *, memo: dict | None = None) -> bool:
     """Has the household a budget of its own? Read from the stored
     settings row, not the loaded document: under a month of history the
     loader fills in a provisional seed that is never saved, and a seed is
     the app's guess, not a plan the household made. The Today page, the
     app and the daily email all gate their verdict on this one answer."""
     row = conn.execute(
-        "SELECT config->'food_monthly' AS f, config->'other_monthly' AS o "
+        "SELECT config->'food_monthly' AS f, config->'other_monthly' AS o, "
+        "config->>'budget_mode' AS mode "
         "FROM tenant_settings").fetchone()
     if not row:
         return False
+    if row["mode"] == "one_number":
+        # one number: the mode is the household's saved plan once there
+        # is an income to subtract the bills from (plan_in_use)
+        return plan_in_use(load_config(conn, memo=memo), conn, memo=memo)
 
     def amount(v) -> float:
         try:

@@ -817,10 +817,75 @@ CREATE TABLE IF NOT EXISTS equity_movement (
     form       TEXT,
     note       TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- (migration 247) the person answered about this movement recorded
+    -- by hand: unlinked, it is other money than any owner transfer;
+    -- linked, it is that transfer's record, until the link empties
+    -- (equity_movement_answer_follows_link)
+    stands_alone BOOLEAN NOT NULL DEFAULT false,
+    -- (migration 248) when this record lost its link to a row that was
+    -- off the ledger; NULL on every other row. A stopped record counts
+    -- nothing until it is paired with an owner transfer
+    -- (transactions_stop_their_records, equity.counted_movements)
+    stopped_at TIMESTAMPTZ,
     PRIMARY KEY (tenant_id, id),
-    FOREIGN KEY (tenant_id, entity_id) REFERENCES business_entity(tenant_id, id) ON DELETE CASCADE
+    FOREIGN KEY (tenant_id, entity_id) REFERENCES business_entity(tenant_id, id) ON DELETE CASCADE,
+    CONSTRAINT equity_movement_stopped_is_unlinked
+        CHECK (stopped_at IS NULL OR txn_id IS NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_equity_entity ON equity_movement(tenant_id, entity_id);
+-- An install that already has the table gets the column here, ahead of
+-- its migrations: the trigger below writes it, and an emptied link would
+-- be refused until they ran. A constant default: no table rewrite.
+ALTER TABLE equity_movement
+    ADD COLUMN IF NOT EXISTS stands_alone BOOLEAN NOT NULL DEFAULT false;
+-- The same for the column both triggers below write (migration 248): a
+-- table from before it would refuse every re-made link, and every delete
+-- of a row off the ledger, until its migrations ran. Nullable, no
+-- default: the catalog only. The CHECK on a table that already exists is
+-- the migration's to add.
+ALTER TABLE equity_movement ADD COLUMN IF NOT EXISTS stopped_at TIMESTAMPTZ;
+
+-- (migration 247) the answer follows its link: when a linked movement's
+-- transaction goes (the foreign key's SET NULL included), it is asked
+-- about again. (migration 248) And a record linked again is no longer
+-- stopped: the row it is linked to says whether it counts.
+CREATE OR REPLACE FUNCTION equity_movement_answer_follows_link()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.txn_id IS NOT NULL AND NEW.txn_id IS NULL THEN
+        NEW.stands_alone := false;
+    END IF;
+    IF NEW.txn_id IS NOT NULL THEN
+        NEW.stopped_at := NULL;
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS equity_movement_answer_follows_link ON equity_movement;
+CREATE TRIGGER equity_movement_answer_follows_link
+    BEFORE UPDATE ON equity_movement
+    FOR EACH ROW EXECUTE FUNCTION equity_movement_answer_follows_link();
+
+-- (migration 248) a row deleted while it is off the ledger leaves its
+-- records unlinked AND stopped, in one UPDATE ahead of the foreign key's
+-- SET NULL: a record of money that never moved must not count again
+-- because the evidence was deleted. Scoped to the row's household: a
+-- transaction id is unique only inside one, and a cascade runs as the
+-- table's owner, where row security does not narrow the UPDATE. The
+-- WHEN clause keeps it off live rows.
+CREATE OR REPLACE FUNCTION transactions_stop_their_records()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE equity_movement
+       SET txn_id = NULL, stopped_at = now()
+     WHERE tenant_id = OLD.tenant_id AND txn_id = OLD.id;
+    RETURN OLD;
+END $$;
+
+CREATE OR REPLACE TRIGGER transactions_stop_their_records
+    BEFORE DELETE ON transactions
+    FOR EACH ROW WHEN (OLD.removed <> 0)
+    EXECUTE FUNCTION transactions_stop_their_records();
 
 -- Deduction bucket / Schedule C classification (see mig 056).
 CREATE TABLE IF NOT EXISTS business_txn_class (
@@ -947,6 +1012,10 @@ CREATE TABLE IF NOT EXISTS alerts_log (
     PRIMARY KEY (tenant_id, id),
     UNIQUE (tenant_id, kind, message)
 );
+-- An install that already has the table gets the column here, ahead of
+-- its migrations: the trigger below writes it, and a mute or unmute
+-- would be refused until they ran. No default: no table rewrite.
+ALTER TABLE alerts_log ADD COLUMN IF NOT EXISTS mute_changed_at TIMESTAMPTZ;
 
 CREATE OR REPLACE FUNCTION alerts_log_stamp_mute() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -1061,6 +1130,9 @@ CREATE TABLE IF NOT EXISTS income_documents (
     -- whose the document is: 'primary', 'spouse' or 'unassigned'
     -- (migration 221); an unassigned W-2 counts toward nobody's wages
     owner          TEXT NOT NULL DEFAULT 'primary',
+    -- (migration 240) a person said whose it is: only such a W-2's wages
+    -- are netted in a self-employment estimate (selfemploy.owner_w2_wages)
+    owner_chosen   BOOLEAN NOT NULL DEFAULT false,
     payer          TEXT,
     -- (migration 233) a name a person typed: shown exactly as typed,
     -- never read as an IRS name control (taxdocs.payer_shown)
@@ -1488,6 +1560,123 @@ CREATE TABLE IF NOT EXISTS forecast_nights (
     PRIMARY KEY (tenant_id, as_of)
 );
 
+-- the people of a household, whom its money is for (migration 241,
+-- specs/person-attribution.md); Shared is no row
+CREATE TABLE IF NOT EXISTS household_members (
+    tenant_id   UUID NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true), '')::uuid,
+    id          UUID NOT NULL DEFAULT gen_random_uuid(),
+    name        TEXT NOT NULL
+        CONSTRAINT household_members_name_is_bounded
+            CHECK (char_length(name) BETWEEN 1 AND 40),
+    colour      TEXT NOT NULL DEFAULT '#5b8def'
+        CONSTRAINT household_members_colour_is_hex
+            CHECK (colour ~ '^#[0-9a-f]{6}$'),
+    sort        INTEGER NOT NULL DEFAULT 0,
+    archived_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id)
+);
+
+-- one live person per folded name
+CREATE UNIQUE INDEX IF NOT EXISTS household_members_live_name
+    ON household_members (tenant_id, lower(regexp_replace(btrim(name), '\s+', ' ', 'g')))
+    WHERE archived_at IS NULL;
+GRANT SELECT, INSERT, UPDATE, DELETE ON household_members
+    TO oikonome_app, oikonome_admin;
+-- which person each tax role is, one timeline per role: each row starts a
+-- period (`since` NULL from the start; `member_id` NULL no one from then)
+CREATE TABLE IF NOT EXISTS member_roles (
+    tenant_id  UUID NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true), '')::uuid,
+    id         UUID NOT NULL DEFAULT gen_random_uuid(),
+    role       TEXT NOT NULL
+        CONSTRAINT member_roles_role_is_known
+            CHECK (role IN ('primary', 'spouse')),
+    member_id  UUID,
+    since      DATE,
+    set_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    CONSTRAINT member_roles_opening_names_someone
+        CHECK (since IS NOT NULL OR member_id IS NOT NULL),
+    CONSTRAINT member_roles_member_fk FOREIGN KEY (tenant_id, member_id)
+        REFERENCES household_members (tenant_id, id) ON DELETE CASCADE,
+    CONSTRAINT member_roles_one_start_per_day UNIQUE (tenant_id, role, since)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS member_roles_one_opening
+    ON member_roles (tenant_id, role) WHERE since IS NULL;
+CREATE INDEX IF NOT EXISTS member_roles_by_member
+    ON member_roles (tenant_id, member_id);
+GRANT SELECT, INSERT, UPDATE, DELETE ON member_roles
+    TO oikonome_app, oikonome_admin;
+-- the person a charge on an account belongs to by default (NULL: Shared),
+-- and when that was answered (both NULL: never answered)
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS default_member_id UUID;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS default_member_set_at TIMESTAMPTZ;
+
+-- whose each charge is (migration 242, specs/person-attribution.md): the
+-- household's rules naming people and a person's hand edits; the answer
+-- is decided when read, never stored
+CREATE TABLE IF NOT EXISTS person_rules (
+    tenant_id  UUID NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true), '')::uuid,
+    id         UUID NOT NULL DEFAULT gen_random_uuid(),
+    kind       TEXT NOT NULL
+        CONSTRAINT person_rules_kind_is_known
+            CHECK (kind IN ('merchant', 'category', 'amazon_account',
+                            'payer')),
+    key        TEXT NOT NULL
+        CONSTRAINT person_rules_key_is_bounded
+            CHECK (char_length(key) BETWEEN 1 AND 200),
+    shares     JSONB NOT NULL
+        CONSTRAINT person_rules_shares_is_a_list
+            CHECK (jsonb_typeof(shares) = 'array'),
+    enabled    BOOLEAN NOT NULL DEFAULT true,
+    -- why the app turned a rule off (a merchant folded into one that had a
+    -- rule of its own); NULL for a rule a person turned off or never did
+    disabled_reason TEXT,
+    -- the person has seen why (the Doctor stops naming the rule)
+    reason_seen     BOOLEAN NOT NULL DEFAULT false,
+    -- the first day an Amazon account's answer holds (migration 245): an
+    -- order dated before it is decided as if the account were not named;
+    -- NULL for every order
+    starts_on  DATE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    CONSTRAINT person_rules_one_per_key UNIQUE (tenant_id, kind, key),
+    CONSTRAINT person_rules_only_an_amazon_answer_starts
+        CHECK (starts_on IS NULL OR kind = 'amazon_account')
+);
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON person_rules
+    TO oikonome_app, oikonome_admin;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS people_override JSONB;
+ALTER TABLE transaction_splits ADD COLUMN IF NOT EXISTS people JSONB;
+
+-- who used a card (migration 244): the token of the cardholder a feed
+-- named on a charge, and each card's tokens with the person named for
+-- them (both NULL: not named yet; named_at alone: Shared on purpose)
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS card_user TEXT;
+CREATE TABLE IF NOT EXISTS card_users (
+    tenant_id  UUID NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true), '')::uuid,
+    account_id TEXT NOT NULL,
+    token      TEXT NOT NULL
+        CONSTRAINT card_users_token_is_bounded
+            CHECK (char_length(token) BETWEEN 1 AND 64),
+    member_id  UUID,
+    named_at   TIMESTAMPTZ,
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, account_id, token),
+    CONSTRAINT card_users_a_person_is_an_answer
+        CHECK (member_id IS NULL OR named_at IS NOT NULL),
+    CONSTRAINT card_users_account_fk FOREIGN KEY (tenant_id, account_id)
+        REFERENCES accounts (tenant_id, id) ON DELETE CASCADE,
+    CONSTRAINT card_users_member_fk FOREIGN KEY (tenant_id, member_id)
+        REFERENCES household_members (tenant_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS card_users_by_member
+    ON card_users (tenant_id, member_id) WHERE member_id IS NOT NULL;
+GRANT SELECT, INSERT, UPDATE, DELETE ON card_users
+    TO oikonome_app, oikonome_admin;
+
 -- the household's secret that file-row ids hashed over a full account
 -- number are keyed with (migration 202): never exported, gone with the
 -- household
@@ -1547,7 +1736,9 @@ BEGIN
         'business_txn_class','compliance_obligation','mileage_log','vendor_1099',
         'bulk_import_jobs','bulk_import_files','assistant_turns',
         'category_undo','txn_id_keys','account_sources','ledger_writes',
-        'plaid_users','forecast_learned','forecast_nights']
+        'plaid_users','forecast_learned','forecast_nights',
+        'household_members','member_roles','person_rules',
+        'card_users']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);

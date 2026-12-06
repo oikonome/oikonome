@@ -35,6 +35,7 @@ from oikonome.auth import passwords
 from oikonome.db import tenancy
 
 from .util import _ensure_db
+from .lock_order_util import THIS_SUITES_BACKENDS
 
 PW = "correct-horse-battery"
 
@@ -85,6 +86,7 @@ class LockOrderTests(unittest.TestCase):
             n = hold.execute(
                 "SELECT count(*) AS n FROM pg_locks WHERE locktype='advisory'"
                 " AND NOT granted AND pid <> pg_backend_pid()"
+                " AND pid IN " + THIS_SUITES_BACKENDS
             ).fetchone()["n"]
             if n:
                 return

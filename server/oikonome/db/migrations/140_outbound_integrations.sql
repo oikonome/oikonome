@@ -3,9 +3,8 @@
 --
 -- Two things change.
 --
--- 1. A script token gets a SCOPE. Until now every token was a push
---    credential — it could put rows in through the import doors and
---    nothing else. A metrics scraper, a Home Assistant sensor and an MCP
+-- 1. A script token gets a SCOPE. A push credential can put rows in
+--    through the import doors and nothing else. A metrics scraper, a Home Assistant sensor and an MCP
 --    server need the opposite: read a summary, never write. `scope` says
 --    which of the two a token is; the auth layer allows each scope exactly
 --    its own doors, so a leaked read token cannot import and a leaked push

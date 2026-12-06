@@ -24,6 +24,8 @@ from __future__ import annotations
 import logging
 import math
 
+import psycopg
+
 from .budget import FEED_REMOVED_KEY as _FEED_REMOVED_KEY
 
 log = logging.getLogger("oikonome.equity")
@@ -41,18 +43,80 @@ FRONTED_NOTES = {"contribution": "capitalized personally-paid expense",
                  "reimbursement": "reimbursement of personally-paid expense"}
 
 
-# Which movements (alias `m`) the capital figures count. A fronted movement
-# explains a cost on the books, and the books skip every removed row: a
-# charge the bank feed withdrew, a stuck hold the person or a connector
-# retired, a file row retired onto another source's copy. While the
-# movement sits on such a row it stops counting, at the same moment the
-# cost does, whatever removed it. A row that comes back (a retirement is
-# reversible) brings its movement back; a hold that settled had its
-# movement carried onto the posted charge, which is live. Only the
-# withdrawn ones are ever deleted (release_withdrawn_fronted).
-COUNTS_IN_CAPITAL = """NOT (m.kind IN ('contribution', 'reimbursement')
+# Which movements (alias `m`) the capital figures count. A movement
+# sitting on a removed row stops counting: a fronted one explains a cost
+# the books skip once the row is removed (a charge the bank feed
+# withdrew, a stuck hold retired, a file row retired onto another
+# source's copy), and a contribution, draw or distribution recorded from
+# an owner transfer records money that, as far as the books can see, never
+# moved. A row that comes back (a retirement is reversible) brings its
+# movement back; one the bank re-numbered has its movement carried onto
+# the twin, which is live. Only the fronted ones are ever deleted
+# (release_withdrawn_fronted); a draw is kept, stopped, so a late twin
+# brings it back.
+#
+# And a record that lost its link while its row was off the ledger
+# (`stopped_at`, written by the trigger on a deleted row) stays stopped:
+# deleting the evidence that money never moved must not count the money.
+# It counts again only once it is linked again: paired with an owner
+# transfer the person is asked, and "Same money" links it (the link
+# clears the stop). Never through the pair alone, so no delete and no
+# transfer arriving can move a figure before the person answers.
+COUNTS_IN_CAPITAL = """NOT (m.kind IN ('contribution', 'reimbursement',
+                                     'draw', 'distribution')
     AND EXISTS (SELECT 1 FROM transactions wt
-                 WHERE wt.id = m.txn_id AND wt.removed <> 0))"""
+                 WHERE wt.id = m.txn_id AND wt.removed <> 0))
+    AND m.stopped_at IS NULL"""
+
+# What a movement the capital figures leave out says for itself, on the
+# web and the phone alike. Only a linked row the bank feed itself took
+# back is said to be the bank's doing; a row a person retired gets the
+# neutral words, and counts again when the row returns. A stopped record
+# (its row is gone, and a restored or brought-back one never said why)
+# says what would count it: the person's answer, asked beside a matching
+# transfer now (ASKED) or once one returns (STOPPED). Nothing is
+# promised of one answered "other money", nor of a cost's record.
+NOT_COUNTED_WITHDRAWN = "Not counted: the bank withdrew this transfer."
+NOT_COUNTED_STAYS_OUT = ("Not counted: its transfer is no longer on the "
+                         "ledger.")
+NOT_COUNTED_GONE = (NOT_COUNTED_STAYS_OUT
+                    + " It counts again if the transfer returns.")
+NOT_COUNTED_STOPPED = (NOT_COUNTED_STAYS_OUT
+                       + " If the transfer returns you are asked whether "
+                       "it is the same money, and it counts once you say "
+                       "it is.")
+NOT_COUNTED_ASKED = ("Not counted until you answer whether it is the same "
+                     "money as the transfer that matches it.")
+
+
+def _not_counted(r: dict) -> str | None:
+    """The sentence for one movement row read with `counted`, `by_feed`
+    and `asked` (list_movements)."""
+    if r["counted"]:
+        return None
+    if r["txn_id"] and r["by_feed"]:
+        return NOT_COUNTED_WITHDRAWN
+    if r["asked"]:
+        return NOT_COUNTED_ASKED
+    # the record of a cost paid personally records no transfer that
+    # could return; an unlinked record answered "other money" never
+    # pairs. A linked answered record counts again with its row
+    if (r["kind"] == "reimbursement"
+            or r["note"] == FRONTED_NOTES["contribution"]
+            or (not r["txn_id"] and r.get("stands_alone"))):
+        return NOT_COUNTED_STAYS_OUT
+    return NOT_COUNTED_GONE if r["txn_id"] else NOT_COUNTED_STOPPED
+
+
+# A contribution (alias `m`) on a row (alias `t`) of money in: the record
+# of an owner transfer into the business, as the button writes it. The
+# releases that remove the record of a cost paid personally leave it: a
+# fronted cost sits on money out. A contribution carrying the fronted
+# booking's own note is that booking's whatever row it sits on (a charge
+# whose sign changed under it), and is released as one.
+RECORDS_A_TRANSFER_IN = (
+    "(m.kind = 'contribution' AND t.amount < 0 AND m.note IS DISTINCT FROM '"
+    + FRONTED_NOTES["contribution"] + "')")
 
 
 class FrontedExpenseConflict(ValueError):
@@ -60,12 +124,33 @@ class FrontedExpenseConflict(ValueError):
     other kind, or the same kind for another entity."""
 
 
+class PairingChanged(ValueError):
+    """An answer about a pair that is no longer what the person saw.
+    `pairing` is the hand movement's pair as it stands now, or None."""
+
+    def __init__(self, msg: str, pairing: dict | None = None):
+        super().__init__(msg)
+        self.pairing = pairing
+
+
+class TransferMayBeRecorded(FrontedExpenseConflict):
+    """The button pressed on an owner transfer that a movement recorded by
+    hand is taken to be. `pairing` is that movement's question."""
+
+    def __init__(self, msg: str, pairing: dict | None = None):
+        super().__init__(msg)
+        self.pairing = pairing
+
+
 def _row(r: dict) -> dict:
     return {"id": str(r["id"]), "entity_id": str(r["entity_id"]),
             "kind": r["kind"], "amount": float(r["amount"]),
             "date": r["date"].isoformat() if r["date"] else None,
             "member_id": str(r["member_id"]) if r["member_id"] else None,
-            "txn_id": r["txn_id"], "form": r["form"], "note": r["note"]}
+            "txn_id": r["txn_id"], "form": r["form"], "note": r["note"],
+            # read with .get: a row from an older schema (a restore's
+            # upgrade) has no such column and was never marked
+            "stands_alone": bool(r.get("stands_alone") or False)}
 
 
 def check_movement(*, kind: str, amount, member_id=None) -> tuple:
@@ -134,11 +219,30 @@ def record_movement(conn, entity_id: str, *, kind: str, amount, date,
     return _row(r)
 
 
-def list_movements(conn, entity_id: str) -> list[dict]:
-    rows = conn.execute(
-        "SELECT * FROM equity_movement WHERE entity_id = %s "
-        "ORDER BY date, created_at", (entity_id,)).fetchall()
-    return [_row(r) for r in rows]
+def list_movements(conn, entity_id: str, rows=None) -> list[dict]:
+    """The business's movements, each with `not_counted`: the sentence
+    that says why the capital figures leave it out, or None when they
+    count it. Decided by COUNTS_IN_CAPITAL itself, the rule
+    counted_movements totals by, so the list and the figure cannot
+    disagree. A movement left out only while a repeats pair waits
+    (books.uncounted_movements) carries the pair's question instead and
+    no sentence. `rows` is the business's whole history
+    (books.entity_transactions), read when None."""
+    from . import books
+    if rows is None:
+        rows = books.entity_transactions(conn, entity_id, None)
+    got = conn.execute(
+        f"""SELECT m.*, ({COUNTS_IN_CAPITAL}) AS counted,
+                   EXISTS (SELECT 1 FROM transactions ft
+                            WHERE ft.id = m.txn_id AND ft.removed <> 0
+                              AND ft.raw ? '{_FEED_REMOVED_KEY}') AS by_feed
+              FROM equity_movement m WHERE m.entity_id = %(eid)s
+             ORDER BY m.date, m.created_at""",
+        {"eid": entity_id}).fetchall()
+    # a stopped record a transfer is taken to be: asked about, not counted
+    asked = set(books.owner_pairing(rows))
+    return [{**_row(r), "not_counted": _not_counted(
+        {**r, "asked": str(r["id"]) in asked})} for r in got]
 
 
 def delete_movement(conn, movement_id: str, entity_id: str) -> bool:
@@ -147,6 +251,45 @@ def delete_movement(conn, movement_id: str, entity_id: str) -> bool:
     return conn.execute(
         "DELETE FROM equity_movement WHERE id = %s AND entity_id = %s",
         (movement_id, entity_id)).rowcount > 0
+
+
+def counted_movements(conn, entity_id: str, *, as_of=None,
+                      rows=None) -> list[dict]:
+    """THE movements the capital figures count, as totals by kind and
+    member: [{kind, member_id, amount}]. Every capital reader — the live
+    capital account, the household member's share of it, the year-end
+    sheet — reads its movements from here and writes no exclusion of its
+    own (specs/business-books.md → The capital account). Left out: a
+    movement on a removed row and a stopped one, paired or not
+    (COUNTS_IN_CAPITAL), one dated after `as_of` when given, and the
+    linked movement of a recorded transfer that a movement recorded by
+    hand repeats while the person has not answered
+    (books.uncounted_pairs) — unless that hand record is stopped: it
+    counts nothing, so the transfer's record is the one that counts.
+    `rows` is the business's whole history (books.entity_transactions),
+    read when None."""
+    from . import books
+    if rows is None:
+        rows = books.entity_transactions(conn, entity_id, None)
+    pairs = books.uncounted_pairs(rows)
+    return [{"kind": r["kind"],
+             "member_id": str(r["member_id"]) if r["member_id"] else None,
+             "amount": float(r["s"])}
+            for r in conn.execute(
+        f"""SELECT m.kind, m.member_id, COALESCE(SUM(m.amount), 0) AS s
+              FROM equity_movement m
+             WHERE m.entity_id = %(eid)s AND {COUNTS_IN_CAPITAL}
+               AND (%(as_of)s::date IS NULL OR m.date <= %(as_of)s::date)
+               AND NOT EXISTS (
+                   SELECT 1 FROM unnest(%(skip)s::text[], %(hands)s::text[])
+                                 AS p(left_out, hand)
+                     JOIN equity_movement h ON h.id::text = p.hand
+                    WHERE p.left_out = m.id::text AND h.stopped_at IS NULL)
+             GROUP BY m.kind, m.member_id
+             ORDER BY m.kind, m.member_id""",
+        {"eid": entity_id, "as_of": as_of,
+         "skip": [left for left, _ in pairs],
+         "hands": [hand for _, hand in pairs]}).fetchall()]
 
 
 def capital_summary(conn, entity_id: str, *, lifetime=None,
@@ -162,24 +305,32 @@ def capital_summary(conn, entity_id: str, *, lifetime=None,
     just isn't the capital account. `lifetime` is the entity's all-history
     transaction list (books.entity_transactions) when the caller has it;
     `today` the household's day (read from its settings when omitted),
-    which says how much of the start-up allowance has been deducted."""
-    rows = conn.execute(
-        f"""SELECT m.kind, COALESCE(SUM(m.amount),0) AS s
-              FROM equity_movement m
-             WHERE m.entity_id = %s AND {COUNTS_IN_CAPITAL}
-             GROUP BY m.kind""", (entity_id,)).fetchall()
-    by = {r["kind"]: float(r["s"]) for r in rows}
-    draws = by.get("draw", 0.0) + by.get("distribution", 0.0)
+    which says how much of the start-up allowance has been deducted.
+    `questions` counts the owner transfers waiting for the person to say
+    whether a movement recorded by hand is the same money."""
     from . import books
-    net_income = 0.0
-    paid = 0.0
     try:
         if lifetime is None:
             lifetime = books.entity_transactions(conn, entity_id, None)
-        # a business cost paid on a personal card is money the owner put
-        # in (specs/business-books.md → The capital account): counted as a
-        # contribution on every read, never written
-        paid = books.personally_paid(lifetime)
+    except Exception:                                     # noqa: BLE001
+        log.warning("capital summary: the books are unavailable",
+                    exc_info=True)
+        lifetime = None
+    counted = counted_movements(conn, entity_id,
+                                rows=lifetime if lifetime is not None
+                                else [])
+    by: dict = {}
+    for c in counted:
+        by[c["kind"]] = by.get(c["kind"], 0.0) + c["amount"]
+    draws = by.get("draw", 0.0) + by.get("distribution", 0.0)
+    net_income = 0.0
+    paid = 0.0
+    try:
+        if lifetime is not None:
+            # a business cost paid on a personal card is money the owner
+            # put in (specs/business-books.md → The capital account):
+            # counted as a contribution on every read, never written
+            paid = books.personally_paid(lifetime)
     except Exception:                                     # noqa: BLE001
         log.warning("capital summary: costs paid personally unavailable",
                     exc_info=True)
@@ -199,7 +350,7 @@ def capital_summary(conn, entity_id: str, *, lifetime=None,
         log.warning("capital summary: net income unavailable", exc_info=True)
     balance = round(contrib + net_income - draws, 2)
     household_capital, pct = _household_capital(conn, entity_id,
-                                                net_income + paid)
+                                                net_income + paid, counted)
     return {"contributions": round(contrib, 2),
             "paid_personally": round(paid, 2),
             "draws": round(by.get("draw", 0.0), 2),
@@ -209,10 +360,13 @@ def capital_summary(conn, entity_id: str, *, lifetime=None,
             "movements_balance": round(contrib - draws, 2),
             "capital_balance": balance,
             "household_share_pct": pct,
-            "household_capital": household_capital}
+            "household_capital": household_capital,
+            "questions": (books.pairing_questions(lifetime)
+                          if lifetime is not None else 0)}
 
 
-def _household_capital(conn, entity_id: str, net_income: float):
+def _household_capital(conn, entity_id: str, net_income: float,
+                       counted: list[dict]):
     # `net_income` here is everything the movements do not name a member
     # for: the net income and the costs paid personally (whose card paid
     # one is not recorded, so it splits by ownership like the income)
@@ -226,29 +380,23 @@ def _household_capital(conn, entity_id: str, net_income: float):
     split by ownership, like the net income. A business whose movements
     name no one — and every sole owner — gets ownership % x the whole
     account. (None, None) when no member is the household or its share is
-    not set."""
-    ours = conn.execute(
-        "SELECT id, ownership_pct FROM entity_membership "
-        "WHERE entity_id = %s AND is_household "
-        "ORDER BY created_at, id LIMIT 1",
-        (entity_id,)).fetchone()
+    not set. `counted` is counted_movements' list."""
+    members = conn.execute(
+        "SELECT id::text AS id, ownership_pct, is_household"
+        " FROM entity_membership WHERE entity_id = %s"
+        " ORDER BY created_at, id", (entity_id,)).fetchall()
+    ours = next((m for m in members if m["is_household"]), None)
     if not ours or ours["ownership_pct"] is None:
         return None, None
     pct = float(ours["ownership_pct"])
-    rows = conn.execute(
-        f"""SELECT CASE WHEN m.member_id = %s THEN 'ours'
-                        WHEN mem.id IS NOT NULL THEN 'theirs'
-                        ELSE 'shared' END AS whose,
-                   COALESCE(SUM(CASE WHEN m.kind = 'contribution'
-                                     THEN m.amount
-                                     WHEN m.kind IN ('draw', 'distribution')
-                                     THEN -m.amount ELSE 0 END), 0) AS net
-              FROM equity_movement m
-              LEFT JOIN entity_membership mem
-                     ON mem.id = m.member_id AND mem.entity_id = m.entity_id
-             WHERE m.entity_id = %s AND {COUNTS_IN_CAPITAL}
-             GROUP BY 1""", (ours["id"], entity_id)).fetchall()
-    by = {r["whose"]: float(r["net"]) for r in rows}
+    here = {m["id"] for m in members}
+    by: dict = {}
+    for c in counted:
+        sign = (1 if c["kind"] == "contribution"
+                else -1 if c["kind"] in ("draw", "distribution") else 0)
+        whose = ("ours" if c["member_id"] == ours["id"]
+                 else "theirs" if c["member_id"] in here else "shared")
+        by[whose] = by.get(whose, 0.0) + sign * c["amount"]
     capital = (by.get("ours", 0.0)
                + (by.get("shared", 0.0) + net_income) * pct / 100.0)
     return round(capital, 2), pct
@@ -344,6 +492,250 @@ def _front_expense(conn, entity_id: str, txn_id: str, *, kind: str,
                                txn_id=txn_id, note=note)
 
 
+def record_by_hand(conn, entity_id: str, *, request: bool = False,
+                   **movement) -> dict:
+    """A movement a person records under Owner equity
+    (`record_movement`'s fields), with the lock `record_owner_transfer`
+    holds while it asks whether a movement recorded by hand may be the
+    transfer's record (books.cover_owner_transfers): the household's
+    pairing lock, taken first, then the business row held FOR SHARE by
+    the active check — the order every pairing writer uses (pairing
+    lock, then rows). The two writers then exclude each other: a transfer
+    pressed while a matching hand record is being written waits for it
+    and then refuses, so one transfer never gets two contributions.
+    `request` bounds the wait (a person's door).
+
+    Never refused for a nearby transfer of the same amount: the movement
+    is written, and comes back with `pairing`, the question its pair asks
+    (owner_pairing's value), or None: decided after the write, in the
+    same transaction, over the history read before the lock was taken
+    (books.refresh_owner_pairs re-reads only the movements), so the lock
+    is never held across a read of the whole history."""
+    from ..sync.reanchor import hold_pairing_lock, \
+        hold_pairing_lock_for_request
+    from . import books, entities
+    rows = books.entity_transactions(conn, entity_id, None)
+    with conn.transaction():
+        (hold_pairing_lock_for_request if request
+         else hold_pairing_lock)(conn)
+        entities.require_active(conn, entity_id)
+        row = record_movement(conn, entity_id, **movement)
+        books.refresh_owner_pairs(conn, entity_id, rows)
+        row["pairing"] = movement_pairing(conn, entity_id, row["id"], rows)
+        return row
+
+
+def movement_pairing(conn, entity_id: str, movement_id: str,
+                     rows=None) -> dict | None:
+    """The question a movement's pair asks (books.owner_pairing), with the
+    movement's id, or None. `rows` is the business's whole history when
+    the caller has it."""
+    from . import books
+    if rows is None:
+        rows = books.entity_transactions(conn, entity_id, None)
+    got = books.owner_pairing(rows).get(str(movement_id))
+    return {**got, "movement_id": str(movement_id)} if got else None
+
+
+def pairings(rows: list[dict]) -> dict:
+    """Every movement's question (movement_pairing) at once, by id."""
+    from . import books
+    return {mid: {**p, "movement_id": mid}
+            for mid, p in books.owner_pairing(rows).items()}
+
+
+_STALE = "This changed since the page was loaded — reload to see it."
+
+
+def _said(m: dict) -> str:
+    from . import activity
+    return (f"the {m['kind']} of {activity.money(m['amount'])} for "
+            f"{activity._mmddyy(m['date'])}")
+
+
+def answer_owner_pairing(conn, entity_id: str, movement_id: str,
+                         txn_id: str, expect: str, answer: str, *,
+                         actor="someone", request: bool = False,
+                         recorded_id: str | None = None) -> dict:
+    """The person's answer to a pair's question (specs/business-books.md,
+    "A contribution recorded by hand and the transfer it may be"):
+    whether the movement they recorded by hand is the same money as the
+    owner transfer `txn_id`. `expect` is the state they were shown —
+    "covers" (the transfer is open) or "repeats" (it is already recorded
+    by another movement) — and `answer` "same" or "separate".
+
+    "same" makes the hand movement the transfer's record, keeping its own
+    amount, date, kind, member, form and note: it is linked to the
+    transfer, and in a repeats pair the movement recorded from the
+    transfer is deleted first (it is in the activity log line's detail).
+    "separate" marks the hand movement as standing alone, so it never
+    pairs again; an open transfer is then recorded at once, as the button
+    records it — unless another hand movement is now taken to be it, and
+    then that question comes back instead.
+
+    One transaction, in record_by_hand's lock order: the pairing lock,
+    the business row FOR SHARE, the movements FOR UPDATE, the transfer.
+    Raises PairingChanged, writing nothing, when the pair is no longer
+    exactly what the person saw: `recorded_id`, when the client sends it,
+    is the record of the transfer the person was shown in a repeats pair,
+    so a page that saw another record (the one it showed deleted, a
+    confirmed answer standing in its place) changes nothing. An older
+    client sends none and is answered against the record there now; a
+    confirmed record is never the one removed either way."""
+    from ..sync.reanchor import hold_pairing_lock, \
+        hold_pairing_lock_for_request
+    from . import activity, books, entities
+    if expect not in ("covers", "repeats"):
+        raise ValueError("expect must be covers or repeats")
+    if answer not in ("same", "separate"):
+        raise ValueError("answer must be same or separate")
+    if not entities._valid_uuid(movement_id):
+        raise ValueError("no such movement")
+    # the history is read before the lock; under it only the movements
+    # are re-read (books.refresh_owner_pairs), and the transfer itself is
+    # row-locked and checked against what was read
+    rows = books.entity_transactions(conn, entity_id, None)
+    with conn.transaction():
+        (hold_pairing_lock_for_request if request
+         else hold_pairing_lock)(conn)
+        entities.require_active(conn, entity_id)
+        hand = conn.execute(
+            "SELECT * FROM equity_movement WHERE id = %s AND entity_id = %s"
+            " FOR UPDATE", (movement_id, entity_id)).fetchone()
+        if hand is None:
+            raise PairingChanged(_STALE, None)
+        live = entities.live_txn_id(conn, txn_id) if txn_id else None
+        books.refresh_owner_pairs(conn, entity_id, rows)
+        now = movement_pairing(conn, entity_id, movement_id, rows)
+        trow = next((t for t in rows if t["id"] == live), None)
+        cur = live and conn.execute(
+            "SELECT amount, date, account_id FROM transactions WHERE id = %s",
+            (live,)).fetchone()
+        if (trow is None or not cur
+                or float(cur["amount"] or 0) != trow["amount"]
+                or (cur["date"].isoformat() if cur["date"] else None)
+                != trow["date"] or cur["account_id"] != trow["account_id"]):
+            # the transfer moved since the history was read
+            raise PairingChanged(_STALE, now)
+        if books.transfer_role_now(conn, entity_id, live) != trow["role"]:
+            # re-filed meanwhile (a refund, a cost): no longer an owner
+            # transfer of this direction, whatever the history said
+            raise PairingChanged(_STALE, None)
+        if (now is None or live is None or hand["txn_id"] is not None
+                or hand.get("stands_alone") or now["state"] != expect
+                or now["txn_id"] != live):
+            raise PairingChanged(_STALE, now)
+        pressed = None
+        if expect == "repeats":
+            rec_id = next((t["owner_repeated"]["recorded_id"] for t in rows
+                           if t["id"] == live and t.get("owner_repeated")),
+                          None)
+            pressed = rec_id and conn.execute(
+                "SELECT * FROM equity_movement WHERE id = %s"
+                " AND entity_id = %s AND txn_id = %s FOR UPDATE",
+                (rec_id, entity_id, live)).fetchone()
+            if (not pressed or str(pressed["id"]) == str(hand["id"])
+                    or (recorded_id is not None
+                        and str(pressed["id"]) != str(recorded_id))):
+                raise PairingChanged(_STALE, now)
+        elif recorded_id is not None:
+            # a covers pair has no record to have seen
+            raise PairingChanged(_STALE, now)
+        tlabel = activity._mmddyy(now["date"])
+        out: dict = {}
+        if pressed is not None and pressed.get("stands_alone"):
+            # the transfer's record is the person's own earlier answer: it
+            # never moves. "Same" removes the new hand record; "other
+            # money" keeps both
+            if answer == "same":
+                conn.execute("DELETE FROM equity_movement WHERE id = %s",
+                             (hand["id"],))
+                activity.record(
+                    conn, actor, "business", "removed_repeat",
+                    target=live,
+                    label=f"{_said(hand)} (the transfer of {tlabel})",
+                    detail={"removed": _row(hand)})
+                return {"movement": _row(pressed),
+                        "removed": str(hand["id"])}
+            r = conn.execute(
+                "UPDATE equity_movement SET stands_alone = true WHERE id = %s"
+                " RETURNING *", (hand["id"],)).fetchone()
+            activity.record(conn, actor, "business", "kept_apart",
+                            target=live, label=_said(hand))
+            return {"movement": _row(r)}
+        if answer == "same":
+            if pressed is not None:
+                conn.execute("DELETE FROM equity_movement WHERE id = %s",
+                             (pressed["id"],))
+                out["removed"] = str(pressed["id"])
+            # linked AND answered: this record never moves, and a hand
+            # record of the same money typed later is asked about beside
+            # it as the one to remove (books.settled_transfers)
+            try:
+                with conn.transaction():
+                    r = conn.execute(
+                        "UPDATE equity_movement SET txn_id = %s,"
+                        " stands_alone = true WHERE id = %s RETURNING *",
+                        (live, hand["id"])).fetchone()
+            except psycopg.errors.UniqueViolation:
+                # a movement of another business on the transfer, met
+                # under the lock (the pairing leaves such a transfer out)
+                raise FrontedExpenseConflict(
+                    f"that transaction already has a {hand['kind']} "
+                    "recorded for another business")
+            out["movement"] = _row(r)
+            if pressed is not None:
+                activity.record(
+                    conn, actor, "business", "kept_as_record",
+                    target=live,
+                    label=f"{_said(hand)} (the transfer of {tlabel})",
+                    detail={"removed": _row(pressed)})
+            else:
+                activity.record(
+                    conn, actor, "business", "matched_transfer",
+                    target=live,
+                    label=f"{_said(hand)} to the transfer of {tlabel}")
+            return out
+        r = conn.execute(
+            "UPDATE equity_movement SET stands_alone = true WHERE id = %s"
+            " RETURNING *", (hand["id"],)).fetchone()
+        out["movement"] = _row(r)
+        activity.record(conn, actor, "business", "kept_apart",
+                        target=live, label=_said(hand))
+        if expect == "covers":
+            # the transfer is recorded as the button records it, unless
+            # another hand record is now taken to be it
+            out["recorded"] = None
+            out["pairing"] = None
+            books.refresh_owner_pairs(conn, entity_id, rows)
+            cov = trow.get("owner_covered")
+            if cov and cov.get("movement_id"):
+                out["pairing"] = movement_pairing(
+                    conn, entity_id, cov["movement_id"], rows)
+            else:
+                try:
+                    with conn.transaction():
+                        out["recorded"] = _record_transfer_row(
+                            conn, entity_id, trow, live)
+                except (FrontedExpenseConflict,
+                        psycopg.errors.UniqueViolation):
+                    pass
+        return out
+
+
+def _record_transfer_row(conn, entity_id: str, row: dict, live: str) -> dict:
+    """The movement the button writes for an owner transfer: money in as
+    a contribution, money out as a draw, at the row's own amount and
+    date."""
+    kind = "contribution" if row["role"] == "owner_in" else "draw"
+    return record_movement(conn, entity_id, kind=kind,
+                           amount=abs(row["amount"]), date=row["date"],
+                           txn_id=live,
+                           note=("owner transfer into the business"
+                                 if kind == "contribution"
+                                 else "owner transfer out of the business"))
+
+
 def record_owner_transfer(conn, entity_id: str, txn_id: str) -> dict:
     """Record an owner transfer on the business's books as what it is:
     money in as a contribution, money out as a draw, at the row's own
@@ -390,13 +782,27 @@ def record_owner_transfer(conn, entity_id: str, txn_id: str) -> dict:
             raise FrontedExpenseConflict(
                 f"that transfer is already recorded as a "
                 f"{row['owner_recorded']}: delete that movement first")
-        return record_movement(conn, entity_id, kind=kind,
-                               amount=abs(row["amount"]), date=row["date"],
-                               txn_id=live,
-                               note=("owner transfer into the business"
-                                     if kind == "contribution"
-                                     else "owner transfer out of the "
-                                          "business"))
+        if not row.get("owner_recorded"):
+            # a movement recorded by hand may already be its record
+            # (books.cover_owner_transfers); read under the lock, so one
+            # recorded since the list was read is seen
+            books.refresh_owner_pairs(conn, entity_id,
+                                      list(snapshot.values()))
+            covered = (snapshot[live] if live in snapshot
+                       else row).get("owner_covered")
+            if covered:
+                from . import activity
+                raise TransferMayBeRecorded(
+                    f"That transfer may already be recorded: the "
+                    f"{covered['kind']} of "
+                    f"{activity.money(covered.get('amount') or abs(row['amount']))}"
+                    f" for {activity._mmddyy(covered['date'])}. Update the "
+                    "app to answer, or delete that one first.",
+                    movement_pairing(conn, entity_id,
+                                     covered["movement_id"],
+                                     list(snapshot.values()))
+                    if covered.get("movement_id") else None)
+        return _record_transfer_row(conn, entity_id, row, live)
 
 
 def contribute_expense(conn, entity_id: str, txn_id: str, *,
@@ -433,7 +839,13 @@ def release_withdrawn_fronted(conn, txn_ids: list[str], *,
     — those its twin search found no re-numbered twin for — and the same
     `older_than_days`: a row withdrawn more recently can still be carried
     onto its twin, and the movement with it. Only posted rows the feed
-    itself withdrew qualify (see release_withdrawn_pairs). Each removal is
+    itself withdrew qualify (see release_withdrawn_pairs). A contribution
+    typed by hand and confirmed as the record of an owner transfer
+    (`stands_alone`, linked) is the person's own entry, not a fronted
+    cost: it is kept, stopped, as a draw is (COUNTS_IN_CAPITAL). So is a
+    contribution on a row of money IN: that row is an owner transfer and
+    the contribution its record (the button's), never the mirror of a
+    cost, which is money out. Each removal is
     written to the activity log with what it was, so it is never silent."""
     from . import activity
     ids = [i for i in dict.fromkeys(txn_ids or []) if i]
@@ -455,6 +867,8 @@ def release_withdrawn_fronted(conn, txn_ids: list[str], *,
                   JOIN transactions t ON t.id = m.txn_id
                   JOIN business_entity e ON e.id = m.entity_id
                  WHERE m.txn_id = ANY(%s) AND m.kind = ANY(%s)
+                   AND NOT m.stands_alone
+                   AND NOT {RECORDS_A_TRANSFER_IN}
                    AND t.removed = 1 AND t.pending = 0
                    AND t.raw ? '{_FEED_REMOVED_KEY}'{age}
                    AND e.status = 'active'
@@ -489,12 +903,15 @@ def _unlinked_params() -> tuple:
 def unlinked_fronted(conn) -> list[dict]:
     """Fronted movements whose charge no longer exists, newest first, on
     businesses that are not archived (an archived business's records are
-    kept as they are). Each row is the movement plus its business name."""
+    kept as they are). A stopped one is not listed: this is a review of
+    records still counted on capital, and that one counts nothing. Each
+    row is the movement plus its business name."""
     rows = conn.execute(
         f"""SELECT m.*, e.name AS entity_name
               FROM equity_movement m
               JOIN business_entity e ON e.id = m.entity_id
              WHERE {_UNLINKED_FRONTED}
+               AND m.stopped_at IS NULL
                AND e.status IS DISTINCT FROM 'archived'
              ORDER BY m.date DESC, m.created_at DESC""",
         _unlinked_params()).fetchall()
@@ -503,8 +920,9 @@ def unlinked_fronted(conn) -> list[dict]:
 
 def delete_unlinked_fronted(conn, movement_id: str) -> dict | None:
     """Remove one movement listed by unlinked_fronted. A movement still
-    linked to its charge, one entered by hand, or one on an archived
-    business is not removed. Returns the removed row, or None."""
+    linked to its charge, one entered by hand, a stopped one (not on the
+    list: it counts nothing) or one on an archived business is not
+    removed. Returns the removed row, or None."""
     from .entities import _valid_uuid, require_active
     if not _valid_uuid(movement_id):
         return None
@@ -513,7 +931,8 @@ def delete_unlinked_fronted(conn, movement_id: str) -> dict | None:
             f"""SELECT m.*, e.name AS entity_name
                   FROM equity_movement m
                   JOIN business_entity e ON e.id = m.entity_id
-                 WHERE m.id = %s AND {_UNLINKED_FRONTED}""",
+                 WHERE m.id = %s AND {_UNLINKED_FRONTED}
+                   AND m.stopped_at IS NULL""",
             (movement_id, *_unlinked_params())).fetchone()
         if r is None:
             return None
@@ -524,7 +943,8 @@ def delete_unlinked_fronted(conn, movement_id: str) -> dict | None:
             return None
         gone = conn.execute(
             f"""DELETE FROM equity_movement m
-                 WHERE m.id = %s AND {_UNLINKED_FRONTED}""",
+                 WHERE m.id = %s AND {_UNLINKED_FRONTED}
+                   AND m.stopped_at IS NULL""",
             (movement_id, *_unlinked_params())).rowcount
         if not gone:
             return None

@@ -5,11 +5,11 @@ stale-collector alert, the zombie-Item reaper, the installed gate's own
 sweeps, the never-confirmed freeze and the purge of lapsed deletions. A job
 has ONE timeout and a cron job is never retried, so a detection pass that
 runs long (a sick institution holding several Plaid calls to their client
-timeout, a big model backlog) used to cancel the job at the first await
-after the deadline: every later sweep was skipped, for every tenant, every
-night the slowness held. Snapshots got holes, dead Items kept billing,
-freezes and reminders never went out and lapsed deletions were never
-erased. A sweep that RAISES (the gate's, say) did the same to the ones
+timeout, a big model backlog) must not cancel the job at the first await
+after the deadline: every later sweep would be skipped, for every tenant,
+every night the slowness holds. Snapshots get holes, dead Items keep
+billing, freezes and reminders never go out and lapsed deletions are never
+erased. A sweep that RAISES (the gate's, say) must not do the same to the ones
 behind it.
 
 Pinned here: each step has its own time budget and its own failure guard,

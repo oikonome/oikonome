@@ -128,12 +128,13 @@ class NoCredentialReachesAViewer(unittest.TestCase):
         out = se.view_for("auditor", _view(_rich_cfg()))
         self.assertNotIn("smtp_user", out)
 
-    def test_the_owner_sees_the_relay_user_and_still_no_url_password(self):
+    def test_the_owner_sees_a_relay_user_masked_and_no_credential(self):
+        # the relay login can be the relay's API token, so even the owner
+        # reads only that one is set and its last four
         out = se.view_for("owner", _view(_rich_cfg()))
-        self.assertEqual(out["smtp_user"], TOKEN)
-        blob = json.dumps(out, default=str)
-        for s in (URL_PW, QS_KEY, API_KEY, SMTP_PW):
-            self.assertNotIn(s, blob)
+        self.assertIs(out["smtp_user_set"], True)
+        self.assertTrue(out["smtp_user"].endswith(TOKEN[-4:]))
+        self._assert_clean(out)
 
     def test_an_unclassified_key_is_withheld_from_all_but_the_owner(self):
         v = {"some_future_key": "x"}
@@ -285,9 +286,10 @@ class TheSettingsDoorAppliesTheTable(unittest.TestCase):
         self.assertNotIn(TOKEN, r.text)
         self.assertIs(r.json().get("smtp_user_set"), True)
 
-    def test_the_owner_still_reads_the_relay_user(self):
+    def test_the_owner_reads_that_a_relay_user_is_set_not_what_it_is(self):
         r = self.owner.get("/api/settings")
-        self.assertEqual(r.json().get("smtp_user"), TOKEN)
+        self.assertNotIn(TOKEN, r.text)
+        self.assertIs(r.json().get("smtp_user_set"), True)
 
 
 if __name__ == "__main__":

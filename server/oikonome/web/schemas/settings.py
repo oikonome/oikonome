@@ -39,6 +39,10 @@ class ManualAsset(Shape):
     # the day the item entered the household (its "owned since"): the
     # month it enters the net-worth trend; a value edit never moves it
     acquired_on: str | None = None
+    separate_loan: bool | None = None
+    """A typed-in mortgage only: true when the household says it is a
+    different loan from the linked mortgage, so it counts beside it.
+    Absent is false; a save that leaves it out keeps the stored mark."""
 
 
 class ScheduleEntry(Shape):
@@ -67,6 +71,10 @@ class CadenceReach(Shape):
     text: str
     """the Settings list line: "daily 9am", "daily 9am · +1 recipient",
     "daily 9am · nobody receiving it", or "daily email off"."""
+    why: str | None = None
+    """beside a cadence nobody receives, what keeps the recipient list's
+    addresses off it, in words ("your address is muted, an invite is not
+    accepted yet"); absent when the list names nothing"""
 
 
 class EmailReach(Shape):
@@ -207,6 +215,7 @@ class SettingsView(Shape):
     home_mobile: str | None
     timezone: str | None
     today_view: Literal["summary", "detail"] | None
+    budget_mode: Literal["one_number"] | None = None
     feedback_enabled: bool | None
     merchant_logos: bool | None
     advisory_fees: dict[str, float] | None
@@ -243,6 +252,9 @@ class SettingsView(Shape):
     email_schedule: EmailSchedule | None = None
     email_reach: EmailReach | None = None
     """who each cadence actually reaches — the owner's"""
+    loan_override_notes: list[str] | None = None
+    """the save's reply only: the overrides a save that gave two typed-in
+    loans their own names cleared, in words the page prints as sent"""
     llm_extra_body: str | None = None
     llm_backends: list[LlmBackend] = []
     llm_roles: dict[str, str] = {}

@@ -112,5 +112,47 @@ class BusinessFiguresTests(unittest.TestCase):
         self.assertEqual(sa["held"], 9000.0)
 
 
+
+class NothingOwedIsSaidOnlyWhenTrue(unittest.TestCase):
+    """Under a $0 estimate "Covered by" in green reads as if something were
+    covered. "nothing is owed" is the server's claim, made only when it is
+    true: the estimate is $0, no payment is due, and this page estimates
+    every tax the profit could owe. Every other $0 card says only what is
+    set aside."""
+
+    LOSS = {"total_estimated": 0.0, "quarterly": 0.0, "next_payment": 0.0,
+            "annualized_total": 0.0, "se_tax_applies": True,
+            "income_tax_rate": None, "net_profit": -1800.0,
+            "covered_profit": -1800.0}
+
+    def test_a_true_loss_says_nothing_is_owed_on_a_loss(self):
+        self.assertEqual(selfemploy.nothing_owed_words(self.LOSS),
+                         "nothing is owed on a loss")
+
+    def test_a_profitable_s_corp_with_no_rate_makes_no_claim(self):
+        est = {**self.LOSS, "se_tax_applies": False, "net_profit": 9000.0,
+               "covered_profit": 9000.0}
+        self.assertIsNone(selfemploy.nothing_owed_words(est))
+
+    def test_early_in_the_year_on_last_years_basis_makes_no_claim(self):
+        est = {**self.LOSS, "quarterly": 450.0, "next_payment": 450.0,
+               "annualized_total": 1800.0, "net_profit": 0.0,
+               "covered_profit": 0.0}
+        self.assertIsNone(selfemploy.nothing_owed_words(est))
+
+    def test_an_estimate_owed_makes_no_claim(self):
+        self.assertIsNone(selfemploy.nothing_owed_words(
+            {**self.LOSS, "total_estimated": 120.0}))
+
+    def test_both_clients_print_only_the_servers_words(self):
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        for rel in ("webapp/src/pages/Business.tsx",
+                    "mobile/src/app/business.tsx"):
+            src = (root / rel).read_text()
+            self.assertIn("nothing_owed", src, rel)
+            self.assertNotIn("nothing is owed", src, rel)
+
+
 if __name__ == "__main__":
     unittest.main()

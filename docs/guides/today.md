@@ -85,6 +85,19 @@ month's $2,000 left · 10 days left", or "$300 over the month's $2,000")
 today, the second the whole month's budget. That month figure opens the
 Budget page, where the month's bars and the plan live.
 
+### With a one-number budget
+
+If the household budgets by **One number** (see the Budget guide), the
+card is shorter. It says **"$1,870 of $2,000 left this month"** and
+**"$133 a day for the 14 days left"**, or **"Over by $130 this month"**
+once spending passes the figure. There are no category tiles and no
+"under budget": the verdict is On budget until you are over, then Over
+budget. The plan line reads as the sum itself, "$4,000 in − $1,500 bills
+− $500 savings = $2,000 for everything else", and the money map has one
+judged row, **Everything else**, which opens the purchases behind it.
+The daily email, the text, and the home-screen widget carry the same two
+sentences.
+
 ## The one number to hit
 
 On the **Summary** face (a new account opens on **Detail**; the **View** switch below changes it) the card shows it as literally one number: what's still
@@ -230,7 +243,10 @@ its + or −, adding up to the plan. The Bills row is the bills with a
 due date; envelopes, monthly and yearly, are the **Envelopes** row just
 under it: what the pools paid out this month of what they held, with
 "$Y still expected this month" in its caption while the month runs —
-the envelopes half of what the month still owes. **Each pool**, under
+the envelopes half of what the month still owes — and "set aside in the
+plan $S", the plan's monthly share of the pools. The two differ from
+the bar's right figure on purpose: a yearly pool's bar holds the rest of
+its year, while the plan sets aside a twelfth of it each month. **Each pool**, under
 the row, lists every pool by its own figures ("used $410 of $960 this
 year") and ends with what the plan sets aside for them each month. A
 pool paid in one go reads as a full bar, never as over; a charge past
@@ -275,7 +291,8 @@ Cash warnings have one home — the verdict card — and three states:
 
 Cash lives in one card: **checking now**, **card debt**, **paychecks
 still due** (the paychecks your income series still have due this
-month, each at its series' latest deposit, with up to three of the
+month, each at the size of its series' regular check (the latest
+deposit, less a bonus that came with it), with up to three of the
 dates; a paycheck already posted as pending counts as landed, not still
 due), **checking at month end**, and the forecast's **low point**, over a
 60-day chart. **Checking at month end** is the balance the cash timeline
@@ -399,6 +416,72 @@ bill you set up to pay one of your own accounts is walked like any bill.
 A savings plan you set up is in the forecast too; while one is, the line
 is not shown.
 
+When your bank moves money to savings on its own — a set amount after
+each paycheck, or at the start of each month whatever checking holds
+above a set balance — and it has done so at least three times in a row,
+the forecast moves it too, and a line says so: "This forecast includes
+your usual $310 transfer to Willow Savings after each paycheck." or "This
+forecast includes the transfer to Willow Savings at the start of each
+month of what checking holds above about $1,900." The money is still
+yours in savings; it is just not in checking. The first paycheck or month
+start that passes without the transfer takes it out of the forecast
+again. A transfer to another checking account is not counted this way,
+and neither is one to the account of a savings plan you set up (the plan
+already is). While a transfer like this is counted, the line about other
+transfers between your own accounts counts only the rest ("Other
+transfers between your own accounts are not in this forecast …"). On the
+phone the line is under **About this forecast**.
+
+If you are paid in many small deposits with no set day or amount —
+delivery or rideshare payouts, freelance work, tips — that no paycheck on
+the Bills page covers, the forecast counts that income at its slow pace:
+what a slower four weeks has brought over the last 16 weeks (one stretch
+of four weeks in five brought less). It is added at the end of each week,
+and a line names it: "This forecast counts your irregular income from
+Corvid Tutoring and Pebblebrook Deliveries at its slow pace: about $1,800
+every four weeks, where a usual four weeks has brought about $1,800." A
+payer counts once it has paid you in at least 6 of the last 12 weeks,
+so a tax refund or a one-time payment is never counted this way. A payer
+that goes quiet drops out once it has been silent longer than it usually
+is between payouts (one skipped payout is allowed, and never more than
+four weeks of quiet).
+A small side income beside a salary is left out, and so is a payer that
+pays the same amount on the same schedule every time — that is a
+paycheck: add it on the Bills page. While a paycheck you set up has
+missed its last payday, nothing is counted as irregular income, in case
+the paycheck is arriving under another name. On the phone the line is
+under **About this forecast**.
+
+A bonus or commission that has come on top of your paycheck about every
+three months, at least three times in a row, is counted too — at half
+its usual size, five days after it usually lands, and marked as an
+estimate on the timeline, because a bonus can come late, smaller or not
+at all. It is found even when your employer pays it under the same name
+as your paycheck: an extra deposit in a month that already had its
+paycheck, one clearly not the size of your check, or a bonus paid inside
+the payday deposit itself (a check well above the plain checks before
+it, about every three months). A paycheck that simply came a few days
+early or late, a raise, or a last check with a payout, is never taken
+for a bonus. A line says so: "This forecast expects about $1,800 from Acme
+Bonus on 08/23/26: half its usual size and a few days after it usually
+lands, since a bonus can come late, smaller or not at all." Once it
+lands (pending, or posted) it is in your balance and is not counted
+again. If that day passes without it, it leaves the forecast until the
+next one arrives, and for two weeks a line says so: "The bonus this
+forecast expected from Acme Bonus around 07/04/26 has not arrived;
+it is no longer counted." In "Why it missed" an expected bonus has its
+own line, Bonus.
+
+Irregular income already in today's balance — pending, or posted today —
+comes off the first weeks the forecast adds, so it is not counted twice.
+
+Income the forecast only estimates — irregular income at its slow pace,
+an expected bonus — is drawn on the chart, but the cash warning and the
+low points quoted for each view are worked out without it. If that income
+is what would keep you above $0, the warning still shows and says so:
+"Cash runs out around 08/25/26 (low -$550 on 08/25/26) unless the
+expected bonus from Acme Bonus arrives."
+
 Under each low point, a line says what that view still has on your
 cards that day ("with $2,950 still on your cards then"): paying at the
 due date keeps more in checking only by leaving more on the cards.
@@ -467,11 +550,13 @@ below $0, the cash warning speaks alone.
 **The forecast checks itself.** Every night the app keeps what the
 forecast said, and when each day it pointed at arrives it compares the
 prediction with your real checking balance. Once there are enough results,
-a line under the chart says how close it has landed ("Over the last 3
-months, the 14-day forecast landed within $… of your real balance 4 times
+a line under the chart says how close it has landed ("Over your last 13
+weeks, the 14-day forecast landed within $… of your real balance 4 times
 in 5. Over your last 13 weeks the 30-day forecast was typically within
-$…"), and the shaded band around each scenario becomes the forecast's
-own record: the range its past misses suggest. Until then the
+$…"), then how close the low it quoted has come ("Over your last 13
+weeks, the low point the forecast quoted was typically within $… of your
+real low, and your real low usually stayed above it."), and the shaded
+band around each scenario becomes the forecast's own record: the range its past misses suggest. Until then the
 heavier-month line stays, and for the first weeks a note says so ("The
 forecast now checks itself against your real balance each night; the
 first results show here in about 6 weeks."). Tap the line to see how it has done day by day and why

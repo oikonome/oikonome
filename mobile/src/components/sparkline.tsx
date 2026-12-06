@@ -13,6 +13,7 @@ import Svg, { Circle, Line, Polygon, Polyline } from "react-native-svg";
 import { StyleSheet, Text, View } from "react-native";
 
 import { chartSentence, chartTable, type ChartSeries } from "../lib/chart-summary";
+import { axisDayLabel } from "../lib/pure";
 import { C, money } from "../lib/theme";
 import { ShowNumbers } from "./show-numbers";
 
@@ -123,7 +124,7 @@ function Sparkline({ data: dataIn, second: secondIn, markX: markXIn,
   if (!g) return null;
   const { data, lo, hi, y, pts, ptsDash, pts2, ptsBand, zeroInRange, mark,
           evLines } = g;
-  const label = (d: string) => d.slice(5, 10).replace("-", "/");
+  const label = axisDayLabel;
   // the words read the series as sent, not the thinned drawing
   const named: ChartSeries[] = [{ name: legend?.[0] ?? subject, points: dataIn }];
   if (secondIn && secondIn.length >= 2)

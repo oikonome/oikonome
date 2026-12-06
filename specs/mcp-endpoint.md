@@ -116,7 +116,17 @@ No arguments. Returns:
   `counted_in_totals` is false, with `not_counted_because` (`hidden`,
   `linked copy`, `business`, `excluded`), for an account whose rows the
   money figures leave out however they are found.
-- `owners[]`: the owner labels the household uses (`data.list_owners`).
+- `owners[]`: every owner a row or an account may print
+  (`data.printed_owners`): once the household lists two or more active
+  people (specs/person-attribution.md) each person's name — a former
+  member's too, since their rows still print it — and then `Shared`;
+  else the owner labels in use. Each is a value the `owner` filter takes.
+
+Once people are shown, an account's `owner` is its person's name
+(`people.group_person`, so a linked group reads one person), `Shared` for
+an account Shared on purpose and null for one never answered
+(`data.account_owner_words`); below two people it is the account's owner
+label. The old label columns are not read once people are shown.
 
 Built on `data.accounts_detail(counts=False)`, `links.shadow_ids`,
 `budget.excluded_account_ids`, `integrations.connection_freshness` (the
@@ -130,8 +140,9 @@ Arguments (all optional): `start_date`, `end_date` (ISO dates, inclusive),
 here), `category` (a category exactly as a reply returns it; `?` is
 uncategorized), `merchant` (a name exactly as a reply returns it in
 `payee` or `top_merchants`), `account_ids[]` (opaque ids from
-`get_overview`, at most 50), `owner` (an owner label as `get_overview`
-returns it), `min_amount` / `max_amount` (bounds on the
+`get_overview`, at most 50), `owner` (one owner: a name as
+`get_overview` or a row returns it, or `Shared`; once people are shown it
+needs both dates, see **Owner**), `min_amount` / `max_amount` (bounds on the
 transaction's size, `ABS(amount)`), `direction` (`out` | `in`),
 `spending_only` (only rows the budget counts as spending), `limit` (1–100,
 default 25), `offset` (0–10,000).
@@ -161,9 +172,57 @@ Returns:
   compares — the stored category (two spellings of one category are two
   entries with the same `label`) and the name a row is shown under — and
   a value that left through `clean_text` is resolved back to the stored
-  value that cleans to it. So any `category`, `merchant` or `owner` a
-  reply hands out, passed back as that filter, finds exactly the rows and
-  the money it was given for.
+  value that cleans to it. So any `category` or `merchant` a reply hands
+  out, passed back as that filter, finds exactly the rows and the money
+  it was given for. An `owner` round-trips by name: every name
+  `get_overview` lists or a row prints (a former member's included) and
+  `Shared`, passed back with a date range, finds the rows that are
+  theirs. The words a divided charge prints ("60 % Alex, 40 % Sam") are
+  not an owner; each name in them is, and finds the charge.
+- **Owner.** Below two active people `owner` filters and prints the
+  owner label (a charge's own, else its account's), over any dates or
+  none. Once people are shown it reads whose the charge is, as every
+  page decides it (`attribution.shares_for`), and the old labels are
+  read by nothing (`data._owners_sql`):
+  - The owner is one person's name — a live person's or a former
+    member's, since their accounts and charges still print it
+    (`data.owner_people`) — or a word meaning everyone (`Shared`). Any
+    other words, a divided charge's printed words among them, are
+    refused with a sentence saying so; they never fall back to the old
+    label. A name is the only key: when a former member and a live
+    person carry the same name, it finds the rows of both.
+  - Both `start_date` and `end_date` are required, at most 366 days
+    apart (`data.OWNER_FILTER_DAYS`); a search by owner without them, or
+    over a longer range, is refused with a sentence saying so. Whose a
+    charge is gets decided row by row in memory, so the filter reads a
+    stated range and never the whole ledger, on every call and every
+    page. The month browse's person filter has the same kind of bound
+    (`attribution.FILTER_DAYS`).
+  - It finds the rows any of whose lines are theirs. With `category` as
+    well, a hand-split charge is found only when a line of that category
+    is theirs, so the part the figures then count is never only another
+    person's line. (Every line of that category on the charge is
+    counted, so two lines of one category given to different people on
+    one charge count together.)
+  - A row's `owner` is the person's name or `Shared`; a charge divided
+    between people prints each with their percent ("60 % Alex, 40 % Sam",
+    to two decimals as the row's own words print it) and a split charge
+    whose lines differ names everyone its lines do; either is found under
+    each name.
+  - Without `category`, the totals and groupings under an owner filter
+    are of the matched rows whole, as under any filter: a charge divided
+    between people by percent, or split into lines that are different
+    people's, counts in full for each of them. The figures divided by
+    person are the pages' (Spending, Budget, Bills, Merchants), not this
+    tool's.
+  - The reply says so: under an owner filter by person it carries
+    `divided_rows_counted_whole`, how many of the matched rows are
+    partly someone else's (0 when none), and when that is not zero
+    `note` says the totals and groupings are more than the owner's own
+    part and that the same rows count again under each other name. With
+    `category`, only a split charge's lines of that category decide it.
+    The `owner` argument's description says the same before the call.
+    The field is absent without an owner filter and below two people.
 - `left_out_of_totals`: how many matched rows the money figures leave out
   (a business's money, or rows on accounts the household excludes, hides
   or holds as a linked copy). When it is not zero, `note` says so: those
@@ -182,7 +241,7 @@ spending only) and an `offset`. Under `groups` the count, the in / out
 totals and every grouping filter by the search's own predicate in SQL
 rather than by its matched id list, and the id list is fetched no
 further than the page's last row; a pinned test holds the statement
-count (26 for an unfiltered search) and that no id list longer than a
+count (27 for an unfiltered search) and that no id list longer than a
 page is sent.
 
 ## One snapshot, read only, bounded

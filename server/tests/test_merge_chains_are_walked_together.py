@@ -1,7 +1,7 @@
 """Many merge chains are walked in one batch, with the per-id walk's answers.
 
-A pass that asks for the survivors of a bank line's merchants used to walk
-each id's merged-into chain on its own: one query per hop per id. The batch
+A pass that asks for the survivors of a bank line's merchants does not walk
+each id's merged-into chain on its own, one query per hop per id. The batch
 walk must give exactly the answer the single walk gives for every id — the
 end of a chain, the stopping point of a cycle (which depends on where the
 walk started), None for an id that names no merchant — while its query

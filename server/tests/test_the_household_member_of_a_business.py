@@ -1,7 +1,7 @@
 """One member of a business is the household; its share is the figure.
 
-A multi-member LLC's estimate used to cover every member and say so,
-because nothing recorded which member this household is. Marking a
+A multi-member LLC's estimate covers every member, and says so, while
+nothing records which member this household is. Marking a
 member as the household makes the estimate's headline that member's
 share of the tax (their SE tax on their share of the profit, the rate on
 that share) with the business total beside it, and the capital account

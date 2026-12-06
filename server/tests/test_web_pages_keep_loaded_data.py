@@ -16,7 +16,9 @@ import unittest
 
 import oikonome
 
-_SRC = pathlib.Path(oikonome.__file__).parent.parent.parent / "webapp" / "src"
+_ROOT = pathlib.Path(oikonome.__file__).parent.parent.parent
+_SRC = _ROOT / "webapp" / "src"
+_PHONE = _ROOT / "mobile" / "src"
 
 # an early return or a render-nothing gate on a bare isError
 _BAD = re.compile(r"if \(\s*(\w+)\.isError\s*\)|"
@@ -34,6 +36,21 @@ class WebPagesKeepLoadedData(unittest.TestCase):
             for n, line in enumerate(p.read_text().splitlines(), 1):
                 if _BAD.search(line):
                     bad.append(f"{p.relative_to(_SRC)}:{n}: {line.strip()}")
+        self.assertEqual(bad, [], "gate on isLoadingError instead:\n"
+                         + "\n".join(bad))
+
+    def test_no_phone_screen_gates_on_a_bare_isError(self):
+        # the phone refetches on every return to the foreground, so a
+        # failed refetch there is the common case, not the rare one
+        if not _PHONE.exists():
+            self.skipTest("mobile/ not present")
+        bad = []
+        for p in sorted(_PHONE.rglob("*.tsx")):
+            if p.name == "_layout.tsx":
+                continue
+            for n, line in enumerate(p.read_text().splitlines(), 1):
+                if _BAD.search(line):
+                    bad.append(f"{p.relative_to(_PHONE)}:{n}: {line.strip()}")
         self.assertEqual(bad, [], "gate on isLoadingError instead:\n"
                          + "\n".join(bad))
 

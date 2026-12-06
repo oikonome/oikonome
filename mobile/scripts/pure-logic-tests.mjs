@@ -21,7 +21,7 @@ import { alertSections, withLiveLinks, historyToggleLabel, accountTheme, themeFo
          mergeIncomeScenarios, monogram,
          monthYear, serverUrlVerdict, lastSyncPhrase, mergeSavingsGoals,
          money, moneyParam, numv, pyround, resolveFace, span, trendRangeOf, whatIfQuery,
-         withDayHeads, SIGN_IN_AGAIN, twoFactorRecheck }
+         withDayHeads, dayHeadCount, dayRowsWithoutRow, SIGN_IN_AGAIN, twoFactorRecheck }
   from "../src/lib/pure.ts";
 import { LINK_POLL_FAST_MS, LINK_POLL_MS, linkPollWait, pendingLinkLine }
   from "../src/lib/pure.ts";
@@ -97,6 +97,23 @@ test("widget: the number is the hero's headline in whole dollars", () => {
   assert.equal(f.stale, false);
   assert.deepEqual(f.chips, [{ text: "Groceries $22 today", neg: false },
                              { text: "Gas over by $8", neg: true }]);
+});
+
+test("widget: a one-number month prints the server's two sentences", () => {
+  const f = glanceFace({ glance: glance({ budget_mode: "one_number",
+    pace_line: "$1,870 of $2,000 left this month",
+    day_line: "$133 a day for the 14 days left", chips: [] }),
+    fetched_at: 5 }, true, 5);
+  assert.equal(f.pace, "$1,870 of $2,000 left this month");
+  assert.equal(f.sub, "$133 a day for the 14 days left");
+  assert.deepEqual(f.chips, []);
+  // over its figure: the month's sentence, and no per-day line
+  const o = glanceFace({ glance: glance({ budget_mode: "one_number",
+    verdict: "OVER BUDGET", pace_line: "Over by $130 this month",
+    day_line: null, chips: [] }), fetched_at: 5 }, true, 5);
+  assert.equal(o.tone, "bad");
+  assert.equal(o.pace, "Over by $130 this month");
+  assert.equal(o.sub, "");
 });
 
 test("widget: over is red, the bar is full and the sub-line says by how much", () => {
@@ -693,6 +710,53 @@ test("a day cut short prints the server's whole-day spend, not the rows so far",
   const [head] = withDayHeads(rows, { "2026-08-13": 340, "2026-08-12": 9 });
   assert.equal(head.count, 8);
   assert.equal(head.spent, 340);
+});
+
+test("a day the loaded pages cut says how many of its rows are shown", () => {
+  // a search's pile holds 2 of the day's 5 rows; the whole-day spend
+  // beside the count is the server's, so the count must not claim 2
+  const rows = [tx("a", "2026-05-21", 41), tx("b", "2026-05-21", 17),
+                tx("c", "2026-05-20", 8)];
+  const out = withDayHeads(rows, { "2026-05-21": 230, "2026-05-20": 8 },
+                           { "2026-05-21": 5, "2026-05-20": 1 });
+  assert.equal(out[0].count, 2);
+  assert.equal(out[0].of, 5);
+  assert.equal(dayHeadCount(out[0].count, out[0].of),
+               "2 of 5 transactions shown");
+  assert.equal(dayHeadCount(out[3].count, out[3].of), "1 transaction");
+  // an older server sends no day_rows: the rows listed, as before
+  const old = withDayHeads(rows, { "2026-05-21": 230 });
+  assert.equal(old[0].of, 2);
+  assert.equal(dayHeadCount(old[0].count, old[0].of), "2 transactions");
+  // a count below the rows listed never shrinks the header
+  const [low] = withDayHeads(rows, null, { "2026-05-21": 1 });
+  assert.equal(dayHeadCount(low.count, low.of), "2 transactions");
+});
+
+test("a row removed on the detail screen leaves the cut day's count true", () => {
+  // a search cut a day of 5 rows: page 1 holds 2 of them, page 2 the rest
+  const q = { q: "bramble", acct: "" };
+  const p1 = { rows: [tx("a", "2026-05-21", 41), tx("b", "2026-05-21", 17)],
+               day_rows: { "2026-05-21": 5 } };
+  const p2 = { rows: [tx("c", "2026-05-21", 8), tx("d", "2026-05-21", 6),
+                      tx("e", "2026-05-21", 3), tx("f", "2026-05-20", 2)],
+               day_rows: { "2026-05-21": 5, "2026-05-20": 1 } };
+  // another query that never held the row keeps its count
+  const other = { rows: [tx("x", "2026-05-21", 9)],
+                  day_rows: { "2026-05-21": 3 } };
+  const changed = dayRowsWithoutRow([
+    [["transactions", { ...q, page: "1" }], p1],
+    [["transactions", { ...q, page: "2" }], p2],
+    [["transactions", { q: "tinderleaf", acct: "", page: "1" }], other],
+  ], "b");
+  assert.equal(changed.length, 2);
+  assert.deepEqual(changed.map(([, p]) => p.day_rows["2026-05-21"]), [4, 4]);
+  assert.equal(changed[1][1].day_rows["2026-05-20"], 1);
+  // the pile without the row: 1 of the day's 4 listed on page 1 alone
+  const [head] = withDayHeads([p1.rows[0]], null, changed[0][1].day_rows);
+  assert.equal(dayHeadCount(head.count, head.of), "1 of 4 transactions shown");
+  // a row no cached page holds changes nothing
+  assert.equal(dayRowsWithoutRow([[["transactions", q], p1]], "zz").length, 0);
 });
 
 test("each day reads its own figure, and nothing is added up on the phone", () => {
@@ -1367,6 +1431,16 @@ for (const [side, m] of BIZ_SIDES) {
                  "");
   });
 
+  test(`${side}: a row nobody classified says its bucket was not chosen`, () => {
+    assert.equal(m.bizUnchosen({ bucket: null, undecided: true }), true);
+    // chosen operating with no line: the line picker says it waits
+    assert.equal(m.bizUnchosen({ bucket: "operating", undecided: true }),
+                 false);
+    assert.equal(m.bizUnchosen({ bucket: null, undecided: false }), false);
+    // an older server sends no mark
+    assert.equal(m.bizUnchosen({ bucket: null }), false);
+  });
+
   test(`${side}: a bucketed cost with no line is offered one`, () => {
     const r = (bucket, line, amount = 40) =>
       ({ amount, bucket, sched_c_line: line });
@@ -1407,6 +1481,42 @@ for (const [side, m] of BIZ_SIDES) {
   });
 }
 
+for (const [side, m] of BIZ_SIDES) {
+  test(`${side}: a hand record and its transfer are asked about in plain words`, () => {
+    assert.equal(m.bizPairingQuestion({ state: "covers", kind: "contribution",
+      amount: 860, handDate: "2031-05-06", bankDate: "2031-05-09" }),
+      "Is this the contribution of $860 recorded for 05/06?");
+    assert.equal(m.bizPairingQuestion({ state: "repeats",
+      kind: "distribution", amount: 1460.5, handDate: "2031-07-14",
+      bankDate: "2031-07-14", recordedKind: "draw" }),
+      "Counted once: the transfer of 07/14 was also recorded as a "
+      + "$1,460.50 draw. Same money?");
+    // across New Year: both dates, and the year the money counts in
+    assert.equal(m.bizPairingQuestion({ state: "repeats", kind: "draw",
+      amount: 640, handDate: "2031-01-01", bankDate: "2030-12-28",
+      recordedKind: "draw" }),
+      "Counted once: the transfer of 12/28 was also recorded as a $640 "
+      + "draw. The bank dated it 12/28, last year: it counts in 2031, the "
+      + "year of 01/01. Same money?");
+    assert.equal(m.bizPairingQuestion({ state: "covers", kind: "draw",
+      amount: 640, handDate: "2030-12-28", bankDate: "2031-01-01" }),
+      "Is this the draw of $640 recorded for 12/28? The bank dated it "
+      + "01/01, next year: it counts in 2030, the year of 12/28.");
+    assert.deepEqual(m.bizPairingAnswers("covers"),
+                     ["Yes, same money", "No, other money"]);
+    assert.deepEqual(m.bizPairingAnswers("repeats"),
+                     ["Same — keep this one", "No, other money"]);
+    // the transfer's record is an earlier answer: "same" removes this row
+    assert.deepEqual(m.bizPairingAnswers("repeats", true),
+                     ["Same — remove this one", "No, other money"]);
+    assert.equal(m.bizQuestionsNote(1), "· 1 question");
+    assert.equal(m.bizQuestionsNote(3), "· 3 questions");
+    // nothing waits, or an older server sent no count
+    assert.equal(m.bizQuestionsNote(0), "");
+    assert.equal(m.bizQuestionsNote(undefined), "");
+  });
+}
+
 test("the two copies of the business rules are the same text", () => {
   const web = readFileSync(
     new URL("../../webapp/src/bizmath.ts", import.meta.url), "utf8");
@@ -1415,7 +1525,8 @@ test("the two copies of the business rules are the same text", () => {
                     "bizTaxYears", "bizDefaultTaxYear",
                     "bizShownBucket", "bizNeedsLine", "numberDraft",
                     "numberFieldsPatch",
-                    "bizMemberDoorMissing"]) {
+                    "bizMemberDoorMissing", "bizPairingQuestion",
+                    "bizPairingAnswers", "bizQuestionsNote"]) {
     const body = (src) => {
       const i = src.indexOf(`export function ${fn}`);
       return src.slice(i, src.indexOf("\n}\n", i));
@@ -2576,7 +2687,7 @@ test("pushStillLive: a dead or missing row re-registers", () => {
   // token rotated, server changed, or signed in afresh (hint cleared)
   assert.equal(pushStillLive("u t", "u t2", me("on")), false);
   assert.equal(pushStillLive(null, "u t", me("on")), false);
-  // no roster to check against: send, as every launch used to
+  // no roster to check against: send
   assert.equal(pushStillLive("u t", "u t", null), false);
   assert.equal(pushStillLive("u t", "u t", []), false);
 });
@@ -5229,6 +5340,34 @@ test("ledger and business-book downloads are owner-only on both clients", () => 
 
 import { describedChoiceOptions, planUnplaced } from "../src/lib/pure.ts";
 
+// The server lets every role change its own sign-in address (it is one of
+// the caller's-own-account doors), and a bounced mailbox sends a view-only
+// login to "fix your address". Both clients must draw the address card for
+// it, and the web's delivery card beside its Email section. Read from
+// source: the gate is a render condition no test can call.
+test("a view-only login is offered its own address change on both clients", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  const phone = read("../src/app/security.tsx");
+  assert.ok(/<EmailCard\b/.test(phone), "security.tsx: EmailCard not found");
+  assert.ok(!/mayEdit\s*&&\s*<EmailCard/.test(phone),
+            "security.tsx: the address card must not hide from a viewer");
+  const web = read("../../webapp/src/pages/Settings.tsx");
+  const from = web.indexOf("if (viewer)\n    return (");
+  const to = web.indexOf("// The demo instance is READ-ONLY", from);
+  assert.ok(from >= 0 && to > from, "Settings.tsx: viewer branch not found");
+  const branch = web.slice(from, to);
+  assert.ok(/<EmailCard\b/.test(branch),
+            "Settings.tsx: the viewer's Security section offers EmailCard");
+  assert.ok(/<DeliveryProblemCard\b/.test(branch),
+            "Settings.tsx: the viewer's Email section says mail is not arriving");
+});
+
+// The import door refuses a ZIP that is not a household export BEFORE it
+// asks for a step-up, because the proof can be a single-use recovery code.
+// A client that raises the sheet before sending the file spends the proof
+// on an archive that restores nothing, so both send first and let the
+// refusal-then-retry path ask.
+
 test("cards sharing a name are told apart in the plan's choice picker", () => {
   // invented accounts: two cards stored as the same "Visa …1111"
   const card = { name: "Visa …1111", mask: null };
@@ -6228,7 +6367,7 @@ test("the phone's fallback chains and client sums are gone", () => {
   assert.match(reimb, /p\.received_pct/);
   assert.doesNotMatch(reimb, /Math\.round\(100 \*/);
   // the day dividers take the server's whole-day figure
-  assert.match(txns, /withDayHeads\(rows, daySpendMap\)/);
+  assert.match(txns, /withDayHeads\(rows, daySpendMap, dayRowsMap\)/);
   assert.match(txns, /day_spend/);
   assert.match(txns, /listedSpendWord\(/);
   assert.equal(typeof pureModule.trendWindow, "undefined");
@@ -6797,4 +6936,993 @@ test("the Envelopes row opens its pools as a list, as sent", () => {
   assert.deepEqual(pureModule.billsTableLines({ table: {
     rows: [], outside_heading: null, outside: [] } }).toggle,
     ["How this adds up", "Hide how this adds up"]);
+});
+
+test("a chart's end label names a month point by its month and year", async () => {
+  const { axisDayLabel } = await import("../src/lib/pure.ts");
+  // a yearly or monthly series over decades: "06" alone said nothing,
+  // and "06/41" reads as a day beside a day chart's MM/DD
+  assert.equal(axisDayLabel("2041-06"), "Jun '41");
+  assert.equal(axisDayLabel("2039-12"), "Dec '39");
+  // a dated point keeps its month and day
+  assert.equal(axisDayLabel("2026-08-13"), "08/13");
+});
+
+import { RECEIPT_MAX_BYTES, RECEIPT_PHOTO_QUALITY, receiptTooLarge }
+  from "../src/lib/pure.ts";
+
+test("a receipt over the server's cap is refused on the phone, saying the cap", () => {
+  // the server's receipts.MAX_IMAGE: one figure, both doors
+  assert.equal(RECEIPT_MAX_BYTES, 5 * 1024 * 1024);
+  // re-encoded below the pickers' old 0.8 — the picker cannot resize, so
+  // quality is the one lever that keeps a large photo under the cap
+  assert.ok(RECEIPT_PHOTO_QUALITY > 0 && RECEIPT_PHOTO_QUALITY < 0.8);
+  // a size the picker did not report is the server's to judge
+  for (const n of [undefined, null, NaN, 0, 1200, RECEIPT_MAX_BYTES])
+    assert.equal(receiptTooLarge(n), null, String(n));
+  const said = receiptTooLarge(RECEIPT_MAX_BYTES + 1);
+  assert.ok(said && /5 MB/.test(said), said);
+});
+
+// ---- one-tap settings saves: the later tap is the later commit ----
+// The Today face, the theme chips and the home-page picker each save one
+// key. Sent as requests of their own, two taps a moment apart can commit
+// in either order and store the older choice; through the settings queue
+// the second is not sent until the first has answered.
+test("one-tap settings saves go through the settings queue", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  const direct = /saveSettings\(\s*qc\s*,\s*(?:client!?\s*,\s*)?\{\s*(?:today_view|theme|\[key\])\s*:/;
+  for (const f of ["../src/app/(tabs)/index.tsx", "../src/app/settings.tsx",
+                   "../src/app/welcome.tsx", "../../webapp/src/pages/Today.tsx",
+                   "../../webapp/src/App.tsx", "../../webapp/src/pages/Settings.tsx"])
+    // a save inside a useMutation's mutationFn is queued by its scope
+    for (const m of read(f).matchAll(new RegExp(direct, "g")))
+      assert.ok(read(f).slice(Math.max(0, m.index - 60), m.index)
+                  .includes("mutationFn"),
+                `${f} sends a one-tap save unqueued`);
+  for (const f of ["../src/lib/cache.ts", "../../webapp/src/api/cache.ts"]) {
+    const src = read(f);
+    const i = src.indexOf("export function useQueuedSettingsSave");
+    assert.ok(i >= 0, `${f}: no queued save`);
+    assert.match(src.slice(i, i + 400), /scope: SETTINGS_SAVES/, f);
+  }
+});
+
+test("a scoped save is not sent until the one before it has answered", async () => {
+  const { MutationObserver, QueryClient } = await import("@tanstack/query-core");
+  const qc = new QueryClient();
+  const order = [];
+  let release;
+  const first = new Promise((r) => { release = r; });
+  const run = (v, wait) => new MutationObserver(qc, {
+    scope: { id: "settings-email" },
+    mutationFn: async () => { order.push(`sent ${v}`); await wait;
+                              order.push(`answered ${v}`); },
+  }).mutate(v);
+  const a = run("dark", first);
+  const b = run("light", Promise.resolve());
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(order, ["sent dark"]);
+  release();
+  await Promise.all([a, b]);
+  assert.deepEqual(order, ["sent dark", "answered dark", "sent light",
+                           "answered light"]);
+});
+
+// ---- a settings save queued behind another survives neither as a ghost
+// on disk nor as a save that never runs ----
+import { dehydrate, hydrate, MutationObserver } from "@tanstack/react-query";
+import { clearForLock, dropRestoredWrites, persistedWrites }
+  from "../src/lib/saves-across-lock.ts";
+
+const QUEUE = { id: "settings-queue" };
+function queuedSave(qc, calls) {
+  const obs = new MutationObserver(qc, { scope: QUEUE, mutationFn: (v) =>
+    new Promise((res, rej) => calls.push({ v, ok: () => res(v), fail: rej })) });
+  return obs;
+}
+
+test("writes: a save waiting its turn is never written to the disk copy", async () => {
+  const qc = new AppQueryClient();
+  const calls = [];
+  const a = queuedSave(qc, calls), b = queuedSave(qc, calls);
+  a.mutate("first").catch(() => {}); b.mutate("second").catch(() => {});
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(b.getCurrentResult().isPaused, true);
+  const out = dehydrate(qc, persistedWrites);
+  assert.deepEqual(out.mutations, []);
+  calls[0].ok(); await tick(); calls[1]?.ok(); await tick();
+});
+
+test("writes: a save restored from an older disk copy does not hold the queue", async () => {
+  // what a build that persisted waiting saves left on disk
+  const old = new AppQueryClient();
+  const calls = [];
+  queuedSave(old, calls).mutate("first").catch(() => {});
+  queuedSave(old, calls).mutate("second").catch(() => {});
+  await tick();
+  const disk = JSON.parse(JSON.stringify(dehydrate(old)));
+  assert.equal(disk.mutations.length, 1);
+  const qc = new AppQueryClient();
+  hydrate(qc, disk);
+  dropRestoredWrites(qc);
+  const later = [];
+  queuedSave(qc, later).mutate("after relaunch").catch(() => {});
+  await tick();
+  assert.equal(later.length, 1, "a later save runs at once");
+  later[0].ok(); calls[0].ok(); await tick(); calls[1]?.ok(); await tick();
+});
+
+test("writes: the lock keeps a queued save in line, so it runs or fails visibly", async () => {
+  const qc = new AppQueryClient();
+  const calls = [];
+  const a = queuedSave(qc, calls), b = queuedSave(qc, calls);
+  a.mutate("first").catch(() => {});
+  const second = b.mutate("second").catch(() => {});
+  await tick();
+  qc.setQueryData(["settings"], { theme: "dark" });
+  clearForLock(qc);
+  assert.equal(qc.getQueryData(["settings"]), undefined, "read data is gone");
+  calls[0].ok(); await tick(); await tick();
+  assert.equal(calls.length, 2, "the queued save got its turn");
+  calls[1].fail(new Error("offline")); await second; await tick();
+  assert.equal(b.getCurrentResult().isError, true, "its failure reaches the screen");
+  // settled writes are not kept across the lock
+  clearForLock(qc);
+  assert.equal(qc.getMutationCache().getAll().length, 0);
+});
+
+// ---- a finished restore leaves no read from before it on either client ----
+// A restore replaces settings, goals, bills and the AI routes as well as the
+// ledger; refreshing only the ledger keys at its START cached half-restored
+// figures and kept every other screen on the old household.
+test("restore: both clients refresh every read when the restore settles", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  for (const f of ["../src/lib/cache.ts", "../../webapp/src/api/cache.ts"]) {
+    const src = read(f);
+    const i = src.indexOf("export function invalidateAfterRestore");
+    assert.ok(i >= 0, `${f}: no restore refresh`);
+    const body = src.slice(i, src.indexOf("\n}\n", i));
+    assert.match(body, /removeQueries\(/, `${f}: unshown reads kept`);
+    assert.match(body, /invalidateQueries\(\)/, `${f}: not every key refetched`);
+    assert.match(body, /invalidateAiRoute\(qc\)/, `${f}: AI route not re-read`);
+  }
+  for (const [f, card] of [["../src/app/imports.tsx", "RestoreProgressLine"],
+                           ["../../webapp/src/pages/Import.tsx", "RestoreProgressCard"]]) {
+    const src = read(f);
+    const def = src.slice(src.indexOf(`function ${card}(`));
+    assert.match(def.slice(0, 1500), /onDone\(\)/, `${f}: ${card} never reports the end`);
+    assert.match(src, new RegExp(`<${card} onDone=\\{[^}]*(invalidateAfterRestore|restoreSettled)`),
+                 `${f}: the restore's end does not refresh everything`);
+    if (f.endsWith("imports.tsx"))
+      assert.match(src, /restoreSettled = useCallback\(\(\) => invalidateAfterRestore\(qc\)/);
+  }
+});
+
+test("a card user is named by its letter on its card, never by a name", () => {
+  assert.equal(pureModule.cardUserWords({
+    label: "Card user A on Blue card", charges: 31,
+    latest: { date: "2026-03-07", amount: 40, what: "Corner Gym" } }),
+    "Card user A on Blue card: 31 charges, latest Corner Gym $40.00 on 03/07");
+  assert.equal(pureModule.cardUserWords({
+    label: "Card user B on Blue card", charges: 1, latest: null }),
+    "Card user B on Blue card: 1 charge");
+});
+
+test("an Amazon account is listed by its label with its orders", () => {
+  assert.equal(pureModule.amazonWords({ account: "amz-one", orders: 12,
+                                        charges: 11 }),
+               "Amazon amz-one: 12 orders, 11 charges");
+  assert.equal(pureModule.amazonWords({ account: "amz-two", orders: 1,
+                                        charges: 1 }),
+               "Amazon amz-two: 1 order, 1 charge");
+  assert.equal(pureModule.amazonOpenLine(1), "1 Amazon account has no person yet");
+  assert.equal(pureModule.amazonOpenLine(2), "2 Amazon accounts have no person yet");
+});
+
+test("an Amazon account named from a day says so and where earlier orders go", () => {
+  assert.equal(pureModule.amazonStartWords("Sam", "2025-01-15"),
+               "Sam from 01/15/25 — earlier orders follow the card");
+  assert.equal(pureModule.amazonStartWords("Alex", null), "Alex");
+  assert.equal(pureModule.amazonStartWords("Shared", undefined), "Shared");
+});
+
+test("the setup's line counts the accounts and card users still open", () => {
+  assert.equal(pureModule.peopleOpenLine(3, 1),
+               "3 accounts and 1 card user have no person yet");
+  assert.equal(pureModule.peopleOpenLine(1, 0), "1 account has no person yet");
+  assert.equal(pureModule.peopleOpenLine(0, 2), "2 card users have no person yet");
+  assert.equal(pureModule.peopleOpenLine(0, 0), "");
+});
+
+// ---- the store and category person rules: a split is asked about only
+// when it adds to exactly 100, in whole hundredths; the dry run's count
+// is said before a save, in the same words on the web ----
+import * as personRules from "../src/lib/person-rules.ts";
+
+test("a rule's split adds in hundredths, so thirds that make 100 are 100", () => {
+  const p = (pct, member) => ({ member, pct });
+  assert.equal(personRules.splitTotal([p("33.33", "a"), p("33.33", "b"),
+                                       p("33.34", "c")]), 100);
+  assert.equal(personRules.splitProblem([p("33.33", "a"), p("33.33", "b"),
+                                         p("33.34", "c")]), null);
+  assert.equal(personRules.splitProblem([p("50", "a"), p("50", "shared")]),
+               null);
+  assert.equal(personRules.splitTotal([p("40", "a"), p("", "b")]), 40);
+});
+
+test("a rule's split that cannot be saved says why, never evens out", () => {
+  const p = (pct, member) => ({ member, pct });
+  assert.equal(personRules.splitProblem([p("100", "a")]),
+               "A split needs two or more people.");
+  assert.equal(personRules.splitProblem([p("50", "a"), p("50", "a")]),
+               "Name each person once.");
+  assert.equal(personRules.splitProblem([p("0", "a"), p("100", "b")]),
+               "Each part is a percent above 0, with at most two decimals.");
+  assert.equal(personRules.splitProblem([p("12.345", "a"), p("87.655", "b")]),
+               "Each part is a percent above 0, with at most two decimals.");
+  assert.equal(personRules.splitProblem([p("60", "a"), p("30.5", "b")]),
+               "The parts add to 90.5 % — they must add to exactly 100.");
+  assert.equal(personRules.splitProblem([p("70", "a"), p("40", "b")]),
+               "The parts add to 110 % — they must add to exactly 100.");
+});
+
+test("a rule's parts go to the door with Shared as a null member", () => {
+  assert.deepEqual(personRules.partsForServer([
+    { member: "shared", pct: "25" }, { member: "m1", pct: "75" }]),
+    [{ member: null, pct: 25 }, { member: "m1", pct: 75 }]);
+});
+
+test("a rule's people read as one name, Shared, or each part's percent", () => {
+  const nameOf = (id) => ({ m1: "Sam", m2: "Alex" })[id];
+  assert.equal(personRules.partsWords([{ member: "m1", pct: 100 }], nameOf),
+               "Sam");
+  assert.equal(personRules.partsWords([{ member: null, pct: 100 }], nameOf),
+               "Shared");
+  assert.equal(personRules.partsWords([{ member: "m2", pct: 60 },
+                                       { member: "m1", pct: 40 }], nameOf),
+               "60 % Alex, 40 % Sam");
+  assert.equal(personRules.partsWords([{ member: "m2", pct: 12.5 },
+                                       { member: null, pct: 87.5 }], nameOf),
+               "12.5 % Alex, 87.5 % Shared");
+});
+
+test("the dry run's count is said before the save, and none is said as none", () => {
+  assert.equal(personRules.moveWords(7, "Sam"),
+               "This moves 7 past charges to Sam.");
+  assert.equal(personRules.moveWords(1, "Shared"),
+               "This moves 1 past charge to Shared.");
+  assert.equal(personRules.moveWords(0, "Sam"),
+               "No past charge changes person.");
+  assert.match(personRules.moveWords(3, null),
+               /^This moves 3 past charges back to what decides them/);
+  assert.equal(personRules.movedWords(2), "Saved — 2 charges changed person.");
+  assert.equal(personRules.movedWords(0), "Saved.");
+  assert.equal(personRules.alwaysWords("Sam", "Maple Fitness"),
+               "Always Sam for Maple Fitness");
+});
+
+test("the web's rule words are the phone's, word for word", () => {
+  const strip = (f) => readFileSync(new URL(f, import.meta.url), "utf8")
+    .split("\n").filter((l) => !l.startsWith("//")).join("\n");
+  assert.equal(strip("../src/lib/person-rules.ts"),
+               strip("../../webapp/src/personRules.ts"));
+});
+
+test("a category rule is found under any spelling of its category", () => {
+  const rules = [{ kind: "category", key: "FOOD AND DRINK" },
+                 { kind: "merchant", key: "m-1" }];
+  assert.equal(personRules.findRule(rules, "category", "FOOD_AND_DRINK",
+                                    pureModule.catLabel), rules[0]);
+  assert.equal(personRules.findRule(rules, "merchant", "m-1",
+                                    pureModule.catLabel), rules[1]);
+  assert.equal(personRules.findRule(rules, "merchant", "m-2",
+                                    pureModule.catLabel), undefined);
+  assert.equal(personRules.findRule(rules, "category", "Kids stuff",
+                                    pureModule.catLabel), undefined);
+});
+
+test("a split charge's category shortcut is the picked line's, never the row's", () => {
+  const split = [{ category: "GROCERIES", amount: 30 },
+                 { category: "Kids stuff", amount: 20 }];
+  const lines = [{ line: 1 }, { line: 2 }];
+  assert.equal(personRules.shortcutCategory("GENERAL", split, lines, 2),
+               "Kids stuff");
+  assert.equal(personRules.shortcutCategory("GENERAL", split, lines, 1),
+               "GROCERIES");
+  // the whole of a charge whose lines differ has no one category
+  assert.equal(personRules.shortcutCategory("GENERAL", split, lines, 0), null);
+  assert.equal(personRules.shortcutCategory("GENERAL",
+    [{ category: "GROCERIES", amount: 1 }, { category: "GROCERIES", amount: 2 }],
+    lines, 0), "GROCERIES");
+  assert.equal(personRules.shortcutCategory("GENERAL", null, null, 0),
+               "GENERAL");
+  assert.equal(personRules.shortcutCategory("?", null, null, 0), null);
+});
+
+test("a shortcut over an existing rule names it before replacing it", () => {
+  assert.equal(personRules.existingWords("Maple Fitness", "Alex", false),
+               "Maple Fitness already has a rule: Alex — paused. "
+               + "Saving replaces it and turns it on.");
+  assert.equal(personRules.existingWords("Groceries", "Shared", true),
+               "Groceries already has a rule: Shared. Saving replaces it.");
+});
+
+test("a rule that matches no charge is paused or deleted without a count", () => {
+  const on = { enabled: true, matches_nothing: false };
+  assert.equal(personRules.needsCount(on, "pause"), true);
+  assert.equal(personRules.needsCount(on, "delete"), true);
+  assert.equal(personRules.needsCount({ enabled: false,
+    matches_nothing: false }, "delete"), false);
+  for (const act of ["pause", "resume", "delete"])
+    assert.equal(personRules.needsCount({ enabled: true,
+      matches_nothing: true }, act), false);
+});
+
+test("a rule form keeps the rule as it was when it opened, and sees it move", () => {
+  const rule = { version: "v1", enabled: false,
+                 people: [{ member: "m1", pct: 100 }] };
+  const snap = personRules.ruleSnapshot(rule, true);
+  assert.deepEqual(snap, { version: "v1", enabled: false,
+                           people: [{ member: "m1", pct: 100 }] });
+  // the list re-read with the same rule: nothing moved
+  assert.equal(personRules.snapshotMoved(snap, { ...rule }), false);
+  // another tab resumed it, edited it, or deleted it
+  assert.equal(personRules.snapshotMoved(snap, { ...rule, version: "v2" }), true);
+  assert.equal(personRules.snapshotMoved(snap, undefined), true);
+  // an add: nothing there when it opened; another tab added one since
+  const add = personRules.ruleSnapshot(undefined, true);
+  assert.deepEqual(add, { version: undefined, enabled: true, people: undefined });
+  assert.equal(personRules.snapshotMoved(add, undefined), false);
+  assert.equal(personRules.snapshotMoved(add, { version: "v9" }), true);
+  // the save sends the snapshot's version, an add sends new
+  assert.deepEqual(personRules.snapshotSends(snap), { version: "v1" });
+  assert.deepEqual(personRules.snapshotSends(add), { new: true });
+});
+
+test("a refusal because the rule changed closes the form, never re-arms it", () => {
+  assert.equal(personRules.refusalCloses(409), true);
+  assert.equal(personRules.refusalCloses(400), false);
+  assert.equal(personRules.refusalCloses(undefined), false);
+});
+
+// ---- whose a bill is: a shortcut onto the store rules of the stores the
+// bill pays, saved through the rules door; same words on the web ----
+const billStores = (sam) => personRules.billTargets([
+  { merchant_id: "m1", name: "Phone Co", answer: sam,
+    rule: { id: "r1", version: "v1", enabled: true,
+            people: [{ member: sam, pct: 100 }] } },
+  { merchant_id: "m2", name: "Phone Co Store", answer: null, rule: null },
+], null, (c) => c);
+
+test("an untouched bill form sends nothing, whatever the stores say", () => {
+  const sam = "a1";
+  const stores = billStores(sam);
+  // one store Sam's, one not: the bill reads mixed, never "not set"
+  const initial = personRules.billInitialPick(null, "mixed");
+  assert.equal(initial, "mixed");
+  assert.deepEqual(personRules.billRuleCalls(stores, initial, initial), []);
+  // "mixed" itself is never a choice to save
+  assert.deepEqual(personRules.billRuleCalls(stores, "mixed", ""), []);
+  // a bill whose stores all say Sam, left as it is: nothing
+  assert.equal(personRules.billInitialPick(sam, "person"), sam);
+  assert.deepEqual(personRules.billRuleCalls([stores[0]], sam, sam), []);
+  // a bill with no rule reads not set; left as it is: nothing
+  assert.equal(personRules.billInitialPick(null, "unset"), "");
+  assert.deepEqual(personRules.billRuleCalls([stores[1]], "", ""), []);
+  // an older server with no state reads mixed
+  assert.equal(personRules.billInitialPick(sam, undefined), "mixed");
+});
+
+test("naming a bill sets each of its stores' rules, once each", () => {
+  const sam = "a1", alex = "b2";
+  const stores = billStores(sam);
+  // Sam: the store already Sam's needs no call; the other is an add
+  assert.deepEqual(personRules.billRuleCalls(stores, sam, "mixed"), [
+    { act: "set", key: "m2", name: "Phone Co Store", body: { kind: "merchant",
+      key: "m2", enabled: true, people: [{ member: sam, pct: 100 }],
+      new: true } }]);
+  // Alex: an edit of the rule there (its version) and an add
+  const toAlex = personRules.billRuleCalls(stores, alex, "mixed");
+  assert.equal(toAlex.length, 2);
+  assert.equal(toAlex[0].body.version, "v1");
+  // Shared is a null member
+  assert.equal(personRules.billRuleCalls(stores, "shared", "mixed")[0].body
+    .people[0].member, null);
+  // not set, picked: every store's rule is taken away; a paused rule or
+  // one matching no charge is not counted
+  assert.deepEqual(personRules.billRuleCalls(stores, "", "mixed").map((c) =>
+    [c.act, c.id, c.version, c.count]), [["remove", "r1", "v1", true]]);
+  const paused = [{ ...stores[0], answer: null,
+                    rule: { ...stores[0].rule, enabled: false } }];
+  assert.equal(personRules.billRuleCalls(paused, "", "mixed")[0].count, false);
+  const dead = [{ ...stores[0],
+                  rule: { ...stores[0].rule, matches_nothing: true } }];
+  assert.equal(personRules.billRuleCalls(dead, "", sam)[0].count, false);
+});
+
+test("a bill's picker offers an archived person its stores still name", () => {
+  const live = [{ id: "a1", name: "Sam" }];
+  const nameOf = (id) => (id === "z9" ? "Alex" : "someone");
+  assert.deepEqual(personRules.billChoices(live, "z9", nameOf).map((c) => c.name),
+    ["not set", "Sam", "Alex (archived)", "Shared", "Split…"]);
+  assert.deepEqual(personRules.billChoices(live, "mixed", nameOf).map((c) => c.id),
+    ["mixed", "", "a1", "shared", "split"]);
+  assert.deepEqual(personRules.billChoices(live, "", nameOf).map((c) => c.id),
+    ["", "a1", "shared", "split"]);
+});
+
+test("a bill's person is said in the same words on the web", () => {
+  assert.equal(personRules.BILL_PERSON_LABEL, "Whose bill is this?");
+  assert.equal(personRules.BILL_PERSON_MIXED_WORDS, "mixed — stores differ");
+  assert.equal(personRules.billFollowsWords([{ name: "Phone Co" }]),
+    "Every charge at Phone Co follows — the bill's payments and anything "
+    + "else bought there.");
+  assert.equal(personRules.storeNames([{ name: "A" }, { name: "B" },
+                                       { name: "C" }]), "A, B and C");
+  assert.equal(personRules.billMoveWords(1), "Saving this moves 1 past charge.");
+  assert.equal(personRules.billMoveWords(3), "Saving this moves 3 past charges.");
+  assert.equal(personRules.billPartialWords("busy, try again", ["Phone Co"]),
+    "busy, try again (already saved: Phone Co)");
+  assert.equal(personRules.billPartialWords("busy, try again", []),
+    "busy, try again");
+  assert.equal(personRules.BILL_NO_STORE,
+    "This bill has no store to name — set it from one of its payments.");
+});
+
+// ---- whose a bill is, for a bill with no store and for a bill two
+// people share by percent. The web's copy (webapp/src/personRules.ts)
+// runs every case too: same calls, same words. ----
+import * as webPersonRules from "../../webapp/src/personRules.ts";
+
+const lessonsPool = (rule = null, answer = null) => ({
+  stores: [],
+  categories: [{ category: "Lessons", answer, rule }] });
+const northgrid = (rule = null, answer = null) => ({
+  stores: [{ merchant_id: "m7", name: "Northgrid Power", answer, rule }],
+  categories: null });
+const sixtyForty = [{ member: "av", pct: "60" }, { member: "bl", pct: "40" }];
+const whoIs = (id) => ({ av: "Avery", bl: "Blake" })[id] ?? "someone";
+
+for (const [where, pr] of [["phone", personRules], ["web", webPersonRules]]) {
+  test(`an envelope with no store is given to one person (${where})`, () => {
+    // an envelope matched by its category pays no store: the pick names
+    // the category, and saves its category rule through the rules door
+    const { stores, categories } = lessonsPool();
+    const targets = pr.billTargets(stores, categories, (c) => c);
+    assert.deepEqual(targets, [{ kind: "category", key: "Lessons",
+                                 name: "Lessons", answer: null, rule: null }]);
+    const initial = pr.billInitialPick(null, "unset");
+    assert.deepEqual(pr.billRuleCalls(targets, initial, initial), []);
+    const calls = pr.billRuleCalls(targets, "av", initial);
+    assert.deepEqual(calls, [{ act: "set", key: "Lessons", name: "Lessons",
+      body: { kind: "category", key: "Lessons", enabled: true,
+              people: [{ member: "av", pct: 100 }], new: true } }]);
+    // the form's one Save sends exactly the counted calls, the bill not
+    assert.equal(pr.billSavePlan(false, null).ready, false);
+    assert.deepEqual(pr.billSavePlan(false, pr.billCounted(calls, { calls })),
+                     { bill: false, rules: calls, ready: true });
+    // what the category rule reaches, said under the picker
+    assert.equal(pr.billFollowsWords(targets),
+      "Every charge in Lessons follows — the bill's payments and anything "
+      + "else in that category. A store with its own rule keeps it.");
+    // a bill with neither a store nor a pool still has nothing to name
+    assert.deepEqual(pr.billTargets([], null, (c) => c), []);
+    assert.deepEqual(pr.billTargets([], [], (c) => c), []);
+  });
+
+  test(`an envelope's person is taken away by "not set" (${where})`, () => {
+    const rule = { id: "r5", version: "v5", enabled: true,
+                   people: [{ member: "av", pct: 100 }] };
+    const { stores, categories } = lessonsPool(rule, "av");
+    const targets = pr.billTargets(stores, categories, (c) => c);
+    // the removal names the category rule, its version, and is counted
+    // as a category rule's
+    assert.deepEqual(pr.billRuleCalls(targets, "", "av"), [{
+      act: "remove", kind: "category", key: "Lessons", name: "Lessons",
+      id: "r5", version: "v5", people: rule.people, count: true }]);
+    // a stale tab's edit carries the version it read: the door refuses it
+    assert.equal(pr.billRuleCalls(targets, "bl", "av")[0].body.version, "v5");
+  });
+
+  test(`a bill names its stores before its category (${where})`, () => {
+    const targets = pr.billTargets(
+      [{ merchant_id: "m1", name: "Lessons Studio", answer: null, rule: null }],
+      [{ category: "Lessons", answer: null, rule: null }], (c) => c);
+    assert.deepEqual(targets.map((t) => [t.kind, t.key]), [["merchant", "m1"]]);
+    // a category is spelled as every page spells it
+    assert.equal(pr.billTargets([], [{ category: "SWIM_CLUB" }],
+      () => "Swim Club")[0].name, "Swim Club");
+    assert.equal(pr.billTargets([], [{ category: "SWIM_CLUB" }],
+      () => "Swim Club")[0].key, "SWIM_CLUB");
+  });
+
+  test(`a bill two people share is split 60 % and 40 % (${where})`, () => {
+    const { stores, categories } = northgrid();
+    const targets = pr.billTargets(stores, categories, (c) => c);
+    // "Split…" is offered beside the people
+    assert.deepEqual(pr.billChoices([{ id: "av", name: "Avery" },
+                                     { id: "bl", name: "Blake" }], "", whoIs)
+      .map((c) => c.name), ["not set", "Avery", "Blake", "Shared", "Split…"]);
+    // it opens on the two people with nothing typed: nothing is evened out
+    const start = pr.billSplitStart(null, [{ id: "av" }, { id: "bl" }]);
+    assert.deepEqual(start, [{ member: "av", pct: "" },
+                             { member: "bl", pct: "" }]);
+    // until it adds to exactly 100 nothing is asked, and the Save waits
+    assert.deepEqual(pr.billRuleCalls(targets, "split", "", start), []);
+    assert.ok(pr.billSplitProblem("split", start));
+    const short = [{ member: "av", pct: "60" }, { member: "bl", pct: "30" }];
+    assert.deepEqual(pr.billRuleCalls(targets, "split", "", short), []);
+    assert.equal(pr.billSplitProblem("split", short),
+      "The parts add to 90 % — they must add to exactly 100.");
+    assert.equal(pr.billSplitProblem("av", short), null);
+    // 60 / 40: the store rule with those shares, as typed
+    assert.equal(pr.billSplitProblem("split", sixtyForty), null);
+    assert.deepEqual(pr.billRuleCalls(targets, "split", "", sixtyForty), [{
+      act: "set", key: "m7", name: "Northgrid Power", body: {
+        kind: "merchant", key: "m7", enabled: true,
+        people: [{ member: "av", pct: 60 }, { member: "bl", pct: 40 }],
+        new: true } }]);
+    assert.equal(pr.billSplitWords(sixtyForty, whoIs), "60 % Avery, 40 % Blake");
+    assert.equal(pr.billSplitWords(short, whoIs), null);
+    // Shared can hold a part: a null member
+    assert.deepEqual(pr.billRuleCalls(targets, "split", "",
+      [{ member: "av", pct: "62.5" }, { member: "shared", pct: "37.5" }])[0]
+      .body.people, [{ member: "av", pct: 62.5 }, { member: null, pct: 37.5 }]);
+    // the envelope of the first case takes a split the same way
+    const pool = lessonsPool();
+    assert.equal(pr.billRuleCalls(
+      pr.billTargets(pool.stores, pool.categories, (c) => c), "split", "",
+      sixtyForty)[0].body.kind, "category");
+  });
+
+  test(`a bill whose stores all carry one split shows that split (${where})`, () => {
+    const people = [{ member: "av", pct: 60 }, { member: "bl", pct: 40 }];
+    const rule = { id: "r7", version: "v7", enabled: true, people };
+    const { stores, categories } = northgrid(rule, null);
+    const targets = pr.billTargets(stores, categories, (c) => c);
+    // the server says the stores agree on a split: the pick is the split,
+    // never "mixed", and "mixed" is not offered
+    const initial = pr.billInitialPick(null, "mixed", people);
+    assert.equal(initial, "split");
+    // stores that differ carry no split: mixed, as before
+    assert.equal(pr.billInitialPick(null, "mixed", null), "mixed");
+    assert.equal(pr.billInitialPick(null, "mixed"), "mixed");
+    const parts = pr.billSplitStart(people, [{ id: "av" }, { id: "bl" }]);
+    assert.deepEqual(parts, sixtyForty);
+    assert.deepEqual(pr.billChoices([{ id: "av", name: "Avery" },
+                                     { id: "bl", name: "Blake" }], initial,
+      whoIs, pr.billSplitWords(parts, whoIs)).map((c) => c.name),
+      ["not set", "Avery", "Blake", "Shared", "60 % Avery, 40 % Blake"]);
+    // left as it reads: nothing is sent, in whatever order it is listed
+    assert.deepEqual(pr.billRuleCalls(targets, initial, initial, parts), []);
+    assert.deepEqual(pr.billRuleCalls(targets, initial, initial,
+      [...parts].reverse()), []);
+    assert.equal(pr.sameShares(people, [...people].reverse()), true);
+    assert.equal(pr.sameShares(people, [{ member: "av", pct: 100 }]), false);
+    // a changed percent is an edit of the rule there, by its version
+    const edit = pr.billRuleCalls(targets, initial, initial,
+      [{ member: "av", pct: "70" }, { member: "bl", pct: "30" }]);
+    assert.equal(edit.length, 1);
+    assert.equal(edit[0].body.version, "v7");
+    assert.deepEqual(edit[0].body.people.map((x) => x.pct), [70, 30]);
+    // from a split to one person, and to not set
+    assert.deepEqual(pr.billRuleCalls(targets, "av", initial)[0].body.people,
+                     [{ member: "av", pct: 100 }]);
+    assert.equal(pr.billRuleCalls(targets, "", initial)[0].act, "remove");
+    // a second store with no rule gets the same split, the first none
+    const two = pr.billTargets([...stores, { merchant_id: "m8",
+      name: "Northgrid Power Online", answer: null, rule: null }], null,
+      (c) => c);
+    assert.deepEqual(pr.billRuleCalls(two, "split", "mixed", parts)
+      .map((c) => [c.key, c.body.new]), [["m8", true]]);
+    // a paused rule saying the split is switched on by the pick
+    const paused = pr.billTargets([{ ...stores[0],
+      rule: { ...rule, enabled: false } }], null, (c) => c);
+    assert.equal(pr.billRuleCalls(paused, "split", "mixed", parts).length, 1);
+  });
+
+  test(`the bill's pick is held while an unsaved change moves what it names (${where})`, () => {
+    const pool = { merchants: [], cadence: "ENVELOPE:1", matchCat: true,
+                   category: "Groceries" };
+    const change = "Save this bill's changes first; then say whose this bill is.";
+    const merch = "Save the merchant change first; then say whose this bill is.";
+    // untouched, or a field that names nothing changed: free
+    assert.equal(pr.billPersonHeld(pool, { ...pool }, false), null);
+    // a store-less pool switched to monthly in the same form: after the
+    // save it is no pool, so a pick must not save its category's rule
+    assert.equal(pr.billPersonHeld(pool, { ...pool, cadence: "MONTHLY:1" },
+                                   false), change);
+    // its category changed, or no longer counted whole
+    assert.equal(pr.billPersonHeld(pool, { ...pool, category: "Dining" },
+                                   false), change);
+    assert.equal(pr.billPersonHeld(pool, { ...pool, matchCat: false }, false),
+                 change);
+    assert.equal(pr.billPersonHeld(pool, { ...pool, category: " " }, false),
+                 change);
+    // monthly to annual envelope names the same category: free
+    assert.equal(pr.billPersonHeld(pool, { ...pool, cadence: "ENVELOPE:12" },
+                                   false), null);
+    // a bill naming nothing that would become a pool is held too
+    const plain = { ...pool, cadence: "MONTHLY:1" };
+    assert.equal(pr.billPersonHeld(plain, pool, false), change);
+    // and one that stays naming nothing is free, whatever its category
+    assert.equal(pr.billPersonHeld(plain, { ...plain, category: "Dining" },
+                                   false), null);
+    // merchants changed: held with their own words, stores or not
+    const store = { ...plain, merchants: ["Northgrid Power"] };
+    assert.equal(pr.billPersonHeld(store, { ...store, merchants: [] }, true),
+                 merch);
+    assert.equal(pr.billPersonHeld(pool, { ...pool, merchants: ["Lessons Studio"] },
+                                   false), merch);
+    // a bill with stores names them whatever its category or cadence says
+    assert.equal(pr.billPersonHeld(store, { ...store, cadence: "ENVELOPE:1",
+      matchCat: true, category: "Dining" }, true), null);
+    // merchant names that resolve to no store: the pool still speaks
+    const named = { ...pool, merchants: ["Gone Shop"] };
+    assert.equal(pr.billPersonHeld(named, { ...named, cadence: "MONTHLY:1" },
+                                   false), change);
+    // before the screen has seeded its fields nothing is held
+    assert.equal(pr.billPersonHeld(null, pool, false), null);
+    assert.equal(pr.billChoices([], "mixed", whoIs, null, true)[0].name,
+      "mixed — a category rule is paused or differs");
+    assert.equal(pr.billFollowsWords([
+      { kind: "category", name: "Lessons" }, { kind: "category", name: "Swim Club" }]),
+      "Every charge in Lessons and Swim Club follows — the bill's payments "
+      + "and anything else in those categories. A store with its own rule "
+      + "keeps it.");
+  });
+}
+
+test("the web's copy of the person rules' words and checks is the phone's", async () => {
+  const fs = await import("node:fs");
+  const body = (u) => fs.readFileSync(new URL(u, import.meta.url), "utf8")
+    .split("\n").slice(6).join("\n");
+  assert.equal(body("../../webapp/src/personRules.ts"),
+               body("../src/lib/person-rules.ts"));
+});
+
+// ---- the bill form's one Save: the bill's own fields only when one
+// changed, then the counted person calls; same plan on the web ----
+test("the bill form's one Save: a bill-only change sends the bill alone", () => {
+  const plan = personRules.billSavePlan(true, []);
+  assert.deepEqual(plan, { bill: true, rules: [], ready: true });
+});
+
+test("the bill form's one Save: a person-only change never sends the bill", () => {
+  const sam = "a1";
+  const calls = personRules.billRuleCalls(billStores(sam), sam, "mixed");
+  const plan = personRules.billSavePlan(false, calls);
+  assert.equal(plan.bill, false);
+  assert.deepEqual(plan.rules, calls);
+  assert.equal(plan.ready, true);
+});
+
+test("the bill form's one Save: both send the bill, then the counted calls", () => {
+  const calls = personRules.billRuleCalls(billStores("a1"), "b2", "mixed");
+  assert.deepEqual(personRules.billSavePlan(true, calls),
+                   { bill: true, rules: calls, ready: true });
+});
+
+test("the bill form's one Save: nothing changed, nothing to save", () => {
+  const stores = billStores("a1");
+  // an untouched pick makes no call, and counts as counted
+  const none = personRules.billRuleCalls(stores, "mixed", "mixed");
+  assert.deepEqual(personRules.billCounted(none, null), []);
+  assert.deepEqual(personRules.billSavePlan(false, []),
+                   { bill: false, rules: [], ready: false });
+});
+
+test("the bill form's one Save waits for a changed pick's count", () => {
+  const calls = personRules.billRuleCalls(billStores("a1"), "b2", "mixed");
+  // not counted yet: no Save, even with a bill change beside it
+  assert.equal(personRules.billCounted(calls, null), null);
+  assert.equal(personRules.billSavePlan(true, null).ready, false);
+  assert.equal(personRules.billSavePlan(false, null).ready, false);
+  // counted: exactly the counted calls go
+  assert.deepEqual(personRules.billCounted(calls, { calls }), calls);
+  // a new pick drops the old count: Alex's count is not Shared's
+  const shared = personRules.billRuleCalls(billStores("a1"), "shared", "mixed");
+  assert.equal(personRules.billCounted(shared, { calls }), null);
+  // and so does a store whose rule moved since the count
+  const moved = billStores("a1");
+  moved[0].rule.version = "v2";
+  assert.equal(personRules.billCounted(
+    personRules.billRuleCalls(moved, "b2", "mixed"), { calls }), null);
+});
+
+test("the bill form's one Save says what went, in one line", () => {
+  assert.equal(personRules.billSavedWords(false, 0), "Saved.");
+  assert.equal(personRules.billSavedWords(true, 2),
+               "Saved — 2 charges changed person.");
+  assert.equal(personRules.billRefusedWords("busy, try again", ["Phone Co"], true),
+    "busy, try again (already saved: Phone Co). The bill's own changes were saved.");
+  assert.equal(personRules.billRefusedWords("Busy, try again.", [], true),
+    "Busy, try again. The bill's own changes were saved.");
+  assert.equal(personRules.billRefusedWords("busy, try again", [], false),
+    "busy, try again");
+  assert.equal(personRules.BILL_PERSON_COUNTING, "Counting…");
+});
+
+// ---- Budget screen: the style switch is offered only by a server that
+// knows the mode. A server from before it never sends budget_mode and
+// ignores the key on a save, so the switch there would answer every tap
+// with nothing. Read from source: the card is JSX no test can render. ----
+test("the budget style switch shows only when the server sends the mode", () => {
+  const src = readFileSync(new URL("../src/app/budget.tsx", import.meta.url),
+                           "utf8");
+  const i = src.indexOf("<H>Budget style</H>");
+  assert.ok(i >= 0, "Budget style card not found");
+  const gate = src.slice(src.lastIndexOf("{", src.lastIndexOf("<Card>", i)), i);
+  assert.match(gate, /d\.budget_mode !== undefined/,
+               "the card is shown without the server's budget_mode");
+});
+
+// ---- Income by person: a paycheck answer reads the card again once,
+// and a refused one reads it again too. The by-person refresh already
+// covers the card's own read, so a second refetch beside it asks the
+// server for the same view twice; a refusal means the list on screen is
+// out of date, so the answer after it must not post the same row again.
+// Pull to refresh reads the card as well. Read from source: the calls sit
+// inside mutation callbacks and JSX no test can run. ----
+test("a paycheck answer reads Income by person again once, refused or not", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  const body = (src, anchor, end, file) => {
+    const i = src.indexOf(anchor);
+    assert.ok(i >= 0, `${file}: ${anchor} not found`);
+    const j = src.indexOf(end, i);
+    assert.ok(j > i, `${file}: end of ${anchor} not found`);
+    return src.slice(i, j);
+  };
+  for (const [file, rel] of [
+    ["web CashFlow", "../../webapp/src/pages/CashFlow.tsx"],
+    ["phone cashflow", "../src/app/cashflow.tsx"]]) {
+    const use = body(read(rel), "<WithheldPay series=", "/>", file);
+    assert.doesNotMatch(use, /refetch/,
+      `${file}: the card is read twice after one answer`);
+  }
+  const mob = body(read("../src/app/business.tsx"),
+                   "export function WithheldPay", "const ask =", "phone");
+  const settled = mob.slice(mob.indexOf("onSettled"));
+  assert.match(settled.slice(0, settled.indexOf("onError")),
+               /byPersonChanged\(qc\)/,
+               "phone: a refused answer leaves the stale list on screen");
+  const web = body(read("../../webapp/src/pages/Business.tsx"),
+                   "export function WithheldPay", "return (", "web");
+  assert.match(web.slice(web.indexOf(".finally(")), /byPersonChanged\(qc\)/,
+               "web: a refused answer leaves the stale list on screen");
+  const pull = body(read("../src/app/cashflow.tsx"), "<PullRefresh", "/>}>",
+                    "phone pull to refresh");
+  assert.match(pull, /"cashflow-people"/,
+               "phone: pull to refresh skips Income by person");
+});
+
+// ---- the web shrinks a receipt photo before sending it, as the phone does ----
+// The server takes a receipt file of at most 5 MB, of a short list of
+// types. A camera's full-size photo passes that size and a HEIC is not on
+// the list, so every web receipt door hands its file to one helper first.
+test("a web receipt photo is shrunk to what the server takes", async () => {
+  const web = await import("../../webapp/src/receiptFile.ts");
+  const MB = 1024 * 1024;
+  // the two clients agree on the ceiling and on the first quality tried
+  assert.equal(web.RECEIPT_MAX_BYTES, pureModule.RECEIPT_MAX_BYTES);
+  assert.equal(web.RECEIPT_QUALITY_STEPS[0],
+               pureModule.RECEIPT_PHOTO_QUALITY);
+  assert.ok(web.RECEIPT_QUALITY_STEPS.every(
+    (q, i, a) => q > 0 && q < 1 && (i === 0 || q < a[i - 1])),
+    "each retry re-encodes smaller than the one before");
+  assert.ok(web.RECEIPT_SHRINK_OVER < web.RECEIPT_MAX_BYTES);
+
+  const plan = (name, type, size) =>
+    web.receiptUploadPlan({ name, type, size });
+  // a file the server takes, comfortably under the cap, goes as it is
+  assert.equal(plan("slip.jpg", "image/jpeg", 2 * MB), "send");
+  assert.equal(plan("slip.png", "image/png", 300_000), "send");
+  assert.equal(plan("slip.pdf", "application/pdf", 4.5 * MB), "send");
+  // a camera's full-size photo is shrunk, never sent to be refused
+  assert.equal(plan("IMG_0412.jpg", "image/jpeg", 7 * MB), "shrink");
+  assert.equal(plan("IMG_0412.jpg", "image/jpeg", 4.5 * MB), "shrink");
+  // a type the server refuses is re-encoded whatever its size — named by
+  // its type, or by its extension when the browser reports no type
+  assert.equal(plan("IMG_0413.heic", "image/heic", 1 * MB), "shrink");
+  assert.equal(plan("IMG_0413.HEIC", "", 1 * MB), "shrink");
+  assert.equal(plan("IMG_0414.heif", "", 1 * MB), "shrink");
+  assert.equal(plan("scan.bmp", "image/bmp", 1 * MB), "shrink");
+  // a PDF cannot be shrunk here: the person is told before any upload
+  const pdf = plan("statement.pdf", "application/pdf", 6 * MB);
+  assert.equal(typeof pdf, "object");
+  assert.equal(pdf.refuse, pureModule.receiptTooLarge(6 * MB));
+  assert.equal(plan("statement.PDF", "", 6 * MB).refuse, pdf.refuse);
+  // anything else is the server's to judge
+  assert.equal(plan("notes.txt", "text/plain", 1000), "send");
+
+  // the long edge is capped, the shape kept, a small photo never enlarged
+  assert.deepEqual(web.receiptScaledSize(6000, 4000),
+                   { width: web.RECEIPT_MAX_EDGE,
+                     height: Math.round(web.RECEIPT_MAX_EDGE * 4000 / 6000) });
+  assert.deepEqual(web.receiptScaledSize(3000, 6000),
+                   { width: web.RECEIPT_MAX_EDGE / 2,
+                     height: web.RECEIPT_MAX_EDGE });
+  assert.deepEqual(web.receiptScaledSize(1200, 900),
+                   { width: 1200, height: 900 });
+  assert.deepEqual(web.receiptScaledSize(40000, 10),
+                   { width: web.RECEIPT_MAX_EDGE, height: 1 });
+
+  // a photo this browser cannot open: one the server would take anyway
+  // still goes as it is; any other is explained instead of uploaded
+  const cant = (name, type, size) =>
+    web.receiptUndecodable({ name, type, size });
+  assert.equal(cant("slip.jpg", "image/jpeg", 4.5 * MB), "send");
+  assert.equal(cant("slip.jpg", "image/jpeg", 7 * MB).refuse,
+               pureModule.receiptTooLarge(7 * MB));
+  assert.match(cant("IMG_0413.heic", "image/heic", 1 * MB).refuse,
+               /browser can't open/);
+  assert.match(cant("IMG_0413.heic", "image/heic", 1 * MB).refuse,
+               /JPEG/);
+
+  // the shrunk copy is a JPEG and is named as one
+  assert.equal(web.shrunkReceiptName("IMG_0413.HEIC"), "IMG_0413.jpg");
+  assert.equal(web.shrunkReceiptName("slip.photo.png"), "slip.photo.jpg");
+  assert.equal(web.shrunkReceiptName("receipt"), "receipt.jpg");
+  assert.equal(web.shrunkReceiptName(""), "receipt.jpg");
+
+  // every web receipt door prepares its file before the upload call
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  const snap = read("../../webapp/src/components/WaitingReceipts.tsx");
+  assert.match(snap, /api\.receiptSnap\(await prepareReceiptFile\(/,
+               "web snap: the camera's file is sent as it is");
+  const panel = read("../../webapp/src/components/ReceiptPanel.tsx");
+  assert.match(panel,
+               /api\.receiptUpload\(txnId, await prepareReceiptFile\(/,
+               "web attach: the picked file is sent as it is");
+  // and those two are the only web callers of the two upload calls
+  const callers = [];
+  const walk = (dir) => {
+    for (const e of readdirSync(new URL(dir, import.meta.url),
+                                { withFileTypes: true })) {
+      if (e.isDirectory()) walk(`${dir}${e.name}/`);
+      else if (/\.tsx?$/.test(e.name)
+               && /api\.receipt(Snap|Upload)\(/.test(read(dir + e.name)))
+        callers.push(e.name);
+    }
+  };
+  walk("../../webapp/src/");
+  assert.deepEqual(callers.sort(), ["ReceiptPanel.tsx", "WaitingReceipts.tsx"]);
+});
+
+// ---- a create door runs one request at a time: a button greyed by
+// isPending is still live for the moment between the press and the next
+// render, and these doors insert a fresh row on every request ----
+test("a second press while the first is in flight starts nothing", async () => {
+  const { singleFlight } = pureModule;
+  const once = singleFlight();
+  let started = 0, settle;
+  const start = () => { started += 1;
+                        return new Promise((ok) => { settle = ok; }); };
+  assert.equal(once(start), true);
+  assert.equal(once(start), false, "the second tap sent a second request");
+  assert.equal(started, 1);
+  settle(); await Promise.resolve(); await Promise.resolve();
+  assert.equal(once(start), true, "the door stayed shut after it settled");
+  assert.equal(started, 2);
+});
+
+test("a refused or thrown create reopens the door", async () => {
+  const { singleFlight } = pureModule;
+  const once = singleFlight();
+  assert.equal(once(() => Promise.reject(new Error("refused"))), true);
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(once(() => Promise.resolve()), true,
+               "a refusal left the button dead");
+  await Promise.resolve(); await Promise.resolve();
+  assert.throws(() => once(() => { throw new Error("no client"); }));
+  assert.equal(once(() => Promise.resolve()), true,
+               "a start that threw left the button dead");
+  // each door has its own gate: one busy form does not hold another
+  const a = singleFlight(), b = singleFlight();
+  a(() => new Promise(() => {}));
+  assert.equal(b(() => Promise.resolve()), true);
+});
+
+test("every phone door that inserts a fresh row is pressed through the gate", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  for (const [rel, names] of [
+    ["../src/app/(tabs)/accounts.tsx", ["add"]],
+    ["../src/app/assistant.tsx", ["ask"]],
+    ["../src/app/feedback.tsx", ["send"]],
+    ["../src/app/business.tsx", ["record", "addObl", "addTrip", "addMember"]],
+    ["../src/app/business-wizard.tsx", ["addAcct"]],
+    ["../src/app/security.tsx", ["mint"]],
+    ["../src/app/settings.tsx", ["mint", "create"]]]) {
+    const src = read(rel);
+    for (const name of names) {
+      assert.ok(src.includes(`useSingleFlight(${name})`),
+                `${rel}: ${name} is not gated`);
+      assert.ok(!new RegExp(`\\b${name}\\.mutate\\(`).test(src),
+                `${rel}: ${name}.mutate( is pressed past the gate`);
+    }
+  }
+});
+
+// ---- the web's create buttons shut on the first click, as the phone's do ----
+test("the web gate is the phone's: one request in flight, reopened when it settles", async () => {
+  const { singleFlight } = await import("../../webapp/src/singleFlight.ts");
+  const once = singleFlight();
+  let started = 0, settle;
+  const start = () => { started += 1;
+                        return new Promise((ok) => { settle = ok; }); };
+  // two clicks in one tick: the second is the double click
+  assert.equal(once(start), true);
+  assert.equal(once(start), false, "the second click sent a second request");
+  assert.equal(started, 1);
+  settle(); await Promise.resolve(); await Promise.resolve();
+  assert.equal(once(start), true, "the door stayed shut after it settled");
+  assert.equal(once(() => Promise.reject(new Error("refused"))), false);
+  settle(); await Promise.resolve(); await Promise.resolve();
+  assert.equal(once(() => Promise.reject(new Error("refused"))), true);
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(once(() => Promise.resolve()), true,
+               "a refusal left the button dead");
+  await Promise.resolve(); await Promise.resolve();
+  assert.throws(() => once(() => { throw new Error("no client"); }));
+  assert.equal(once(() => Promise.resolve()), true,
+               "a start that threw left the button dead");
+});
+
+test("every web door that inserts a fresh row is clicked through the gate", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  // [file, mutation, how many doors of that name the file holds]
+  for (const [rel, name, doors] of [
+    ["pages/Accounts.tsx", "add", 1],
+    ["pages/Settings.tsx", "minted", 1],
+    ["pages/Settings.tsx", "create", 2],
+    ["pages/Feedback.tsx", "send", 1],
+    ["pages/Assistant.tsx", "ask", 1],
+    ["components/BusinessWizard.tsx", "addAcct", 1]]) {
+    let src = read(`../../webapp/src/${rel}`);
+    if (rel === "pages/Accounts.tsx") {
+      // other rows on that page keep their own `add`
+      src = src.slice(src.indexOf("export function ManualAccountRow"));
+      src = src.slice(0, src.indexOf("\n}\n"));
+    }
+    assert.equal(src.split(`useSingleFlight(${name})`).length - 1, doors,
+                 `web ${rel}: ${name} is not gated`);
+    assert.ok(!new RegExp(`\\b${name}\\.mutate\\(`).test(src),
+              `web ${rel}: ${name}.mutate( is clicked past the gate`);
+  }
+  // the hook holds no gate of its own: it is the tested one, kept per button
+  const hook = read("../../webapp/src/useSingleFlight.ts");
+  assert.match(hook, /from "\.\/singleFlight"/);
+  assert.match(hook, /useRef/);
+});
+
+// ---- the file door offers, and sends to the tax reader by name, only the
+// forms that reader has a path for: a form it cannot read is refused after
+// the upload, with the person told it was welcome ----
+test("the file door names no tax form the server's reader has no path for", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  // the reader says what it reads where it refuses everything else
+  const reader = read("../../server/oikonome/engine/taxdocs.py");
+  const said = reader.slice(reader.indexOf("didn't recognize this document"));
+  const supported = said.slice(0, said.indexOf(")"));
+  const forms = (text) => new Set(
+    (text.match(/\b(?:w-?\??2|\d{4})s?\b/gi) ?? [])
+      .map((f) => f.toLowerCase().replace(/[-?]|s$/g, "")));
+  const reads = forms(supported);
+  assert.ok(reads.has("w2") && reads.has("1040"), [...reads].join());
+  for (const rel of ["../src/app/imports.tsx",
+                     "../../webapp/src/pages/Import.tsx"]) {
+    const src = read(rel);
+    const pattern = src.slice(src.indexOf("const TAXDOC_RE ="));
+    const offer = src.slice(src.indexOf("Mint / YNAB / Monarch"));
+    for (const [what, text] of [
+      ["sends by name", pattern.slice(0, pattern.indexOf(";"))],
+      ["offers", offer.slice(0, offer.indexOf("earnings records"))]]) {
+      const named = forms(text);
+      assert.ok(named.has("w2") && named.has("1040"), `${rel} ${what}`);
+      for (const f of named)
+        assert.ok(reads.has(f), `${rel} ${what} form ${f}, which nothing reads`);
+    }
+  }
 });

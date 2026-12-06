@@ -104,7 +104,7 @@ class ClientsReadTheRestoreDoorTests(unittest.TestCase):
             # the row test, the batch's top-level door, the refusal's door
             self.assertIn("!!f.restore_door", p, page)
             self.assertIn("p.restore_door", p, page)
-            self.assertRegex(p, r"onError: \(e\) => \{[^}]*restore", page)
+            self.assertRegex(p, r"onError: \(e(?:, \w+)?\) => \{[^}]*restore", page)
 
 
 if __name__ == "__main__":

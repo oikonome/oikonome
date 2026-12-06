@@ -23,7 +23,7 @@ import { PrimaryCheckingPick } from "../../components/wizard-primary-checking";
 import { consumeLaunch, launchSettled } from "../../lib/launch";
 import { errText, setHandedOffTxn, type Txn,
          type TodayFull } from "../../lib/api";
-import { patchQuery, saveSettings } from "../../lib/cache";
+import { patchQuery, useQueuedSettingsSave } from "../../lib/cache";
 import { shiftYmd, ymd } from "../../lib/dates";
 import { autopayMarks, dueMarks, noCheckingLinked,
          nearDay, pendingRecoveryLine, resolveFace } from "../../lib/pure";
@@ -75,6 +75,8 @@ export default function Today() {
   const demo = useDemo();
   const { width } = useWindowDimensions();
   const qc = useQueryClient();
+  // two face taps a moment apart commit in the order they were made
+  const saveQueued = useQueuedSettingsSave(qc, client);
   // back-nav: null = live today; a date = the report card for that day
   const [viewDate, setViewDate] = useState<string | null>(null);
   const q = useQuery({
@@ -114,10 +116,16 @@ export default function Today() {
   // food, a carve-out is a plan label no transaction carries, and
   // "Everything else" is the leftover. The server answers a bucket with
   // exactly the rows its number counted.
+  // the one-number month (budget.one_number_month): the hero prints the
+  // server's two sentences and no category tile; null by category and
+  // from an older server (web: Today.tsx `one`)
+  const one = d?.one_number ?? null;
   const tileTo = (label: string) =>
     `bucket=${encodeURIComponent(
        label === "Food" ? "food"
-       : label === "Everything else" ? "other" : label)
+       // in a one-number month "Everything else" is the whole pool
+       : label === "Everything else" ? (one ? "variable" : "other")
+       : label)
      }&y=${period.y}&m=${period.m}${
        "asOf" in period ? `&as_of=${period.asOf}` : ""}`;
   // re-tapping the active tab scrolls back to the top
@@ -172,7 +180,7 @@ export default function Today() {
     if (!client) return;
     // the reply seeds ["settings"]; the cached Today learns the face it
     // just wrote instead of refetching the heaviest payload to hear it
-    saveSettings(qc, client, { today_view: f })
+    saveQueued({ today_view: f })
       .then(() => patchQuery<TodayFull>(qc, ["today"], { today_view: f }))
       .catch((e) => {
         // failed write ≠ new truth — and a silent snap-back reads as a
@@ -524,7 +532,9 @@ export default function Today() {
               which is arithmetic, not news, and reads as a verdict on a
               plan the household has not made. Loading onboarding data
               keeps the hero so it never flashes away. */}
-          {!(ob.data && !ob.data.budgets_set) && (<>
+          {/* (a one-number household with no income yet keeps the card:
+              it carries the one sentence that says what to add) */}
+          {(!(ob.data && !ob.data.budgets_set) || one) && (<>
           {/* THE hero card, mirroring the web's anatomy: the colored
               verdict sentence with the pace phrase, the month total
               demoted to context, then the star — LEFT TO SPEND TODAY
@@ -535,7 +545,8 @@ export default function Today() {
             <View style={{ flexDirection: "row", alignItems: "center" }}>
               <Text style={[s.verdict, { flex: 1,
                             color: VERDICT[d.verdict]?.color ?? C.text }]}>
-                {heroLabel(d.verdict)}
+                {/* no income to start from: no verdict to give */}
+                {one?.state === "no_income" ? "" : heroLabel(d.verdict)}
               </Text>
               {/* day back-nav — any past day is a final report card;
                   dimmed at the ledger floor like the web's disabled ‹ */}
@@ -566,7 +577,7 @@ export default function Today() {
                 {d.pace_line}
               </Text>
             ) : null}
-            {heroRemaining != null && (
+            {heroRemaining != null && !one && (
             <Text style={s.mut} accessibilityRole="link"
                   onPress={() => router.push("/budget" as never)}>
               {/* the month's one figure on Today opens Budget, where its
@@ -588,10 +599,38 @@ export default function Today() {
               {" ›"}
             </Text>)}
 
+            {one && (
+              // ONE NUMBER: what a day may spend for the days left, in
+              // the server's words — the web's block, the email's lines
+              <View style={{ marginTop: 6 }}>
+                {one.day_line ? (
+                  <Text style={[s.tileBig, { fontSize: 22 }]}>
+                    {one.day_line}</Text>) : null}
+                {one.note ? (
+                  <Text style={[s.mut, { marginTop: 4 }]}>
+                    {one.note}
+                    {one.state === "no_income" ? (
+                      <Text style={{ color: C.accent }}
+                            onPress={() => router.push("/bills" as never)}>
+                        {"  Bills & Income ›"}</Text>) : null}
+                  </Text>) : null}
+                <Text style={[s.mut, { fontSize: 12, marginTop: 6 }]}>
+                  <Text style={{ color: C.accent }} accessibilityRole="link"
+                        onPress={() => router.push(
+                          ledgerRoute(tileTo("Everything else")) as never)}>
+                    what it was spent on ›</Text>
+                  {"  ·  "}
+                  <Text style={{ color: C.accent }} accessibilityRole="link"
+                        onPress={() => router.push("/budget" as never)}>
+                    budget ›</Text>
+                </Text>
+              </View>
+            )}
+            {!one && (
             <Text style={s.starLbl}>
               {/* older-server path: stands in for `left_label` */}
-              {d.left_label ?? "Left to spend today"}</Text>
-            {!adv && (
+              {d.left_label ?? "Left to spend today"}</Text>)}
+            {!adv && !one && (
               <View>
                 {/* SIMPLE face (the default): the one number, a DAY meter
                     (no pace tick — the day is the unit), and a chip per
@@ -623,7 +662,7 @@ export default function Today() {
                 ) : null}
               </View>
             )}
-            {adv && (
+            {adv && !one && (
             <View>
               {/* the web's fixed pair, in its order — never key iteration,
                   which follows payload key order and can leak engine keys.
@@ -859,7 +898,15 @@ export default function Today() {
               </View>
             )}
 
-            {adv && d.plan_line && d.buckets && (() => {
+            {/* a one-number month's plan is the sum itself, in the
+                server's words (one_number.line) */}
+            {adv && one?.line ? (
+              <Text style={[s.mut, { marginTop: 8, borderTopColor: C.border,
+                                     borderTopWidth: StyleSheet.hairlineWidth,
+                                     paddingTop: 8 }]}>
+                {"Plan: "}<Text style={{ color: C.text }}>{one.line}</Text>
+              </Text>) : null}
+            {adv && !one && d.plan_line && d.buckets && (() => {
               const pl = d.plan_line;
               return (
               <Text style={[s.mut, { marginTop: 8, borderTopColor: C.border,
@@ -869,7 +916,9 @@ export default function Today() {
                     the printed excess (plan_line), so the line adds up as
                     printed; an older server that sends none shows no line
                     rather than this screen picking other figures */}
-                Plan: <B>{money(pl.income, false)}</B> in →{" "}
+                {/* each arrow is held to the figure after it by a no-break
+                    space, so a wrapped line never ends on an arrow */}
+                Plan: <B>{money(pl.income, false)}</B> in {"→\u00a0"}
                 {/* the plan's own figures, the basis the excess is
                     computed from (same figures and words as web) */}
                 <B>{money(pl.bills, false)}</B>{" "}
@@ -877,11 +926,11 @@ export default function Today() {
                     stands in for `plan_bills_label` — "bills" */}
                 {d.plan_bills_label ?? "bills"}
                 {/* this month against the average — the server's words */}
-                {d.bills_weight ? ` (${d.bills_weight})` : ""} →{" "}
-                <B>{money(pl.to_spend, false)}</B> to spend →{" "}
+                {d.bills_weight ? ` (${d.bills_weight})` : ""} {"→\u00a0"}
+                <B>{money(pl.to_spend, false)}</B> to spend {"→\u00a0"}
                 {pl.saved !== null ? (
                   <>
-                    <B>{money(pl.saved, false)}</B> saved →{" "}
+                    <B>{money(pl.saved, false)}</B> saved {"→\u00a0"}
                   </>
                 ) : null}
                 {/* the excess in the Budget screen's words and tone
@@ -1268,6 +1317,13 @@ export default function Today() {
                       {fc.score.bias_text}
                     </Text>
                   ) : null}
+                  {/* how close the quoted low has landed — absent from an
+                      older server */}
+                  {fc?.score?.low_text ? (
+                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
+                      {fc.score.low_text}
+                    </Text>
+                  ) : null}
                   {fc?.score?.note ? (
                     <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
                       {fc.score.note}
@@ -1283,6 +1339,14 @@ export default function Today() {
                   {fc?.card_timing_note ? (
                     <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
                       {fc.card_timing_note}
+                    </Text>
+                  ) : null}
+                  {/* money the walk moves that no bill names — the
+                      server's words (the web's line); an older server
+                      sends none */}
+                  {fc?.counted_note ? (
+                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
+                      {fc.counted_note}
                     </Text>
                   ) : null}
                   {/* own-account transfers the forecast leaves out — the

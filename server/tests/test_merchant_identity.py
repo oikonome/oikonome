@@ -484,9 +484,9 @@ class AbbreviatedDescriptorTests(unittest.TestCase):
         three-letter floor here would mint a second merchant beside the
         Plaid-named one for exactly those descriptors."""
         from oikonome.engine import merchant_identity as mi
-        pid = mi._create(self.conn, "NW Bank", "plaid", entity="ENT-NORTHWIND")
+        pid = mi._create(self.conn, "QZ Bank", "plaid", entity="ENT-NORTHWIND")
         self.assertEqual(
-            mi._merchant_for_name(self.conn, "NW Bank Brookhollow", "layer1", {}),
+            mi._merchant_for_name(self.conn, "QZ Bank Brookhollow", "layer1", {}),
             pid)
         # a lone letter is still too little to match on
         self.assertNotEqual(

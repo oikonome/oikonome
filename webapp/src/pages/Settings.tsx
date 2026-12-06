@@ -9,14 +9,15 @@ import { copyText, RecoverySheetButtons }
   from "../components/RecoverySheetButtons";
 import { VerifyEmailCard } from "../components/VerifyEmailCard";
 import { sharedLock } from "../sharedlogin";
-import { api, errText, mmdd, MOBILE_HOMES, NextCodeNeeded, WEB_HOMES,
+import { api, errText, mmdd, money, MOBILE_HOMES, NextCodeNeeded, WEB_HOMES,
          type ActivityPage, type ApiToken, type Invite, type Me, type Member,
-         type MemberNotify,
+         type MemberNotify, type People, type PeopleAccount,
+         type PeopleAmazonAccount, type PeopleCardUser, type Person,
          type MobileDevice, type NotifyStatus, type Session,
          type Settings as SettingsData, type TokenScope, type Webhook,
          type WebhookDelivery, type WebhookEvent, type WizardStep } from "../api/client";
 import { patchQuery, removeFromList, saveSettings, SETTINGS_SAVES,
-         smsPauseNote, invalidateAfterRotation, invalidateAiRoute }
+         useQueuedSettingsSave, smsPauseNote, invalidateAfterRotation, invalidateAiRoute }
   from "../api/cache";
 import ManageAccounts from "../components/ManageAccounts";
 import { ShowAllButton, useShowMore } from "../components/ShowMore";
@@ -46,6 +47,10 @@ import { browserPushBlocked, disableBrowserPush, enableBrowserPush,
          ownPushEndpoint as ownPushEndpointShared } from "../push";
 import Field from "../components/Field";
 import Note from "../components/Note";
+import { byPersonChanged } from "../byPerson";
+import { useSingleFlight } from "../useSingleFlight";
+import { HouseholdRules } from "../components/PersonRules";
+import RoleRows from "../components/RoleRows";
 
 // one section at a time, behind its own route — a section list on
 // the left, that section's cards on the right (spec:
@@ -584,6 +589,8 @@ export default function Settings() {
                // finding anything just because the read-only inputs moved
                + "retirement retire business birthdate"),
     family: hit("users family household members invite viewer role"),
+    people: hit("people person shared whose money primary earner spouse "
+                + "children colour archive"),
     activity: hit("activity log history who changed what audit edits changes"),
     email: hit("change email username login address account"),
     password: hit("change password current new"),
@@ -621,7 +628,7 @@ export default function Settings() {
     categorize: h.rules,
     merchants: h.merchants,
     ai: h.llm,
-    household: h.family || h.activity || (hosted && h.billing),
+    household: h.family || h.people || h.activity || (hosted && h.billing),
     prefs: h.prefs,
     data: h.maint || h.data || h.continuity || h.move || h.feedback,
     security: h.email || h.password || h.totp || h.passkeys || h.sessions
@@ -836,6 +843,17 @@ export default function Settings() {
   const lockLogin = sharedLock(meQ.data, "login");
   const lockGrant = sharedLock(meQ.data, "grant");
 
+  // the card patches ["me"] from the response; what a login rotation ALSO
+  // empties are these lists, and they live on this same page
+  const afterEmailChanged = () => {
+    qc.invalidateQueries({ queryKey: ["sessions"] });
+    qc.invalidateQueries({ queryKey: ["passkeys"] });
+    qc.invalidateQueries({ queryKey: ["devices"] });
+    qc.invalidateQueries({ queryKey: ["tokens"] });
+    qc.invalidateQueries({ queryKey: ["invites"] });
+    invalidateAfterRotation(qc);
+  };
+
   if (viewer)
     return (
       <SecHeadingShown.Provider value={narrow || searching}>
@@ -851,15 +869,29 @@ export default function Settings() {
             {/* a member's own delivery: on/off for THEIR inbox; the
                 schedule is the owner's */}
             <Sec id="email" show={secOn("email")}>
+              {/* a view-only login's mailbox bounces like anyone's, and
+                  the top banner sends them here: say so, and point at the
+                  address control under Security */}
+              {meQ.data?.email_delivery && (
+                <DeliveryProblemCard state={meQ.data.email_delivery}
+                                     email={meQ.data.email} />)}
+              {!meQ.data?.email_delivery && (
               <VerifyEmailCard me={meQ.data}>
                 Household email reaches you once the address is confirmed.
-              </VerifyEmailCard>
+              </VerifyEmailCard>)}
               <MyEmailCard />
               <MyPushCard />
             </Sec>
             <Sec id="security" show={secOn("security")}>
               {/* the confirm-your-email card lives on Email & Push alone */}
               <DemoLock on={false} shared={lockLogin}>
+              {/* every role changes its own sign-in address */}
+              <Show on={h.email}>
+              <EmailCard current={meQ.data?.email}
+                         pending={meQ.data?.pending_email ?? null}
+                         pendingUntil={meQ.data?.pending_email_expires_at ?? null}
+                         onChanged={afterEmailChanged} />
+              </Show>
               <Show on={h.password}><PasswordCard /></Show>
               <Show on={h.totp}><TwoFactorCard /></Show>
               <Show on={h.passkeys}><PasskeysCard /></Show>
@@ -1148,6 +1180,11 @@ export default function Settings() {
       <FamilyCard onMemberRemoved={onMemberRemoved} />
       </DemoLock>
       </Show>
+      <Show on={h.people}>
+      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
+      <PeopleCard />
+      </DemoLock>
+      </Show>
       <Show on={h.activity}><ActivityCard /></Show>
       {/* cards an add-on mounts in the household section belong to the
           owner: the server refuses anyone else, so a member or viewer
@@ -1269,17 +1306,7 @@ export default function Settings() {
       <EmailCard current={meQ.data?.email}
                  pending={meQ.data?.pending_email ?? null}
                  pendingUntil={meQ.data?.pending_email_expires_at ?? null}
-                 onChanged={() => {
-        // the card patches ["me"] from the response; what a login
-        // rotation ALSO empties are these lists, and they live on this
-        // same page
-        qc.invalidateQueries({ queryKey: ["sessions"] });
-        qc.invalidateQueries({ queryKey: ["passkeys"] });
-        qc.invalidateQueries({ queryKey: ["devices"] });
-        qc.invalidateQueries({ queryKey: ["tokens"] });
-        qc.invalidateQueries({ queryKey: ["invites"] });
-        invalidateAfterRotation(qc);
-      }} />
+                 onChanged={afterEmailChanged} />
       </DemoLock>
       </Show>
       <Show on={h.password}>
@@ -1590,6 +1617,7 @@ function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
     },
     onError: (e) => setErr(errText(e)),
   });
+  const mintOnce = useSingleFlight(minted);
   const revoke = useMutation({
     // identity is the elevation sheet's job; a plain confirm here keeps a
     // stray click from killing a running collector
@@ -1669,7 +1697,7 @@ function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
                                  : "script name (e.g. payroll-plan)"}
                value={name} onChange={(e) => setName(e.target.value)} />
         <button disabled={minted.isPending || !name.trim()}
-                onClick={() => minted.mutate()}>
+                onClick={() => mintOnce()}>
           {minted.isPending ? "creating…" : "Create token"}</button>
       </div>
     </div>
@@ -1906,6 +1934,7 @@ function WebhooksCard() {
     },
     onError: (e) => setErr(errText(e)),
   });
+  const createOnce = useSingleFlight(create);
   const hooks = q.data?.webhooks ?? [];
   return (
     <div className="card">
@@ -1934,7 +1963,7 @@ function WebhooksCard() {
           <EventPicker events={events} value={evs} onChange={setEvs} />
           <div style={{ display: "flex", gap: ".4rem" }}>
             <button disabled={create.isPending || !url.trim() || !evs.length}
-                    onClick={() => create.mutate()}>
+                    onClick={() => createOnce()}>
               {create.isPending ? "creating…" : "Create webhook"}</button>
             <button onClick={() => setAdding(false)}>cancel</button>
           </div>
@@ -3161,9 +3190,12 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
               <span className="lab">{label}</span>
               <span className="val">{chans
                 ? `${when} · ${chans}` : "off"}
+                {/* and what keeps the list's addresses off it, in the
+                    server's words (absent from an older server) */}
                 {reach?.[cad].warn && (
                   <span style={{ color: "var(--amber)" }}>
-                    {" "}· nobody receiving it</span>)}</span>
+                    {" "}· nobody receiving it
+                    {reach[cad].why ? ` — ${reach[cad].why}` : ""}</span>)}</span>
               <span className="act">
                 <button style={{ fontSize: 13 }}
                         aria-expanded={open}
@@ -3406,6 +3438,602 @@ function ActivityCard() {
 // household members + one-time invite links. Everyone sees the
 // member list (shared truth); only the owner mints/revokes invites,
 // removes members, and decides what each of them may do.
+/** The people the household's money is for. Not the roster above: a login
+ *  is who may sign in, a person is whom a charge belongs to, and a child is
+ *  a person with no login. Anything given to nobody is Shared, which is
+ *  why Shared is never a row here. Every rule (unique names, the bounds,
+ *  who may be removed) is the server's; the card shows its words. */
+function PeopleCard() {
+  const qc = useQueryClient();
+  const me = useQuery({ queryKey: ["me"], queryFn: api.me });
+  const edit = canEdit(me);
+  const key = ["people"];
+  const q = useQuery({ queryKey: key, queryFn: api.people });
+  const [err, setErr] = useState<string | null>(null);
+  const [newName, setNewName] = useState("");
+  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  // the short setup, opened by the add that made the second person (the
+  // server says so) or by the "no person yet" line
+  const [setup, setSetup] = useState(false);
+  // the setup ends when by person stops being shown (archived down to one)
+  useEffect(() => {
+    if (q.data && !q.data.shown) setSetup(false);
+  }, [q.data]);
+  // a reply carrying one person patches that row; one carrying the whole
+  // list replaces it. Either way the list is refetched to confirm.
+  const patchOne = (p: Person) => {
+    qc.setQueryData<People>(key, (old) => old && {
+      ...old, people: old.people.some((x) => x.id === p.id)
+        ? old.people.map((x) => (x.id === p.id ? p : x))
+        : [...old.people, p] });
+    // whether by person is shown, and who is listed, can move with it:
+    // the live day is read again once the list says which
+    void qc.invalidateQueries({ queryKey: key }).then(() => byPersonChanged(qc));
+  };
+  const patchAll = (r: People) => {
+    qc.setQueryData<People>(key, (old) => old && {
+      ...old, people: r.people, roles: r.roles, shown: r.shown,
+      // a second role change before the refetch lands sends this version
+      role_timeline: r.role_timeline, role_version: r.role_version,
+      roles_set: r.roles_set });
+    // whether by person is shown, and who is listed, can move with it:
+    // the live day is read again once the list says which
+    void qc.invalidateQueries({ queryKey: key }).then(() => byPersonChanged(qc));
+  };
+  const onError = (e: unknown) => setErr(errText(e));
+  const add = useMutation({
+    mutationFn: () => api.personAdd(newName),
+    onSuccess: (r) => {
+      setErr(null); setNewName(""); patchOne(r.person);
+      if (r.setup) setSetup(true);
+    },
+    onError });
+  const save = useMutation({
+    mutationFn: (v: { id: string; name?: string; colour?: string }) =>
+      api.personEdit(v.id, { name: v.name, colour: v.colour }),
+    onSuccess: (r) => { setErr(null); setRenaming(null); patchOne(r.person); },
+    onError });
+  const order = useMutation({
+    mutationFn: (ids: string[]) => api.peopleOrder(ids),
+    onSuccess: (r) => { setErr(null); patchAll(r); }, onError });
+  const archive = useMutation({
+    mutationFn: (v: { id: string; archived: boolean }) =>
+      api.personArchive(v.id, v.archived),
+    // the count of active people moves, and with it whether by person is
+    // shown: patchOne refetches the whole list
+    // bringing back the second active person opens the setup, as an add
+    onSuccess: (r) => {
+      setErr(null); patchOne(r.person); if (r.setup) setSetup(true);
+    }, onError });
+  const remove = useMutation({
+    mutationFn: (id: string) => {
+      if (!window.confirm("Remove this person for good?"))
+        throw new Error("cancelled");
+      return api.personRemove(id);
+    },
+    onSuccess: (_r, id) => {
+      setErr(null);
+      qc.setQueryData<People>(key, (old) => old && {
+        ...old, people: old.people.filter((p) => p.id !== id) });
+      void qc.invalidateQueries({ queryKey: key })
+        .then(() => byPersonChanged(qc));
+    },
+    onError: (e) => { if (!String(e).includes("cancelled")) onError(e); } });
+  if (q.isPending) return null;
+  if (q.data === undefined)
+    return (
+      <div className="card" style={{ marginTop: "1rem" }}>
+        <FailedLine q={q} what="the household's people" />
+      </div>);
+  const live = q.data.people.filter((p) => !p.archived);
+  const archived = q.data.people.filter((p) => p.archived);
+  const move = (i: number, by: number) => {
+    const ids = live.map((p) => p.id);
+    const j = i + by;
+    if (j < 0 || j >= ids.length) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    order.mutate(ids);
+  };
+  const busy = add.isPending || save.isPending || order.isPending
+    || archive.isPending || remove.isPending;
+  return (
+    <div className="card" style={{ marginTop: "1rem" }}>
+      <h3 style={{ marginTop: 0 }}>People</h3>
+      <p className="mut" style={{ marginTop: 0 }}>Who the household's money
+        is for. Anything not given to a person is Shared.</p>
+      {live.length === 0 && (
+        <p className="mut">No one yet — everything is Shared.</p>)}
+      {live.length > 0 && (
+      <table>
+        <tbody>
+          {live.map((p, i) => (
+            <tr key={p.id}>
+              <td style={{ width: "2rem" }}>
+                <input type="color" aria-label={`Colour for ${p.name}`}
+                  value={p.colour} disabled={!edit || busy}
+                  onChange={(e) => save.mutate({ id: p.id, colour: e.target.value })}
+                  style={{ width: 28, height: 22, padding: 0, border: 0 }} />
+              </td>
+              <td>
+                {renaming?.id === p.id ? (
+                  <form onSubmit={(e) => { e.preventDefault();
+                    save.mutate({ id: p.id, name: renaming.name }); }}>
+                    <input aria-label={`New name for ${p.name}`} autoFocus
+                      value={renaming.name} maxLength={q.data!.bounds.name_max}
+                      onChange={(e) => setRenaming({ id: p.id, name: e.target.value })} />
+                    {" "}<button type="submit" disabled={busy}>Save</button>
+                    {" "}<button type="button" onClick={() => setRenaming(null)}>
+                      Cancel</button>
+                  </form>
+                ) : (<>
+                  {p.name}
+                  {q.data!.roles.primary === p.id && <span className="pill" style={{ marginLeft: 6 }}>primary earner</span>}
+                  {q.data!.roles.spouse === p.id && <span className="pill" style={{ marginLeft: 6 }}>spouse</span>}
+                </>)}
+              </td>
+              <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                {edit && renaming?.id !== p.id && (<>
+                  <button className="link" aria-label={`Move ${p.name} up`}
+                    disabled={busy || i === 0} onClick={() => move(i, -1)}>Move up</button>
+                  {" · "}
+                  <button className="link" aria-label={`Move ${p.name} down`}
+                    disabled={busy || i === live.length - 1}
+                    onClick={() => move(i, 1)}>Move down</button>
+                  {" · "}
+                  <button className="link" disabled={busy}
+                    onClick={() => setRenaming({ id: p.id, name: p.name })}>Rename</button>
+                  {" · "}
+                  <button className="link" disabled={busy}
+                    onClick={() => archive.mutate({ id: p.id, archived: true })}>
+                    Archive</button>
+                </>)}
+              </td>
+            </tr>))}
+        </tbody>
+      </table>)}
+      {/* one person shows nothing by person yet; say what turns it on
+          (the same words as the phone's card) */}
+      {live.length === 1 && !q.data.shown && (
+        <p className="mut">Add a second person to see spending, budgets and bills by person.</p>)}
+      {edit && (
+        <form style={{ marginTop: ".6rem" }} onSubmit={(e) => {
+          e.preventDefault(); if (newName.trim()) add.mutate(); }}>
+          <input aria-label="Add a person" placeholder="Name"
+            value={newName} maxLength={q.data.bounds.name_max}
+            onChange={(e) => setNewName(e.target.value)} />
+          {" "}<button type="submit" disabled={busy || !newName.trim()}>
+            Add a person</button>
+        </form>)}
+      <RoleRows data={q.data} edit={edit} onSaved={patchAll} />
+      {q.data.shown && (
+        <HouseholdAccounts people={q.data.people} open={q.data.open?.accounts ?? 0}
+          openCards={q.data.open?.card_users ?? 0}
+          edit={edit} setup={setup} onSetup={setSetup} />)}
+      {q.data.shown && <HouseholdAmazon people={q.data.people} edit={edit} />}
+      {q.data.shown && <HouseholdRules people={q.data.people} edit={edit} />}
+      {archived.length > 0 && (
+        <div style={{ marginTop: ".8rem" }}>
+          <button className="link" onClick={() => setShowArchived(!showArchived)}>
+            {showArchived ? "Hide archived" : `Archived (${archived.length})`}</button>
+          {showArchived && (
+            <table style={{ marginTop: ".4rem" }}>
+              <tbody>
+                {archived.map((p) => (
+                  <tr key={p.id}>
+                    <td style={{ width: "2rem" }}>
+                      <span aria-hidden style={{ display: "inline-block", width: 12,
+                        height: 12, borderRadius: 6, background: p.colour }} />
+                    </td>
+                    <td className="mut">{p.name}</td>
+                    <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                      {edit && (<>
+                        <button className="link" disabled={busy}
+                          onClick={() => archive.mutate({ id: p.id, archived: false })}>
+                          Unarchive</button>
+                        {" · "}
+                        <button className="link" disabled={busy}
+                          onClick={() => remove.mutate(p.id)}>Remove</button>
+                      </>)}
+                    </td>
+                  </tr>))}
+              </tbody>
+            </table>)}
+        </div>)}
+      {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}
+    </div>);
+}
+
+// The setup's steps, in order; each is a filtered view of a list the
+// Household card always shows, and writes through that list's own door.
+const PEOPLE_SETUP_STEPS = [
+  { key: "accounts", title: "Whose is each account?",
+    done: "Every account has its person." },
+  { key: "cards", title: "Who uses each card?",
+    done: "Every card user has its person." },
+] as const;
+
+// A card user as the list shows it: its letter on its card, never a name
+// ("Card user A on Blue card: 31 charges, latest Corner Gym $40.00 on 11/02")
+const cardUserWords = (u: PeopleCardUser) =>
+  `${u.label}: ${u.charges} charge${u.charges === 1 ? "" : "s"}`
+  + (u.latest ? `, latest ${u.latest.what} ${money(u.latest.amount, true)}`
+      + ` on ${mmdd(u.latest.date).slice(0, 5)}` : "");
+
+const cardKey = (u: PeopleCardUser) => `${u.account_id}|${u.token}`;
+
+// Whose each account's charges are: one list of every account the
+// household counts, each in one state (a person, Shared on purpose, or not
+// answered yet), changed through one door at any time. The short setup's
+// first step is this list's unanswered rows as they were when it opened:
+// a row answered there stays on screen with its new state, so a wrong pick
+// is picked again at once.
+function HouseholdAccounts({ people, open, openCards, edit, setup, onSetup }: {
+  people: Person[]; open: number; openCards: number; edit: boolean;
+  setup: boolean; onSetup: (on: boolean) => void }) {
+  const qc = useQueryClient();
+  // under ["accounts"]: a hide, an exclusion, a link or a relink that
+  // invalidates the account lists refreshes this one too
+  const key = ["accounts", "people"];
+  const q = useQuery({ queryKey: key, queryFn: api.peopleAccounts });
+  const [err, setErr] = useState<string | null>(null);
+  const [moved, setMoved] = useState<string | null>(null);
+  const [showList, setShowList] = useState(false);
+  const [rows, setRows] = useState<string[] | null>(null);
+  const [step, setStep] = useState(0);
+  const accounts = q.data?.accounts ?? [];
+  // who uses each card: one list of every card user the bank named, named
+  // or not; the setup's second step is its unnamed rows as they were when
+  // the setup opened, kept on screen as they are answered
+  const ckey = ["accounts", "people", "card-users"];
+  const cq = useQuery({ queryKey: ckey, queryFn: api.peopleCardUsers });
+  const cards = cq.data?.card_users ?? [];
+  const [cardRows, setCardRows] = useState<string[] | null>(null);
+  const [showCards, setShowCards] = useState(false);
+  const cardOpening = useRef(false);
+  const cardRefetch = cq.refetch;
+  useEffect(() => {
+    if (setup && cardRows === null && !cardOpening.current) {
+      cardOpening.current = true;
+      void cardRefetch().then((res) => {
+        cardOpening.current = false;
+        setCardRows((res.data?.card_users ?? [])
+          .filter((u) => u.state === "unnamed").map(cardKey));
+      });
+    }
+    if (!setup && cardRows !== null) setCardRows(null);
+  }, [setup, cardRows, cardRefetch]);
+  // the rows the step keeps while it is open: those unanswered when it
+  // opened (read once the list is here)
+  // opened from a fresh read, never a cached one; once per opening
+  const opening = useRef(false);
+  const { refetch } = q;
+  useEffect(() => {
+    if (setup && rows === null && !opening.current) {
+      opening.current = true;
+      void refetch().then((res) => {
+        opening.current = false;
+        setRows((res.data?.accounts ?? [])
+          .filter((a) => a.state === "unanswered").map((a) => a.id));
+      });
+    }
+    if (!setup && rows !== null) { setRows(null); setStep(0); }
+  }, [setup, rows, refetch]);
+  const live = people.filter((p) => !p.archived);
+  const nameOf = (id: string | null | undefined) =>
+    people.find((p) => p.id === id)?.name ?? "someone";
+  const pick = useMutation({
+    mutationFn: (v: { id: string; member: string | null; count: boolean }) =>
+      api.accountPersonSet(v.id, v.member, v.count),
+    onSuccess: (r, v) => {
+      setErr(null);
+      setMoved(v.count && r.would_move
+        ? `${r.would_move} charge${r.would_move === 1 ? "" : "s"} changed person.`
+        : null);
+      qc.setQueryData<typeof q.data>(key, (old) => old && {
+        ...old, accounts: (old.accounts ?? []).map((a) => a.id === v.id
+          ? { ...a, member: r.member ?? null,
+              state: r.member ? "person" : "shared" } : a) });
+      qc.invalidateQueries({ queryKey: key });
+      qc.invalidateQueries({ queryKey: ["people"] });
+      byPersonChanged(qc);
+    },
+    onError: (e) => setErr(errText(e)) });
+  const pickCard = useMutation({
+    mutationFn: (v: { u: PeopleCardUser; member: string | null }) =>
+      api.cardUserSet(v.u.account_id, v.u.token, v.member),
+    onSuccess: (r, v) => {
+      setErr(null);
+      qc.setQueryData<typeof cq.data>(ckey, (old) => old && {
+        ...old, card_users: (old.card_users ?? []).map((u) =>
+          cardKey(u) === cardKey(v.u)
+            ? { ...u, member: r.member ?? null,
+                state: r.member ? "person" : "shared" } : u) });
+      qc.invalidateQueries({ queryKey: ckey });
+      qc.invalidateQueries({ queryKey: ["people"] });
+      byPersonChanged(qc);
+    },
+    onError: (e) => setErr(errText(e)) });
+  if (q.isPending) return null;
+  if (q.data === undefined)
+    return <FailedLine q={q} what="the household's accounts" />;
+  const cardAnswer = (u: PeopleCardUser) =>
+    u.state === "person"
+      ? `${nameOf(u.member)}${people.find((p) => p.id === u.member)?.archived
+          ? " (archived)" : ""}`
+      : u.state === "shared" ? "Shared" : "not named yet";
+  const cardPicker = (u: PeopleCardUser) => (
+    <select aria-label={`Who is ${u.label}?`}
+      disabled={!edit || pickCard.isPending}
+      value={u.state === "person" ? u.member ?? "" : u.state === "shared"
+        ? "shared" : ""}
+      onChange={(e) => e.target.value && pickCard.mutate({ u,
+        member: e.target.value === "shared" ? null : e.target.value })}>
+      {u.state === "unnamed" && <option value="">— not named yet —</option>}
+      <option value="shared">Shared</option>
+      {live.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+      {u.state === "person" && !live.some((p) => p.id === u.member) && (
+        <option value={u.member ?? ""}>{nameOf(u.member)} (archived)</option>)}
+    </select>);
+  const keptCards = (cardRows ?? []).map((k) => cards.find((u) => cardKey(u) === k))
+    .filter((u): u is PeopleCardUser => !!u);
+  const knownFrom = cq.data?.known_from;
+  const noCards = "None of your cards has said who used it yet"
+    + (knownFrom ? ` — card users are known from ${mmdd(knownFrom)}.` : ".");
+  const openWords = [
+    open > 0 && `${open} account${open === 1 ? "" : "s"}`,
+    openCards > 0 && `${openCards} card user${openCards === 1 ? "" : "s"}`,
+  ].filter(Boolean).join(" and ");
+  const answer = (a: PeopleAccount) =>
+    a.state === "person"
+      ? `${nameOf(a.member)}${people.find((p) => p.id === a.member)?.archived
+          ? " (archived)" : ""}'s`
+      : a.state === "shared" ? "Shared" : "not answered yet";
+  const picker = (a: PeopleAccount, count: boolean) => (
+    <select aria-label={`Whose is ${a.name}?`} disabled={!edit || pick.isPending}
+      value={a.state === "person" ? a.member ?? "" : a.state === "shared"
+        ? "shared" : ""}
+      onChange={(e) => e.target.value && pick.mutate({ id: a.id, count,
+        member: e.target.value === "shared" ? null : e.target.value })}>
+      {a.state === "unanswered" && <option value="">— not answered yet —</option>}
+      <option value="shared">Shared</option>
+      {live.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+      {a.state === "person" && !live.some((p) => p.id === a.member) && (
+        <option value={a.member ?? ""}>{nameOf(a.member)} (archived)</option>)}
+    </select>);
+  const label = (a: PeopleAccount) =>
+    <>{a.name}{a.mask && <span className="mut"> ··{a.mask}</span>}</>;
+  const s = PEOPLE_SETUP_STEPS[step];
+  const kept = (rows ?? []).map((id) => accounts.find((a) => a.id === id))
+    .filter((a): a is PeopleAccount => !!a);
+  const last = step === PEOPLE_SETUP_STEPS.length - 1;
+  const next = () => (last ? onSetup(false) : setStep(step + 1));
+  return (
+    <div style={{ marginTop: ".8rem" }}>
+      {setup && edit ? (
+        <div className="card" style={{ margin: ".4rem 0" }}>
+          <div className="sub" style={{ marginBottom: ".4rem" }}>
+            Step {step + 1} of {PEOPLE_SETUP_STEPS.length}</div>
+          <div style={{ display: "flex", gap: ".45rem", alignItems: "center",
+                        marginBottom: ".8rem" }}>
+            {PEOPLE_SETUP_STEPS.map((x, n) => (
+              <span key={x.key} title={`${n + 1}. ${x.title}`}
+                style={{ width: 10, height: 10, borderRadius: 5,
+                         display: "inline-block",
+                         background: n === step ? "var(--amber, #e6b159)"
+                           : n < step ? "var(--green, #4a4)" : "var(--line)" }} />))}
+          </div>
+          <h4 style={{ marginTop: 0 }}>{s.title}</h4>
+          {s.key === "cards" && cardRows !== null && keptCards.length === 0 && (
+            <p className="mut">{cards.length === 0 ? noCards : s.done}</p>)}
+          {s.key === "cards" && keptCards.length > 0 && (
+            <table>
+              <tbody>
+                {keptCards.map((u) => (
+                  <tr key={cardKey(u)}>
+                    <td>{cardUserWords(u)}
+                      {u.state !== "unnamed" && (
+                        <span className="mut"> — Saved — {cardAnswer(u)}</span>)}</td>
+                    <td style={{ textAlign: "right" }}>{cardPicker(u)}</td>
+                  </tr>))}
+              </tbody>
+            </table>)}
+          {s.key === "accounts" && rows !== null && kept.length === 0 && (
+            <p className="mut">{s.done}</p>)}
+          {s.key === "accounts" && kept.length > 0 && (
+            <table>
+              <tbody>
+                {kept.map((a) => (
+                  <tr key={a.id}>
+                    <td>{label(a)}
+                      {a.state !== "unanswered" && (
+                        <span className="mut"> — Saved — {answer(a)}</span>)}</td>
+                    <td style={{ textAlign: "right" }}>{picker(a, false)}</td>
+                  </tr>))}
+              </tbody>
+            </table>)}
+          <div style={{ marginTop: ".6rem", display: "flex", gap: ".5rem" }}>
+            <button className="pri" onClick={next}>{last ? "Done" : "Next"}</button>
+            <button onClick={next}>Skip for now</button>
+          </div>
+        </div>
+      ) : (edit && openWords && (
+        <p style={{ margin: ".2rem 0" }}>
+          {openWords} {open + openCards === 1 ? "has" : "have"} no person yet —{" "}
+          <button className="link" onClick={() => onSetup(true)}>answer them</button>
+        </p>))}
+      <button className="link" onClick={() => { if (!showList) void refetch(); setShowList(!showList); }}>
+        {showList ? "Hide accounts" : `Accounts (${accounts.length})`}</button>
+      {showList && (
+        <table style={{ marginTop: ".4rem" }}>
+          <tbody>
+            {accounts.map((a) => (
+              <tr key={a.id}>
+                <td>{label(a)}</td>
+                <td style={{ textAlign: "right" }}>
+                  {edit ? picker(a, true) : <span className="mut">{answer(a)}</span>}
+                </td>
+              </tr>))}
+          </tbody>
+        </table>)}
+      {cards.length > 0 && (<>
+        {" · "}
+        <button className="link" onClick={() => {
+          if (!showCards) void cardRefetch(); setShowCards(!showCards); }}>
+          {showCards ? "Hide card users" : `Card users (${cards.length})`}</button>
+      </>)}
+      {showCards && (
+        <table style={{ marginTop: ".4rem" }}>
+          <tbody>
+            {cards.map((u) => (
+              <tr key={cardKey(u)}>
+                <td>{cardUserWords(u)}</td>
+                <td style={{ textAlign: "right" }}>
+                  {edit ? cardPicker(u) : <span className="mut">{cardAnswer(u)}</span>}
+                </td>
+              </tr>))}
+          </tbody>
+        </table>)}
+      {moved && <p className="mut" style={{ margin: ".3rem 0" }}>{moved}</p>}
+      {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}
+    </div>);
+}
+
+// An Amazon account as the list shows it: its label as the order import
+// names it, with its orders ("amz-one: 12 orders, 11 charges")
+const amazonWords = (a: PeopleAmazonAccount) =>
+  `Amazon ${a.account}: ${a.orders} order${a.orders === 1 ? "" : "s"}, `
+  + `${a.charges} charge${a.charges === 1 ? "" : "s"}`;
+
+// An Amazon account's answer with the day it starts, when it has one
+// ("Sam from 01/15/25 — earlier orders follow the card")
+const amazonStartWords = (who: string, starts: string | null | undefined) =>
+  starts ? `${who} from ${mmdd(starts)} — earlier orders follow the card`
+    : who;
+
+// Whose each Amazon account is: every charge matched to one of its orders
+// is that person's, above the card user and the store rules. One list of
+// every account, named or not, the ones not named yet first and prompted.
+function HouseholdAmazon({ people, edit }: { people: Person[]; edit: boolean }) {
+  const qc = useQueryClient();
+  const key = ["people", "amazon-accounts"];
+  const q = useQuery({ queryKey: key, queryFn: api.peopleAmazonAccounts });
+  const [err, setErr] = useState<string | null>(null);
+  const [moved, setMoved] = useState<string | null>(null);
+  const [show, setShow] = useState(false);
+  const live = people.filter((p) => !p.archived);
+  const nameOf = (id: string | null | undefined) =>
+    people.find((p) => p.id === id)?.name ?? "someone";
+  const pick = useMutation({
+    mutationFn: (v: { a: PeopleAmazonAccount; member: string | null;
+                      starts: string | null }) =>
+      // the version the row showed: an answer changed since elsewhere is
+      // refused, never half overwritten by the half this row filled in
+      api.amazonAccountSet(v.a.account, v.member, v.starts, v.a.version),
+    onSuccess: (r, v) => {
+      setErr(null);
+      setMoved(r.would_move
+        ? `${r.would_move} charge${r.would_move === 1 ? "" : "s"} changed person.`
+        : null);
+      qc.setQueryData<typeof q.data>(key, (old) => old && {
+        ...old, amazon_accounts: (old.amazon_accounts ?? []).map((a) =>
+          a.account === v.a.account
+            ? { ...a, member: r.member ?? null, starts: r.starts ?? null,
+                state: r.member ? "person" : "shared",
+                version: r.version ?? a.version } : a) });
+      qc.invalidateQueries({ queryKey: key });
+      byPersonChanged(qc);
+    },
+    onError: (e) => {
+      setErr(errText(e));
+      // changed elsewhere (or busy): reload the list as it is now
+      if (String(e instanceof Error ? e.message : e).startsWith("409"))
+        qc.invalidateQueries({ queryKey: key });
+    } });
+  const accounts = q.data?.amazon_accounts ?? [];
+  if (accounts.length === 0) return null;
+  const unnamed = accounts.filter((a) => a.state === "unnamed" && a.orders > 0)
+    .length;
+  const answer = (a: PeopleAmazonAccount) =>
+    a.state === "person"
+      ? `${nameOf(a.member)}${people.find((p) => p.id === a.member)?.archived
+          ? " (archived)" : ""}`
+      : a.state === "shared" ? "Shared" : "not named yet";
+  // the person a save of the day alone sends: the row's answer as it is
+  // (undefined: no single answer to date)
+  const current = (a: PeopleAmazonAccount) =>
+    a.state === "shared" ? null : a.state === "person" && a.member
+      ? a.member : undefined;
+  const picker = (a: PeopleAmazonAccount) => (
+    <select aria-label={`Whose is Amazon ${a.account}?`}
+      disabled={!edit || pick.isPending}
+      value={a.state === "person" ? a.member ?? "" : a.state === "shared"
+        ? "shared" : ""}
+      onChange={(e) => e.target.value && pick.mutate({ a,
+        member: e.target.value === "shared" ? null : e.target.value,
+        starts: a.starts ?? null })}>
+      {(a.state === "unnamed" || (a.state === "person" && !a.member)) && (
+        <option value="">— not named yet —</option>)}
+      <option value="shared">Shared</option>
+      {live.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+      {a.state === "person" && a.member && !live.some((p) => p.id === a.member) && (
+        <option value={a.member}>{nameOf(a.member)} (archived)</option>)}
+    </select>);
+  // the day the answer starts: blank for every order. Saved when the
+  // field is left (or Enter), never per keystroke: a year typed digit by
+  // digit passes through days nobody meant
+  const from = (a: PeopleAmazonAccount) => {
+    const who = current(a);
+    // a half-typed day reads as blank: it is not a clear
+    const commit = (el: HTMLInputElement) => {
+      const v = el.validity.badInput ? undefined : el.value;
+      if (who !== undefined && v !== undefined
+          && (v || null) !== (a.starts ?? null))
+        pick.mutate({ a, member: who, starts: v || null });
+    };
+    return (
+      <label className="mut" style={{ marginLeft: ".4rem" }}>From{" "}
+        <input type="date" aria-label={`Amazon ${a.account} from`}
+          key={a.starts ?? ""} defaultValue={a.starts ?? ""}
+          disabled={!edit || pick.isPending || who === undefined}
+          onBlur={(e) => commit(e.target)}
+          onKeyDown={(e) => { if (e.key === "Enter")
+            commit(e.target as HTMLInputElement); }} />
+      </label>);
+  };
+  return (
+    <div style={{ marginTop: ".4rem" }}>
+      {edit && unnamed > 0 && !show && (
+        <p style={{ margin: ".2rem 0" }}>
+          {unnamed} Amazon account{unnamed === 1 ? " has" : "s have"} no person
+          yet —{" "}
+          <button className="link" onClick={() => setShow(true)}>answer them</button>
+        </p>)}
+      <button className="link" onClick={() => {
+        if (!show) void q.refetch(); setShow(!show); }}>
+        {show ? "Hide Amazon accounts" : `Amazon accounts (${accounts.length})`}</button>
+      {show && (
+        <table style={{ marginTop: ".4rem" }}>
+          <tbody>
+            {accounts.map((a) => (
+              <tr key={a.account}>
+                <td>{amazonWords(a)}
+                  {edit && a.starts && a.state !== "unnamed" && (
+                    <span className="mut"> — {amazonStartWords(answer(a),
+                      a.starts)}</span>)}</td>
+                <td style={{ textAlign: "right" }}>
+                  {edit ? <>{picker(a)}{from(a)}</>
+                    : <span className="mut">{amazonStartWords(answer(a),
+                        a.starts)}</span>}
+                </td>
+              </tr>))}
+          </tbody>
+        </table>)}
+      {moved && <p className="mut" style={{ margin: ".3rem 0" }}>{moved}</p>}
+      {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}
+    </div>);
+}
+
 function FamilyCard({ onMemberRemoved }: {
   onMemberRemoved?: () => void } = {}) {
   const qc = useQueryClient();
@@ -3450,6 +4078,7 @@ function FamilyCard({ onMemberRemoved }: {
     },
     onError: (e) => setInvErr(errText(e)),
   });
+  const createOnce = useSingleFlight(create);
   const revoke = useMutation({
     mutationFn: (h: string) => api.inviteRevoke(h),
     onSuccess: (_r, h) => {
@@ -3538,7 +4167,8 @@ function FamilyCard({ onMemberRemoved }: {
               <td>{u.email}{u.me &&
                 <span className="pill g" style={{ marginLeft: 6 }}>you</span>}</td>
               <td className="mut">{ROLE_LABEL[u.role] ?? u.role}
-                {" · joined "}{mmdd(u.created_at)}</td>
+                {/* a timestamp: the day it was in this device's zone */}
+                {" · joined "}{mmdd(localDayOf(u.created_at))}</td>
               <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                 {owner && !u.me && (<>
                   {/* the picker offers only what an owner may hand out —
@@ -3646,7 +4276,7 @@ function FamilyCard({ onMemberRemoved }: {
             </select>
             <button className="pri"
               disabled={create.isPending}
-              onClick={() => create.mutate()}>
+              onClick={() => createOnce()}>
               {create.isPending ? (hosted ? "sending…" : "creating…")
                 : hosted ? "Send invitation" : "Create invite link"}</button>
           </div>
@@ -3801,7 +4431,11 @@ function SmtpCard({ data, onSaved }: {
       smtp_starttls: tls,
       ...(pw.trim() ? { smtp_password: pw.trim() } : {}),
     }),
-    onSuccess: () => { setErr(null); setPw(""); onSaved(); },
+    // the username box takes the saved login's masked form back: a mask
+    // left over once the login is gone stands for nothing
+    onSuccess: (v) => {
+      setErr(null); setPw(""); setUser(v.smtp_user ?? ""); onSaved();
+    },
     onError: (e) => setErr(errText(e)),
   });
   const test = useMutation({
@@ -3838,7 +4472,11 @@ function SmtpCard({ data, onSaved }: {
       <div className="field-grid">
         <label>SMTP host{input(host, setHost, "smtp.fastmail.com")}</label>
         <label>Port{input(port, setPort, "587")}</label>
-        <label>Username{input(user, setUser, "you@example.com")}</label>
+        {/* some relays take their token as the username, so the read
+            carries it masked; left as shown it keeps the stored one */}
+        <label>Username <span className="sub">
+          {data.smtp_user_set ? "(one is set — replace to change)" : ""}</span>
+          {input(user, setUser, "you@example.com")}</label>
         <label>Password <span className="sub">
           {data.smtp_password_set
             ? "(one is set — type to replace)" : ""}</span>
@@ -5672,9 +6310,11 @@ function SessionsCard() {
               {/* each fact whole, spaced rather than dotted: in a narrow
                   cell a separator would end one line or start the next */}
               <td className="mut">
-                {[`signed in ${mmdd(s.created_at)}`,
-                  s.last_seen ? `active ${mmdd(s.last_seen)}` : null,
-                  `expires ${mmdd(s.expires_at)}`].filter(Boolean).map((t) => (
+                {/* timestamps, each the day it was in this device's zone,
+                    not the UTC date */}
+                {[`signed in ${mmdd(localDayOf(s.created_at))}`,
+                  s.last_seen ? `active ${mmdd(localDayOf(s.last_seen))}` : null,
+                  `expires ${mmdd(s.expires_at && localDayOf(s.expires_at))}`].filter(Boolean).map((t) => (
                   <span key={t} style={{ display: "inline-block",
                                          whiteSpace: "nowrap",
                                          marginRight: ".7rem" }}>{t}</span>))}
@@ -5774,6 +6414,9 @@ function browserLabel(ua: string) {
 // laptop's landing page and vice versa.
 function HomePageCard() {
   const qc = useQueryClient();
+  // two picks a moment apart commit in the order they were made; the
+  // sequencing below keeps a failed older pick from undoing a newer one
+  const saveQueued = useQueuedSettingsSave(qc);
   const q = useQuery({ queryKey: ["settings"], queryFn: api.settings });
   const meQ = useQuery({ queryKey: ["me"], queryFn: api.me });
   const [err, setErr] = useState<string | null>(null);
@@ -5791,7 +6434,7 @@ function HomePageCard() {
     const mine = (seq.current[key] = (seq.current[key] ?? 0) + 1);
     latest.current[key] = value;
     patchQuery<SettingsData>(qc, ["settings"], { [key]: value });
-    saveSettings(qc, { [key]: value })
+    saveQueued({ [key]: value })
       .then(() => {
         if (mine !== seq.current[key])       // a newer choice landed after
           patchQuery<SettingsData>(qc, ["settings"],

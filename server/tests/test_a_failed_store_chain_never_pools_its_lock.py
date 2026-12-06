@@ -17,9 +17,11 @@ from oikonome.db import tenancy
 from oikonome.engine import llm_categorize
 
 from .util import make_db
+from .lock_order_util import THIS_SUITES_BACKENDS
 
 _HELD = ("SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory'"
-         " AND objid::bigint = (hashtext(%s)::bigint & 4294967295)")
+         " AND objid::bigint = (hashtext(%s)::bigint & 4294967295)"
+         " AND pid IN " + THIS_SUITES_BACKENDS)
 
 
 class FailedChainNeverPoolsItsLockTests(unittest.TestCase):

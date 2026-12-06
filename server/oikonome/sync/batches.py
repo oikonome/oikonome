@@ -130,8 +130,9 @@ def recent(conn, limit: int = 10) -> list:
     """The latest batches, each with `annotations`: what a person has since
     attached to this batch's rows — receipts, notes, reimbursement
     pairings, business tags, a booking to a business with its movement
-    (one each), category overrides, hand splits (one each, however many
-    parts). A rollback hard-deletes
+    (one each), category overrides (a bare "use automatic" pin too), whose
+    the charge is (its people and the older per-row owner together as
+    one), hand splits (one each, however many parts). A rollback hard-deletes
     the rows and everything cascades with them; the confirm has to be
     able to say so, because the import did not create any of it."""
     rows = [dict(r) for r in conn.execute(
@@ -155,6 +156,7 @@ def recent(conn, limit: int = 10) -> list:
     counts = conn.execute(
         """WITH owned AS (
              SELECT t.id, t.category_override, t.entity_id,
+                    t.override_source, t.owner_override, t.people_override,
                     CASE WHEN t.raw ? '_batches' THEN """ +
         _sole_owner("t.raw->'_batches'") + """
                          ELSE t.raw->>'_batch' END AS bid
@@ -178,7 +180,10 @@ def recent(conn, limit: int = 10) -> list:
                 + CASE WHEN o.entity_id IS NOT NULL
                          OR EXISTS (SELECT 1 FROM equity_movement q
                                      WHERE q.txn_id = o.id) THEN 1 ELSE 0 END
-                + CASE WHEN o.category_override IS NOT NULL THEN 1 ELSE 0 END
+                + CASE WHEN o.category_override IS NOT NULL
+                         OR o.override_source IS NOT NULL THEN 1 ELSE 0 END
+                + CASE WHEN o.people_override IS NOT NULL
+                         OR o.owner_override IS NOT NULL THEN 1 ELSE 0 END
                   AS n
              FROM owned o""", (ids, ids, ids)).fetchall()
     per: dict[str, int] = {}
@@ -430,13 +435,18 @@ def annotated(conn, ids: list[str]) -> set[str]:
     """The rows among `ids` a person has put something on — the set
     recent() counts: receipts, notes, reimbursement pairings and flags,
     business tags and classes, a booking to a business or an owner's
-    movement naming the row, category overrides, hand splits."""
+    movement naming the row, category overrides (a bare "use automatic"
+    pin too), whose the charge is (its people, the older per-row owner),
+    hand splits."""
     if not ids:
         return set()
     return {r["id"] for r in conn.execute(
         """SELECT t.id FROM transactions t
             WHERE t.id = ANY(%s) AND (
                   t.category_override IS NOT NULL
+               OR t.override_source IS NOT NULL
+               OR t.people_override IS NOT NULL
+               OR t.owner_override IS NOT NULL
                OR t.entity_id IS NOT NULL
                OR EXISTS (SELECT 1 FROM equity_movement q
                            WHERE q.txn_id = t.id)

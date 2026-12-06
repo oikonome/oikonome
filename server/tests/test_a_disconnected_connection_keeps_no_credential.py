@@ -4,9 +4,9 @@ Disconnecting an exchange key or a SimpleFIN bridge means the owner is done
 with it: a Coinbase item's token is the exchange's API key, and a SimpleFIN
 bridge's is a permanent URL that reads every bank on the bridge. Nothing
 reads either again once the connection is archived (it comes back only by
-linking anew), so keeping them is a stored secret with no purpose — and the
-connections bundle used to seal it into the export file, and an import of
-that file switched the connection back on.
+linking anew), so keeping them is a stored secret with no purpose — one
+the connections bundle would seal into the export file, where an import
+of that file would switch the connection back on.
 """
 import unittest
 from pathlib import Path

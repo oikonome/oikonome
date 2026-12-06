@@ -37,6 +37,14 @@ function TxnRow({ t, onPress, onLongPress, selected }:
     { text: t.split?.length
       ? `✂ split ${t.split.length} ways${t.split_source && t.split_source !== "user" ? " by receipt" : ""}`
       : "" },
+    // whose the charge is, in the server's words (the web's chip); a
+    // charge no rule reached is Shared, which says nothing on its own.
+    // older-server path: stands in for people — a row without the field
+    // shows nothing
+    { text: t.people && t.people.source !== "shared"
+      ? `👥 ${t.people.parts.length
+          ? t.people.parts.map((p) => p.name).join(", ") : "split lines"}`
+      : "" },
   ].filter((m) => m.text);
   // One focus stop, so it speaks the row in words: the marks without
   // their glyphs (⟳ ✂ 🏢 📎 ✎ read aloud as symbol names), the amount with

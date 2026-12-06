@@ -29,9 +29,9 @@
 {"raw": "VOLARI FI", "merchant": "Volari Fi"}
 {"raw": "AT NOOK 2033", "merchant": "At Nook", "note": "a leading word that is a word keeps its word shape"}
 {"raw": "MAPLE Q-SUMMIT - 2ND ST", "merchant": "Maple Q-Summit", "note": "'Nd' is a fragment of 2ND, not a word; 'St' is a street suffix"}
-{"raw": "NW BANK", "merchant": "NW Bank", "note": "leading two-letter word is the brand, not noise"}
-{"raw": "nw bank", "merchant": "NW Bank"}
-{"raw": "JT OUTFITTERS #3030", "merchant": "JT Outfitters"}
+{"raw": "QZ BANK", "merchant": "QZ Bank", "note": "leading two-letter word is the brand, not noise"}
+{"raw": "qz bank", "merchant": "QZ Bank"}
+{"raw": "QJ OUTFITTERS #3030", "merchant": "QJ Outfitters"}
 {"raw": "QX APPLIANCES", "merchant": "QX Appliances"}
 {"raw": "TACO HUT CENTER NV", "merchant": "Taco Hut Center", "note": "trailing two letters after a full name are the bank's state code"}
 {"raw": "CEDAR RIDGE MA", "merchant": "Cedar Ridge", "note": "trailing two letters are a word the bank truncated"}
@@ -42,3 +42,25 @@
 {"raw": "Q'Z BURGER BARN", "merchant": "QZ Burger Barn", "note": "two letters an apostrophe joins are a whole word, not two dropped pieces"}
 {"raw": "Q DEPOT #5813", "merchant": "Q Depot", "note": "a leading letter beside a lone word is the brand"}
 {"raw": "SQ *V ZORBIT 0042", "merchant": "V Zorbit", "note": "the leading letter survives a processor prefix and a store number"}
+{"raw": "2ND STREET CAFE", "merchant": "2nd Street Cafe", "note": "a leading ordinal is the name: an order number is never written as one"}
+{"raw": "4TH STREET CAFE #12", "merchant": "4th Street Cafe"}
+{"raw": "1ST NATIONAL BANK", "merchant": "1st National Bank"}
+{"raw": "1ST BANK", "merchant": "1st Bank", "note": "never the lone generic word"}
+{"raw": "21ST CENTURY INS", "merchant": "21st Century Ins"}
+{"raw": "22ND ST GRILL", "merchant": "22nd St Grill", "note": "the first word takes the short-word slot, not the ordinal"}
+{"raw": "5TH AVE DELI", "merchant": "5th Ave Deli"}
+{"raw": "1ST QZ BANK", "merchant": "1st QZ Bank"}
+{"raw": "POS 1ST QUILLO", "merchant": "1st Quillo", "note": "what follows a processor wrapper is the merchant's own name"}
+{"raw": "QUILLO 2ND", "merchant": "Quillo", "note": "after the first word an ordinal is a locator"}
+{"raw": "A1 STORAGE 0042", "merchant": "A-1 Storage", "note": "a code kept where dropping it leaves only a kind of business"}
+{"raw": "A-1 STORAGE", "merchant": "A-1 Storage"}
+{"raw": "B2B SUPPLY", "merchant": "B-2-B Supply"}
+{"raw": "3M", "merchant": "3-M", "note": "a code that is the whole name"}
+{"raw": "K2 QUILLO", "merchant": "Quillo", "note": "beside a distinctive name a code is a reference"}
+{"raw": "T1 BLUE KETTLE", "merchant": "Blue Kettle"}
+{"raw": "POS A1 QUILLO", "merchant": "Quillo"}
+{"raw": "123 QUILLO", "merchant": "Quillo", "note": "a three-digit leading number is an order or store number"}
+{"raw": "12 34 QUILLO", "merchant": "Quillo", "note": "two numbers in a row are a spaced date or time"}
+{"raw": "76 - SPRINGFIELD", "merchant": "76-Springfield", "note": "a spaced dash binds like the plain spelling"}
+{"raw": "76 SPRINGFIELD", "merchant": "76-Springfield"}
+{"raw": "24/7 GAS", "merchant": "7 Gas"}

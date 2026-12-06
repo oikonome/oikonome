@@ -19,12 +19,40 @@ from __future__ import annotations
 CADENCES = ("daily", "monthly", "yearly")
 NOBODY = "nobody receiving it"
 NO_RELAY = "no mail relay"
+# a cadence's push ticked with no browser or phone registered to take it
+NO_PUSH_TARGET = "no browser or phone takes its push"
+# what keeps a cadence's ticked texts from going (sms_kept_off)
+NO_SMS_SETUP = "texting is not set up on this server"
+NO_SMS_NUMBER = "no phone number takes its texts"
+SMS_UNVERIFIED = "the phone number is not verified"
+SMS_NOT_OPTED_IN = "the phone number did not opt in to summary texts"
+NO_SMS_PLAN = "texts are not part of this plan"
 # a relay saved in Settings that the senders will not use yet: held by an
 # owner's credential rotation until they confirm it, or refused by the
 # outbound address policy — "no mail relay" would send the owner to a
 # card that looks right
 RELAY_HELD = "mail relay held until you confirm it"
 RELAY_REFUSED = "mail relay refused by the address policy"
+
+
+def sms_kept_off(phone: dict, tier_ok, sms_mod=None) -> str | None:
+    """What keeps a cadence's ticked texts from going, in words, by the
+    worker's own test, or None when a text would go. `tier_ok` is asked
+    last, as it reads the plan: a reader with no connection passes one
+    answering False, and gets NO_SMS_PLAN only when nothing else is why."""
+    if sms_mod is None:
+        from . import sms as sms_mod
+    if not sms_mod.configured():
+        return NO_SMS_SETUP
+    if not phone.get("number"):
+        return NO_SMS_NUMBER
+    if not phone.get("verified"):
+        return SMS_UNVERIFIED
+    if not sms_mod.consented(phone, "summary"):
+        return SMS_NOT_OPTED_IN
+    if not tier_ok():
+        return NO_SMS_PLAN
+    return None
 
 
 def _unused_relay(cfg: dict) -> str:
@@ -157,11 +185,9 @@ def _reach_rows(sched, phone, demo, mailed, conn, tenant_id, worker, ext,
                 if push_n is None:
                     push_n = _push_targets(tenant_id)
                 push_count = push_n
-            texts = (bool(e.get("sms")) and sms_mod.configured()
-                     and ext.gate.tier_allows(conn, "sms")
-                     and sms_mod.consented(phone, "summary")
-                     and bool(phone.get("verified"))
-                     and bool(phone.get("number")))
+            texts = bool(e.get("sms")) and sms_kept_off(
+                phone, lambda: ext.gate.tier_allows(conn, "sms"),
+                sms_mod) is None
         receiving = bool(emails) or push_count > 0 or texts
         name = _NAMES[cad]
         if not on:

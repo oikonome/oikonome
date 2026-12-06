@@ -229,7 +229,7 @@ class TrendShadowBaselineTests(unittest.TestCase):
         """THE CASE: the same real checking account through two sources,
         linked — the baseline must carry $5,000, not $10,000."""
         _mk_account(self.conn, "chk2", "it2", typ="depository",
-                    subtype="checking", bal=5000, name="Checking (mirror)")
+                    subtype="checking", bal=5000, name="Checking (second feed)")
         links.create(self.conn, ["chk", "chk2"])
         self.assertAlmostEqual(self._first_point(), 5750.0, places=2)
 
@@ -237,7 +237,7 @@ class TrendShadowBaselineTests(unittest.TestCase):
         """A linked shadow INVESTMENT account is excluded from inv_ids;
         otherwise its balance leaks into the CASH baseline instead."""
         _mk_account(self.conn, "inv2", "inv-item2", typ="investment",
-                    subtype=None, bal=1000, name="Brokerage (mirror)")
+                    subtype=None, bal=1000, name="Brokerage (second feed)")
         links.create(self.conn, ["inv", "inv2"])
         self.assertAlmostEqual(self._first_point(), 5750.0, places=2)
 

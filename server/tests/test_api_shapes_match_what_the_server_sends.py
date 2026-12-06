@@ -89,6 +89,10 @@ _HELPER_KEYS = {
     "_device_mint_session(request, user, body)": (
         "password", "totp_code", "recovery_code", "replace"),
     '_replace_device(conn, user["user_id"], body': ("replace",),
+    # one role step, a swap, or the older two-role form
+    "_role_request(body)": (
+        "role", "member", "from", "to", "seen", "swap_from",
+        "seen_primary", "seen_spouse", "primary", "spouse"),
 }
 
 

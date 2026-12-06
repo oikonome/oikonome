@@ -31,7 +31,7 @@ you really made.
 ## What you see
 
 - **The line under the chart**, once there are at least 30 results spread
-  over at least 45 days: "Over the last 3 months, the 14-day forecast
+  over at least 45 days: "Over your last 13 weeks, the 14-day forecast
   landed within $… of your real balance 4 times in 5." Results that
   overlap are not separate results — thirty 30-day predictions over three
   months cover only about four separate months — so a "4 times in 5" is
@@ -43,6 +43,12 @@ you really made.
 - **A lean**, only when the misses keep falling on one side: "Lately the
   30-day forecast has come out about $… above your real balance." The
   forecast line itself is not moved; the band leans instead.
+- **How close the low has been**, once enough 60-day windows have
+  closed: "Over your last 13 weeks, the low point the forecast quoted was
+  typically within $… of your real low, and your real low usually stayed
+  above it." The figure is the typical miss; when the real low fell under
+  the quoted one in most windows, it says "usually came out below it".
+  The same sentence is in the daily email.
 - **The band** around each scenario: the range the forecast's own past
   misses suggest. It is built from all of the forecast's recent
   misses together, at every distance ahead, scaled by how fast your own

@@ -23,9 +23,9 @@ The rules every section shares:
 
 ## Words are written once
 
-The money map's status words and the cash notice's sentence used to be
+The money map's status words and the cash notice's sentence are not
 composed in four places (two clients, the template, the plain text),
-which matched only by care.
+which would match only by care.
 
 - `todayview.row_status` returns, beside `kind` / `amount` / `pending`,
   the `text` every surface prints ("$70 more than planned", "$450 still
@@ -37,7 +37,7 @@ which matched only by care.
   email HTML prints it in the notice's colour, the plain text prints it
   with "!! CASH: " in front when the notice is critical.
 - The plan line on both clients prints `plan_line`'s terms only. With no
-  plan line (no income yet) there is no line; the clients no longer pick
+  plan line (no income yet) there is no line; the clients never pick
   `avg_bills`, `scheduled_month` or `income` in its place.
 - Older phone: still composes its own words from `kind` and `amount`,
   which keep their meaning. Older server: no `text`, so the phone prints
@@ -47,9 +47,9 @@ which matched only by care.
 
 Every judged row of Today's money map compares with
 where it should be by today, the basis of the headline's "$X more than
-planned by today". A row used to say "over by $X" once it passed its whole
-month's budget and "$X more than planned" against the pace otherwise, so
-one card mixed two bases and no row figure added up to either headline.
+planned by today". A row never says "over by $X" once it passes its whole
+month's budget and "$X more than planned" against the pace otherwise: one
+card would mix two bases and no row figure add up to either headline.
 
 - **Function**: `todayview.today_map(st)` builds the rows
   (`_plan_rows`) and the Variable spending row (`plan_total(rows,
@@ -107,12 +107,12 @@ same date in the page's MM/DD/YY.
   forecast, and `todayview.cash_sentence` writes "Cash runs out around
   05/14/27 (low -$615 on 05/21/27)." for the forecast notice. A forecast
   notice only exists when the walk goes below $0, so "Cash gets tight
-  around …" no longer reaches a reader; the critical notice inside 14
+  around …" never reaches a reader; the critical notice inside 14
   days keeps its "Short $X by <date>".
 - **The chart's mark**: `build_context` writes `runs_out_label` ("runs
   out 05/14/27"), sent as `forecast.runs_out_label`. The web chart, the
-  phone's sparkline and the email's PNG draw it; the clients no longer
-  format the date themselves (they printed "5/14/27").
+  phone's sparkline and the email's PNG draw it; the clients do not
+  format the date themselves.
 - **Older phone**: keeps its own sentence from `kind` / `until` / `amount`
   ("Cash gets tight around …") and its own label. **Older server**: no
   `text` and no `runs_out_label`, so the phone prints no sentence and no
@@ -519,7 +519,8 @@ now times them so, and the page shows three ways of paying side by side.
   "on Northwind card"); its figure and day are unchanged. Its card cells
   are the usual walk's card rows — the same dates and amounts as the Today
   page's default view, `name` the card and `note` how it is paid
-  ("Harbor card", "paid after payday") — not a full balance at the due
+  ("Harbor card", "projected balance, paid after payday" — a round pays
+  what the card will hold by then, charges still to come included) — not a full balance at the due
   date. On a card's due day only that statement's own row ("… —
   statement due") moves from tomorrow (the walk's first day) into today's
   cell; a round row stays on its day. `card_timing_note` is written in
@@ -552,21 +553,58 @@ amount, so a forecast made in autumn spent a summer bill in January.
 
 - **Function**: `forecast.occurrence_amount(bill, history, due, today,
   hand_set)` — the amount the walk takes for one future occurrence of a
-  spend bill. It applies only when all hold: the bill is monthly (one date
-  a month); its matched payments (`forecast.bill_payments`: the bill's own
-  matcher, inside its amount bands) cover `SEASONAL_MIN_COVERED` = 15 of
-  the `SEASONAL_COVER_MONTHS` = 16 months before today's, including the
-  occurrence's month a year ago and the three months before today's and
-  their twins a year earlier; the last 12 payments vary (coefficient of
-  variation at least `SEASONAL_MIN_CV` = 8 %); and the amount was not set
-  by hand inside its grace (`bills.in_manual_grace`: the person's figure
-  wins for 60 days). Then: last year's payment for the occurrence's month
-  × r, r = the last three months' payments ÷ the same three months a year
-  earlier, held in `SEASONAL_RATIO_CLAMP` = [0.80, 1.25]; the estimate
-  held in `SEASONAL_AMOUNT_CLAMP` = [0.5, 2] × the bill's amount; to the
-  cent. Example: last December $120, last August–October $90 + $95 + $100,
-  this August–October $99 + $104 + $110 → r = 1.098, December's estimate
-  $131.79.
+  spend bill.
+- **The one rule for reading payments**: every matched payment
+  (`forecast.bill_payments`: the bill's own matcher, inside its amount
+  bands), with the bill's usual lag taken out of its date, belongs to
+  the occurrence whose date is nearest to it — the bill's day in that
+  month, the month before or the month after, the earlier of two equally
+  near — and the estimate reads an occurrence only when it holds exactly
+  one payment. Anything else walks the bill's amount. A calendar month
+  is never summed: a payment due the 30th that posted on the 2nd is the
+  earlier month's, one taken on the 31st for the 1st is the later
+  month's, and neither changes the estimate. The order the payments
+  arrive in does not matter.
+- **The usual lag** (`forecast._usual_lag`): a bill whose typed day is
+  far from the day it is really paid — due the 10th, taken on the 26th —
+  is read as paid on its day. Each payment's lag is its days from the
+  latest occurrence dated no more than `SEASONAL_LAG_EARLIEST` = 10 days
+  after it, so a lag runs from 10 days early to about 20 late; the usual
+  lag is the middle one of them (one of the lags, never a figure between
+  two). The window is a month wide because it cannot be wider: a payment
+  15 days early is on the date of one 15 days late for the occurrence
+  before. A steady lag from 7 days early to 17 days late, each payment
+  up to 3 days either way of it, gives the estimate of the same payments
+  made on the day, once last month's payment has posted: a bill paid so
+  late that its payment lands in the next calendar month walks its plain
+  amount from the 1st until that payment posts, because the estimate
+  reads the three occurrences before today's month and one of them is
+  still unpaid. A steady lag outside that reads, whole, as the
+  neighbouring occurrence's. When, with the usual lag out, half the
+  payments lie more than `SEASONAL_LAG_SCATTER_DAYS` = 7 days from their
+  nearest date, the bill has no usual day and walks its amount.
+- **It applies only when all hold**: the bill is monthly (one date a
+  month, every month); none of the `SEASONAL_COVER_MONTHS` = 16
+  occurrences before today's month holds two payments, and
+  `SEASONAL_MIN_COVERED` = 15 of them hold one, including the
+  occurrence's own a year ago and the three before today's month and
+  their twins a year earlier; the payments of the twelve occurrences
+  before today's month vary (coefficient of variation at least
+  `SEASONAL_MIN_CV` = 8 % — twelve occurrences, so a skipped one leaves
+  eleven payments and is not filled from an older one); and the amount
+  was not set by hand inside its grace (`bills.in_manual_grace`: the
+  person's figure wins for 60 days). Then: last year's payment for the
+  occurrence × r, r = the last three occurrences' payments ÷ the same
+  three a year earlier, held in `SEASONAL_RATIO_CLAMP` = [0.80, 1.25];
+  the estimate held in `SEASONAL_AMOUNT_CLAMP` = [0.5, 2] × the bill's
+  amount; to the cent. Example: last December $120, last August–October
+  $90 + $95 + $100, this August–October $99 + $104 + $110 → r = 1.098,
+  December's estimate $131.79.
+- **What walks the plain amount**: a skipped occurrence among the seven
+  the estimate reads (or a second one skipped anywhere in the sixteen);
+  a genuine extra payment (two payments nearest one date) anywhere in
+  the sixteen; payments on no usual day; a bill every two months, twice
+  a month, weekly or yearly.
 - **Only the forecast's occurrence moves**, and only one due after today
   and not part-paid: the bill's amount, the plan's monthly figure, month
   status, Bills, the still-due tiles, the runway and the calendar's owed
@@ -888,10 +926,10 @@ fallback.
 
 ## Pay all cards today, then your usual
 
-"Pay all cards now" used to read `pace_now`, which takes every future
+"Pay all cards today" does not read `pace_now`, which takes every future
 card charge out of checking on the day of the charge: checking less what
 is owed on cards, every day — paying every card to zero continuously. On
-a payday payer it met "Your usual" on each round day and fell away
+a payday payer that meets "Your usual" on each round day and falls away
 between rounds, and its sentence ("If you paid every card off today you
 would dip to …") was false: paying everything off today and carrying on
 as usual dips nowhere near there.
@@ -916,7 +954,7 @@ as usual dips nowhere near there.
   never above it.
 - **Cash after card balances** (`forecast.pace_now`, unchanged): checking
   less everything owed on cards, day by day — every charge out of
-  checking on its day. The cautious measure, no longer a scenario.
+  checking on its day. The cautious measure, not a scenario.
 - **Who reads which**: the selector's "now" (`scenarios[]`, label "Pay
   all cards today", its chart, rows and heavier line) reads `pace_today`;
   its low says "If you paid every card off today, your low would be
@@ -959,17 +997,17 @@ what it is and add only what it does not hold.
   cards: no line.
 - `report.month_end_text` ("bills $X + envelopes $Y") stays beside the
   bills and envelopes still-due figures on the Bills page and the
-  Envelopes row, where it is true; it is no longer printed under a
+  Envelopes row, where it is true; it is never printed under a
   checking balance (page, phone, both emails). An older phone that reads
   `month_end_parts` keeps it; a newer phone on an older server labels the
   tile "left at month end" (its marked stand-in).
 
 ## The timeline runs through the low
 
-The timeline's rows stopped at the month's end or two weeks out,
-whichever was later, while the low point the tiles quote could be weeks
-after that — the events that make the low were listed nowhere, and the
-email's "+N more after the low point" counted nothing.
+The low point the tiles quote can be weeks after the month's end. Rows
+that stop at the month's end or two weeks out, whichever is later, would
+list the events that make the low nowhere, and the email's "+N more
+after the low point" would count nothing.
 
 - **The one place** (`todayview.timeline_horizon`): each scenario's rows
   run to the month's end or `TIMELINE_MIN_DAYS` (14) days out, whichever
@@ -1018,10 +1056,10 @@ and "Pay on the due date" alike.
 
 ## Each low says what the cards still hold
 
-"Pay on the due date" showed the highest low of the three only because it
-carried the most card debt to the chart's end, and nothing beside its low
-said so; the chart's dated payment lines, which an older client labels
-"autopay", were sent for every card whatever its mode.
+"Pay on the due date" can show the highest low of the three only because
+it carries the most card debt to the chart's end, so something beside its
+low says so; and the chart's dated payment lines, which an older client
+labels "autopay", are not sent for every card whatever its mode.
 
 - **The words** (`todayview.low_cards_note`, `scenarios[*].low_cards_note`,
   `fc_lows[*].cards_note`): what the same walk still holds on the cards
@@ -1131,6 +1169,341 @@ savings, back from a brokerage) is not walked, so the page names it.
 - Printed under the chart on the page, the phone and the HTML email, and
   in the plain text. An older phone shows nothing; no figure the forecast
   walks, records or grades moves.
+
+## The bank's own transfers to savings are walked and named
+
+Many banks move money to savings on their own: a fixed amount after each
+paycheck, or on the first days of a month whatever checking holds above a
+set balance. Left out, the walk keeps money in checking that will not be
+there — the forecast reads rosier than the month will.
+
+- **The one function** (`forecast.bank_sweeps`, kept with the day's
+  learned facts as "sweeps:<checking id>:<balances key>:<paycheck
+  series>"): reads the walked checking account's own-account transfers out
+  (`forecast_score.own_transfer_pairs`, the pairing the self-grading uses)
+  as of the end of yesterday, the other account's legs included, to an
+  account that is not a checking account — money moved to a second
+  checking account pays bills the forecast already walks, so it is no
+  sweep. A transfer a bill already claims is the bill's; an account a
+  savings plan set up in the app moves money to is the plan's (a plan with
+  no account set claims every transfer), so the same money is never walked
+  twice.
+- **After each paycheck** (`kind` "payday"): for one paycheck series and
+  one destination, a transfer within `BANK_SWEEP_LAG_DAYS` = 2 days after
+  at least `BANK_SWEEP_PAYDAY_SHARE` = 75 % of the series' deposits into
+  checking over the last `BANK_SWEEP_PAYDAY_DAYS` = 70 days (at least
+  `BANK_SWEEP_MIN_SEEN` = 3 of them), the amounts within 5 % of each other,
+  and one after the latest of those paydays. The walk moves the median
+  amount out of checking the same number of days after each paycheck it
+  walks of that series, as a dated event labelled "<account> (usual
+  transfer)".
+- **At the start of a month** (`kind` "month"): a transfer to one
+  destination on days 1–3 of at least 3 of the last 4 months, the latest
+  of them included, within a day of the same day of the month, each
+  leaving checking within 15 % of the same balance
+  (checking at the end of the day before, less the transfer), and each
+  amount what checking held above that balance — within 15 % of the
+  amount, or `BANK_SWEEP_AMOUNT_SLACK` = 8 % of the balance kept when that
+  is more (the balance is read from posted rows; the bank sees pending
+  charges too). Moves by hand that happen to leave a steady balance are
+  not the bank's. On that day
+  of each month the walk moves whatever its own checking balance at the
+  end of the day before holds above the median balance left — each walk
+  its own amount, as month-end savings sweeps are. A walk that starts from
+  checking less card balances (cash after card balances) reads the
+  balance as checking. It is one rule (`bank_takes` inside
+  `forecast.build`) read everywhere the walk decides: a payday card round
+  and its look-ahead to the next paycheck are decided on checking after
+  the transfer, never on money it has already moved; a month-end savings
+  sweep goes before the next month's transfer, which then moves only what
+  the sweep left (the walk runs again with the sweeps in); and the drawn
+  line's estimated income that arrived before a transfer is moved by it
+  too, so the line never holds more above the kept balance than checking
+  would. The firm walk's transfers are the ones listed. `FORECAST_MODEL`
+  "w14".
+- **When it stops**: a paycheck of the series that passes its 2 days
+  without the transfer drops the payday rule at once; a month start
+  without one drops the month rule. A sweep seen fewer than three times is
+  not walked.
+- **The words** (`todayview.counted_note`, `forecast.counted_note` in the
+  reply, `counted_note` in the context): "This forecast includes your
+  usual $310 transfer to Willow Savings after each paycheck." / "This
+  forecast includes the transfer to Willow Savings at the start of each
+  month of what checking holds above about $1,900." — both joined when
+  both hold. Amounts to the nearest dollar; the balance to the nearest
+  $10. None when nothing is walked. Printed under the chart on the page,
+  in the HTML email and the plain text, and on the phone under "About
+  this forecast".
+- **The own-transfer line stays true**: `todayview.transfers_note` counts
+  only what the forecast does not walk — the sweep's own transfers over
+  the same 60 days (`bank_sweeps`' `recent`) come off the money out — and
+  while a sweep is walked it opens "Other transfers between your own
+  accounts are not in this forecast …".
+- **Recorded and graded**: the walked transfers are in the usual walk's
+  `checking_events` (`compact` kinds them "sweep"), so the nightly record
+  keeps them and "why it missed" sets them against the real transfers
+  under "Money moved between accounts"; a night that walked one says how
+  far the real transfers differed instead of "the forecast does not yet
+  plan transfers". `FORECAST_MODEL` "w6".
+- **Older clients**: a phone or web build without `counted_note` prints
+  nothing new; the sweep's events are timeline rows like any other, and
+  every walk's figures already include them. An older server sends no
+  `counted_note`.
+
+## Irregular income counts a slow month
+
+A household paid in many small deposits with no stable day or amount —
+delivery and rideshare payouts, freelance invoices, tips — has no
+paycheck series, so the walk carried every outflow and none of that
+income and said it runs out. The walk now counts what such income brings
+in a slow month: cautious, so a slower stretch reads early, never late.
+
+- **The one function** (`forecast.irregular_income`, kept with the day's
+  learned facts as "irregular:<checking id>:<income series>:<walked
+  series>:<bonus deposits>"): the walked checking account's posted
+  deposits categorised as income (`category_primary` INCOME) over the last
+  `IRREGULAR_WEEKS` = 16 weeks to the end of yesterday.
+- **One rule per deposit**, in this order (`forecast._build`): a paycheck
+  series — a deposit its matcher accepts, of any size, or one that
+  continues it under another name (`forecast.paycheck_continuations`: at
+  a scheduled payday where its matcher accepted nothing within
+  `PAYCHECK_CONTINUES_DAYS` = 3 days, the deposit nearest it within those
+  days and within `PAYCHECK_CONTINUES_SIZE` = 25 % of its check); then
+  the quarterly bonus (the deposits it was learned from, `ids`); then
+  irregular income, which gets only what is left.
+- **A paycheck that went missing stops it**: while the latest payday of a
+  series the walk pays in passed with nothing claimed or continued,
+  irregular income is None — the money may be arriving under a name no
+  rule knows yet, and counting it as well would count it twice. The
+  forecast errs gloomy until the series is fixed or found stopped.
+  `FORECAST_MODEL` "w9".
+- **The payers**: a payer (the deposit's merchant, else its words' key)
+  counts when it paid in at least `IRREGULAR_PAYER_WEEKS` = 6 of the last
+  12 weeks and is not silent past its own rhythm (below), and its
+  deposits are not a salary's shape — at least `IRREGULAR_SALARY_MIN` = 4
+  all within 5 % of their median, every gap within 2 days of the median
+  gap. Such a payer is a wage, and naming it is the paycheck detector's
+  job: walked as irregular income, a job that ended would be counted at
+  full size until the payer went quiet. A tax refund, a one-off
+  reimbursement or a payer gone quiet is not irregular income.
+- **The figure**: every 28-day window ending on a day of the 16 weeks
+  whose start is inside them; `slow` is the 20th percentile
+  (`IRREGULAR_PERCENTILE`) of the counted payers' totals over those
+  windows and `usual` their median, both to the cent. A window of four
+  weeks averages a good week with a bad one, as a month does; a weekly
+  percentile would read every household as broke.
+- **Not for a salary**: nothing when the counted payers' 16 weeks are
+  under `IRREGULAR_MIN_SHARE` = 25 % of what the income series claimed in
+  the same weeks, or `slow` is under `IRREGULAR_MIN` = $100.
+- **The walk**: `slow` / 28 a day, as one event at the end of every 7 days
+  from today ("Irregular income (at its slow pace)", the days since the
+  last one) and one on the last day for the days left — the money arrives
+  at the end of each week, never before it. An event like any paycheck in
+  every walk; the nightly record kinds it "irregular" and "why it missed"
+  sets it against the deposits no series claims under "Paychecks" ("Irregular
+  income: $2,150 arrived by 08/12, $260 more than the forecast counted.")
+  instead of naming each as income the forecast did not expect.
+- **The words** (`todayview.counted_note`, after the bank-transfer
+  sentences): "This forecast counts your irregular income from Corvid
+  Tutoring and Pebblebrook Deliveries at its slow pace: about $1,800 every
+  four weeks, where a usual four weeks has brought about $1,800." Up to
+  three payers by name, alphabetically ("…, and 2 others"); amounts to the
+  nearest $10.
+- **Today's money**: what the counted payers' deposits pending, or posted
+  today, already put in the balance comes off the first weekly events
+  (`forecast.arrived_since`, read at walk time), so it is not counted
+  twice.
+- **The payer's own rhythm** (`forecast.irregular_reach`, the one
+  function): over the 16 weeks, the gaps in days between the payer's
+  consecutive deposit days; its reach is the longest of them, but at
+  least twice their median — one beat of its own rhythm missed is never
+  silence — and at most `IRREGULAR_REACH_CAP` = 28 days. The payer counts
+  while the days from its latest deposit to today (yesterday's deposit is
+  one day) are within its reach. So a weekly payer that skips a week still
+  counts, a payer that pays twice a week stops after about a week of
+  quiet, and one that pays every few weeks is not dropped between two
+  payouts. A fixed window would silence a slow payer during one quiet
+  stretch and keep a fast payer counted too long.
+- **When it stops**: a payer silent past its reach leaves the count; the
+  percentile follows a slower stretch within weeks. When income stops at
+  once it is rosy until the payer's reach has passed — four weeks at most —
+  and the nightly grade's "why it missed" names the shortfall. The
+  estimate is never in the firm walk, so no warning or quoted low rests
+  on it meanwhile. `FORECAST_MODEL` "w13".
+- **Older clients**: as the bank transfers — the events are timeline rows
+  and in every walk's figures; an older client prints no sentence.
+  `FORECAST_MODEL` "w7".
+
+## A quarterly bonus counts at half, a few days late
+
+A regular paycheck with a lump on top every quarter — a commission, a
+bonus — had the walk leave the lump out, so a forecast reaching past its
+usual date read a whole bonus low. Walking it in full would be rosy by the
+whole amount the quarter it is cut or skipped, so the walk counts half,
+late.
+
+- **The one function** (`forecast.quarterly_bonus`, kept with the day's
+  learned facts as "bonus:<checking id>:<income series>:<stopped
+  series>"): the walked
+  checking account's posted income deposits (`category_primary` INCOME) of
+  at least `BONUS_MIN` = $200 over the last `BONUS_LOOKBACK_DAYS` = 400
+  days to the end of yesterday, less the regular checks — for each income
+  series, the deposit its matcher accepts nearest each of its scheduled
+  paydays, within `BONUS_REGULAR_NEAR_DAYS` = 5 days, or the one that
+  continues it under another name there (`paycheck_continuations`); on a
+  payday with two deposits the series accepts, the one nearest the payday,
+  then nearest the series' check in size — never the order the bank sent
+  them. What is left is grouped by payer (merchant, else the words' key),
+  one arrival a day.
+- **A bonus under the paycheck's own name** (`forecast._beyond_paycheck`,
+  the one place): a deposit left over that an income series' matcher
+  accepts is the paycheck's payer paying something beyond the paycheck —
+  an extra deposit in a pay period that has its check, of any size, or one
+  clearly not check-sized — unless it is that check paid on another day:
+  within `BONUS_MOVED_DAYS` = 10 days of one of the series' paydays that
+  went without its check, and within `BONUS_APART_FROM_CHECK` = 25 % of a
+  size the check has had (the series' amount, or the median of its last
+  three regular checks: a raise the series has not caught up with). So a
+  check moved off its payday by a holiday or paid early, and a raise's
+  check, are never a bonus; a biweekly payer's third check in a month is a
+  scheduled payday's, the regular check. The learned fact keeps the
+  sizes it was told apart from (`checks`; empty for a bonus under a name
+  of its own). `FORECAST_MODEL` "w12".
+- **A bonus paid inside the check** (`forecast.check_overages`, the one
+  place, called by `_beyond_paycheck` for every series): one deposit on
+  the payday carrying the check and a bonus together. Each regular check
+  the series' own matcher took is measured, in date order, against the
+  median of the (up to) three checks before it that carried nothing
+  beyond — at least two, else it is not judged — so a quarter's big check
+  never raises the size the next quarter is measured against. A check
+  more than `BONUS_APART_FROM_CHECK` = 25 % above that size, by at least
+  `BONUS_MIN`, carries the difference beyond the paycheck (that part, to
+  the cent, is the arrival; the rest stays the check), unless:
+  the check before or after it is up there too (a raise: that is the new
+  pay, and the size from then on — so neither the raise's first check
+  nor its second is a bonus); or a scheduled payday next to it went
+  without its check (a catch-up paying two periods at once, or a last
+  check carrying a payout from a job that ended); or the series is one
+  `stopped_paychecks` names (its money ended); or any other income
+  series whose money has not ended could claim that deposit — its own
+  matcher accepts it, which makes it one of the candidates
+  `budget._claim_income_rows` chooses among, whatever day it is due.
+  Such a series is walked on its own schedule and may already carry that
+  money (a bonus the household keeps as an income series of its own), so
+  nothing is learned, whichever series' name sorts first. That is the
+  gloomy side: two earners paid by one employer, each with a series on
+  the same payroll line, get no bonus inside the check. A payday still
+  ahead has not gone without its check. So a raise of more than 25 % on the newest
+  check, before the next check shows it held, reads as an arrival; it
+  completes a run only when two such bonuses already sit a quarter
+  before it, the walk counts it only once its day is inside the horizon,
+  and the next check ends it. Every reader of what is beyond the
+  paycheck reads enough checks before the earliest one in question:
+  `BONUS_ARRIVAL_CONTEXT_DAYS` = 105 days (three monthly checks) for the
+  arrival test and for "why it missed"; the rule itself reads 400.
+  A check that arrives as two deposits from one payer is not added up:
+  the larger is the check and the other recurs every payday, which is
+  never a run a quarter apart. Benchmark persona `commission_in_check`
+  carries the shape; `hourly_overtime` (weeks of larger checks around
+  every quarter-end) learns nothing from it. `FORECAST_MODEL` "w15".
+- **The rule**: the payer's latest arrivals, at least `BONUS_MIN_SEEN` = 3
+  of them in a row each `BONUS_GAP_DAYS` = 80–100 days after the one
+  before (the last four at most). Its usual date is the latest arrival
+  plus the median gap; the walk counts `BONUS_SHARE` = half the median of
+  those arrivals `BONUS_LATE_DAYS` = 5 days after it (tomorrow at the
+  earliest), labelled "<payer> (estimate, half the usual)" and listed in
+  `estimated`. The earliest such bonus is walked (one at most).
+- **Arriving**: read at walk time, after the learned fact
+  (`forecast.arrived_since`, so the kept fact and a fresh one stay the
+  same): a deposit of at least `BONUS_MIN` from the bonus's payer that is
+  pending, dated today, or dated `BONUS_EARLY_DAYS` = 20 days before its
+  usual date or later is the bonus landing — it is in the balance, and
+  the walk does not count it again. For a bonus under the paycheck's own
+  name the regular checks are not it landing: only a deposit beyond the
+  paycheck by the same rule, read over the payer's last
+  `BONUS_ARRIVAL_CONTEXT_DAYS` = 105 days (`forecast.bonus_arrived`) — the
+  quarter's big check landing is the bonus landing; a payday still ahead counts as paid there,
+  so a check paid early before the bonus's day reads as the bonus landing
+  and drops it — the gloomy side; and a deposit clearly not check-sized
+  and within `BONUS_SIZE_BAND` = 50 % of the bonus's usual size is never
+  taken for a payday's check, so a bonus landing a few days before a
+  payday whose check has not come is it landing.
+- **When it stops**: once that day has passed without a new arrival it is
+  not walked; for `BONUS_MISSED_SAY_DAYS` = 14 days the rule answers it
+  `missed` (`bonus_missed` in the build, {payer, on}) and the page says
+  "The bonus this forecast expected from Acme Bonus around 07/04/26
+  has not arrived; it is no longer counted." A bonus that arrives resets
+  the run; one that comes outside 80–100 days breaks it.
+- **Recorded**: the nightly record kinds it "bonus"; "why it missed"
+  gives it its own part, `bonus` ("Bonus"), on a night that expected one
+  or saw one arrive: the expected amount against the deposits of that
+  payer, whoever else would claim them — but a bonus under the paycheck's
+  own name leaves the regular checks under "Paychecks" (only the deposits
+  beyond the paycheck are the bonus's, `forecast_score.miss`). Of a check
+  with the bonus inside it, the part above the check is the bonus's and
+  the rest the paycheck's — or, when no income series claims that row,
+  income the forecast did not expect — so the parts still add up to the
+  miss to the cent. The drill reads the ledger again as it stands today
+  — today's income series, today's stopped series, and the checks after
+  the graded day up to today, so a raise's first check, told by the next
+  one staying up, is the paycheck arriving higher, never the bonus — not
+  as the night saw it. A night kept under an earlier model is never
+  regraded (its prediction and model stay as kept), but its explanation
+  can split a deposit the way today's rule does. `FORECAST_MODEL` "w10".
+- **The words** (`todayview.counted_note`, after the irregular income):
+  "This forecast expects about $1,800 from Acme Bonus on 08/23/26:
+  half its usual size and a few days after it usually lands, since a
+  bonus can come late, smaller or not at all." Only while its day is
+  inside the horizon; the amount to the nearest $10.
+- **Older clients**: as the bank transfers. `FORECAST_MODEL` "w8".
+
+## Estimated income never silences the cash notice
+
+The irregular income at its slow pace and an expected quarterly bonus are
+estimates of what may come. An estimate that lifts the walk's low above
+$0 must not quiet the warning that the household runs out without it.
+
+- **No decision in a walk rests on an estimate** (`forecast.is_estimate`):
+  every walk runs on the balance without the estimated income — its
+  month-start bank transfers, its month-end savings sweeps and its
+  payday card rounds are decided there — so that path is the walk the
+  household gets if no estimate arrives. The drawn line (`series`, `min`,
+  `min_date`, `negative_date`, `first_neg_amount`, `end`) is that same
+  path plus the estimates, each from its day on.
+- **The one figure** (`forecast` walk, `firm`): the four low figures of
+  the path without the estimates, from the same pass. The heavier lines
+  carry theirs too.
+- **What reads it** (`todayview.firm_walk`): the cash notice's decision
+  and figures (`cash_notice`), the quiet cash line (`cash_band`), each
+  view's low, its words and its card note (`scenarios[].min`,
+  `low_words`, `low_cards_note`, `fc_lows`), how far each view's timeline
+  runs (`timeline_horizon`), the chart's "runs out" mark, the email
+  timeline's cut at the low, and the spending advice (`forecast.slow_to`:
+  bisected on each trial walk's firm low, offered only when the firm walk
+  dips — when no rate keeps it above $0 without the estimates, none is
+  offered). The chart's line (`series`)
+  stays the walk with the estimates in it.
+- **The words**: when the walk with the estimates would give a quieter
+  notice (none, or tight instead of critical) the notice's
+  `depends_on` names them and its text ends "… unless the expected bonus
+  from Acme Bonus arrives." / "… unless your irregular income arrives
+  at its slow pace." / both, "… unless the expected bonus from Acme
+  Bonus and your irregular income at its slow pace arrive."
+  (`todayview.estimate_words`). Printed as sent by the page, the phone and
+  both emails, summary and full. A notice that asks for a paycheck to be
+  set up asks, as before.
+- **Recorded**: each kept night's walks keep, beside the drawn low
+  (`min`, `min_day`, `neg_day`), the low the page quoted (`firm_min`,
+  `firm_min_day`, `firm_neg_day`; `forecast_score._walk_at`). The grade
+  of the balances at each horizon reads the drawn walk, as before; a night
+  kept before these fields is read as it was.
+- **Older clients** print the notice's text and the views' lows as sent.
+  The walks an installed phone reads its low from (`forecast.pace_now`,
+  `forecast.pace_stmt`, `api_today._series`) carry the firm low in their
+  `min`, `min_date`, `negative_date` and `first_neg_amount`; their points
+  stay the drawn walk's. No low anywhere in the reply is the drawn one.
+  An older server sends no `firm` and no `depends_on`, and every walk is
+  read as it is.
 
 ## The quiet line reads cash after card balances too
 
@@ -1418,7 +1791,7 @@ posts the business day after.
 
 "checking at month end" is the balance after the
 month's expected spending — the same figure the cash timeline ends the
-month on. The tile used to be checking − card debt − bills still due +
+month on. The tile is not checking − card debt − bills still due +
 paychecks still due (`after_cards_bills_paychecks`), which leaves the rest
 of the month's spending out: a green $10,000 beside a forecast heading
 below zero.
@@ -1464,9 +1837,9 @@ weight").
   to the total's whole dollars, so "bills $X + envelopes $Y" under the
   "After cards & bills" tile adds up as printed (below, "Envelopes are
   their own row"). The money map's
-  Bills row used to print its schedule less what posted less what awaits,
-  so a bill that posted $10 under its plan still counted $10 as due and
-  the map and the tile named two figures with the same words.
+  Bills row does not print its schedule less what posted less what awaits:
+  a bill that posts $10 under its plan would still count $10 as due and
+  the map and the tile would name two figures with the same words.
 - **Function**: the Bills row's status is the month's breakdown's
   still-due figure (below, "The Bills row is one breakdown"): "$450 still
   due", `amount` that figure, `pending` the awaiting part (the bar's
@@ -1480,7 +1853,12 @@ weight").
   prints (`avg_bills`) and, when they are more than $100 apart
   (`BILLS_WEIGHT_MIN`), names the plan line's figure as the average and
   gives this month's own: "evened out; this month lighter: $940" (or
-  "heavier"). It prints no difference — a third figure the reader would
+  "heavier"). It counts this month's bills by the month they are DUE
+  (`scheduled_month`), while the Bills caption's "plan" counts them by
+  the month a payment was homed in (`fixed.occ_budget`), so a bill due
+  this month and paid at the end of the last one is in the first and not
+  the second: the two can differ, and no surface claims the plan line's
+  figure adds from the rows' captions. It prints no difference — a third figure the reader would
   have to reconcile with the two. (Its old words, "light month, $180
   under your average", sat beside the average and read as if the average
   were this month's bills.) Within $100 it says nothing.
@@ -1547,11 +1925,11 @@ promise the remainder must keep, so it is floored, once, on the server.
 
 ## The Bills row is one breakdown
 
-A month's bills used to be printed from three slices of the data: the
-bar's right figure was posted plus still due, the Month lens's "paid vs
-planned" card and the caption named the plan, and the Year row added its
-own sums. Each pair was balanced in turn and another came apart, so the
-row is now built once from ONE breakdown of the month's plan. The row
+A month's bills are not printed from separate slices of the data — a
+bar's right figure of posted plus still due, a "paid vs planned" card
+and caption naming the plan, a Year row adding its own sums — where
+balancing one pair lets another come apart. The
+row is built once from ONE breakdown of the month's plan. The row
 says TWO figures, posted and still due, and how they
 add up to the plan is a small table the row opens, where each part
 carries its sign — a sentence of parts, some added and some taken off,
@@ -1815,10 +2193,10 @@ running month's walk. The Year never decides it again.
 An envelope — a pool with no due date, monthly
 (a weekly cost kept as a monthly pool) or yearly (upkeep kept as a
 yearly pool) — is not a bill. Folded into the Bills row, a yearly pool
-was counted as pool/12 in a monthly bills figure, and every reading of
+would count as pool/12 in a monthly bills figure, and every reading of
 that fold (a month over plan because the pool was paid that month, a
-Year over plan by a dollar of rounding, an overrun counted twice) was
-wrong in a new way. So the map has a row **"Envelopes"**, directly under
+Year over plan by a dollar of rounding, an overrun counted twice) is
+wrong in its own way. So the map has a row **"Envelopes"**, directly under
 Bills, for every pool, monthly and yearly; the Bills row counts the
 due-dated bills only.
 
@@ -1855,17 +2233,39 @@ due-dated bills only.
   printed `drawn` summed, `budget` their printed `cap` summed — the row
   is its list, as printed — so `actual ≤ budget` always and no client's
   bar draws it past its divider or red. Its `to` opens the ledger of
-  the rows a pool claimed (bucket `envelopes`). Caption: the gauge's
-  one other figure, what the pools are still expected to pay out to
-  month end, "$R still expected this month · not counted in the
-  verdict" (R the envelopes part of `month_end_parts`); with nothing
-  still expected, no caption. The plan's set-aside, $S, is the pool list's
-  total line, "Set aside in the plan: $S" — the pools' monthly shares
+  the rows a pool claimed (bucket `envelopes`). Caption, on a running
+  month: what the pools are still expected to pay out to month end and
+  the plan's set-aside, "$R still expected this month · set aside in
+  the plan $S · not counted in the verdict" (R the envelopes part of
+  `month_end_parts`; either phrase left out when it is $0, and no
+  caption when both are). Any other month has a caption only for R,
+  which only a running month has. The plan's set-aside, $S, is also the
+  pool list's total line, "Set aside in the plan: $S" — the pools' monthly shares
   in the plan: on a month the plan in the cents a reply sends it in,
   `whole_dollars(round(fixed.month_budget, 2)) −
   whole_dollars(fixed.occ_budget)`, so the Bills plan and the set-aside
   add up to the plan they came from as printed; on the Year the shares
   summed in cents and rounded once.
+- **Three envelope figures, three quantities**. A running month prints
+  three figures for its pools and they are not one figure computed three
+  ways, so none is made to equal another:
+  - the bar's right figure, `cap`: what the pools hold for this month —
+    each monthly pool whole, each yearly pool's drawn this month plus
+    what is left of its year;
+  - the set-aside, $S: the plan's monthly share — each monthly pool
+    plus a twelfth of each yearly pool. It differs from `cap` by every
+    yearly pool's left less its twelfth;
+  - still expected, $R: what the walk expects the pools to pay out
+    before month end — a monthly pool's unspent rest, but not a yearly
+    pool's whole remaining year. So `cap − drawn` can exceed R.
+  The words therefore say what each counts: the caption names the
+  set-aside as the plan's ("set aside in the plan"), which with the
+  Bills caption's plan adds up to the Month card's "planned in all".
+  The plan line's month figure ("evened out; this month lighter") is
+  neither: it counts bills by due month (above, "The month's weight")
+  and claims no sum with the captions. Clients print the server's caption
+  and words and decide nothing; an older client prints the new caption
+  as it printed the old one; an older server sends the old words.
 - **Words** (`words`, two phrases at most, in this order): "$X past the
   pool this month, counted in spending" (the row's period said) when a pool's own period overspent it
   (tone neg, `status.kind` over, amount X — the ONLY way the row is
@@ -2060,10 +2460,10 @@ due-dated bills only.
 
 ## The recovery sentence counts the days left
 
-The Why's way back (`budget.month_status` → `why.recovery`) read "To get
-back on track over the last 14 days: …", which reads as the fortnight just
-past. It means the days still to come and now says so: "To get back on
-track over the 14 days left: …". The page, the phone and both emails
+The Why's way back (`budget.month_status` → `why.recovery`) means the
+days still to come and says so: "To get back on track over the 14 days
+left: …", never "over the last 14 days", which reads as the fortnight
+just past. The page, the phone and both emails
 print the sentence as sent.
 
 ## Smaller things Today said differently on one surface
@@ -2103,7 +2503,7 @@ a verdict, one number, the chips, the day bar and the pace phrase.
   `hero_face` and nothing else, so the widget and the page still print
   the same figures to the dollar.
 - Profiled in-process on an invented household (900 transactions over
-  seven months, 13 bills): the glance's work fell from 30–38 ms to 7–9 ms.
-  It also no longer writes the alert log; the Today read and the daily
-  email still do.
+  seven months, 13 bills): the glance's work is 7–9 ms.
+  It does not write the alert log; the Today read and the daily
+  email do.
 - The reply's shape is unchanged.

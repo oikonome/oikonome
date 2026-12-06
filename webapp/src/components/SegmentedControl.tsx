@@ -1,10 +1,10 @@
 // The one control for "pick one of these": a timeframe, a page's tabs, a
-// view, a method, a filter. Every such choice used to draw its own way —
-// pills with the primary fill, bordered tab buttons, a hand-styled pair,
-// plain buttons, chips — and on several pages the chosen option looked
-// exactly like the card's primary action button beside it, so a reader
-// could not tell the state of a choice from a thing to press. One shape
-// now: a sunken track whose chosen segment is raised and outlined, never
+// view, a method, a filter. No such choice draws its own way — pills
+// with the primary fill, bordered tab buttons, a hand-styled pair, plain
+// buttons, chips — because a chosen option that looks exactly like the
+// card's primary action button beside it leaves a reader unable to tell
+// the state of a choice from a thing to press. One shape:
+// a sunken track whose chosen segment is raised and outlined, never
 // the primary fill. At phone width the track wraps (index.css, .segctl):
 // scrolled sideways, the options past the edge (5y, All, Dismissed) were
 // a sliver nobody read as more.

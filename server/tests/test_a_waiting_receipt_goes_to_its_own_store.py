@@ -1,7 +1,7 @@
 """A waiting receipt goes to the charge from its own store, on the
 household's own calendar, and a person's pairing stays theirs.
 
-The matcher's rules, seen from the cases that used to go wrong: an
+The matcher's rules, seen from the cases that are easy to get wrong: an
 exact-cents charge at another business must not beat the receipt's own
 store off by a tip; a same-store charge a little off the total must not be
 taken while the receipt's exact charge can still arrive (the same coffee

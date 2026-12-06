@@ -217,7 +217,7 @@ class DetectionToTheMonthsIncome(_PayrollFixture):
 
     def test_a_pending_expense_offer_loads_at_two_payments(self):
         for d in first_and_fifteenth():
-            add_txn(self.conn, d, 800.0, "HARBOR MORTGAGE SERVICING",
+            add_txn(self.conn, d, 800.0, "BRINDLEMOOR MORTGAGE SERVICING",
                     primary="LOAN_PAYMENTS", account="chk")
         self.conn.commit()
         rd.run(self.conn, today=dt.date(2026, 11, 5))
@@ -330,16 +330,16 @@ class EveryDoorKeepsTheRule(_PayrollFixture):
                                2500.0 * 365.2425 / 14 / 12, places=2)
 
     def test_a_drifted_price_keeps_the_days_and_the_doubled_figure(self):
-        add_bill(self.conn, "Harbor Mortgage", 800.0,
+        add_bill(self.conn, "Brindlemoor Mortgage", 800.0,
                  next_due=dt.date(2026, 11, 15), by_month_day=[1, 15],
                  last_seen=dt.date(2026, 8, 1))
         for d in first_and_fifteenth(start=(2026, 9), n=2):
-            add_txn(self.conn, d, 813.37, "HARBOR MORTGAGE", account="chk",
+            add_txn(self.conn, d, 813.37, "BRINDLEMOOR MORTGAGE", account="chk",
                     primary="LOAN_PAYMENTS")
         self.conn.commit()
         rd.run(self.conn, today=dt.date(2026, 10, 20))
         row = self.conn.execute("SELECT amount, monthly_amount, raw FROM bills "
-                                "WHERE payee='Harbor Mortgage'").fetchone()
+                                "WHERE payee='Brindlemoor Mortgage'").fetchone()
         self.assertEqual(abs(float(row["amount"])), 813.37)
         self.assertAlmostEqual(abs(float(row["monthly_amount"])), 1626.74)
         self.assertEqual(as_dict(row["raw"])["recurrence"]["byMonthDay"],

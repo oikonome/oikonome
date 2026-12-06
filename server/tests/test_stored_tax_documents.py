@@ -458,8 +458,12 @@ class StoredDocuments(unittest.TestCase):
         taxdocs.resum(self.conn, 2022)
         w2 = next(d for d in taxdocs.list_stored(self.conn)
                   if d["kind"] == "w2" and d["w2s"][0]["owner"] == "unassigned")
+        # the title's words for an installed client, and the picker's note
+        # a current client prints instead
         self.assertEqual(w2["whose_label"],
                          "Whose? not yet said — counts toward nobody's wages")
+        self.assertEqual(w2["w2s"][0]["owner_note"],
+                         "not yet said whose — counts toward nobody's wages")
         self.assertEqual(
             taxdocs.removal_effect(self.conn, w2["id"]),
             "No figure changes: nobody has said whose this W-2 is, so it "

@@ -67,7 +67,8 @@ export default function Reimburse() {
         </div>
       ) : (
         <div className="card">
-          <table>
+          {/* .waiting-table + c-*: one charge a two-line row at phone width */}
+          <table className="waiting-table">
             <thead>
               <tr><th style={{ width: "1%", whiteSpace: "nowrap" }}>Date</th>
                   <th className="num" style={{ width: "1%" }}>Amount</th>
@@ -279,9 +280,9 @@ function PendingRow({ t, mayEdit, open, onToggle, onDone }: {
   return (
     <>
       <tr>
-        <td className="mut" style={{ whiteSpace: "nowrap" }}>{mmdd(t.date)}</td>
-        <td className="num" style={{ whiteSpace: "nowrap" }}>{money(-t.amount, true)}</td>
-        <td>{t.payee}
+        <td className="mut c-date" style={{ whiteSpace: "nowrap" }}>{mmdd(t.date)}</td>
+        <td className="num c-amt" style={{ whiteSpace: "nowrap" }}>{money(-t.amount, true)}</td>
+        <td className="c-merch">{t.payee}
           {t.pending ? <span className="pill m" style={{ marginLeft: 6 }}>pend</span> : null}
           {!!t.partial && (
             <span className="pill m" style={{ marginLeft: 6 }}>partial</span>)}
@@ -312,7 +313,7 @@ function PendingRow({ t, mayEdit, open, onToggle, onDone }: {
         </td>
         <td className="mut hide-m" style={{ whiteSpace: "nowrap", maxWidth: "15rem",
             overflow: "hidden", textOverflow: "ellipsis" }}>{t.account ?? ""}</td>
-        <td style={{ whiteSpace: "nowrap" }}>
+        <td className="c-act" style={{ whiteSpace: "nowrap" }}>
           {mayEdit && (<>
           <button className="pri" onClick={onToggle}>
             {open ? "close" : "match…"}
@@ -340,7 +341,7 @@ function PendingRow({ t, mayEdit, open, onToggle, onDone }: {
         </td></tr>
       )}
       {open && (
-        <tr>
+        <tr className="tr-expand">
           <td colSpan={5} style={{ background: "var(--hover)" }}>
             <Matcher anchor={t} onDone={onDone} />
           </td>

@@ -10,7 +10,7 @@ import { api, errText, mmdd, money as money$, toast, type Bill, type BillsData, 
 import { patchList, patchQuery, removeFromList, SETTINGS_SAVES, saveSettings } from "../api/cache";
 import { canEdit, isOwner } from "../role";
 import { FailedLine, StaleLine } from "../components/Loaded";
-import { approveAllWords, EMPTY_LINES, householdDay,
+import { approveAllWords, EMPTY_LINES, householdDay, parseMoneyDraft,
          scanAlreadyRunning, SCAN_RUNNING_RETRY_MS } from "../moneymath";
 import EmptyState from "../components/EmptyState";
 import { ADD_CADENCES, CUSTOM_UNITS, cadenceChoices, customCadence, customMax }
@@ -18,6 +18,9 @@ import { ADD_CADENCES, CUSTOM_UNITS, cadenceChoices, customCadence, customMax }
 import { TWICE_A_MONTH, cadenceFields, cadencePick, onSeveralDays, withSeveralDays }
   from "../monthdays";
 import Note from "../components/Note";
+import BillPerson, { saveBillRules, useBillPerson } from "../components/BillPerson";
+import { billRefusedWords, billSavePlan, billSavedWords } from "../personRules";
+import { PartsChip } from "../components/PeoplePanel";
 import { scrollBehavior } from "../motion";
 const money = (v: number | null | undefined) => money$(v, true);  // cents on transaction/recurring surfaces
 
@@ -341,7 +344,12 @@ export default function Bills({ autoDetect = false }:
       }
       refetchAll();
     },
-    onError: (e) => toast(errText(e)),
+    onError: (e) => {
+      toast(errText(e));
+      // a 404 means the bill was renamed or deleted elsewhere: reload the
+      // list so the stale row goes rather than refusing every click
+      if (e instanceof Error && /^404:/.test(e.message)) refetchAll();
+    },
   });
 
   // the triage queue's one-tap "Accept $X": the bill takes the amount the
@@ -642,6 +650,7 @@ export default function Bills({ autoDetect = false }:
         )}
       </div>
       )}
+      {!autoDetect && <BillsByPerson month={isPast ? month : ""} />}
       {autoDetect && detect.isPending && (
         <span className="mut">⟳ scanning for bills &amp; income…</span>
       )}
@@ -703,8 +712,9 @@ export default function Bills({ autoDetect = false }:
                       <span className={"pill " + (p.kind === "remove" ? "r" : p.kind === "add" ? "g" : "a")}>
                         {p.change_text}</span>)}
                   </td>
-                  <td className="c-payee"
-                      style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {/* wraps rather than clipping: a nowrap payee plus its
+                      "a fee of …" suffix pushed the buttons off the card */}
+                  <td className="c-payee" style={{ overflowWrap: "anywhere" }}>
                     <Link to={`/bills/history?payee=${encodeURIComponent(p.payee)}`}>
                       {p.payee}</Link>
                     {p.kind === "attach" && p.bill_payee ? (
@@ -722,8 +732,7 @@ export default function Bills({ autoDetect = false }:
                   </td>
                   <td className="mut hide-m c-ev"
                       title={[p.tag_text, p.summary].filter(Boolean).join(" · ")}
-                      style={{ maxWidth: "22rem", overflow: "hidden", textOverflow: "ellipsis",
-                               whiteSpace: "nowrap" }}>
+                      style={{ maxWidth: "22rem", overflowWrap: "anywhere" }}>
                     {[p.tag_text, p.summary].filter(Boolean).join(" · ")}</td>
                   <td className="c-act" style={{ whiteSpace: "nowrap" }}>
                     {mayEdit && (<>
@@ -958,8 +967,17 @@ function BillRows({ b, isEnv, cols, editing, mayEdit, onEdit,
           id={`bill-${b.payee}`}>
         <td className="c-name"
             style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          <Link to={`/bills/history?payee=${encodeURIComponent(b.payee)}`}>
-            {b.payee}</Link></td>
+          {/* the name truncates, the people tag beside it stays whole:
+              whose the bill's payments are, the server's words */}
+          <span style={{ display: "flex", alignItems: "center", minWidth: 0 }}>
+            <Link to={`/bills/history?payee=${encodeURIComponent(b.payee)}`}
+                  style={{ minWidth: 0, overflow: "hidden",
+                           textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {b.payee}</Link>
+            {b.people_tag && (
+              <PartsChip parts={b.people_tag.parts} words={b.people_tag.label}
+                         sep=" + " style={{ flexShrink: 0 }} />)}
+          </span></td>
         {/* the server's sum of the bill and its fees (amount_with_fees) */}
         <td className="num c-amt">{money(b.amount_with_fees)}
           {b.fee_total ? (
@@ -986,10 +1004,21 @@ function BillRows({ b, isEnv, cols, editing, mayEdit, onEdit,
             )}
           </td>
         ) : (
-          <td className="mut c-due" style={{ whiteSpace: "nowrap" }}>
+          // the date stays on one line; the server's second clause ("posts
+          // 12/14") goes under it \u2014 kept on the date's line it ran under the
+          // Cycle bar beside it
+          <td className="mut c-due">
             {past
-              ? (b.next_unpaid ? mmdd(b.next_unpaid) : "\u00b7")
-              : b.due_label ?? "\u00b7"}</td>
+              ? <span style={{ whiteSpace: "nowrap" }}>
+                  {b.next_unpaid ? mmdd(b.next_unpaid) : "\u00b7"}</span>
+              : (() => {
+                  const [head, ...rest] = (b.due_label ?? "\u00b7").split(" \u00b7 ");
+                  return <>
+                    <span style={{ whiteSpace: "nowrap" }}>{head}</span>
+                    {rest.length > 0 && <div className="sub"
+                      style={{ whiteSpace: "nowrap" }}>{rest.join(" \u00b7 ")}</div>}
+                  </>;
+                })()}</td>
         )}
         {!isEnv && (
           // the bar says where you are in the cycle; the words beside it say
@@ -1351,10 +1380,50 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
   };
   const cats = useQuery({ queryKey: ["categories"], queryFn: api.categories });
   const isEnv = cadence.startsWith("ENVELOPE");
+  // the loan this bill pays down: the Debt page walks that loan at the
+  // bill's pace. The choices and the current link ride on the bill's own
+  // detail; null until it loads, and only sent when changed.
+  const qc = useQueryClient();
+  const detail = useQuery({ queryKey: ["bill", d.payee],
+                            queryFn: () => api.billsBill(d.payee),
+                            enabled: !d.income });
+  const loanSaved = detail.data?.loan_account_id ?? "";
+  const [loan, setLoan] = useState<string | null>(null);
+  const loanNow = loan ?? loanSaved;
+  // of each payment, what goes to the loan itself: the household's own
+  // figure; the box may start with the server's suggestion (prefill: the
+  // bill's amount for a loan with no escrow, a mortgage's bill less its
+  // reported escrow), stored only when this form is saved
+  const partSaved = detail.data?.loan_part != null ? String(detail.data.loan_part) : "";
+  const partHint = (detail.data?.loans ?? []).find((l) => l.id === loanNow)?.prefill;
+  const [part, setPart] = useState<string | null>(null);
+  const partNow = part ?? (loanNow === loanSaved && partSaved ? partSaved
+    : partHint != null ? String(partHint) : "");
+  // sent only when the person touched the picker or the box in this
+  // edit: a prefill shown in the box is not a statement until then
+  const loanDirty = (loan !== null && loan !== loanSaved) || part !== null;
+  // the bill's own fields as they were stored when the form opened (a
+  // ledger-fit prefill differs from them, so it counts as a change): the
+  // one Save sends the bill only when one of them moved
+  const fieldsNow = { payee, amount, cadence, nextDue, cap, pinned, matchCat,
+                      category, txnCat, fees, merchants, loanDirty };
+  const [fieldsAtOpen] = useState(() => JSON.stringify({
+    payee: d.payee, amount: d.amount.toFixed(2),
+    cadence: cadencePick(d.cadence_value, d.by_month_day),
+    nextDue: d.due_on || "", cap: d.cap === null ? "" : String(d.cap),
+    pinned: d.show_today, matchCat: d.match_category,
+    category: d.category ?? "", txnCat: d.txn_category ?? "",
+    fees: feeRows, merchants: d.merchants ?? [], loanDirty: false }));
+  const billChanged = JSON.stringify(fieldsNow) !== fieldsAtOpen;
+  // whose the bill is: picked and counted here, saved by the same Save
+  // held while an unsaved field moves what a pick would name
+  const bp = useBillPerson(d, JSON.parse(fieldsAtOpen), fieldsNow);
+  const plan = billSavePlan(billChanged, bp.counted);
   const [err, setErr] = useState<string | null>(null);
-  const save = useMutation({
-    mutationFn: () => api.billsSave({
+  const saveBill = () => api.billsSave({
       payee, amount, income: d.income,
+      ...(loanDirty ? { loan_account_id: loanNow,
+                        ...(loanNow ? { loan_part: partNow } : {}) } : {}),
       ...cadenceFields(cadence, d.by_month_day, days, nextDue),
       ...(nextDue && nextDue !== seededDue ? { next_due: nextDue } : {}),
       orig_payee: d.payee, ...(cadence !== "ENVELOPE:1" ? { cap } : {}),
@@ -1362,7 +1431,9 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
       // only sent when edited, so a save from elsewhere keeps the fees
       ...(feesDirty ? { companions: fees
           .filter((f) => f.tokens.trim() && f.amount.trim())
-          .map((f) => ({ tokens: f.tokens.trim(), amount: Number(f.amount),
+          // read as the phone and the server read a typed amount, so
+          // "$2.95" or "2,95" saves as 2.95 rather than arriving as null
+          .map((f) => ({ tokens: f.tokens.trim(), amount: parseMoneyDraft(f.amount) ?? NaN,
                          window_days: Number(f.window_days || 3) })) } : {}),
       // category + its pool flag only travel on envelope saves, so an
       // occurrence edit can never strip detection's category from the row
@@ -1371,16 +1442,42 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
       ...(txnCat !== (d.txn_category ?? "") ? { txn_category: txnCat } : {}),
       // only sent when edited, so a save from elsewhere keeps the identity
       ...(merchantsDirty ? { merchants } : {}),
-    }),
-    onSuccess: () => onSaved(),
+    });
+  // the one Save: the bill's own fields when one changed, then the
+  // counted person calls — a bill refused sends no call
+  const save = useMutation({
+    mutationFn: async () => {
+      if (plan.bill) await saveBill();
+      return { ...(await saveBillRules(plan.rules)), billSaved: plan.bill,
+               rulesSent: plan.rules.length > 0 };
+    },
+    onMutate: () => setErr(null),
+    onSuccess: (r) => {
+      if (r.billSaved) {
+        // the link reaches the bill's detail and the Debt page's payment
+        qc.invalidateQueries({ queryKey: ["bill", d.payee] });
+        if (loanDirty) qc.invalidateQueries({ queryKey: ["debt-plan"] });
+      }
+      if (r.rulesSent) bp.saved();
+      if (r.why !== null && !r.billSaved) {
+        // nothing of the bill's own was sent: the form stays, its pick
+        // back on the bill as it now reads
+        setErr(billRefusedWords(r.why, r.saved, false));
+        return;
+      }
+      toast(r.why === null ? billSavedWords(r.rulesSent, r.moved)
+        : billRefusedWords(r.why, r.saved, true));
+      onSaved();
+    },
     onError: (e) => setErr(errText(e)),
   });
+  const submit = () => { if (plan.ready && !save.isPending) save.mutate(); };
   return (
     <tr className="editrow">
       <td colSpan={cols} style={{ background: "var(--hover)" }}>
         <form style={{ display: "flex", gap: ".5rem", alignItems: "center",
                        flexWrap: "wrap", padding: ".2rem 0" }}
-              onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+              onSubmit={(e) => { e.preventDefault(); submit(); }}>
           <input aria-label="Merchant" type="text" required value={payee} style={{ width: "16rem" }}
                  title="renaming changes ledger matching (first significant word of the name)"
                  onChange={(e) => setPayee(e.target.value)} />
@@ -1540,27 +1637,56 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
               </select>
             </label>
           )}
+          {!d.income && !isEnv && (detail.data?.loans ?? []).length > 0 && (
+            <label className="mut"
+                   title="the loan this bill pays — the Debt page plans that loan at this bill's pace when it pays more than the minimum">
+              This bill pays down{" "}
+              <select value={loanNow} style={{ maxWidth: "14rem" }}
+                      onChange={(e) => { setLoan(e.target.value); setPart(null); }}>
+                <option value="">none</option>
+                {(detail.data?.loans ?? []).map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name}{l.mask ? ` ···${l.mask}` : ""}</option>
+                ))}
+              </select>
+              {loanNow && (<>
+                {" "}— of each payment, how much goes to this loan itself
+                (not escrow, tax, insurance or another loan)? ${" "}
+                <input aria-label="Of each payment, how much goes to this loan itself"
+                       value={partNow} inputMode="decimal" placeholder="$"
+                       style={{ width: "5.5rem" }}
+                       onChange={(e) => setPart(e.target.value)} />
+              </>)}
+            </label>
+          )}
           {d.income && <span className="pill m">income</span>}
-          <button className="pri" disabled={save.isPending}>save</button>
-          <button type="button" className="btn" onClick={onCancel}>cancel</button>
+          <BillPerson bp={bp} busy={save.isPending} />
+          {err && <div className="neg" style={{ fontSize: 13, width: "100%" }}>{err}</div>}
+          {/* one destructive write at a time: while any of these is in
+              flight all three lock, or a slow request invites a second
+              click (double purge; double toggle silently nets to no
+              change). The form's one Save — the bill and its person —
+              sits last, at the right. */}
+          <div style={{ marginTop: ".3rem", display: "flex", gap: ".4rem",
+                        flexWrap: "wrap", width: "100%", alignItems: "center" }}>
+            <button type="button" title="moves to Archived below; restorable"
+                    disabled={togglePending || pendingDelete !== null}
+                    onClick={onArchive}>
+              {pendingDelete === "archive" ? "archiving…" : "archive bill"}</button>
+            <button type="button" disabled={togglePending || pendingDelete !== null}
+                    onClick={onPurge}>
+              {pendingDelete === "purge" ? "deleting…" : "delete forever"}</button>
+            <button type="button" disabled={togglePending || pendingDelete !== null}
+                    onClick={onToggle}>
+              {togglePending ? "working…"
+                : `${d.disabled ? "enable" : "disable"} (excluded from budget while disabled)`}</button>
+            <span style={{ marginLeft: "auto", display: "flex", gap: ".4rem" }}>
+              <button type="button" className="btn" onClick={onCancel}>cancel</button>
+              <button type="submit" className="pri"
+                      disabled={save.isPending || !plan.ready}>save</button>
+            </span>
+          </div>
         </form>
-        {err && <div className="neg" style={{ fontSize: 13 }}>{err}</div>}
-        {/* one destructive write at a time: while any of these is in
-            flight all three lock, or a slow request invites a second click
-            (double purge; double toggle silently nets to no change) */}
-        <div style={{ marginTop: ".3rem", display: "flex", gap: ".4rem", flexWrap: "wrap" }}>
-          <button title="moves to Archived below; restorable"
-                  disabled={togglePending || pendingDelete !== null}
-                  onClick={onArchive}>
-            {pendingDelete === "archive" ? "archiving…" : "archive bill"}</button>
-          <button disabled={togglePending || pendingDelete !== null}
-                  onClick={onPurge}>
-            {pendingDelete === "purge" ? "deleting…" : "delete forever"}</button>
-          <button disabled={togglePending || pendingDelete !== null}
-                  onClick={onToggle}>
-            {togglePending ? "working…"
-              : `${d.disabled ? "enable" : "disable"} (excluded from budget while disabled)`}</button>
-        </div>
       </td>
     </tr>
   );
@@ -1764,3 +1890,77 @@ function AttentionLine({ b, mayEdit, busy, onJump, onAccept, onDisable,
     </div>
   );
 }
+
+/** The month's bills by person: pick a person (or Shared) and the server
+ *  lists the bills with a payment or fee of theirs, each with that
+ *  person's part of what it paid — whose each payment is comes from the
+ *  rules that decide every charge, never from the bill. Shown with two
+ *  or more people (the people list as cached, never waited for); the
+ *  page divides nothing. Mobile twin: BillsByPerson in
+ *  mobile/src/app/bills.tsx. */
+function BillsByPerson({ month }: { month: string }) {
+  const peopleQ = useQuery({ queryKey: ["people"], queryFn: api.people });
+  const byPerson = peopleQ.data?.shown === true;
+  const live = (peopleQ.data?.people ?? []).filter((p) => !p.archived);
+  const [pick, setPick] = useState("");
+  const q = useQuery({ queryKey: ["bills", "person", pick, month],
+                       queryFn: () => api.bills(month || undefined, pick),
+                       enabled: byPerson && !!pick });
+  if (!byPerson) return null;
+  const d = q.data;
+  // income rows ride the same filtered list; they are listed after the
+  // bills under a heading of their own
+  const paid = (d?.bills ?? []).filter((b) => !b.income);
+  const earned = (d?.bills ?? []).filter((b) => b.income);
+  const rows = (list: typeof paid) => (
+    <table>
+      <tbody>
+        {list.map((b) => (
+          <tr key={b.payee}>
+            <td><Link to={`/bills/history?payee=${encodeURIComponent(b.payee)}`}>
+              {b.payee}</Link></td>
+            <td className="num">{b.person_text}</td>
+          </tr>))}
+      </tbody>
+    </table>);
+  return (
+    <div className="card">
+      <div style={{ display: "flex", alignItems: "baseline", gap: ".8rem",
+                    flexWrap: "wrap" }}>
+        <h2 style={{ margin: 0 }}>By person</h2>
+        <select aria-label="Person" value={pick}
+                style={{ maxWidth: "10rem", fontSize: 12 }}
+                onChange={(e) => setPick(e.target.value)}>
+          <option value="">pick a person</option>
+          {live.map((p) => (
+            <option key={p.id} value={p.id}>{p.name}</option>))}
+          <option value="shared">Shared</option>
+        </select>
+      </div>
+      {pick && q.isPending && <p className="mut">loading…</p>}
+      {pick && q.data === undefined && q.isError && (
+        <FailedLine q={q} what="bills" />)}
+      {pick && d?.person && (
+        <>
+          <p className="sub" style={{ margin: ".4rem 0" }}>
+            <b style={{ color: "var(--ink)" }}>{d.person.total_text}</b>
+            {d.person.income_text != null && (
+              <span style={{ display: "block" }}>{d.person.income_text}</span>)}
+          </p>
+          {paid.length === 0 && earned.length === 0 && (
+            <p className="sub">{BY_PERSON_NONE}</p>)}
+          {paid.length > 0 && rows(paid)}
+          {earned.length > 0 && (
+            <>
+              <h3 style={{ margin: ".6rem 0 .2rem", fontSize: ".9rem" }}>
+                Income</h3>
+              {rows(earned)}
+            </>)}
+        </>
+      )}
+    </div>
+  );
+}
+
+// the empty line of a person's bills (the phone prints the same words)
+const BY_PERSON_NONE = "No bill paid this month carries a share of theirs.";

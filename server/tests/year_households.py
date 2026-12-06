@@ -336,4 +336,8 @@ def figures(conn, today: dt.date = TODAY) -> dict:
     noon = dt.datetime.combine(today, dt.time(12))
     with mock.patch("oikonome.localtime.now_local", return_value=noon):
         yr = lenses.year_summary(conn, Y, today=today)
-    return _no_ids(json.loads(json.dumps(yr, default=str)))
+    out = _no_ids(json.loads(json.dumps(yr, default=str)))
+    # the budget style is a setting the reply names, not a figure: these
+    # households all budget by category, as the reference code's did
+    assert out.pop("budget_mode", "categories") == "categories"
+    return out

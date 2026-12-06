@@ -20,6 +20,9 @@ import { api, errText, money, toast, type CashCostsReport, type CashflowReport,
          type FlowKey, type FlowPeriod, type SourcePaycheck }
   from "../api/client";
 import { canEdit } from "../role";
+import { byPersonChanged } from "../byPerson";
+import Note from "../components/Note";
+import { WithheldPay } from "./Business";
 import AreaChart from "../components/AreaChart";
 import Bars from "../components/Bars";
 import { FailedLine, StaleLine } from "../components/Loaded";
@@ -70,10 +73,9 @@ export default function CashFlow() {
   return (
     <>
       <h1>Cash Flow</h1>
-      {/* The tabs sit in ONE place for all three, above the cards: they
-          used to be inside the Overview card but above the Spending and
-          Income cards, so switching tabs moved the control under the
-          pointer. Each tab owns its query, so opening Cash Flow never pays
+      {/* The tabs sit in ONE place for all three, above the cards: inside
+          one tab's card and above another's, switching tabs would move
+          the control under the pointer. Each tab owns its query, so opening Cash Flow never pays
           for the spending report (category × year matrix + top-25
           merchants). */}
       <TabStrip tab={tab} onTab={setTab} />
@@ -567,9 +569,126 @@ function IncomeSection({ range, setRange }: {
         </div>
       )}
 
+      <IncomeByPerson mayEdit={mayEdit} />
       <CashCosts />
       <IncomeRecords />
     </>
+  );
+}
+
+const ROLE_UNSET = {
+  primary: "Pay marked the primary earner's has nobody set as the primary "
+    + "earner — pick the primary earner",
+  spouse: "Pay marked the spouse's has nobody set as the spouse — pick the "
+    + "spouse",
+} as const;
+
+/** A year's income by person: each month's income cut into the people's
+ *  parts beside the household figure they were cut from, then the
+ *  paycheck series that decide whose pay is whose. Shown while the people
+ *  list (as cached, never waited for) says by person is shown and the
+ *  server says so too; every figure and sentence is the server's, and the
+ *  page adds nothing up. Mobile twin: IncomeByPerson in
+ *  mobile/src/app/cashflow.tsx. */
+function IncomeByPerson({ mayEdit }: { mayEdit: boolean }) {
+  const qc = useQueryClient();
+  const peopleQ = useQuery({ queryKey: ["people"], queryFn: api.people });
+  const byPerson = peopleQ.data?.shown === true;
+  // no year picked yet: the server answers for the current year and says
+  // which it is, so the page never reads the clock
+  const [picked, setPicked] = useState<number | undefined>(undefined);
+  const q = useQuery({ queryKey: ["report", "cashflow-people", picked ?? null],
+                       queryFn: () => api.cashflowPeople(picked),
+                       enabled: byPerson,
+                       placeholderData: (prev) => prev });
+  const shown = byPerson && q.data?.shown === true;
+  // the years on offer are the cash flow report's, read only once the
+  // card is shown
+  const cfq = useQuery({ queryKey: ["report", "cashflow"],
+                         queryFn: api.reportCashflow, enabled: shown });
+  const [err, setErr] = useState<string | null>(null);
+  const setRole = useMutation({
+    mutationFn: (v: { role: "primary" | "spouse"; member: string }) =>
+      api.peopleRoleChange({ ...v, seen: "none" }),
+    onSuccess: async () => {
+      setErr(null);
+      await qc.invalidateQueries({ queryKey: ["people"] });
+      byPersonChanged(qc);
+    },
+    onError: (e) => setErr(errText(e)) });
+  if (!shown || !q.data) return null;
+  const d = q.data;
+  const year = picked ?? d.year ?? undefined;
+  const years = [...new Set([
+    ...(cfq.data?.savings_by_year ?? []).map(([y]) => Number(y)),
+    ...(year ? [year] : [])])].sort((a, b) => b - a);
+  const months = d.months ?? [];
+  const parts = d.by_person ?? [];
+  const series = d.pay_series ?? [];
+  const live = (peopleQ.data?.people ?? []).filter((p) => !p.archived);
+  return (
+    <div className="card">
+      <div style={{ display: "flex", alignItems: "baseline", gap: ".8rem",
+                    flexWrap: "wrap" }}>
+        <h2 style={{ margin: 0 }}>Income by person</h2>
+        <select aria-label="Year" value={year ?? ""}
+                style={{ fontSize: 12 }}
+                onChange={(e) => setPicked(Number(e.target.value))}>
+          {years.map((y) => <option key={y} value={y}>{y}</option>)}
+        </select>
+      </div>
+      <table>
+        <thead><tr><th>Month</th>
+          {parts.map((p) => (
+            <th key={p.member ?? p.name} className="num">{p.name}</th>))}
+          <th className="num">Household</th></tr></thead>
+        <tbody>
+          {months.map((m, i) => (
+            <tr key={m}>
+              <td>{MON3[Number(m.slice(5, 7))]}</td>
+              {parts.map((p) => (
+                <td key={p.member ?? p.name} className="num">
+                  {money(p.months[i], true)}</td>))}
+              <td className="num">{money(d.printed?.months[i], true)}</td>
+            </tr>))}
+          <tr>
+            <td><b>Year</b></td>
+            {parts.map((p) => (
+              <td key={p.member ?? p.name} className="num">
+                <b>{money(p.total, true)}</b></td>))}
+            <td className="num"><b>{money(d.printed?.year, true)}</b></td>
+          </tr>
+        </tbody>
+      </table>
+      {parts.filter((p) => p.note).map((p) => (
+        <p key={p.member ?? p.name} className="sub"
+           style={{ margin: ".3rem 0 0" }}>{p.note}</p>))}
+      {(series.length === 0 || mayEdit) && (
+        <h3 style={{ margin: ".8rem 0 .25rem", fontSize: "1rem" }}>
+          Whose pay is each paycheck?</h3>)}
+      {series.length === 0
+        ? <p className="sub" style={{ margin: 0 }}>
+            No paycheck series paid in {year}.</p>
+        // a viewer reads the table; the answers are an editor's
+        : mayEdit && (
+          // an answer reads this card again through the by-person
+          // refresh, which covers every report on the page
+          <WithheldPay series={series} year={year} holders />)}
+      {(d.role_unset ?? []).map((role) => (
+        <p key={role} style={{ margin: ".5rem 0 0", fontSize: ".82rem" }}>
+          {ROLE_UNSET[role]}{" "}
+          {mayEdit && (
+            <select aria-label={ROLE_UNSET[role]} value=""
+                    disabled={setRole.isPending} style={{ fontSize: 12 }}
+                    onChange={(e) => setRole.mutate(
+                      { role, member: e.target.value })}>
+              <option value="" disabled>pick a person</option>
+              {live.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>))}
+            </select>)}
+        </p>))}
+      {err && <Note tone="bad" style={{ marginTop: ".4rem" }}>{err}</Note>}
+    </div>
   );
 }
 
@@ -702,6 +821,13 @@ function IncomeRecords() {
                   ))}
                 </tbody>
               </table>
+              {/* each year's W-2 wages cut by person, as the server
+                  words them */}
+              {Object.entries(cf.reported_wages_by_person ?? {})
+                .sort(([a], [b]) => Number(b) - Number(a))
+                .map(([yr, w]) => (
+                  <p key={yr} className="sub" style={{ margin: ".3rem 0 0" }}>
+                    Wages by person {yr}: {w.text}</p>))}
             </div>
           )}
           <div className="card">

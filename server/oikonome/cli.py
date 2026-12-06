@@ -162,7 +162,8 @@ def main() -> None:
                              "seed + login unless overridden)")
     dr.add_argument("--seed", type=int, default=None,
                     help="override the stored demo_seed")
-    dr.add_argument("--years", type=int, default=10)
+    dr.add_argument("--years", type=int, default=None,
+                    help="override the stored length of the household")
     mr = sub.add_parser("merchants-resolve",
                         help="give every transaction its merchant row "
                              "(Plaid identity/logo, else the string clean) "
@@ -217,10 +218,23 @@ def main() -> None:
                           "never tenant-wide: repeated same-day charges in "
                           "ordinary history look exactly like twins")
     dt_.add_argument("--apply", action="store_true")
+    ch = sub.add_parser("card-user-history",
+                        help="read each Plaid credit card's history again "
+                             "and record who used the card on charges "
+                             "already stored (that column only; no row is "
+                             "added, removed or otherwise changed); prints "
+                             "counts. The sync does this once per card on "
+                             "its own")
+    ch.add_argument("--tenant", required=True, help="tenant id")
+    ch.add_argument("--dry-run", action="store_true",
+                    help="read and count, write nothing")
     args = p.parse_args()
 
     if ext.cli_dispatch(args):
         return
+    if args.cmd == "card-user-history":
+        raise SystemExit(card_user_history_cmd(args.tenant,
+                                               dry_run=args.dry_run))
     if args.cmd == "dedupe-twins":
         raise SystemExit(dedupe_twins(args.tenant, args.account, args.apply))
 
@@ -288,6 +302,45 @@ def main() -> None:
         from . import demo
         r = demo.reset(seed_value=args.seed, years=args.years)
         print(json.dumps({k: v for k, v in r.items() if k != "password"}))
+
+
+def card_user_history_cmd(tenant: str, *, dry_run: bool = False) -> int:
+    """sync.card_user_history.run for one household, its counts printed
+    as one JSON line. Exit 1 when a card's feed could not be read. A run
+    that writes holds the household's sync lock, as a sync does, so the
+    two never write the same rows at once: exit 2, nothing done, while a
+    sync is running."""
+    import json
+    import uuid
+
+    from .db import tenancy
+    from .sync import card_user_history
+    try:
+        # the one spelling every lock key and connection uses
+        tenant = str(uuid.UUID(tenant))
+    except ValueError:
+        print(json.dumps({"error": "--tenant is not a household id"}))
+        return 2
+    key = f"oikonome:sync:{tenant}"
+    conn = tenancy.tenant_connect(tenant)
+    locked = False
+    try:
+        if not dry_run:
+            locked = tenancy.take_lock(
+                conn, "SELECT pg_try_advisory_lock(hashtext(%s)) AS ok",
+                (key,))["ok"]
+            if not locked:
+                print(json.dumps({"error": "a sync is running for this "
+                                  "household; try again when it ends"}))
+                return 2
+        st = card_user_history.run(conn, dry_run=dry_run)
+    finally:
+        if locked and tenancy.release_lock(conn, key):
+            conn = None
+        if conn is not None:
+            conn.close()
+    print(json.dumps(st))
+    return 1 if st["errors"] else 0
 
 
 def repair_pairs_cmd(tenant: str | None = None, *,

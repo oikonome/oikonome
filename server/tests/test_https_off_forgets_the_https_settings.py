@@ -3,10 +3,10 @@
 Turning HTTPS on writes three things into docker/.env: the domain, a base
 URL of https://<domain>, and (when the operator had none) a trusted-proxy
 range covering the container network so the app believes Caddy's
-X-Forwarded-* headers. Turning it off used to clear only the domain. The
-app then kept building every emailed link (password reset, invites, the
+X-Forwarded-* headers. Turning it off must clear more than the domain, or
+the app keeps building every emailed link (password reset, invites, the
 daily email's buttons) against an https host nothing serves any more, and
-kept believing forwarded headers from the container network with no proxy
+keeps believing forwarded headers from the container network with no proxy
 in front — where a client connecting straight to the app port can claim any
 address or scheme it likes.
 

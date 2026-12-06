@@ -19,7 +19,8 @@ import { errText, type WaitingReceipt, type WaitingReceipts as Waiting }
   from "../lib/api";
 import { patchList, removeFromList } from "../lib/cache";
 import { ymd } from "../lib/dates";
-import { pickedImagePart, receiptDetailsDraft } from "../lib/pure";
+import { pickedImagePart, RECEIPT_PHOTO_QUALITY, receiptDetailsDraft }
+  from "../lib/pure";
 import { useSession } from "../lib/session";
 import { C, mmddyy, money } from "../lib/theme";
 import { useDemo, useViewer } from "../lib/viewer";
@@ -31,15 +32,18 @@ import DatePicker, { DateField } from "./date-picker";
 import SlipNote from "./slip-note";
 import { Card, H, Note } from "./ui";
 
-/** Camera, photo library or a PDF → the file the snap door takes. */
+/** Camera, photo library or a PDF → the file the snap door takes, with
+ *  its size when the picker reports one (the snap refuses an oversized
+ *  file before sending it). */
 export async function pickReceipt(source: "camera" | "library" | "pdf")
-    : Promise<{ uri: string; name?: string; type?: string } | null> {
+    : Promise<{ uri: string; name?: string; type?: string;
+                size?: number } | null> {
   if (source === "pdf") {
     const res = await DocumentPicker.getDocumentAsync({
       type: "application/pdf", copyToCacheDirectory: true });
     if (res.canceled || !res.assets[0]) return null;
     return { uri: res.assets[0].uri, name: res.assets[0].name || "receipt.pdf",
-             type: "application/pdf" };
+             type: "application/pdf", size: res.assets[0].size };
   }
   if (source === "camera") {
     const perm = await ImagePicker.requestCameraPermissionsAsync();
@@ -50,11 +54,13 @@ export async function pickReceipt(source: "camera" | "library" | "pdf")
   // Compatible: iOS hands a library HEIC over as a JPEG, a type the
   // server takes; the photo's own type is sent with it either way, since
   // the server stores the declared type as the file's
-  const res = await fn({ mediaTypes: ["images"], quality: 0.8,
+  const res = await fn({ mediaTypes: ["images"],
+    quality: RECEIPT_PHOTO_QUALITY,
     preferredAssetRepresentationMode:
       ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible });
   if (res.canceled || !res.assets[0]) return null;
-  return pickedImagePart(res.assets[0], Platform.OS);
+  return { ...pickedImagePart(res.assets[0], Platform.OS),
+           size: res.assets[0].fileSize };
 }
 
 /** Camera, photo library or PDF — the same three the Receipts card offers,

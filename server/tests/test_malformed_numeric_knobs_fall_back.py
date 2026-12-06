@@ -1,8 +1,8 @@
 """A malformed numeric knob must never stop a process from starting.
 
 A one-character typo in the env file (`12e6` for a pixel count, `2.5` for
-a concurrency, `60s` for a TTL, a negative semaphore size) used to raise
-at import time, so the web app or the worker crash-looped. Every numeric
+a concurrency, `60s` for a TTL, a negative semaphore size) must not raise
+at import time and crash-loop the web app or the worker. Every numeric
 knob read when a module loads goes through envnum.env_int / env_float,
 which log the knob by name and fall back to its documented default.
 """

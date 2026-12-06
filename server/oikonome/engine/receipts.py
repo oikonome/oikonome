@@ -32,6 +32,12 @@ MAX_IMAGE = 5 * 1024 * 1024
 IMAGE_MIMES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 ALLOWED_MIMES = IMAGE_MIMES + ("application/pdf",)
 
+# the longest description a stored receipt line has: a parsed line is cut
+# to it, and so is a restored one, so no line reaches a reader longer
+ITEM_DESC_MAX = 200
+# a line item's tag, as the tag editor stores it
+ITEM_TAG_MAX = 40
+
 # hardening: a 5 MB *byte* cap does not bound decoded PIXELS — a tiny
 # uniform PNG can expand to hundreds of millions of pixels (a decompression
 # bomb). Cap the decode area process-wide (backstop) AND refuse oversized
@@ -351,7 +357,7 @@ def set_tag(conn, receipt_id: str, line: int, tag: str) -> int:
     return conn.execute(
         "UPDATE receipt_items SET tag = %s "
         "WHERE receipt_id = %s::uuid AND line = %s",
-        (tag.strip()[:40], receipt_id, line)).rowcount
+        (tag.strip()[:ITEM_TAG_MAX], receipt_id, line)).rowcount
 
 
 # ---- parsing ----------------------------------------------------------------
@@ -913,7 +919,7 @@ def parse_one(conn, receipt_id: str, transport=None,
             continue
         qty = it.get("qty")
         qty = _finite(qty) if qty is not None else None
-        desc = str(it.get("description") or "")[:200]
+        desc = str(it.get("description") or "")[:ITEM_DESC_MAX]
         clean_rows.append((r["id"], i, desc, qty, amount))
         clean_items.append({"line": i, "description": desc, "amount": amount})
     # an ambiguous printed date (03/04) is read against the charge the
@@ -1232,19 +1238,47 @@ def parse_pending(conn, limit: int = 10, transport=None) -> dict:
 # a line that is how the receipt was PAID, not something bought: the
 # tender ("VISA 1234", "card payment"), change, a subtotal or
 # total the model listed as an item
-_TENDER_RE = re.compile(
+_TENDER_HEAD_RE = re.compile(
     r"^\W*(total|sub\W?total|balance( due)?|amount (due|paid|tendered)|"
     r"change( due)?|tender(ed)?|cash( tendered)?|(sales )?tax)\b"
     r"|^\W*(visa|master\W?card|amex|american express|discover|debit|"
-    r"credit)( card)?\b"
-    r"|\bpayment\b.*\b(card|credit|debit|visa|mastercard|amex|web|online|"
-    r"cash|check|cheque)\b"
-    r"|\b(card|credit|debit|visa|mastercard|amex|web|online)\b.*\bpayment\b",
+    r"credit)( card)?\b",
     re.I)
+# "payment" beside a tender word: a word AFTER it from the first set, or
+# one BEFORE it from the second. Tested on the line's words rather than
+# with `payment.*card` alternations, which backtrack in time quadratic in
+# the line's length when no closing word follows
+_WORD_RE = re.compile(r"\w+")
+_TENDER_AFTER_PAYMENT = frozenset((
+    "card", "credit", "debit", "visa", "mastercard", "amex", "web", "online",
+    "cash", "check", "cheque"))
+_TENDER_BEFORE_PAYMENT = frozenset((
+    "card", "credit", "debit", "visa", "mastercard", "amex", "web",
+    "online"))
+
+
+def _is_tender_unclipped(text: str) -> bool:
+    if _TENDER_HEAD_RE.search(text):
+        return True
+    words = [w.casefold() for w in _WORD_RE.findall(text)]
+    seen_before = False
+    paid = False
+    for w in words:
+        if w == "payment":
+            if seen_before:
+                return True
+            paid = True
+        elif paid and w in _TENDER_AFTER_PAYMENT:
+            return True
+        elif w in _TENDER_BEFORE_PAYMENT:
+            seen_before = True
+    return False
 
 
 def is_tender_line(description: str | None) -> bool:
-    return bool(_TENDER_RE.search(description or ""))
+    # clipped to the length a stored line can have, so the cost of the
+    # test never depends on what a caller hands it
+    return _is_tender_unclipped((description or "")[:ITEM_DESC_MAX])
 
 
 def _tolerance(ref: float) -> float:

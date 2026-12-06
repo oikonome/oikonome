@@ -1,16 +1,14 @@
 -- An open adoption's history floor counts only the rows the restore
 -- brought back, never rows the new bank link has delivered since.
 --
--- Migration 167 recomputed the floor of every open adoption from the
+-- Migration 167 computes the floor of every open adoption from the
 -- account's oldest feed row on or before the cutoff. By then the new link
 -- may already have synced: the reconnect guard inserts the rows near the
 -- cutoff that match nothing the restore holds, and keeps rows older than
--- the floor, all on the same account. Counted as restored history, those
--- moved the floor. An account the restore held only as file rows got a
--- floor a month before the cutoff instead of at the start of the file,
--- so the deep backfill was then inserted beside the file rows that
--- already hold it; and rows the guard had kept from below the floor
--- lowered it, so later rows above them were dropped on their date alone.
+-- the floor, all on the same account. Those are not restored history and
+-- must not move the floor: an account the restore holds only as file rows
+-- has its floor at the start of the file, and a row the guard kept from
+-- below the floor does not lower it.
 --
 -- A Plaid row's raw document names the account it was delivered for. A
 -- restored row was delivered for the account the restore brought back,

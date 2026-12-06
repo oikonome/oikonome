@@ -2,9 +2,9 @@
 
 A migration that rewrites stored rows rewrites only the rows already here.
 An archive written before it brings the old shape back unless the restore
-applies the same change on the way in, and nothing used to ask: migration
-204 cut card numbers out of merchant names, and a restore planted them
-again. So a new migration file fails this test until it is named in
+applies the same change on the way in: a migration that cuts card numbers
+out of merchant names is undone by a restore that plants them again.
+So a new migration file fails this test until it is named in
 `archive_upgrades.UPGRADES` (with how a restore gets its change) or in
 `archive_upgrades.SCHEMA_ONLY` (it changes no restored row), and the
 schema-only claim is checked against the file itself.

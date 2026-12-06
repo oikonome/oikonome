@@ -3,7 +3,7 @@ backend behind it.
 
 - A task routed to "bundled" lands on the operator's env backend only
   where one exists for tenants (an env endpoint, not hosted). Once that
-  backend is gone (`llm off`, a restore, a mirror carrying the route in),
+  backend is gone (`llm off`, a restore carrying the route in),
   the route reads as unset everywhere: the resolver falls back to the
   household's own endpoint, the settings view stops reporting the pin,
   and a save that carries the stale route back is accepted with the route

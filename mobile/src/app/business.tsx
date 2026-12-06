@@ -11,8 +11,8 @@ import type { InfiniteData, QueryClient, QueryKey }
   from "@tanstack/react-query";
 import { useRouter } from "expo-router";
 import { memo, useCallback, useEffect, useState } from "react";
-import { Alert, Linking, Pressable, ScrollView, StyleSheet, Switch, Text,
-         TextInput, View } from "react-native";
+import { Alert, Linking, Pressable, ScrollView, StyleSheet,
+         Switch, Text, TextInput, View } from "react-native";
 import PullRefresh from "../components/pull-refresh";
 
 import { EmptyState, FailedLine, StaleLine } from "../components/loaded";
@@ -26,15 +26,19 @@ import { ymd } from "../lib/dates";
 import { bizDefaultTaxYear, bizTaxYears,
   householdDay,
   isValidYmd, catLabel, numberDraft, parseMoneyDraft, bizShownBucket,
-  bizNeedsLine,
+  bizNeedsLine, bizUnchosen,
   numberFieldsPatch, bizMemberDoorMissing, figureGreyed, knownOr,
-  UNKNOWN_FIGURE, EMPTY_LINES, accountLabel, kindWords, bizViewWithout }
+  UNKNOWN_FIGURE, EMPTY_LINES, accountLabel, kindWords, bizViewWithout,
+  bizPairingAnswers, bizPairingQuestion, bizQuestionsNote }
   from "../lib/pure";
+import { useSingleFlight } from "../lib/single-flight";
 import { DownloadButton } from "../components/download-button";
 import { useSession } from "../lib/session";
 import { useMe, useOwner, useViewer } from "../lib/viewer";
 import { C, mmddyy, money } from "../lib/theme";
 import { disclosure } from "../lib/a11y";
+import { byPersonChanged } from "../lib/people";
+import Sheet from "../components/sheet";
 import { fieldA11y } from "../components/field";
 
 // a figure not known prints the unknown mark, as on the web
@@ -154,9 +158,9 @@ export default function Business() {
         + `${entity!.name}.`);
       // the "N carry the old flag" line reads the summary — clear it now
       patchQuery<Summary>(qc, ["biz-summary"], { flagged_unassigned: 0 });
-      // flagged rows sat in the personal budget until now (the personal
-      // filter excludes entity rows, not the flag), so the verdict,
-      // reports and lenses move with them
+      // flagged rows sit in the personal budget until assigned (the
+      // personal filter excludes entity rows, not the flag), so the
+      // verdict, reports and lenses move with them
       invalidateAll(qc, [...bizKeys(entityId!), ["biz-summary"],
                          ["business"], ...personalKeys]);
     },
@@ -893,6 +897,50 @@ const FlaggedRow = memo(function FlaggedRow({ t, viewer, pending, onOpen,
 // ---- books: P&L + balance sheet + equity ----
 const BOOKS_PAGE = 100;
 
+type PairingAsk = {
+  movementId: string; txnId: string; state: "covers" | "repeats";
+  text: string;
+  /** the transfer's record is an earlier answer: "same" removes this row */
+  keepsRecord?: boolean;
+  /** repeats: the transfer's record the question names; another one there
+   *  now refuses the answer */
+  recordedId?: string | null };
+
+/** One question about a movement recorded by hand and an owner transfer
+ *  of the same amount, in the web's words: the text, and for someone who
+ *  may edit the two answers. A pair that changed since the screen loaded
+ *  answers 409 and the screen reloads to show what it is now. */
+function PairingQuestion({ entityId, ask, ro, onDone }:
+  { entityId: string; ask: PairingAsk; ro: boolean; onDone: () => void }) {
+  const { client } = useSession();
+  const [yes, no] = bizPairingAnswers(ask.state, ask.keepsRecord);
+  const answer = useMutation({
+    mutationFn: (a: "same" | "separate") => client!.equityPairingAnswer(
+      entityId, ask.movementId,
+      { txn_id: ask.txnId, expect: ask.state, answer: a,
+        recorded_id: ask.recordedId ?? null }),
+    onError: (e) => Alert.alert("Couldn't save the answer", errText(e)),
+    onSettled: onDone,
+  });
+  return (
+    <View style={{ gap: 4, marginTop: 4 }}>
+      <Text style={{ color: C.text, fontSize: 12 }}>{ask.text}</Text>
+      {!ro && (
+        <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+          {([["same", yes], ["separate", no]] as const).map(([a, label]) => (
+            <Pressable accessibilityRole="button" key={a}
+                       style={[s.chip, answer.isPending && { opacity: 0.5 }]}
+                       disabled={answer.isPending}
+                       onPress={() => answer.mutate(a)}>
+              <Text style={{ color: C.text, fontSize: 11 }}>{label}</Text>
+            </Pressable>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
 function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
   const { client } = useSession();
   const qc = useQueryClient();
@@ -991,18 +1039,35 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
   const [eqDate, setEqDate] = useState(ymd(day));
   const [eqForm, setEqForm] = useState("");
   const [eqErr, setEqErr] = useState<string | null>(null);
+  // a saved movement that a nearby transfer of the same amount may be is
+  // asked about at once, under the form
+  const [justSaved, setJustSaved] = useState<PairingAsk | null>(null);
+  const answered = () => {
+    setJustSaved(null);
+    qc.invalidateQueries({ queryKey: ["equity", entity.id] });
+    qc.invalidateQueries({ queryKey: ["balancesheet", entity.id] });
+    qc.invalidateQueries({ queryKey: ["biztxns", entity.id] });
+  };
   const record = useMutation({
     mutationFn: () => client!.equityRecord(entity.id,
       { kind: eqKind, amount: parseMoneyDraft(eqAmt) as number,
         date: eqDate, form: eqForm || undefined }),
-    onSuccess: () => {
+    onSuccess: (mv) => {
       setEqAmt(""); setEqForm("");
+      const p = mv?.pairing;
+      setJustSaved(p && mv.date ? { movementId: mv.id, txnId: p.txn_id,
+        state: p.state, text: bizPairingQuestion({ state: p.state,
+          kind: mv.kind, amount: mv.amount, handDate: mv.date,
+          bankDate: p.date, recordedKind: p.recorded_kind }),
+        keepsRecord: !!p.recorded_confirmed,
+        recordedId: p.recorded_id ?? null } : null);
       // the capital account is a line on the balance sheet as well
       qc.invalidateQueries({ queryKey: ["equity", entity.id] });
       qc.invalidateQueries({ queryKey: ["balancesheet", entity.id] });
     },
     onError: (e) => Alert.alert("Couldn't record", errText(e)),
   });
+  const recordOnce = useSingleFlight(record);
   type EquityView = NonNullable<typeof equity.data>;
   const eqDel = useMutation({
     mutationFn: (movementId: string) =>
@@ -1025,7 +1090,11 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
       qc.invalidateQueries({ queryKey: ["balancesheet", entity.id] });
       qc.invalidateQueries({ queryKey: ["biztxns", entity.id] });
     },
-    onError: (e) => Alert.alert("Couldn't record", errText(e)),
+    onError: (e) => {
+      Alert.alert("Couldn't record", errText(e));
+      // refused because a hand record may already be it: show the question
+      qc.invalidateQueries({ queryKey: ["equity", entity.id] });
+    },
   });
   const p = pnl.data;
   // offset paging over a list that changed between pages can skip a row;
@@ -1153,7 +1222,8 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
                   {BUCKETS.map(([v, l]) => (
                     <Pressable accessibilityRole="button" key={v}
                                style={[s.chip,
-                                 bizShownBucket(x) === v && s.chipOn]}
+                                 !bizUnchosen(x) && bizShownBucket(x) === v
+                                 && s.chipOn]}
                                disabled={classify.isPending
                                  && classify.variables?.txnId === x.id}
                                onPress={() => { setBucketFor(null);
@@ -1218,7 +1288,10 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
                     : () => setBucketFor(
                         bucketFor === x.id ? null : x.id)}>
               {(BUCKETS.find(([v]) => v === bizShownBucket(x))
-                ?.[1] ?? bizShownBucket(x))}{ro ? "" : " ▾"}
+                ?.[1] ?? bizShownBucket(x))}
+              {/* a row nobody classified counts in its default bucket,
+                  which it names as not chosen (as on the web) */}
+              {bizUnchosen(x) ? " (not chosen)" : ""}{ro ? "" : " ▾"}
             </Text>
           </View>
         ))}
@@ -1260,6 +1333,10 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
                 <B>{m$(bs.data.total_liabilities)}</B> = Net{" "}
                 <B>{m$(bs.data.net)}</B> · Capital account{" "}
                 <B>{m$(bs.data.capital_account)}</B>
+                {bizQuestionsNote(bs.data.questions)
+                  ? <Text style={{ color: C.accent }}>
+                      {" "}{bizQuestionsNote(bs.data.questions)}</Text>
+                  : null}
                 {bs.data.household_capital != null
                   && bs.data.household_share_pct != null
                   ? <> · your capital account ({bs.data.household_share_pct}% owner){" "}
@@ -1303,6 +1380,10 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
                 ? ` · your capital account (${cap.household_share_pct}% owner): ${
                     m$(cap.household_capital)}` : ""}
             </Text>
+            {bizQuestionsNote(cap.questions)
+              ? <Text style={{ color: C.accent }}>
+                  {" "}{bizQuestionsNote(cap.questions)}</Text>
+              : null}
           </Text>
         )}
         {(equity.data?.owner_transfers ?? []).length > 0 && (
@@ -1311,7 +1392,7 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
           </Text>
         )}
         {(equity.data?.owner_transfers ?? []).map((t) => (
-          <View key={t.txn_id} style={s.row}>
+          <View key={t.txn_id} style={[s.row, { flexWrap: "wrap" }]}>
             <Text style={[s.mut, { width: 60 }]}>
               {t.date ? mmddyy(t.date) : "·"}
             </Text>
@@ -1322,8 +1403,27 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
                   t.role === "owner_in" ? "in" : "out"}`}
               </Text>
             </Text>
+            {/* a movement recorded by hand may be this transfer's
+                record (the server decides): never offered twice,
+                asked instead; an older server names no movement */}
             {t.owner_recorded ? (
               <Text style={s.mut}>recorded as a {t.owner_recorded}</Text>
+            ) : t.owner_covered?.movement_id ? (
+              <View style={{ flexBasis: "100%" }}>
+                <PairingQuestion entityId={entity.id} ro={ro}
+                  onDone={answered} ask={{
+                    movementId: t.owner_covered.movement_id,
+                    txnId: t.txn_id, state: "covers",
+                    text: bizPairingQuestion({ state: "covers",
+                      kind: t.owner_covered.kind,
+                      amount: t.owner_covered.amount ?? Math.abs(t.amount),
+                      handDate: t.owner_covered.date,
+                      bankDate: t.date }) }} />
+              </View>
+            ) : t.owner_covered ? (
+              <Text style={s.mut}>
+                recorded as the {t.owner_covered.kind} of{" "}
+                {mmddyy(t.owner_covered.date)}</Text>
             ) : !ro ? (
               <Pressable accessibilityRole="button"
                          style={[s.chip, ownerTx.isPending
@@ -1340,15 +1440,38 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
         ))}
         {(equity.data?.movements ?? []).map((mv) => (
           <View key={mv.id} style={s.row}>
-            <Text style={[s.mut, { width: 60 }]}>
+            {/* a movement the capital figures leave out is greyed and
+                says why, in the server's words; its delete stays lit */}
+            <Text style={[s.mut, { width: 60 },
+                          mv.not_counted ? { opacity: 0.55 } : null]}>
               {mv.date ? mmddyy(mv.date) : "·"}
             </Text>
-            <Text style={{ color: C.text, fontSize: 13, flex: 1 }}>
-              {EQUITY_KINDS.find(([v]) => v === mv.kind)?.[1] ?? mv.kind}
-              {mv.form ? <Text style={s.mut}> · {mv.form}</Text> : null}
-            </Text>
+            <View style={{ flex: 1 }}>
+              <Text style={[{ color: C.text, fontSize: 13 },
+                            mv.not_counted ? { opacity: 0.55 } : null]}>
+                {EQUITY_KINDS.find(([v]) => v === mv.kind)?.[1] ?? mv.kind}
+                {mv.form ? <Text style={s.mut}> · {mv.form}</Text> : null}
+              </Text>
+              {mv.not_counted ? (
+                <Text style={s.mut}>{mv.not_counted}</Text>
+              ) : null}
+              {/* a transfer already recorded that this one repeats:
+                  counted once, asked here */}
+              {mv.pairing?.state === "repeats" && mv.date ? (
+                <PairingQuestion entityId={entity.id} ro={ro}
+                  onDone={answered} ask={{ movementId: mv.id,
+                    txnId: mv.pairing.txn_id, state: "repeats",
+                    keepsRecord: !!mv.pairing.recorded_confirmed,
+                    recordedId: mv.pairing.recorded_id ?? null,
+                    text: bizPairingQuestion({ state: "repeats",
+                      kind: mv.kind, amount: mv.amount, handDate: mv.date,
+                      bankDate: mv.pairing.date,
+                      recordedKind: mv.pairing.recorded_kind }) }} />
+              ) : null}
+            </View>
             <Text style={{ color: C.text, fontSize: 13,
-                           fontVariant: ["tabular-nums"] }}>
+                           fontVariant: ["tabular-nums"],
+                           opacity: mv.not_counted ? 0.55 : 1 }}>
               {money(mv.amount)}
             </Text>
             {!ro && (
@@ -1410,13 +1533,17 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
                              return;
                            }
                            setEqErr(null);
-                           record.mutate();
+                           recordOnce();
                          }}>
                 <Text style={s.btnText}>record</Text>
               </Pressable>
             </View>
             {eqErr && (
               <Note bad style={{ color: C.bad, fontSize: 12 }}>{eqErr}</Note>
+            )}
+            {justSaved && (
+              <PairingQuestion entityId={entity.id} ro={ro}
+                               ask={justSaved} onDone={answered} />
             )}
           </View>
         )}
@@ -1450,6 +1577,184 @@ function bizHouseholdHint(why: EstimatedTax["household_unavailable"]): string {
 function bizMembersChanged(qc: QueryClient, entityId: string) {
   for (const k of ["entity", "esttax", "equity", "balancesheet"])
     qc.invalidateQueries({ queryKey: [k, entityId] });
+}
+
+// This year's paycheck series and the household's answer on each: the
+// estimate counts a person's pay received so far only from a series said
+// to be their job pay with Social Security withheld
+// (specs/business-books.md, "This year's pay with Social Security
+// withheld"). The question and its answers are the server's words. Web
+// twin: WithheldPay in webapp/src/pages/Business.tsx.
+type Series = NonNullable<EstimatedTax["paycheck_series"]>[number];
+// With a year (the Income screen's by-person view) the answer is written
+// for that year's series, and `holders` prints who held the answered role.
+export function WithheldPay({ series, year, holders }: {
+  series: Series[]; year?: number; holders?: boolean;
+}) {
+  const { client } = useSession();
+  const qc = useQueryClient();
+  // the row whose answers are on screen in the sheet
+  const [asking, setAsking] = useState<Series | null>(null);
+  // grouped rows the person asked to see in full
+  const [all, setAll] = useState<Record<string, boolean>>({});
+  // what a grouped row's answer covers is exactly what it lists now
+  const shownMembers = (p: Series) =>
+    (p.descriptions ?? []).length === 0 ? undefined
+      : all[p.key] ? p.members_all : p.members;
+  // rows whose waiting checks are listed under the note: "Count them
+  // too" shows them first, and only a press with them on screen covers
+  // them
+  const [waiting, setWaiting] = useState<Record<string, boolean>>({});
+  const save = useMutation({
+    mutationFn: (v: { p: Series;
+                      answer: "primary" | "spouse" | "no" | "joint";
+                      members?: string[] }) =>
+      client!.paycheckSeriesAnswer(v.p.key, v.answer,
+                                   v.members ?? shownMembers(v.p), year),
+    // refetched on a refusal too: a row whose pay folded into another
+    // series since this screen loaded is gone from the list. A grouped
+    // row names the members it lists: a check under a line not shown,
+    // or that joined since, waits
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["esttax"] });
+      // whose pay a series is moves every figure read by person; the
+      // Income screen's by-person card is one of them, so it is read
+      // again here and asks for no refetch of its own
+      byPersonChanged(qc);
+    },
+    onError: (e) => Alert.alert("Not saved", errText(e)),
+  });
+  // the server's question and answers, as sent, one row each in a sheet:
+  // a system alert keeps only three buttons on Android, and a series can
+  // have four answers. Cancel, Back or a tap outside writes nothing
+  const ask = (p: Series) => setAsking(p);
+  return (
+    <>
+      {series.map((p) => {
+        // the covered checks still count, so their answer shows and
+        // what waits is said beside it; a server without those words
+        // gets the row as not answered, so the answer is asked again
+        const shown = p.uncovered_note ? p.answer
+          : p.uncovered ? undefined : p.answer ?? p.suggested;
+        const label = (p.answers ?? []).find((a) => a.value === shown)?.label;
+        const more = !all[p.key] && !!p.descriptions_more
+          && (p.descriptions ?? []).length > 0;
+        // the row's tappable line and its buttons are siblings: a
+        // touchable inside another one does not get its own touch
+        return (
+          <View key={p.key} style={{ marginTop: 4 }}>
+            <Pressable onPress={() => ask(p)}
+                       disabled={save.isPending} hitSlop={8}
+                       accessibilityRole="button">
+              <Text style={s.mut}>{p.question}</Text>
+              <Text style={s.mut}>
+                <Text style={{ fontWeight: "600" }}>{p.name || "A payer"}</Text>
+                {/* the server's words for which employer a processor's
+                    series pays for, so two employers' rows tell apart */}
+                {p.employer ? ` for ${p.employer}` : ""}
+                {p.account ? ` into ${p.account}` : ""}
+                {p.cadence ? `, ${p.cadence}` : ""}
+                {p.typical != null ? `, about ${m$(p.typical)}` : ""}
+              </Text>
+              {/* a grouped row lists every description it holds, so the
+                  answer is for checks the person can see */}
+              {(p.descriptions ?? []).length > 0
+                ? <>
+                    {[...(p.descriptions ?? []),
+                      ...(all[p.key] ? p.descriptions_rest ?? [] : [])
+                    ].map((d, i) => (
+                      <Text key={i} style={[s.mut, { fontSize: 11 }]}>
+                        {d.text} ({d.count === 1 ? "1 check"
+                                                 : `${d.count} checks`})</Text>))}
+                    {all[p.key]
+                      ? (p.descriptions_hidden
+                        ? <Text style={[s.mut, { fontSize: 11 }]}>
+                            {p.descriptions_hidden}</Text>
+                        : null)
+                      : p.descriptions_more
+                        ? <Text style={[s.mut, { fontSize: 11 }]}>
+                            {p.descriptions_more}</Text>
+                        : null}
+                  </>
+                : p.description
+                  ? <Text style={[s.mut, { fontSize: 11 }]}>{p.description}</Text>
+                  : null}
+              <Text style={{ color: C.accent, fontSize: 13 }}>
+                {label ?? "Not answered"} ▾</Text>
+            </Pressable>
+            {/* who held the answered role, in the server's names */}
+            {holders && p.holders && shown === "primary"
+              ? <Text style={s.mut}>
+                  Primary earner: {p.holders.primary}</Text> : null}
+            {holders && p.holders && shown === "spouse"
+              ? <Text style={s.mut}>Spouse: {p.holders.spouse}</Text> : null}
+            {holders && p.problem === "two_people"
+              ? <Text style={s.mut}>
+                  This looks like two people's pay — if it is, answer
+                  {" "}“two people's pay”.</Text> : null}
+            {more && (p.descriptions_rest ?? []).length > 0
+              ? <Pressable onPress={() => setAll({ ...all, [p.key]: true })}
+                           hitSlop={8} accessibilityRole="button">
+                  <Text style={{ color: C.accent, fontSize: 13 }}>
+                    show all</Text>
+                </Pressable>
+              : null}
+            {p.uncovered_note && p.answer
+              ? <>
+                  <Text style={s.mut}>{p.uncovered_note}</Text>
+                  {/* a server that names the waiting lines: the first
+                      press lists them, the next covers them with what
+                      the row shows (the same answer only adds); one
+                      that does not gets the row's view posted again */}
+                  {waiting[p.key]
+                    ? (p.uncovered_descriptions ?? []).map((d, i) => (
+                      <Text key={i} style={[s.mut, { fontSize: 11 }]}>
+                        {d.text} ({d.count === 1 ? "1 check"
+                                                 : `${d.count} checks`})</Text>))
+                    : null}
+                  {p.uncovered_members === undefined
+                   || p.uncovered_members.length > 0
+                    ? <Pressable onPress={() => {
+                                   const extra = p.uncovered_members;
+                                   if (extra === undefined)
+                                     save.mutate({ p, answer: p.answer! });
+                                   else if (!waiting[p.key])
+                                     setWaiting({ ...waiting, [p.key]: true });
+                                   else save.mutate({ p, answer: p.answer!,
+                                     members: [...new Set(
+                                       [...(shownMembers(p) ?? []),
+                                        ...extra])] });
+                                 }}
+                                 disabled={save.isPending} hitSlop={8}
+                                 accessibilityRole="button">
+                        <Text style={{ color: C.accent, fontSize: 13 }}>
+                          {p.uncovered_action}</Text>
+                      </Pressable>
+                    : null}
+                </>
+              : null}
+          </View>
+        );
+      })}
+      <Sheet visible={!!asking} onClose={() => setAsking(null)}
+             title={asking?.question ?? ""}>
+        {(asking?.answers ?? []).map((a) => (
+          <Pressable key={a.value} accessibilityRole="button"
+                     style={s.answerRow}
+                     onPress={() => {
+                       const p = asking!;
+                       setAsking(null);
+                       save.mutate({ p, answer: a.value });
+                     }}>
+            <Text style={{ color: C.text, fontSize: 15 }}>{a.label}</Text>
+          </Pressable>))}
+        <Pressable accessibilityRole="button" style={s.answerRow}
+                   onPress={() => setAsking(null)}>
+          <Text style={{ color: C.mut, fontSize: 15 }}>Cancel</Text>
+        </Pressable>
+      </Sheet>
+    </>
+  );
 }
 
 function Tax({ entity, ro, onChanged }: {
@@ -1573,6 +1878,7 @@ function Tax({ entity, ro, onChanged }: {
     },
     onError: (e) => Alert.alert("Couldn't add", errText(e)),
   });
+  const addOblOnce = useSingleFlight(addObl);
   const delObl = useMutation({
     mutationFn: (oblId: string) => client!.complianceDelete(entity.id, oblId),
     onSuccess: (_r, oblId) => {
@@ -1583,6 +1889,9 @@ function Tax({ entity, ro, onChanged }: {
     onError: (e) => Alert.alert("Couldn't remove", errText(e)),
   });
   const e0 = est.data;
+  // every tax of the line is $0 so far: said as "no tax", not "$0 → $0"
+  const noTax = !!e0 && e0.se_tax === 0 && !e0.income_tax
+    && e0.total_estimated === 0;
   // Every figure on the set-aside card is the server's
   // (selfemploy.tax_set_aside), on the estimate's footing, as on the web:
   // "Covered by" is the printed cash less the printed still to pay. An
@@ -1631,9 +1940,21 @@ function Tax({ entity, ro, onChanged }: {
                   {reserve.mask ? ` ····${reserve.mask}` : ""}
                 </Text>
               )}
-              <KV k={sa.covered >= 0 ? "Covered by" : "Short by"}
-                  v={m$(Math.abs(sa.covered))}
-                  tone={sa.covered >= 0 ? "good" : "warn"} />
+              {/* a $0 estimate: the cash is not "covering" anything, so
+                  it is said as what it is, in the neutral colour; the
+                  claim that no tax is due is the server's alone
+                  (older-server path: stands in for nothing_owed — no
+                  claim either way) */}
+              {e0.total_estimated === 0 ? (
+                <Text style={{ color: C.text, fontSize: 13 }}>
+                  {m$(sa.covered)} set aside
+                  {sa.nothing_owed ? ` — ${sa.nothing_owed}` : ""}
+                </Text>
+              ) : (
+                <KV k={sa.covered >= 0 ? "Covered by" : "Short by"}
+                    v={m$(Math.abs(sa.covered))}
+                    tone={sa.covered >= 0 ? "good" : "warn"} />
+              )}
             </>
           )}
           {sa?.stale && (
@@ -1652,8 +1973,11 @@ function Tax({ entity, ro, onChanged }: {
               : "“Saved” here is all business cash, so this answers "
                 + "“is the money there”, not “is it ring-fenced”. "
                 + "Nominate a tax account under Settings."}
-            {" The percentage is computed from your actual profit and "
-             + "SE tax, not a flat rule of thumb. Not tax advice."}
+            {/* the percentage is spoken of only where one is printed */}
+            {sa?.rate_of_profit != null
+              ? " The percentage is computed from your actual profit and "
+                + "SE tax, not a flat rule of thumb." : ""}
+            {" Not tax advice."}
           </Text>
         </Card>
       )}
@@ -1677,24 +2001,32 @@ function Tax({ entity, ro, onChanged }: {
             {e0.startup_deduction > 0
               ? <> − <B>{m$(e0.startup_deduction)}</B>{" "}
                   {e0.startup_label ?? "start-up"}</> : null}
-            {" = "}<B>{m$(e0.taxable_profit)}</B> taxable ·{" "}
+            {/* a loss is said as one: the sum is not "$0" (as on the
+                web) */}
+            {(e0.profit_before_floor ?? 0) < 0 && e0.taxable_profit === 0
+              ? <>{" = "}a loss of <B>{m$(-(e0.profit_before_floor ?? 0))}</B>,
+                  so <B>{m$(0)}</B> taxable ·{" "}</>
+              : <>{" = "}<B>{m$(e0.taxable_profit)}</B> taxable ·{" "}</>}
             {/* an S-corp owes no SE tax: a bare $0 line would read as a
-                bug */}
+                bug, and so would "SE tax $0 → $0" */}
             {e0.se_tax_applies === false
               ? <>no self-employment tax</>
+              : noTax ? <>no tax</>
               : <>SE tax <B>{m$(e0.se_tax)}</B></>}
-            {e0.income_tax != null
+            {!noTax && e0.income_tax != null
               ? <> + income tax <B>{m$(e0.income_tax)}</B></> : null}
             {/* the year in progress: the total is on profit so far and the
                 quarterly figure is a quarter of the projected year, so
                 each is labelled for what it is, as on the web */}
             {e0.annualized && e0.annualized_total != null
-              ? <>{" → "}<B>{m$(e0.total_estimated)}</B> so far this
+              ? <>{noTax ? " " : <>{" → "}<B>{m$(e0.total_estimated)}</B>
+                  {" "}</>}so far this
                   year; {e0.basis === "prior_year"
                     ? "on last year's tax of " : "projected "}
                   <B>{m$(e0.annualized_total)}</B>
                   {e0.basis === "prior_year" ? "" : " for the year"},{" "}
                   <B>{m$(e0.quarterly)}</B> per quarter.</>
+              : noTax ? <> for the year.</>
               : <>{" → "}<B>{m$(e0.total_estimated)}</B>/yr,{" "}
                   <B>{m$(e0.quarterly)}</B> per quarter.</>}
           </Text>
@@ -1706,6 +2038,16 @@ function Tax({ entity, ro, onChanged }: {
             sends none) */}
         {e0?.ss_wages_note
           ? <Text style={s.mut}>{e0.ss_wages_note}</Text> : null}
+        {/* the counted wages by person, in the server's words (an older
+            server sends none) */}
+        {e0?.wages_by_person
+          ? <Text style={s.mut}>
+              Wages by person: {e0.wages_by_person.text}</Text> : null}
+        {/* this year's paycheck series and whether each is job pay with
+            Social Security withheld, as on the web (an older server sends
+            none) */}
+        {!ro && (e0?.paycheck_series ?? []).length > 0
+          ? <WithheldPay series={e0?.paycheck_series ?? []} /> : null}
         <Text style={s.mut}>
           Estimate — set aside quarterly; confirm with your CPA.
           {/* the two car methods exclude each other; naming the one
@@ -1928,7 +2270,7 @@ function Tax({ entity, ro, onChanged }: {
                              return;
                            }
                            setOErr(null);
-                           addObl.mutate();
+                           addOblOnce();
                          }}>
                 <Text style={s.btnText}>add</Text>
               </Pressable>
@@ -1979,6 +2321,7 @@ function ReceiptsTab({ entity, ro }: { entity: Entity; ro: boolean }) {
     },
     onError: (e) => Alert.alert("Couldn't log", errText(e)),
   });
+  const addTripOnce = useSingleFlight(addTrip);
   type MileageView = NonNullable<typeof mileage.data>;
   const delTrip = useMutation({
     mutationFn: (tripId: string) => client!.mileageDelete(entity.id, tripId),
@@ -2098,7 +2441,7 @@ function ReceiptsTab({ entity, ro }: { entity: Entity; ro: boolean }) {
                              return;
                            }
                            setMErr(null);
-                           addTrip.mutate();
+                           addTripOnce();
                          }}>
                 <Text style={s.btnText}>log trip</Text>
               </Pressable>
@@ -2267,6 +2610,7 @@ function SettingsTab({ entity, ro, onChanged, onSelect }: {
     },
     onError: (e) => Alert.alert("Couldn't add", errText(e)),
   });
+  const addMemberOnce = useSingleFlight(addMember);
   const mine = (accounts.data?.accounts ?? [])
     .filter((a) => a.entity_id === entity.id);
   const eligible = mine.filter((a) => kindIs(a, "depository"));
@@ -2547,7 +2891,7 @@ function SettingsTab({ entity, ro, onChanged, onSelect }: {
                            && { opacity: 0.5 }]}
                        disabled={!memberName.trim()
                                  || addMember.isPending}
-                       onPress={() => addMember.mutate()}>
+                       onPress={() => addMemberOnce()}>
               <Text style={s.btnText}>add</Text>
             </Pressable>
           </View>
@@ -2847,6 +3191,10 @@ function EntityForm({ entity, onDone }: {
 
 const s = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: C.bg },
+  // one answer of a pay series' question, a full-width row of the sheet
+  answerRow: { paddingVertical: 12, paddingHorizontal: 4, minHeight: 44,
+               justifyContent: "center", borderTopColor: C.border,
+               borderTopWidth: StyleSheet.hairlineWidth },
   center: { color: C.mut, textAlign: "center", padding: 20 },
   mut: { color: C.mut, fontSize: 12, lineHeight: 17 },
   row: { flexDirection: "row", alignItems: "center", gap: 8,

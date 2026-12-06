@@ -45,7 +45,8 @@ import { HistoryChoice, useLatestWins } from "../components/wizard-history";
 import { PrimaryCheckingPick } from "../components/wizard-primary-checking";
 import { TAP, ws } from "../components/wizard-ui";
 import type { Onboarding, SettingsView } from "../lib/api";
-import { patchQuery, removeFromList, SETTINGS_SAVES, saveSettings } from "../lib/cache";
+import { patchQuery, removeFromList, SETTINGS_SAVES, saveSettings,
+         useQueuedSettingsSave } from "../lib/cache";
 import { bankAwaitsConfirm, institutionAllowance,
          FIRST_SYNC_RUNNING, scanAlreadyRunning,
          SCAN_RUNNING_RETRY_MS, saveWaits, failLine, UNKNOWN_FIGURE }
@@ -73,6 +74,8 @@ export default function Welcome() {
   const { client } = useSession();
   const router = useRouter();
   const qc = useQueryClient();
+  // two theme taps a moment apart commit in the order they were made
+  const saveQueued = useQueuedSettingsSave(qc, client);
   // poll like the web: counts move while the user is off in Connect or
   // Bills, and the step's own primary button unlocks off them
   const ob = useQuery({ queryKey: ["onboarding"],
@@ -185,7 +188,7 @@ export default function Welcome() {
     // carry the new theme from the tap, or the next launch writes the
     // old one back
     patchQuery<SettingsView>(qc, ["settings"], { theme: m });
-    saveSettings(qc, client, { theme: m }).catch(() =>
+    saveQueued({ theme: m }).catch(() =>
       qc.invalidateQueries({ queryKey: ["settings"] }));
   };
   const pickTheme = (m: ThemeChoice) => { setThemeOv(m); persistTheme(m); };

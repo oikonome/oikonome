@@ -76,7 +76,7 @@ class CoinbasePushMoneyValidationTests(unittest.TestCase):
 
     def test_a_wrong_shaped_raw_or_name_is_a_bad_payload(self):
         """A `raw` that is not an object, or a name that is not a string,
-        used to reach the importer and the INSERT and fail as a 500."""
+        must not reach the importer and the INSERT and fail as a 500."""
         txn = _payload()["transactions"][0]
         acct = _payload()["accounts"][0]
         cases = [

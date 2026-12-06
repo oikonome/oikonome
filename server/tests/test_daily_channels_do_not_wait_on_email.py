@@ -1,8 +1,8 @@
 """The scheduled report's channels are independent of each other.
 
 A household can ask for its daily verdict by SMS or push as well as, or
-instead of, by email. The send used to try the email first and raise when
-every address failed — before the SMS and push fan-out ran. So:
+instead of, by email. A send that tries the email first and raises when
+every address fails never reaches the SMS and push fan-out. So:
 
   * an instance with no mail relay at all (a self-host that never set one
     up) still tried to mail every recipient through the localhost

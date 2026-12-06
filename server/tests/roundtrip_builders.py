@@ -655,6 +655,95 @@ def b_networth_snapshot(h):
         for d in pick(h.rng, 28, 2)])
 
 
+def b_household_members(h):
+    # the people money is for, one of them archived; drawn last, and each
+    # account's default person set after, so no earlier table's draws move
+    names = ("Rowan", "Ellis", "Sky", "Marlowe")
+    rows = [{"id": uid("person", h.rng.randrange(50) + 50 * i),
+             "name": f"{names[i]} {h.rng.randrange(100)}",
+             "colour": "#5b8def", "sort": i + 1,
+             "archived_at": ts(h.rng) if i == 2 else None,
+             "created_at": ts(h.rng)} for i in range(3)]
+    h.put("household_members", rows)
+    for n, acct in enumerate(h.ids["accounts"]):
+        if n % 2 == 1:
+            h.conn.execute("UPDATE accounts SET default_member_id = %s, "
+                           "default_member_set_at = now() WHERE id = %s",
+                           (rows[1]["id"], acct))
+
+
+def b_member_roles(h):
+    # the primary earner from the start, and the spouse role moving from
+    # one person to another and then to no one; drawn after the people
+    who = [str(r["id"]) for r in h.conn.execute(
+        "SELECT id FROM household_members ORDER BY sort")]
+    h.put("member_roles", [
+        {"id": uid("role", 1), "role": "primary", "member_id": who[1],
+         "since": None, "set_at": ts(h.rng)},
+        {"id": uid("role", 2), "role": "spouse", "member_id": who[0],
+         "since": None, "set_at": ts(h.rng)},
+        {"id": uid("role", 3), "role": "spouse", "member_id": who[2],
+         "since": dt.date(2024, 3, 1 + h.rng.randrange(20)),
+         "set_at": ts(h.rng)},
+        {"id": uid("role", 4), "role": "spouse", "member_id": None,
+         "since": dt.date(2025, 6, 1 + h.rng.randrange(20)),
+         "set_at": ts(h.rng)}], null_first=False)
+
+
+def b_person_rules(h):
+    # a category's and a merchant's people, and a hand edit of a charge
+    # and of a split line; drawn after the people they name
+    who = [r for r in h.conn.execute(
+        "SELECT id FROM household_members WHERE archived_at IS NULL "
+        "ORDER BY sort")]
+    a, b = str(who[0]["id"]), str(who[-1]["id"])
+    shares = [{"member": a, "pct": 60.0}, {"member": None, "pct": 40.0}]
+    h.put("person_rules", [
+        {"id": uid("rule", h.rng.randrange(100)), "kind": "category",
+         "key": "FOOD AND DRINK", "shares": shares, "enabled": True,
+         "created_at": ts(h.rng), "updated_at": ts(h.rng)},
+        {"id": uid("rule", 100 + h.rng.randrange(100)), "kind": "merchant",
+         "key": h.ids["merchants"][0],
+         "shares": [{"member": b, "pct": 100.0}], "enabled": False,
+         "created_at": ts(h.rng), "updated_at": ts(h.rng)},
+        # an Amazon account named from a day
+        {"id": uid("rule", 200 + h.rng.randrange(100)),
+         "kind": "amazon_account", "key": "amz-home",
+         "shares": [{"member": a, "pct": 100.0}], "enabled": True,
+         "starts_on": "2025-04-30",
+         "created_at": ts(h.rng), "updated_at": ts(h.rng)}],
+        null_first=False)
+    one = jsonb([{"member": b, "pct": 100.0}])
+    h.conn.execute("UPDATE transactions SET people_override = %s WHERE id = "
+                   "(SELECT min(id) FROM transactions)", (one,))
+    h.conn.execute("UPDATE transaction_splits SET people = %s WHERE "
+                   "(txn_id, line) = (SELECT txn_id, min(line) FROM "
+                   "transaction_splits WHERE source = 'user' GROUP BY txn_id "
+                   "ORDER BY txn_id LIMIT 1)", (one,))
+
+
+def b_card_users(h):
+    # two cardholders on one card, one named and one not, and the charges
+    # each made; drawn after the people they name
+    who = [str(r["id"]) for r in h.conn.execute(
+        "SELECT id FROM household_members WHERE archived_at IS NULL "
+        "ORDER BY sort")]
+    acct = h.ids["accounts"][0]
+    toks = [f"u:0a1b2c3d:{n:032x}" for n in (7 + h.rng.randrange(50),
+                                               900 + h.rng.randrange(50))]
+    h.put("card_users", [
+        {"account_id": acct, "token": toks[0], "member_id": who[0],
+         "named_at": ts(h.rng), "first_seen": ts(h.rng)},
+        {"account_id": acct, "token": toks[1], "member_id": None,
+         "named_at": None, "first_seen": ts(h.rng)}], null_first=False)
+    h.conn.execute("UPDATE transactions SET card_user = %s WHERE id IN "
+                   "(SELECT id FROM transactions WHERE account_id = %s "
+                   "ORDER BY id LIMIT 2)", (toks[0], acct))
+    h.conn.execute("UPDATE transactions SET card_user = %s WHERE id = "
+                   "(SELECT max(id) FROM transactions WHERE account_id = %s)",
+                   (toks[1], acct))
+
+
 def b_forecast_nights(h):
     h.put("forecast_nights", [
         {"as_of": dt.date(2025, 6, d + 1), "recorded_at": ts(h.rng),
@@ -737,9 +826,10 @@ def b_income_documents(h):
             "amounts": {"box2": 1200.5}, "notes": None}
     ids = pick(h.rng, 30, 5)
     h.put("income_documents", [
-        # the same form twice, one per spouse: two documents, never one
-        {**base, "id": ids[0], "owner": "primary"},
-        {**base, "id": ids[1], "owner": "spouse"},
+        # the same form twice, one per spouse: two documents, never one;
+        # whose a person said it is keeps its mark
+        {**base, "id": ids[0], "owner": "primary", "owner_chosen": True},
+        {**base, "id": ids[1], "owner": "spouse", "owner_chosen": True},
         {"id": ids[2], "year": h.rng.choice((2023, 2024, 2025)),
          "form": "W-2", "owner": "primary",
          "payer": text(h.rng, "Other Employer"), "ein": None,
@@ -933,6 +1023,10 @@ BUILDERS = {
     "recipient_invites": b_recipient_invites,
     # last, so the draws it takes move no other table's fixture
     "forecast_nights": b_forecast_nights,
+    "household_members": b_household_members,
+    "member_roles": b_member_roles,
+    "person_rules": b_person_rules,
+    "card_users": b_card_users,
 }
 
 # Tables the export carries and the restore never loads, each with why.
@@ -1087,6 +1181,10 @@ _DOC = ("year", "form", "payer", "ein_last4", "primary_amount",
 # test's first version). A lander's identity is checked against it, so a
 # lander cannot change what "the same row" means and pass its own test.
 FROZEN_IDENTITY: dict[str, tuple[str, ...]] = {
+    "household_members": ("id",),
+    "member_roles": ("id",),
+    "person_rules": ("id",),
+    "card_users": ("account_id", "token"),
     "bill_proposals": ("id",),
     "import_batches": ("id",),
     "manual_categories": ("transaction_id",),
@@ -1164,6 +1262,13 @@ _ALSO = {
         # the one fronted movement a charge may carry
         Key("txn_id", where="txn_id IS NOT NULL AND kind IN "
                             "('contribution', 'reimbursement')")],
+    # one rule per kind and key; a merchant's follows its merchant
+    "person_rules": [Key("kind", "key", follow=_follow_merchants(1))],
+    # one live person per name
+    "household_members": [Key("lower(name)", where="archived_at IS NULL")],
+    # one period starts per role and day, and one opening period per role
+    "member_roles": [Key("role", "since::text", where="since IS NOT NULL"),
+                     Key("role", where="since IS NULL")],
     "vendor_1099": [
         Key("entity_id::text", "merchant"),
         Key("entity_id::text", "merchant_id::text",

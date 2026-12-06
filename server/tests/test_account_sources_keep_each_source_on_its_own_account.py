@@ -1,11 +1,11 @@
 """A hand-made or imported account's id is opaque, and which account a
 source name fills is looked up, never re-derived from the name.
 
-Ids used to be the slug of the name, so the name carried identity: cutting
-a card number out of the name cut it out of the identity, two cards
-sharing their last four became one account, a rename or a re-cut name lost
-its file, and a taken slug grew a "-N" the card grammar then had to tell
-from the number's own last group. Now every new account gets
+An id is never the slug of the name. A name that carries identity fails
+four ways: cutting a card number out of the name cuts it out of the
+identity, two cards sharing their last four become one account, a rename
+or a re-cut name loses its file, and a taken slug grows a "-N" the card
+grammar has to tell from the number's own last group. Every new account gets
 `manual:<letters>` once, and account_sources records which account each
 (door, source) fills — keyed under the household's secret, so a full
 number is told apart without being stored. Accounts made before keep

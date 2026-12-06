@@ -1,10 +1,10 @@
 """A restore cuts card numbers out of every row it writes, whatever the
 archive says about its own age, and runs no migration file to do it.
 
-The cut used to arrive by replaying the migrations that cut stored rows
+The cut does not arrive by replaying the migrations that cut stored rows
 over the household, chosen by the schema the archive's manifest names.
-So a hand-edited manifest naming the newest migration skipped them and
-planted whole numbers, a manifest-less archive ran three migration files
+That way a hand-edited manifest naming the newest migration would skip them
+and plant whole numbers, a manifest-less archive would run migration files
 on the household's pooled connection (temporary functions included), and
 a cell of text dense with groups of four held a database backend for
 minutes. The passes now cut each archived cell in Python as they write

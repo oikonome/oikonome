@@ -116,7 +116,7 @@ class TheYearsBillsTests(unittest.TestCase):
                  last_seen=dt.date(2026, 6, 1))
         add_txn(conn, dt.date(2026, 6, 1), 2000.0, "HARBOR LOFTS")
         # never paid in June, due later in July
-        add_bill(conn, "Gym Pass", 50.0, next_due=dt.date(2026, 7, 20),
+        add_bill(conn, "Gym Pass", 45.0, next_due=dt.date(2026, 7, 20),
                  last_seen=dt.date(2026, 5, 20))
         freeze_month(conn, 2026, 6)
         y = lenses.year_summary(conn, 2026, today=TODAY)
@@ -127,8 +127,11 @@ class TheYearsBillsTests(unittest.TestCase):
         # the year's still due is July's alone, with its awaiting part
         self.assertEqual(row["status"]["amount"], still["amount"])
         self.assertEqual(row["status"]["pending"], still["pending"])
-        self.assertEqual(row["status"]["text"], still["text"])
-        self.assertEqual(_parts(_table(row))["not_paid"], 50)
+        # ...and the June bill never paid is named beside it, in the
+        # table's words
+        self.assertEqual(row["status"]["text"],
+                         f"{still['text']} · $45 not paid in earlier months")
+        self.assertEqual(_parts(_table(row))["not_paid"], 45)
         self.assertLess(row["status"]["amount"],
                         round(row["budget"] - row["actual"], 2))
 

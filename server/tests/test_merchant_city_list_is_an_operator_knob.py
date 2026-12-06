@@ -69,7 +69,7 @@ class MerchantCityListIsAnOperatorKnobTests(unittest.TestCase):
             self.assertNotIn(k, r.json())
         self.assertEqual(self._stored().get("merchant_strip_cities"),
                          ["Elmhaven"])
-        # an empty value used to clear it; it must not either
+        # an empty value must not clear it either
         r = self.owner.post("/api/settings",
                             json={"merchant_strip_cities": ""})
         self.assertEqual(r.status_code, 200, r.text)

@@ -144,7 +144,8 @@ def splittable(conn, txn_id: str) -> bool:
     return bool(row and row["ok"])
 
 
-def set_split(conn, txn_id: str, parts: list) -> list[dict]:
+def set_split(conn, txn_id: str, parts: list, *,
+              dry_run: bool = False) -> list[dict]:
     """Replace the row's split with `parts` (validated against the row's
     current amount). Returns the stored parts. Raises SplitError, or
     LookupError when the row does not exist.
@@ -152,8 +153,16 @@ def set_split(conn, txn_id: str, parts: list) -> list[dict]:
     The amount is read under a row lock in the same transaction as the
     write: read before it, a sync posting a new amount in between would
     leave parts adding up to a total the bank never charged, written after
-    the stale sweep had already looked."""
+    the stale sweep had already looked.
+
+    A save keeps or drops each old line's people, so it holds the people
+    lock before the row (unbounded here; a request door takes it bounded
+    first, and this re-take is free). A dry run writes nothing and takes
+    none."""
     with conn.transaction():
+        if not dry_run:
+            from . import people as _people
+            _people._lock(conn)
         row = conn.execute(
             f"""SELECT t.amount, ({SPLITTABLE_SQL}) AS spend
                   FROM transactions t
@@ -166,14 +175,53 @@ def set_split(conn, txn_id: str, parts: list) -> list[dict]:
                 "only spending can be split — refunds, transfers and card "
                 "payments count as one whole row")
         clean = validate(row["amount"], parts)
+        if dry_run:
+            return clean
+        # whose each of the person's own lines was: a line that survives
+        # the re-split unchanged (same category, same amount) keeps it; a
+        # store's lines carry none (specs/person-attribution.md)
+        kept = kept_people(conn, txn_id, clean)
         conn.execute("DELETE FROM transaction_splits WHERE txn_id = %s",
                      (txn_id,))
         for i, p in enumerate(clean, 1):
             conn.execute(
                 "INSERT INTO transaction_splits (txn_id, line, category, amount,"
-                " source) VALUES (%s, %s, %s, %s, 'user')",
-                (txn_id, i, p["category"], p["amount"]))
+                " source, people) VALUES (%s, %s, %s, %s, 'user', %s)",
+                (txn_id, i, p["category"], p["amount"], kept[i - 1]))
     return clean
+
+
+def _match_people(conn, txn_id: str, clean: list) -> tuple[list, list]:
+    """The ONE keep rule of a re-split: each new part takes the people of
+    an old hand-made line with the same category and amount (each old line
+    used once). Returns (each new part's people or None, the old lines
+    with people that no new part keeps)."""
+    old = [dict(r) for r in conn.execute(
+        "SELECT line, category, amount, people FROM transaction_splits "
+        "WHERE txn_id = %s AND source = 'user' AND people IS NOT NULL "
+        "ORDER BY line", (txn_id,))]
+    out = []
+    for p in clean:
+        hit = next((o for o in old if o["category"] == p["category"]
+                    and _cents(o["amount"]) == _cents(p["amount"])), None)
+        if hit is not None:
+            old.remove(hit)
+        out.append(hit["people"] if hit else None)
+    return out, old
+
+
+def kept_people(conn, txn_id: str, clean: list) -> list:
+    """For each new part, the people the re-split keeps for it (jsonb or
+    None) — `_match_people`'s first half."""
+    from .compat import jsonb
+    return [jsonb(p) if p is not None else None
+            for p in _match_people(conn, txn_id, clean)[0]]
+
+
+def dropped_people(conn, txn_id: str, clean: list) -> list[dict]:
+    """The old hand-made lines whose people a re-split into `clean` would
+    lose — `_match_people`'s second half, what the save itself does."""
+    return _match_people(conn, txn_id, clean)[1]
 
 
 def source_of(conn, txn_id: str) -> str | None:
@@ -281,9 +329,27 @@ def drop_stale(conn) -> int:
     DELETE: a person re-splitting a row between the listing and the
     delete wrote parts that hold, and deleting by id alone would throw
     them away with the stale ones."""
-    ids = stale(conn)
-    if not ids:
-        return 0
+    # the person's word on whose each line is outlives the lines: kept on
+    # the charge and the lines dropped in one transaction, under the
+    # people lock taken before anything is read (unbounded: a worker)
+    from . import people as _people
+    with conn.transaction():
+        _people._lock(conn)
+        ids = stale(conn)
+        if not ids:
+            return 0
+        return _drop_stale(conn, ids)
+
+
+def _drop_stale(conn, ids) -> int:
+    from . import attribution
+    attribution.keep_lines_as_charge(conn, [
+        r["txn_id"] for r in conn.execute(
+            f"""SELECT DISTINCT sp.txn_id FROM transaction_splits sp
+                  JOIN transactions t ON t.tenant_id = sp.tenant_id
+                                     AND t.id = sp.txn_id
+                 WHERE sp.txn_id = ANY(%s) AND {_stale_sql("sp")}""",
+            (ids,))])
     return conn.execute(
         f"""DELETE FROM transaction_splits sp USING transactions t
              WHERE sp.txn_id = ANY(%s)

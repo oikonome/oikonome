@@ -11,6 +11,8 @@ all its dedup guards and undo batches apply."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import csv as csvmod
 import io
 import itertools
@@ -48,6 +50,16 @@ RESTORE_DOOR = "/api/import"
 
 KINDS = {".zip": "Oikonome export ZIP", ".ofx": "OFX", ".qfx": "OFX",
          ".qif": "QIF", ".pdf": "PDF statement", ".csv": "CSV"}
+
+# A photo in a picked folder. No statement importer reads an image, so
+# the row is skipped; it is its own kind so both apps can put "Read as tax
+# document" on it. The plan decides by the file's extension alone and
+# opens nothing: a photo is read only by the tax reader, and only after
+# the person presses that button on that row (specs/tax-documents.md,
+# "A photo in a folder").
+PHOTO = "photo"
+PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic")
+PHOTO_NOTE = "a photo — not imported, and not read unless you ask"
 
 # too generic to prove a filename ↔ account match on their own
 _STOPWORDS = {"card", "bank", "credit", "debit", "account", "checking",
@@ -142,7 +154,7 @@ def _csv_sign_guess(data: bytes) -> tuple[str, bool]:
             # fabricated one is a wrong guess, not a rounding error. If the
             # window holds no line break at all, keep it: a single
             # enormous line yields no usable numbers either way.
-            cut = head.rfind(b"\n")
+            cut = max(head.rfind(b"\n"), head.rfind(b"\r"))
             head = head[:cut + 1] if cut >= 0 else head
         # decoded the way the import itself will read the file, so a
         # UTF-16 export is sniffed as text, not as NUL-riddled noise
@@ -224,11 +236,14 @@ def analyze(conn, files: list[tuple[str, bytes]]) -> dict:
         ext = _ext(name)
         kind = KINDS.get(ext)
         if kind is None:
-            plan.append({"index": i, "name": name, "kind": "unsupported",
+            photo = ext in PHOTO_EXTS
+            plan.append({"index": i, "name": name,
+                         "kind": PHOTO if photo else "unsupported",
                          "size": len(data), "action": "skip",
                          "account_id": None, "new_account_name": "",
                          "amount_sign": "bank", "sign_certain": True,
-                         "note": f"unsupported file type '{ext}'"})
+                         "note": PHOTO_NOTE if photo
+                         else f"unsupported file type '{ext}'"})
             continue
         # destination: the account a filename spelling a full number
         # already has, else filename last-4 ↔ account mask, else name
@@ -386,12 +401,57 @@ def hold_ledger_write_locks(conn) -> None:
 
     Callers hold the sync lock and then the push writer lock
     (erasure.WRITER_LOCKS), then this, then rows — the order written down
-    beside erasure.WRITER_LOCKS."""
-    from ..engine import merchant_identity, storage_quota
+    beside erasure.WRITER_LOCKS.
+
+    The people lock last of them, still before any row: an import re-ids
+    rows and retires twins, which carries their people and their lines'
+    people (specs/person-attribution.md, "Locks"); asked for after the
+    file's rows, it would wait on a person's door that holds it while
+    that door waited on one of those rows."""
+    from ..engine import merchant_identity, people, storage_quota
     from ..sync.reanchor import hold_pairing_lock
     storage_quota.hold_lock(conn)
     hold_pairing_lock(conn)
     merchant_identity._lock_identity(conn)
+    people._lock(conn)
+
+
+# How a file importer that takes the ledger locks itself (a PDF or an
+# OFX/QFX file, after its slow read) waits for them: bounded for a
+# person's upload, unbounded for the folder-import worker, which says so
+# around each file with `importer_waits_unbounded()`.
+_IMPORTER_UNBOUNDED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "importer_waits_unbounded", default=False)
+
+
+@contextlib.contextmanager
+def importer_waits_unbounded():
+    """Around a worker's call into an importer: the ledger locks the
+    importer takes are waited on as long as it takes."""
+    token = _IMPORTER_UNBOUNDED.set(True)
+    try:
+        yield
+    finally:
+        _IMPORTER_UNBOUNDED.reset(token)
+
+
+def hold_importer_ledger_locks(conn) -> None:
+    """The ledger locks, taken by an importer before its first row: the
+    wait its caller chose (bounded unless the caller is the worker)."""
+    if _IMPORTER_UNBOUNDED.get():
+        hold_ledger_write_locks(conn)
+    else:
+        hold_ledger_write_locks_for_request(conn)
+
+
+def hold_ledger_write_locks_for_request(conn) -> None:
+    """`hold_ledger_write_locks` for a person's upload: the same locks,
+    each waited on at most the request bound (busy, try again), so an
+    upload behind a restore never pins a pooled connection. A worker that
+    already holds them takes them again at no cost."""
+    from ..sync.reanchor import bounded_lock_wait
+    with bounded_lock_wait(conn):
+        hold_ledger_write_locks(conn)
 
 
 def hold_restore_write_locks(conn) -> None:
@@ -545,11 +605,50 @@ def _insert_manual(conn, typed: str, type_: str, subtype: str | None,
     return aid
 
 
+def typed_balance(type_: str | None, typed: float | None) -> float | None:
+    """A hand-made account's balance as it is stored, from the figure a
+    person typed: a card's or a loan's is the amount owed whatever sign
+    was typed (|typed| — every total takes a stored card balance off, so
+    "-1200" kept as typed would add the debt on), any other account's is
+    as typed (a bank account can be overdrawn). None stays None. The one
+    reading every door that takes a typed balance stores by."""
+    from ..sync.base import DEBT_TYPES
+    if typed is None or type_ not in DEBT_TYPES:
+        return typed
+    return abs(typed)
+
+
+def set_manual_balance(conn, account_id: str, typed: float | None,
+                       stamp: bool = True) -> None:
+    """Store a typed balance on a hand-made account, read for the
+    account's type (typed_balance), as both balance doors do. A balance
+    typed in is as fresh as a pull, so the row is stamped: the cash
+    forecast grades a night by it. `stamp=False` re-reads a stored figure
+    (the account's kind changed) without calling it fresh."""
+    row = conn.execute("SELECT type FROM accounts WHERE id=%s FOR UPDATE",
+                       (account_id,)).fetchone()
+    if not row:
+        return
+    from ..sync.base import DEBT_TYPES
+    val = typed_balance(row["type"], typed)
+    # a card's or a loan's available figure is credit left, which only
+    # the lender knows: what is owed is never stored as it (a feed leaves
+    # it empty for a debt it cannot answer for, too)
+    avail = None if row["type"] in DEBT_TYPES else val
+    conn.execute("UPDATE accounts SET balance_current=%s, "
+                 "balance_available=%s, "
+                 "updated_at = CASE WHEN %s THEN now() ELSE updated_at END "
+                 "WHERE id=%s", (val, avail, stamp, account_id))
+
+
 def create_manual_account(conn, name: str, type_: str,
                           subtype: str | None, balance: float = 0.0) -> str:
     """A NEW hand-made account, as the account-add doors make one: always
     a new account (two typed "Chase" are two accounts), under an opaque id,
-    with the typed name's source row unless an earlier account holds it."""
+    with the typed name's source row unless an earlier account holds it.
+    The opening balance is read for the type (typed_balance): a card's or
+    a loan's is stored as the amount owed."""
+    balance = typed_balance(type_, balance)
     from ..sync import account_sources as srcs
     typed = name.strip()[:NEW_ACCOUNT_NAME_MAX]
     _manual_item(conn)

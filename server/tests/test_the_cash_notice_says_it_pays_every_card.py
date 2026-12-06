@@ -3,8 +3,8 @@ today" notices assume every card's whole balance is paid now
 (specs/today-figures.md, "The notice says it pays every card"): they now
 say so in plain words, and they read the same card debt the cash card
 prints — posted balances and pending charges alike, decided once by
-forecast.card_debt_total. The notice used to subtract the posted balances
-alone, so its dollar and the card tile beside it disagreed by every
+forecast.card_debt_total. A notice that subtracted the posted balances
+alone would disagree with the card tile beside it by every
 pending charge. The `kind` values keep their meaning. Figures and names
 are invented."""
 

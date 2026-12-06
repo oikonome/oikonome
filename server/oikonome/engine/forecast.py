@@ -37,6 +37,7 @@ PRIMARY/realistic case). plan/pace stay computed here (internal
 consumers + tests) but are not user-facing.
 """
 
+import bisect
 import calendar
 import datetime as dt
 import functools
@@ -58,7 +59,7 @@ HORIZON_DAYS = 60
 # (specs/forecast-grading.md): bumped in the same commit as any change to
 # an estimator (the pace, card timing, amounts, the band), so grading and
 # the benchmark can tell one model's misses from another's.
-FORECAST_MODEL = "w5"
+FORECAST_MODEL = "w15"
 
 log = logging.getLogger(__name__)
 
@@ -312,7 +313,9 @@ def checking_pick(conn, cfg: dict) -> tuple[str | None, float | None, bool, bool
     # source went stale or errored and the healthy twin took over) would
     # feed a frozen balance into every runway number — honour the live
     # failover the rest of the money math already follows; an excluded one
-    # is money every other figure ignores. pinned_account_live drops both.
+    # is money every other figure ignores; one that is not a bank account
+    # (made a card, a loan or an investment since it was pinned) holds no
+    # cash to start from. pinned_account_live drops all three.
     # the one rule for a pin the forecast honours (pin_is_live): the
     # checklist, the wizard and the auto-pin read the same answer
     if acct_id and not pinned_account_live(conn, cfg, acct_id):
@@ -356,10 +359,12 @@ def checking_pick(conn, cfg: dict) -> tuple[str | None, float | None, bool, bool
     return row["id"], 0.0, False, True
 
 
-# The account type the Accounts editor offers "primary checking" on: the
-# type eligible_checking_ids picks among. A pin saved on any other type is
-# still honoured (pinned_account_live), and its switch stays on screen
-# while it is on.
+# The one account type a primary-checking pin may sit on: a bank account,
+# the type eligible_checking_ids picks among. The Accounts editor offers
+# the switch on it (pin_offered), the pin doors refuse any other
+# (pin_refusal), and a pin left on an account whose type was changed
+# afterwards anchors nothing (pinned_account_live) — its switch stays on
+# screen while it is on, so it can be turned off.
 PIN_OFFERED_TYPE = "depository"
 
 
@@ -397,13 +402,14 @@ def eligible_checking_ids(conn, cfg: dict) -> list[str]:
 
 
 def pinned_account_live(conn, cfg: dict, acct_id: str) -> bool:
-    """Does the forecast honour a pin on `acct_id`? The pin may sit on any
-    account type (the Accounts editor offers the switch on every row), so
-    the rule is not "eligible checking" but: the row is there and not
-    hidden, its bank is not a disconnected or restored shell, and it is
-    personal money unless the household combines entities. A pin that
-    fails here is kept in the settings but anchors nothing: the checklist
-    reads it as unset and the auto-pin may replace it.
+    """Does the forecast honour a pin on `acct_id`? The row is there and
+    not hidden, it is a bank account (PIN_OFFERED_TYPE: checking or
+    savings, the household's choice — never a card, a loan or an
+    investment, whose balance is not cash), its bank is not a disconnected
+    or restored shell, and it is personal money unless the household
+    combines entities. A pin that fails here is kept in the settings but
+    anchors nothing: the checklist reads it as unset and the auto-pin may
+    replace it.
 
     An account the household excluded from its budget, or one that is a
     linked group's shadow (its healthy twin carries the balance), anchors
@@ -416,10 +422,12 @@ def pinned_account_live(conn, cfg: dict, acct_id: str) -> bool:
     row = conn.execute(
         """SELECT 1 FROM accounts a LEFT JOIN items i ON i.id = a.item_id
            WHERE a.id = %s AND a.user_removed_at IS NULL
+             AND a.type = %s
              AND NOT (i.aggregator IN ('plaid','mx','simplefin','simplefin-org')
                       AND COALESCE(i.status, '') IN ('archived', 'restored'))
              AND (%s OR a.entity_id IS NULL)""",
-        (acct_id, bool(cfg.get("combine_entities")))).fetchone()
+        (acct_id, PIN_OFFERED_TYPE,
+         bool(cfg.get("combine_entities")))).fetchone()
     return row is not None
 
 
@@ -429,6 +437,7 @@ def _pin_facts(conn, cfg: dict, acct_id: str) -> dict | None:
     from . import links
     row = conn.execute(
         """SELECT a.user_removed_at IS NOT NULL AS hidden, a.entity_id,
+                  a.type,
                   COALESCE(a.balance_available, a.balance_current) IS NULL
                     AS no_balance,
                   (i.aggregator IN ('plaid','mx','simplefin','simplefin-org')
@@ -439,6 +448,7 @@ def _pin_facts(conn, cfg: dict, acct_id: str) -> dict | None:
     if row is None:
         return None
     return {"hidden": bool(row["hidden"]),
+            "not_bank": not pin_offered(row["type"]),
             "business": bool(row["entity_id"])
                         and not cfg.get("combine_entities"),
             "bank_gone": bool(row["bank_gone"]),
@@ -453,9 +463,27 @@ def pin_refusal(conn, cfg: dict, acct_id: str) -> str | None:
     same rules pinned_account_live applies, so a pin that is saved is one
     the forecast honours (a balance aside: a row nobody has set one on is
     pinnable, and its balance is the next thing asked)."""
+    return _pin_refusal(_pin_facts(conn, cfg, acct_id))
+
+
+def pin_refusal_as(conn, cfg: dict, acct_id: str,
+                   account_type: str) -> str | None:
+    """pin_refusal for a door that saves the account's type in the same
+    request: the type rule is judged on `account_type`, the one being
+    saved, so a card made a checking account may be pinned in that save
+    and a checking account made a card may not."""
     f = _pin_facts(conn, cfg, acct_id)
+    if f is not None:
+        f["not_bank"] = not pin_offered(account_type)
+    return _pin_refusal(f)
+
+
+def _pin_refusal(f: dict | None) -> str | None:
     if f is None:
         return "account not found"
+    if f["not_bank"]:
+        return ("only a bank account can be the household's primary "
+                "checking — the cash forecast starts from its balance")
     if f["bank_gone"]:
         return ("that account's bank is disconnected — reconnect it, or "
                 "pick a live checking account")
@@ -484,7 +512,8 @@ def pin_unused_reason(conn, cfg: dict, anchor: str | None) -> str | None:
     f = _pin_facts(conn, cfg, pin)
     if f is None:
         return "account removed"
-    for key, words in (("excluded", "excluded"), ("hidden", "hidden"),
+    for key, words in (("not_bank", "not a bank account"),
+                       ("excluded", "excluded"), ("hidden", "hidden"),
                        ("shadow", "backup source"),
                        ("bank_gone", "bank disconnected"),
                        ("business", "business account"),
@@ -586,6 +615,27 @@ def auto_pin_primary_checking(conn) -> str | None:
         return ids[0]
 
 
+def plan_figures(st: dict) -> dict:
+    """The plan figures of a month status that the forecast and the
+    savings sweep read (month_status's `forecast_plan`): the month's
+    variable plan, the plan's surplus, how far spending sits from its
+    pace, and whether that surplus is fixed against the month's income.
+    The only plan figures read here, so no figure a page prints — a
+    verdict, a variance rewritten for display — can move a walk. A status
+    built by hand without the block reads the category figures it
+    carries."""
+    fp = st.get("forecast_plan")
+    if fp is not None:
+        return fp
+    b = st.get("buckets") or {}
+    return {"variable_month": sum(
+                float((b.get(k) or {}).get("month_budget") or 0.0)
+                for k in ("food", "other")),
+            "surplus": st.get("plan_surplus"),
+            "pace_variance": st.get("variance") or 0,
+            "surplus_fixed": False}
+
+
 def standing_surplus(conn, st: dict, today: dt.date, *,
                      memo: dict | None = None, cfg: dict | None = None,
                      bill_rows: list | None = None,
@@ -609,9 +659,14 @@ def standing_surplus(conn, st: dict, today: dt.date, *,
     not speak for it (a job that started later would count at its
     scheduled rate, one that ended would vanish); its standing income is
     instead what the ledger realised (_realised_income_average)."""
-    ps = st.get("plan_surplus")
+    fp = plan_figures(st)
+    ps = fp["surplus"]
     if ps is None:
         return None
+    if fp["surplus_fixed"]:
+        # a plan whose surplus does not move with the month's income (the
+        # one-number plan leaves none: the number takes it all)
+        return ps
     if (st.get("income_received") is None
             and st.get("income_expected") is None):
         return ps
@@ -638,14 +693,30 @@ def plan_savings_suggestion(conn, st: dict, today: dt.date, *,
     moves) with the plan's own "Savings" goal put back, since that goal is
     the figure being suggested. Decided by budget.suggested_savings; None
     with no income to plan on."""
+    return plan_savings_offer(conn, st, today, memo=memo, cfg=cfg)[0]
+
+
+def plan_savings_offer(conn, st: dict, today: dt.date, *,
+                       memo: dict | None = None, cfg: dict | None = None
+                       ) -> tuple[int | None, str | None]:
+    """plan_savings_suggestion's figure and the words naming the income it
+    is measured on (budget.savings_basis_words): the ordinary month's
+    income standing_surplus put in place of this month's."""
     from . import savings
+    fp = plan_figures(st)
+    if fp["surplus_fixed"]:
+        # nothing to suggest: the one number already absorbs whatever is
+        # saved, so every dollar of savings is a dollar off the number
+        return None, None
     left = standing_surplus(conn, st, today, memo=memo, cfg=cfg)
     if left is None:
-        return None
+        return None, None
     own = sum(float(g.get("monthly_plan") or 0)
               for g in st.get("plan_goals") or []
               if savings.is_plan_savings_goal(g))
-    return budget.suggested_savings(left + own)
+    income = left - float(fp["surplus"]) + float(st.get("income") or 0)
+    return (budget.suggested_savings(left + own),
+            budget.savings_basis_words(income))
 
 
 # A realised average needs a few whole months behind it before it says more
@@ -1742,9 +1813,7 @@ def plan_daily_as_of_yesterday(conn, today: dt.date,
                                        memo=memo, rows_until=today)
             if memo is not None:
                 memo[key] = st_y
-    b = st_y["buckets"]
-    return ((b["food"]["month_budget"] + b["other"]["month_budget"])
-            / st_y["days_in_month"])
+    return plan_figures(st_y)["variable_month"] / st_y["days_in_month"]
 
 
 def forecast_pace(conn, today: dt.date, *, st: dict | None = None,
@@ -2236,8 +2305,9 @@ def _category_claims(rows: list, bills_: list, out: dict,
 
 # A seasonal bill (specs/today-figures.md, "A seasonal bill is estimated
 # from last year"): a monthly bill whose payments cover
-# SEASONAL_MIN_COVERED of the last SEASONAL_COVER_MONTHS months and vary
-# (coefficient of variation of the last 12 at least SEASONAL_MIN_CV).
+# SEASONAL_MIN_COVERED of the last SEASONAL_COVER_MONTHS occurrences, one
+# payment each, and vary (coefficient of variation of the last 12
+# occurrences' at least SEASONAL_MIN_CV).
 SEASONAL_COVER_MONTHS = 16
 SEASONAL_MIN_COVERED = 15
 SEASONAL_MIN_CV = 0.08
@@ -2254,20 +2324,100 @@ def _month_back(y: int, m: int, k: int) -> tuple[int, int]:
     return y + y2, m2 + 1
 
 
+def _rule_date(y: int, m: int, day: int) -> dt.date:
+    """A monthly bill's date in one month: its day held to the month's
+    length, a negative day counted from the month's end."""
+    last = calendar.monthrange(y, m)[1]
+    return dt.date(y, m, min(day, last) if day > 0 else max(last + 1 + day, 1))
+
+
+def _occurrence_paid(on: dt.date, day: int) -> tuple[int, int]:
+    """The (year, month) of the occurrence a payment posted `on` paid, for
+    a monthly bill due on `day`: the one whose date is nearest — its own
+    month's, the month before's or the month after's — the earlier of two
+    equally near (a late payment)."""
+    return min((_month_back(on.year, on.month, k) for k in (1, 0, -1)),
+               key=lambda ym: abs((on - _rule_date(*ym, day)).days))
+
+
+# A bill's usual lag: how many days from its date it is really paid. A
+# payment is read against the latest occurrence dated no more than
+# SEASONAL_LAG_EARLIEST days after it, so a lag is a figure from ten days
+# early to about twenty late. The window is one month wide because it
+# cannot be wider: a payment fifteen days early is on the date of one
+# fifteen days late for the occurrence before. Ten days early is as far
+# ahead as a bill paid when it arrives usually runs; anything earlier
+# reads as late.
+SEASONAL_LAG_EARLIEST = -10
+# With the usual lag taken out, half the payments lying further than this
+# from their nearest date means the bill has no usual day: a week either
+# side is half a month, past which the nearest date is decided by a day
+# or two and names nothing.
+SEASONAL_LAG_SCATTER_DAYS = 7
+
+
+def _usual_lag(dates: list[dt.date], day: int) -> int:
+    """The usual lag of a monthly bill due on `day`, from the dates it
+    was paid: the middle one of each payment's days from the latest
+    occurrence dated no more than SEASONAL_LAG_EARLIEST days after it —
+    one of the lags themselves, never a figure between two."""
+    lags = []
+    for on in dates:
+        lags.append(min(
+            (on - r).days
+            for r in (_rule_date(*_month_back(on.year, on.month, k), day)
+                      for k in (1, 0, -1))
+            if (on - r).days >= SEASONAL_LAG_EARLIEST))
+    return statistics.median_low(lags) if lags else 0
+
+
+def _payments_by_occurrence(rec: dict, history: list[tuple],
+                            due: dt.date) -> dict[tuple[int, int], list] | None:
+    """A monthly bill's payments, each under the occurrence it paid:
+    {(year, month): [amount]}, whatever order `history` is in. The bill's
+    usual lag (_usual_lag) comes out of every payment's date first, and
+    the occurrence is then the nearest (_occurrence_paid). None when the
+    payments keep no usual day (SEASONAL_LAG_SCATTER_DAYS). The bill's
+    day is its rule's, else the day of `due`."""
+    try:
+        day = int((rec.get("byMonthDay") or [due.day])[0])
+    except (TypeError, ValueError):
+        day = 0
+    if not day or abs(day) > 31:
+        day = due.day
+    lag = dt.timedelta(days=_usual_lag([d0 for d0, *_ in history], day))
+    out: dict[tuple[int, int], list] = {}
+    off = []
+    for d0, amt, *_ in history:
+        ym = _occurrence_paid(d0 - lag, day)
+        off.append(abs((d0 - lag - _rule_date(*ym, day)).days))
+        out.setdefault(ym, []).append(amt)
+    if off and statistics.median(off) > SEASONAL_LAG_SCATTER_DAYS:
+        return None
+    return out
+
+
 def occurrence_amount(bill: dict, history: list[tuple], due: dt.date,
                       today: dt.date, *, hand_set: bool = False
                       ) -> tuple[float, bool]:
     """The amount the forecast walks for one occurrence of a spend bill
-    due `due` — the one function. (amount, estimated): the bill's amount,
-    unless the bill is monthly (one date a month), not set by hand inside
-    its grace (`hand_set`), its matched payments (`history`, bill_payments)
-    cover SEASONAL_MIN_COVERED of the SEASONAL_COVER_MONTHS months before
-    today's — the occurrence's month a year ago, the three months before
-    today's and the same three a year earlier among them — and the last
-    12 payments vary (coefficient of variation at least SEASONAL_MIN_CV).
-    Then: last year's payment for the occurrence's month times r, r = the
-    last three months' payments over the same three months a year earlier,
-    held in SEASONAL_RATIO_CLAMP; the estimate held in
+    due `due` — the one function. (amount, estimated).
+
+    One rule: every payment (`history`, bill_payments), with the bill's
+    usual lag taken out of its date (_usual_lag), belongs to the
+    occurrence whose date is nearest to it, and the estimate reads an
+    occurrence only when it holds exactly one payment; otherwise the
+    bill's amount. So the bill's amount, unless the bill is monthly (one
+    date a month), not set by hand inside its grace (`hand_set`), its
+    payments keep a usual day (SEASONAL_LAG_SCATTER_DAYS), none of the
+    SEASONAL_COVER_MONTHS occurrences before today's month holds two
+    payments and SEASONAL_MIN_COVERED of them hold one — the occurrence's
+    own a year ago, the three before today's month and the same three a
+    year earlier among them — and the payments of the twelve occurrences
+    before today's month vary (coefficient of variation at least
+    SEASONAL_MIN_CV). Then: last year's payment for the occurrence times
+    r, r = the last three occurrences' payments over the same three a
+    year earlier, held in SEASONAL_RATIO_CLAMP; the estimate held in
     SEASONAL_AMOUNT_CLAMP times the bill's amount; to the cent."""
     amount = float(bill["amount"])
     rec = bill.get("recurrence") or {}
@@ -2275,30 +2425,29 @@ def occurrence_amount(bill: dict, history: list[tuple], due: dt.date,
             or int(rec.get("interval") or 1) != 1
             or len(rec.get("byMonthDay") or [None]) > 1):
         return amount, False
-    by_month: dict[tuple[int, int], float] = {}
-    for d0, amt, *_ in history:
-        k = (d0.year, d0.month)
-        by_month[k] = by_month.get(k, 0.0) + amt
+    paid = _payments_by_occurrence(rec, history, due)
+    if paid is None:
+        return amount, False
     months = [_month_back(today.year, today.month, k)
               for k in range(1, SEASONAL_COVER_MONTHS + 1)]
-    if sum(1 for k in months if k in by_month) < SEASONAL_MIN_COVERED:
-        return amount, False
     trail = months[:3]
     twins = [(y - 1, m) for y, m in trail]
     target = (due.year - 1, due.month)
-    if any(k not in by_month for k in trail + twins + [target]):
+    if (any(len(paid.get(k, ())) > 1 for k in months)
+            or sum(1 for k in months if k in paid) < SEASONAL_MIN_COVERED
+            or any(len(paid.get(k, ())) != 1
+                   for k in trail + twins + [target])):
         return amount, False
-    last12 = [a for _d, a, *_ in history[:12]]
-    mean = statistics.fmean(last12) if last12 else 0.0
-    if (len(last12) < 12 or mean <= 0
-            or statistics.pstdev(last12) / mean < SEASONAL_MIN_CV):
+    year = [paid[k][0] for k in months[:12] if k in paid]
+    mean = statistics.fmean(year) if year else 0.0
+    if mean <= 0 or statistics.pstdev(year) / mean < SEASONAL_MIN_CV:
         return amount, False
-    before = sum(by_month[k] for k in twins)
+    before = sum(paid[k][0] for k in twins)
     if before <= 0:
         return amount, False
-    r = min(max(sum(by_month[k] for k in trail) / before,
+    r = min(max(sum(paid[k][0] for k in trail) / before,
                 SEASONAL_RATIO_CLAMP[0]), SEASONAL_RATIO_CLAMP[1])
-    est = min(max(by_month[target] * r, amount * SEASONAL_AMOUNT_CLAMP[0]),
+    est = min(max(paid[target][0] * r, amount * SEASONAL_AMOUNT_CLAMP[0]),
               amount * SEASONAL_AMOUNT_CLAMP[1])
     return round(est, 2), True
 
@@ -3439,6 +3588,912 @@ def payday_landing(due: dt.date, habit: str | None) -> dt.date:
     return business_days.previous_business_day(due)
 
 
+# --- the bank's own transfers to savings ------------------------------------
+# (specs/today-figures.md, "The bank's own transfers to savings are walked
+# and named")
+BANK_SWEEP_PAYDAY_DAYS = 70
+BANK_SWEEP_PAYDAY_SHARE = 0.75
+BANK_SWEEP_MIN_SEEN = 3
+BANK_SWEEP_LAG_DAYS = 2
+BANK_SWEEP_AMOUNT_TOL = 0.05
+BANK_SWEEP_MONTHS = 4
+BANK_SWEEP_MONTH_DAYS = 3
+BANK_SWEEP_KEEP_TOL = 0.15
+# the month-start transfers land within this many days of one another's
+# day of the month
+BANK_SWEEP_DAY_SPREAD = 1
+# how far a month-start amount may differ from (balance before less the
+# balance kept): 15 % of the amount, or this share of the balance kept
+# when that is more (the balance is read from posted rows, the bank's
+# from what it shows, pending charges in)
+BANK_SWEEP_AMOUNT_SLACK = 0.08
+# a transfer smaller than this is no sweep worth walking
+BANK_SWEEP_MIN = 25.0
+BANK_SWEEP_SUFFIX = " (usual transfer)"
+
+
+def _near(a: float, ref: float, tol: float) -> bool:
+    return ref > 0 and abs(a - ref) <= tol * ref
+
+
+def bank_sweeps(conn, cfg: dict, checking_id: str | None, today: dt.date,
+                paydays: dict[str, list[dt.date]], eod_checking: float | None,
+                billed: set[tuple]) -> dict:
+    """The transfers the household's bank makes from the walked checking
+    account to savings on its own, as of the end of yesterday:
+    {"payday": [{series, account, account_name, amount, lag}],
+     "month": [{account, account_name, keep, day}],
+     "recent": what the rules' own transfers moved over the
+     OWN_TRANSFER_NOTE_DAYS days to yesterday}.
+
+    `paydays`: each walked paycheck series' deposit days into checking (to
+    yesterday); `eod_checking`: checking at the end of yesterday;
+    `billed`: (date, cents, account) of every payment a bill claims. A
+    transfer counts only to an account of the household that is not a
+    checking account (money moved to a second checking account pays bills
+    the forecast already walks), is not a bill's, and does not go to the
+    account of a savings plan set up in the app (a plan with no account
+    claims them all)."""
+    from . import forecast_score
+    from . import savings as _savings
+    out = {"payday": [], "month": [], "recent": 0.0}
+    if not checking_id:
+        return out
+    goals = [g for g in _savings.household_goals(conn, cfg)
+             if float(g.get("monthly_plan") or 0) > 0]
+    if any(_savings.is_plan_only(g) for g in goals):
+        return out
+    planned = {str(g.get("account_id")) for g in goals}
+    until = today - dt.timedelta(days=1)
+    first = dt.date(until.year, until.month, 1)
+    for _ in range(BANK_SWEEP_MONTHS):
+        first = _add_months(first, -1)
+    since = min(first, until - dt.timedelta(
+        days=BANK_SWEEP_PAYDAY_DAYS + BANK_SWEEP_LAG_DAYS)) \
+        - dt.timedelta(days=1)
+    pairs = forecast_score.own_transfer_pairs(
+        conn, checking_id, since, until, partner_until=until)
+    if not pairs:
+        return out
+    # `shown`: the destination is in the personal view's scope; a business
+    # or shadow account's name never reaches the personal sentence
+    accts = {r["id"]: r for r in conn.execute(
+        f"""SELECT a.id, a.name, a.type, a.subtype,
+                   (TRUE {CARD_SCOPE_SQL}) AS shown
+              FROM accounts a WHERE a.id = ANY(%s) ORDER BY a.id""",
+        ([], sorted(set(pairs.values())))).fetchall()}
+    legs = []
+    for r in conn.execute(
+            """SELECT id, date, amount FROM transactions
+                WHERE account_id = %s AND id = ANY(%s) AND amount > 0
+                ORDER BY date, id""", (checking_id, sorted(pairs))).fetchall():
+        dest = pairs[str(r["id"])]
+        a = accts.get(dest)
+        amt = float(r["amount"])
+        if (a is None or (a["subtype"] or "") == "checking"
+                or (a["type"] or "") == "credit" or dest in planned
+                or amt < BANK_SWEEP_MIN
+                or (as_date(r["date"]), _cents(amt), checking_id) in billed):
+            continue
+        legs.append({"id": str(r["id"]), "date": as_date(r["date"]),
+                     "amount": amt, "dest": dest})
+    if not legs:
+        return out
+    names = {k: (str(v["name"] or "savings") if v["shown"]
+                 else "another account") for k, v in accts.items()}
+    used: set[str] = set()
+    lag = dt.timedelta(days=BANK_SWEEP_LAG_DAYS)
+    # after each paycheck: one series, one destination
+    for series in sorted(paydays):
+        days = sorted({d for d in paydays[series]
+                       if d > until - dt.timedelta(
+                           days=BANK_SWEEP_PAYDAY_DAYS) and d + lag <= until})
+        if len(days) < BANK_SWEEP_MIN_SEEN:
+            continue
+        for dest in sorted({x["dest"] for x in legs}):
+            cand = {p: [x for x in legs if x["dest"] == dest
+                        and x["id"] not in used
+                        and p <= x["date"] <= p + lag] for p in days}
+            amounts = sorted({x["amount"] for xs in cand.values()
+                              for x in xs})
+            if not amounts:
+                continue
+            ref = min(amounts, key=lambda a: (-sum(
+                any(_near(x["amount"], a, BANK_SWEEP_AMOUNT_TOL) for x in xs)
+                for xs in cand.values()), a))
+            hits = {}
+            for p, xs in cand.items():
+                ok = [x for x in xs
+                      if _near(x["amount"], ref, BANK_SWEEP_AMOUNT_TOL)]
+                if ok:
+                    hits[p] = min(ok, key=lambda x: (
+                        abs(x["amount"] - ref), x["date"], x["id"]))
+            if (len(hits) < BANK_SWEEP_MIN_SEEN
+                    or len(hits) < BANK_SWEEP_PAYDAY_SHARE * len(days)
+                    or days[-1] not in hits):
+                continue
+            amt = round(statistics.median(x["amount"]
+                                          for x in hits.values()), 2)
+            if any(not _near(x["amount"], amt, BANK_SWEEP_AMOUNT_TOL)
+                   for x in hits.values()):
+                continue
+            used |= {x["id"] for x in hits.values()}
+            out["payday"].append({
+                "series": series, "account": dest,
+                "account_name": names[dest], "amount": amt,
+                "lag": statistics.median_low(
+                    (x["date"] - p).days for p, x in sorted(hits.items()))})
+    # at the start of a month: what checking held above a balance
+    if eod_checking is not None:
+        starts = []
+        m = dt.date(until.year, until.month, 1)
+        while len(starts) < BANK_SWEEP_MONTHS:
+            if m + dt.timedelta(days=BANK_SWEEP_MONTH_DAYS - 1) <= until:
+                starts.append(m)
+            m = _add_months(m, -1)
+        # checking at the end of each day: yesterday's, with every later
+        # posted row undone (its rows are spending positive)
+        after = conn.execute(
+            """SELECT date, SUM(amount) AS s FROM transactions
+                WHERE account_id = %s AND removed = 0
+                  AND COALESCE(pending, 0) = 0 AND date > %s AND date <= %s
+                GROUP BY date ORDER BY date""",
+            (checking_id, starts[-1] - dt.timedelta(days=1),
+             until)).fetchall()
+
+        def eod(d: dt.date) -> float:
+            return float(eod_checking) + sum(
+                float(r["s"]) for r in after if as_date(r["date"]) > d)
+        for dest in sorted({x["dest"] for x in legs}):
+            hits = []
+            for s in starts:
+                xs = [x for x in legs if x["dest"] == dest
+                      and x["id"] not in used and s <= x["date"]
+                      <= s + dt.timedelta(days=BANK_SWEEP_MONTH_DAYS - 1)]
+                if xs:
+                    x = max(xs, key=lambda x: (x["amount"], x["date"],
+                                               x["id"]))
+                    hits.append((s, x, eod(x["date"] - dt.timedelta(days=1))
+                                 - x["amount"]))
+            if (len(hits) < BANK_SWEEP_MIN_SEEN or not hits
+                    or hits[0][0] != starts[0]):
+                continue
+            keep = round(statistics.median(h[2] for h in hits), 2)
+            dom = [h[1]["date"].day for h in hits]
+            if (keep <= 0 or max(dom) - min(dom) > BANK_SWEEP_DAY_SPREAD
+                    or any(not _near(h[2], keep, BANK_SWEEP_KEEP_TOL)
+                           for h in hits)
+                    # each amount is what checking held above that balance
+                    # (balance before less the balance kept): a move by
+                    # hand that happens to leave a steady balance is not
+                    or any(abs(h[2] - keep) > max(
+                        BANK_SWEEP_KEEP_TOL * h[1]["amount"],
+                        BANK_SWEEP_AMOUNT_SLACK * keep) for h in hits)):
+                continue
+            used |= {h[1]["id"] for h in hits}
+            out["month"].append({
+                "account": dest, "account_name": names[dest], "keep": keep,
+                "day": statistics.median_low(h[1]["date"].day
+                                             for h in hits)})
+    lo = until - dt.timedelta(days=forecast_score.OWN_TRANSFER_NOTE_DAYS)
+    out["recent"] = round(sum(x["amount"] for x in legs if x["id"] in used
+                              and lo < x["date"] <= until), 2)
+    return out
+
+
+def is_estimate(label: str, amount: float) -> bool:
+    """Is this walk event income the walk only estimates (the irregular
+    income at its slow pace, an expected bonus)?"""
+    return amount > 0 and (label == IRREGULAR_LABEL
+                           or label.endswith(BONUS_SUFFIX))
+
+
+def sweep_label(rule: dict) -> str:
+    """A walked bank transfer's timeline label: "<account> (usual
+    transfer)"."""
+    return f"{rule['account_name']}{BANK_SWEEP_SUFFIX}"
+
+
+# --- irregular income ---------------------------------------------------------
+# (specs/today-figures.md, "Irregular income counts a slow month")
+IRREGULAR_WEEKS = 16
+IRREGULAR_WINDOW_DAYS = 28
+IRREGULAR_PERCENTILE = 0.20
+IRREGULAR_PAYER_WEEKS = 6
+IRREGULAR_PAYER_OF = 12
+# a payer counts while its silence is within its own rhythm
+# (irregular_reach), never past this many days
+IRREGULAR_REACH_CAP = 28
+# a payer whose deposits keep one size and one spacing is a wage: the
+# paycheck detector's, never irregular income
+IRREGULAR_SALARY_MIN = 4
+IRREGULAR_SALARY_AMOUNT = 0.05
+IRREGULAR_SALARY_GAP_DAYS = 2
+# a deposit this near a series' payday, of about its size, when the series
+# claimed nothing there, continues that series
+PAYCHECK_CONTINUES_DAYS = 3
+PAYCHECK_CONTINUES_SIZE = 0.25
+IRREGULAR_MIN_SHARE = 0.25
+IRREGULAR_MIN = 100.0
+IRREGULAR_LABEL = "Irregular income (at its slow pace)"
+IRREGULAR_EVERY_DAYS = 7
+
+
+# A "LABEL:value" field whose label names who sent a deposit: its value,
+# when a word and not an id, IS the payer ("FROM:WREN", "CREDIT:TALLOWCO",
+# "ORIG CO NAME:TALLOWCO"), and cutting it gives two payers one name. "TO:"
+# is not here: on a deposit it names the person paid, which stays out.
+_PAYER_FIELD_RE = re.compile(
+    r"\b(FROM|CREDIT|DEPOSIT|ORIG\s+CO\s+NAME|CO\s+NAME|CO)\s*:\s*"
+    r"([A-Za-z][A-Za-z&'.-]*)(?=\s|$)", re.I)
+
+
+def _payer_name_cut(name: str, keep_payer: bool) -> str:
+    """The bank line as a deposit row prints it (see _payer_name);
+    `keep_payer` False is the earlier cut that dropped every field's value,
+    which nights kept then still hold."""
+    from . import paychecks
+    from .merchant_dedup import cut_card_numbers
+    s = paychecks._PERSON_FIELDS_RE.sub("", name)
+    if keep_payer:
+        s = _PAYER_FIELD_RE.sub(r"\1 \2", s)
+    # a line of only other fields names nobody: a person paid, a memo or
+    # an id never stands in for the payer
+    return " ".join(cut_card_numbers(paychecks._FIELD_RE.sub(" ", s)).split())
+
+
+def _payer_name(merchant: str | None, name: str | None) -> str:
+    """A deposit's payer as the page and the email name it: its merchant,
+    else the bank's words as a deposit row prints them — the person paid
+    and their id and every "LABEL:" field's value left out except a word
+    naming who sent it (_PAYER_FIELD_RE), a card number or long run of
+    digits cut to its last four, at most 80 characters; a line with
+    nothing left is "?". A name the bank sends in capitals is
+    title-cased."""
+    s = str(merchant or "")
+    if not s.strip():
+        s = _payer_name_cut(str(name or ""), keep_payer=True)
+    s = " ".join(s.split())[:80].strip() or "?"
+    return s.title() if s.isupper() else s
+
+
+def payer_forms(merchant: str | None, name: str | None) -> frozenset[str]:
+    """Every name a deposit's payer may be kept under: the name
+    _payer_name gives it, the earlier cut that dropped every field's value,
+    and the bank's whole line as a payer was named before any cut (a night
+    or a fact kept then holds that form). Every test of a deposit against
+    a kept payer name reads this, never one form alone."""
+    raw = " ".join(str(merchant or name or "").split()) or "?"
+    forms = {_payer_name(merchant, name), raw.title() if raw.isupper() else raw}
+    if not str(merchant or "").strip():
+        first = _payer_name_cut(str(name or ""), keep_payer=False)[:80].strip() or "?"
+        forms.add(first.title() if first.isupper() else first)
+    return frozenset(forms)
+
+
+def _series_paydays(bill: dict, since: dt.date,
+                    until: dt.date) -> list[dt.date]:
+    """A series' scheduled paydays in (since, until], oldest first."""
+    out = []
+    y, m = since.year, since.month
+    while dt.date(y, m, 1) <= until:
+        out += [d for d in budget.occurrences_in_month(bill, y, m)
+                if since < d <= until]
+        y, m = (y, m + 1) if m < 12 else (y + 1, 1)
+    return sorted(set(out))
+
+
+def paycheck_continuations(deps: list[dict], claimants: list[dict],
+                           since: dt.date, until: dt.date, near: int
+                           ) -> tuple[set[str], set[tuple[str, dt.date]]]:
+    """(the deposits that continue a series, the paydays nothing claimed)
+    over (since, until]: at each scheduled payday of each series where its
+    own matcher accepts no deposit within `near` days, the deposit nearest
+    it within `near` days whose amount is within PAYCHECK_CONTINUES_SIZE
+    of the series' check is that series' paycheck under another name; a
+    payday with neither, once its `near` days have passed, is missed.
+    `deps`: {id, date, amount, tokens, text, merchant_id}."""
+    taken: set[str] = set()
+    missed: set[tuple[str, dt.date]] = set()
+    for b in sorted(claimants, key=lambda b: str(b["payee"])):
+        amt = float(b.get("amount") or 0)
+        mine = [x for x in deps if budget._bill_matches(
+            b, x["tokens"], x["text"], x["merchant_id"])]
+        for d in _series_paydays(b, since, until):
+            if any(abs((x["date"] - d).days) <= near for x in mine):
+                continue
+            cand = [x for x in deps if x["id"] not in taken
+                    and abs((x["date"] - d).days) <= near
+                    and _near(x["amount"], amt, PAYCHECK_CONTINUES_SIZE)]
+            if cand:
+                taken.add(min(cand, key=lambda x: (
+                    abs((x["date"] - d).days), x["date"], x["id"]))["id"])
+            elif d + dt.timedelta(days=near) <= until:
+                missed.add((str(b["payee"]), d))
+    return taken, missed
+
+
+def _deposit(r) -> dict:
+    text = budget.match_text(r["payee"], r["name"])
+    return {"id": str(r["id"]), "date": as_date(r["date"]),
+            "amount": -float(r["amount"]), "tokens": budget._tokens(text),
+            "text": text, "merchant_id": r["merchant_id"],
+            "key": (str(r["merchant_id"]) if r["merchant_id"]
+                    else budget._key_token(r["payee"] or "") or text),
+            "name": _payer_name(r["merchant_name"], r["name"]),
+            "forms": payer_forms(r["merchant_name"], r["name"])}
+
+
+def group_payers(xs: list[dict]) -> list[str]:
+    """The names one counted group of deposits (_deposit's, grouped by
+    their `key` as irregular_income and _beyond_paycheck group them) is
+    said, kept and matched under: every deposit of the group has one of
+    them among its payer_forms, so the pace and what is already in
+    today's balance (arrived_since, bonus_arrived, the miss drill) can
+    never disagree about whose a deposit is. The one name its deposits
+    share; else the one form they all share (two senders on one bank
+    form, named for that form, never for one of them); else each name."""
+    names = sorted({x["name"] for x in xs})
+    if len(names) <= 1:
+        return names
+    common = frozenset.intersection(*(x["forms"] for x in xs))
+    return [min(common)] if common else names
+
+
+def group_said(names: list[str]) -> list[str]:
+    """How a sentence names one counted group (group_payers' names): one
+    payer under several bank lines that differ only from a digit-bearing
+    word on (a reference number) is named once, by the words before it;
+    else each name."""
+    def head(name: str) -> str:
+        words = name.split()
+        cut = next((i for i, w in enumerate(words)
+                    if any(c.isdigit() for c in w)), len(words))
+        return " ".join(words[:cut])
+    heads = {head(n) for n in names}
+    one = heads.pop() if len(heads) == 1 else ""
+    return [one] if len(names) > 1 and one else names
+
+
+def arrived_since(conn, checking_id: str, today: dt.date, since: dt.date,
+                  payers: set[str], floor: float = 0.0,
+                  keys: frozenset | set = frozenset(),
+                  claimants: list[dict] = ()) -> float:
+    """What the named payers' income deposits into checking that the
+    walk's starting balance already holds and its learned facts do not
+    came to: every one pending, or dated today or later, or dated on or
+    after `since`, of at least `floor`. A deposit is the payers' when one
+    of its payer_forms is among `payers`, or its `key` (_deposit) among
+    `keys` — the groups irregular_income counted, so a deposit under a
+    reference number never seen before is still theirs. A deposit one of
+    `claimants` (the paycheck series, as irregular_income takes them)
+    accepts is that series', never theirs, whatever its key. Read at walk
+    time — today's money is today's, never a learned fact."""
+    return round(sum(a for a in _arrivals(conn, checking_id, today, since,
+                                          payers, floor, keys,
+                                          claimants)), 2)
+
+
+def bonus_arrived(conn, checking_id: str, today: dt.date, since: dt.date,
+                  bonus: dict, claimants: list[dict],
+                  stopped: frozenset = frozenset()) -> bool:
+    """Is the expected bonus landing — a deposit from its payer that
+    arrived_since would count? For a bonus under the paycheck's own name
+    (`checks`, quarterly_bonus) only a deposit beyond the paycheck
+    (_beyond_paycheck, over the payer's deposits of the last
+    BONUS_ARRIVAL_CONTEXT_DAYS): the regular checks keep coming and are
+    no sign of the bonus. `stopped`: the series whose money ended, as
+    quarterly_bonus was given them, so the landing is read by the rule
+    the bonus was learned by."""
+    if not bonus.get("checks"):
+        return arrived_since(conn, checking_id, today, since,
+                             {bonus["payer"]}, BONUS_MIN) > 0
+    lo = min(today, since) - dt.timedelta(days=BONUS_ARRIVAL_CONTEXT_DAYS)
+    rows = conn.execute(
+        f"""SELECT t.id, t.date, t.amount, t.name, t.merchant_name,
+                  t.merchant_id::text AS merchant_id,
+                  COALESCE(t.pending, 0) AS pending,
+                  {budget.MATCH_PAYEE_SQL} AS payee
+             FROM transactions t
+            WHERE t.account_id = %s AND t.removed = 0 AND t.amount <= %s
+              AND COALESCE(t.category_override, t.category_primary, '')
+                  = 'INCOME'
+              AND t.date > %s
+            ORDER BY t.date, t.id""",
+        (checking_id, -BONUS_MIN, lo)).fetchall()
+    pending = {str(r["id"]) for r in rows if r["pending"]}
+    deps = [_deposit(r) for r in rows
+            if bonus["payer"] in payer_forms(r["merchant_name"], r["name"])]
+    extra, _o, _s = _beyond_paycheck(
+        deps, claimants, lo, max([today] + [x["date"] for x in deps]),
+        ahead_checked=True, bonus=bonus, stopped=stopped)
+    reach = today - dt.timedelta(days=PENDING_SETTLE_REACH_DAYS)
+    return any((x["id"] in pending or x["date"] >= min(today, since))
+               and x["date"] >= reach
+               for xs in extra.values() for x in xs)
+
+
+def _arrivals(conn, checking_id: str, today: dt.date, since: dt.date,
+              payers: set[str], floor: float,
+              keys: frozenset | set = frozenset(),
+              claimants: list[dict] = ()) -> list[float]:
+    """arrived_since's deposits, each amount."""
+    out = []
+    for r in conn.execute(
+            f"""SELECT t.id, t.date, t.amount, t.name, t.merchant_name,
+                      t.merchant_id::text AS merchant_id,
+                      {budget.MATCH_PAYEE_SQL} AS payee
+                 FROM transactions t
+                WHERE t.account_id = %s AND t.removed = 0 AND t.amount < 0
+                  AND COALESCE(t.category_override, t.category_primary, '')
+                      = 'INCOME'
+                  AND (COALESCE(t.pending, 0) = 1 OR t.date >= %s)
+                  AND t.date >= %s
+                ORDER BY t.date, t.id""",
+            (checking_id, min(today, since),
+             today - dt.timedelta(days=PENDING_SETTLE_REACH_DAYS))
+            ).fetchall():
+        x = _deposit(r)
+        if x["amount"] >= floor and (x["forms"] & payers
+                                     or x["key"] in keys) \
+                and not any(budget._bill_matches(
+                    b, x["tokens"], x["text"], x["merchant_id"])
+                    for b in claimants):
+            out.append(x["amount"])
+    return out
+
+
+def irregular_reach(days) -> int:
+    """How long an irregular payer may go quiet and still count, from its
+    deposit days over the window (pure): the longest gap between two
+    consecutive deposit days, but at least twice the median gap — one
+    payout of its own rhythm missed is never silence — and at most
+    IRREGULAR_REACH_CAP days. A payer with a single deposit day reaches
+    the cap."""
+    ds = sorted(set(days))
+    gaps = [(b - a).days for a, b in zip(ds, ds[1:])]
+    if not gaps:
+        return IRREGULAR_REACH_CAP
+    return min(IRREGULAR_REACH_CAP,
+               max(max(gaps), int(2 * statistics.median(gaps))))
+
+
+def _salary_shaped(xs: list[dict]) -> bool:
+    """One size and one spacing: at least IRREGULAR_SALARY_MIN deposits
+    each within IRREGULAR_SALARY_AMOUNT of their median, every gap within
+    IRREGULAR_SALARY_GAP_DAYS of the median gap."""
+    if len(xs) < IRREGULAR_SALARY_MIN:
+        return False
+    amts = [x["amount"] for x in xs]
+    med = statistics.median(amts)
+    days = sorted({x["date"] for x in xs})
+    gaps = [(b - a).days for a, b in zip(days, days[1:])]
+    if not gaps:
+        return False
+    mg = statistics.median(gaps)
+    return (all(_near(a, med, IRREGULAR_SALARY_AMOUNT) for a in amts)
+            and all(abs(g - mg) <= IRREGULAR_SALARY_GAP_DAYS for g in gaps))
+
+
+def irregular_income(conn, checking_id: str | None, today: dt.date,
+                     claimants: list[dict], walked: list[dict] = (),
+                     skip: frozenset | set = frozenset()) -> dict | None:
+    """Income no paycheck series claims, at its slow pace, as of the end of
+    yesterday: {"slow", "usual", "payers"} — the 20th percentile and the
+    median of the counted payers' 28-day totals over the last
+    IRREGULAR_WEEKS weeks, and their names — or None (no such income, a
+    salary beside it, or too little to count). `claimants`: every income
+    series that may claim a deposit (budget._income_claimants); a deposit
+    one of them accepts, or one that continues one of them under another
+    name (paycheck_continuations), is theirs. `walked`: the series the
+    walk pays in; while the latest payday of one passed with nothing
+    claimed, nothing is counted (its money may be arriving under a name
+    no rule knows yet). `skip`: deposits another rule counts (a bonus)."""
+    if not checking_id:
+        return None
+    until = today - dt.timedelta(days=1)
+    since = until - dt.timedelta(days=7 * IRREGULAR_WEEKS)
+    rows = conn.execute(
+        f"""SELECT t.id, t.date, t.amount, t.name, t.merchant_name,
+                  t.merchant_id::text AS merchant_id,
+                  {budget.MATCH_PAYEE_SQL} AS payee
+             FROM transactions t
+            WHERE t.account_id = %s AND t.removed = 0
+              AND COALESCE(t.pending, 0) = 0 AND t.amount < 0
+              AND COALESCE(t.category_override, t.category_primary, '')
+                  = 'INCOME'
+              AND t.date > %s AND t.date <= %s
+            ORDER BY t.date, t.id""", (checking_id, since, until)).fetchall()
+    deps = [_deposit(r) for r in rows]
+    cont, missed = paycheck_continuations(
+        deps, claimants, since, until, PAYCHECK_CONTINUES_DAYS)
+    for b in walked:
+        days = _series_paydays(b, since, until - dt.timedelta(
+            days=PAYCHECK_CONTINUES_DAYS))
+        if days and (str(b["payee"]), days[-1]) in missed:
+            return None
+    mine: list[tuple[dt.date, float, str, str]] = []
+    by_key: dict[str, list[dict]] = {}
+    claimed = 0.0
+    for x in deps:
+        if x["id"] in cont or any(budget._bill_matches(
+                b, x["tokens"], x["text"], x["merchant_id"])
+                for b in claimants):
+            claimed += x["amount"]
+            continue
+        if x["id"] in skip:
+            continue
+        mine.append((x["date"], x["amount"], x["key"], x["name"]))
+        by_key.setdefault(x["key"], []).append(x)
+    if not mine:
+        return None
+
+    def week(d: dt.date) -> int:
+        return (until - d).days // 7
+    weeks: dict[str, set[int]] = {}
+    for d, _a, k, _n in mine:
+        weeks.setdefault(k, set()).add(week(d))
+    # still paying, by its own rhythm: the days from its latest deposit
+    # to today (yesterday's is one) within its reach
+    counted = {k for k, ws in weeks.items()
+               if len({w for w in ws if w < IRREGULAR_PAYER_OF})
+               >= IRREGULAR_PAYER_WEEKS
+               and (today - max(x["date"] for x in by_key[k])).days
+               <= irregular_reach(x["date"] for x in by_key[k])
+               and not _salary_shaped(by_key[k])}
+    got = [(d, a) for d, a, k, _n in mine if k in counted]
+    total = sum(a for _d, a in got)
+    if not got or total < IRREGULAR_MIN_SHARE * claimed:
+        return None
+    by_day: dict[dt.date, float] = {}
+    for d, a in got:
+        by_day[d] = by_day.get(d, 0.0) + a
+    sums = []
+    e = since + dt.timedelta(days=IRREGULAR_WINDOW_DAYS)
+    while e <= until:
+        lo = e - dt.timedelta(days=IRREGULAR_WINDOW_DAYS)
+        sums.append(sum(a for d, a in by_day.items() if lo < d <= e))
+        e += dt.timedelta(days=1)
+    slow = round(_percentile(sums, IRREGULAR_PERCENTILE), 2)
+    if slow < IRREGULAR_MIN:
+        return None
+    groups = [group_payers(by_key[k]) for k in counted]
+    names = {n for g in groups for n in g}
+    said = sorted({n for g in groups for n in group_said(g)})
+    out = {"slow": slow, "usual": round(statistics.median(sums), 2),
+           "payers": sorted(names), "keys": sorted(counted)}
+    # how the sentence names them, only where it differs from `payers`
+    if said != out["payers"]:
+        out["said"] = said
+    return out
+
+
+# --- a bonus on top of the paycheck --------------------------------------------
+# (specs/today-figures.md, "A quarterly bonus counts at half, a few days late")
+BONUS_LOOKBACK_DAYS = 400
+BONUS_MIN_SEEN = 3
+BONUS_GAP_DAYS = (80, 100)
+BONUS_SHARE = 0.5
+BONUS_LATE_DAYS = 5
+BONUS_MIN = 200.0
+BONUS_REGULAR_NEAR_DAYS = 5
+# a deposit from the paycheck's own payer within BONUS_MOVED_DAYS of a
+# payday that went without its check, and within BONUS_APART_FROM_CHECK of
+# a size the check has had, is that check moved (a holiday, a raise's
+# first check), never a bonus
+BONUS_APART_FROM_CHECK = 0.25
+BONUS_MOVED_DAYS = 10
+# a bonus's arrivals swing this far around its usual size
+BONUS_SIZE_BAND = 0.5
+BONUS_CHECK_RECENT = 3
+# how far back the arrival test and "why it missed" read a paycheck payer's
+# deposits to tell the regular check from the bonus: three monthly checks
+# before the earliest one in question (check_overages sizes a check by the
+# checks before it)
+BONUS_ARRIVAL_CONTEXT_DAYS = 105
+BONUS_SUFFIX = " (estimate, half the usual)"
+# a bonus whose day passed without it is said for this many days
+BONUS_MISSED_SAY_DAYS = 14
+# a deposit from the payer this many days before its usual date, or one
+# pending or dated today, is the bonus arriving: it is not walked again
+BONUS_EARLY_DAYS = 20
+
+
+def check_overages(checks: list[dict], payday_of: dict[str, dt.date],
+                   paydays: list[dt.date], has_check) -> dict[str, float]:
+    """How much of each regular check of ONE series is beyond the paycheck
+    — a bonus paid inside the check — as {deposit id: amount} (pure; the
+    one place that says it, _beyond_paycheck's). `checks`: the series'
+    regular checks; `payday_of`: the scheduled payday each was taken for;
+    `paydays`: the series' scheduled paydays, sorted; `has_check(day)`:
+    did that payday get its check.
+
+    In date order, a check is measured against the median of the (up to
+    BONUS_CHECK_RECENT) checks before it that carried nothing beyond —
+    at least two of them, else it is not judged — so a quarter's big check
+    never raises the size the next quarter is measured against. It
+    carries `amount - size` when it is more than BONUS_APART_FROM_CHECK
+    above that size and the difference is at least BONUS_MIN, unless
+    - the check before it or after it is up there too (a raise: the new
+      pay, which becomes the size from then on), or
+    - a scheduled payday next to it went without its check (a catch-up
+      paying two periods at once, or the last check of a job that ended
+      carrying a payout)."""
+    out: dict[str, float] = {}
+    plain: list[float] = []
+    xs = sorted(checks, key=lambda x: (x["date"], x["id"]))
+    for i, x in enumerate(xs):
+        prior = plain[-BONUS_CHECK_RECENT:]
+        if len(prior) >= 2:
+            size = statistics.median(prior)
+            line = (1 + BONUS_APART_FROM_CHECK) * size
+            raised = ((i > 0 and xs[i - 1]["amount"] > line)
+                      or (i + 1 < len(xs) and xs[i + 1]["amount"] > line))
+            if (x["amount"] > line and not raised
+                    and x["amount"] - size >= BONUS_MIN):
+                day = payday_of[x["id"]]
+                j = bisect.bisect_left(paydays, day)
+                k = bisect.bisect_right(paydays, day)
+                before = paydays[j - 1] if j > 0 else None
+                after = paydays[k] if k < len(paydays) else None
+                if ((before is None or has_check(before))
+                        and (after is None or has_check(after))):
+                    out[x["id"]] = round(x["amount"] - size, 2)
+                    continue
+        plain.append(x["amount"])
+    return out
+
+
+def _beyond_paycheck(deps: list[dict], claimants: list[dict],
+                     since: dt.date, until: dt.date, *,
+                     ahead_checked: bool = False,
+                     bonus: dict | None = None,
+                     stopped: frozenset = frozenset()
+                     ) -> tuple[dict[str, list[dict]], dict[str, list[str]],
+                                dict[str, list[float]]]:
+    """The deposits dated in (since, until] that are more than the
+    paycheck, by payer key, with {deposit id: the series whose matcher
+    accepts it} and {series: its check sizes} (pure). The regular checks
+    go first: per series, the deposit it accepts nearest each scheduled
+    payday (within BONUS_REGULAR_NEAR_DAYS, then nearest the check's
+    size), and one continuing it under another name where it accepted
+    none (paycheck_continuations). A deposit a series accepts beside one
+    of its paydays that went without the check, of a size the check has
+    had, within BONUS_MOVED_DAYS of it, is that check paid on another day
+    (moved_check); a payday after `until` went without its check unless
+    `bonus` (the arrival test: {usual, checks}) a deposit clearly not
+    check-sized and within BONUS_SIZE_BAND of the bonus's usual size is
+    never a payday's check, even its only candidate (a bonus landing a few
+    days before a payday whose check has not come); `ahead_checked` (the
+    arrival test: a check paid early then reads as
+    the bonus landing, the gloomy side). Anything else
+    is beyond the paycheck: from another payer, or from the paycheck's
+    own as an extra deposit in a pay period that has its check, or one
+    clearly not check-sized — and, of a regular check the series' own
+    matcher took, the part check_overages says is a bonus paid inside it
+    (an entry carrying that part as its `amount`, `over` true; never from
+    a series in `stopped`, whose money ended)."""
+    # the regular checks: per series, the deposit it accepts nearest each
+    # of its scheduled paydays, and one that continues it under another
+    # name where it accepted none (paycheck_continuations)
+    regular, _missed = paycheck_continuations(
+        deps, claimants, since, until, BONUS_REGULAR_NEAR_DAYS)
+    cont = set(regular)
+
+    def bonus_sized(amount: float, check: float) -> bool:
+        """The expected bonus by its size, not a check (arrival test only)."""
+        if not bonus:
+            return False
+        sizes_ = [check] + [float(c) for c in bonus.get("checks") or []]
+        return (not any(_near(amount, c, BONUS_APART_FROM_CHECK)
+                        for c in sizes_)
+                and _near(amount, float(bonus["usual"]), BONUS_SIZE_BAND))
+    # each series' check sizes — its amount, and the median of its latest
+    # regular checks (a raise the series has not caught up with) — and
+    # its scheduled paydays
+    sizes: dict[str, list[float]] = {}
+    owners: dict[str, list[str]] = {}
+    paydays: dict[str, list[dt.date]] = {}
+    mine_of: dict[str, list[dict]] = {}
+    took_of: dict[str, list[dict]] = {}
+    payday_of: dict[str, dt.date] = {}
+    for b in sorted(claimants, key=lambda b: str(b["payee"])):
+        mine = [x for x in deps if budget._bill_matches(
+            b, x["tokens"], x["text"], x["merchant_id"])]
+        if not mine:
+            continue
+        check = float(b.get("amount") or 0)
+        took = []
+        y, m = since.year, since.month
+        while dt.date(y, m, 1) <= until:
+            for d in budget.occurrences_in_month(b, y, m):
+                near = [x for x in mine if x["id"] not in regular
+                        and abs((x["date"] - d).days)
+                        <= BONUS_REGULAR_NEAR_DAYS
+                        and not bonus_sized(x["amount"], check)]
+                if near:
+                    # nearest the payday, then nearest the check's size:
+                    # a bonus paid beside the check is never the check,
+                    # whatever order the bank sent them in
+                    x = min(near, key=lambda x: (
+                        abs((x["date"] - d).days), abs(x["amount"] - check),
+                        x["date"], x["id"]))
+                    regular.add(x["id"])
+                    took.append(x)
+                    payday_of[x["id"]] = d
+            y, m = (y, m + 1) if m < 12 else (y + 1, 1)
+        took.sort(key=lambda x: (x["date"], x["id"]))
+        sz = [check] if check > 0 else []
+        if took:
+            sz.append(round(statistics.median(
+                x["amount"] for x in took[-BONUS_CHECK_RECENT:]), 2))
+        for x in mine:
+            owners.setdefault(x["id"], []).append(str(b["payee"]))
+        sizes[str(b["payee"])] = sorted(set(sz))
+        # one payday past yesterday: a check paid early for it is no extra
+        paydays[str(b["payee"])] = _series_paydays(
+            b, since - dt.timedelta(days=62), until + dt.timedelta(days=62))
+        mine_of[str(b["payee"])] = mine
+        took_of[str(b["payee"])] = took
+
+    # each series' checks by day, sorted, read once (a deposit ledger of
+    # thousands of rows stays one pass per series, not one per deposit)
+    check_days: dict[str, list[dt.date]] = {}
+    near_d = dt.timedelta(days=BONUS_REGULAR_NEAR_DAYS)
+
+    def checked(payee: str, d: dt.date) -> bool:
+        """Did series `payee`'s payday `d` get its check (one it accepts,
+        or one continuing it under another name)?"""
+        if d > until:
+            return ahead_checked
+        if payee not in check_days:
+            ids = {x["id"] for x in mine_of[payee]}
+            check_days[payee] = sorted(
+                x["date"] for x in deps
+                if x["id"] in regular and x["id"] in ids or x["id"] in cont)
+        days_ = check_days[payee]
+        i = bisect.bisect_left(days_, d - near_d)
+        return i < len(days_) and days_[i] <= d + near_d
+
+    def moved_check(x: dict) -> bool:
+        """A deposit from a paycheck's payer beside one of its paydays that
+        went without the check, of a size the check has had: that check,
+        paid on another day. Anything else from the payer — an extra
+        deposit in a pay period that has its check, or one clearly not
+        check-sized — is the payer paying something beyond the paycheck."""
+        for p in owners.get(x["id"], ()):
+            if not any(_near(x["amount"], c, BONUS_APART_FROM_CHECK)
+                       for c in sizes[p]):
+                continue
+            reach = dt.timedelta(days=BONUS_MOVED_DAYS)
+            ps = paydays[p]
+            lo = bisect.bisect_left(ps, x["date"] - reach)
+            mid = bisect.bisect_right(ps, x["date"])
+            prev = ps[lo:mid]
+            nxt = ps[mid:bisect.bisect_right(ps, x["date"] + reach)]
+            if ((prev and not checked(p, prev[-1]))
+                    or (nxt and not checked(p, nxt[0]))):
+                return True
+        return False
+    def claimed_by_another(x: dict, p: str) -> bool:
+        """Could another income series claim this deposit? Every series
+        whose own matcher accepts it (`owners`, the candidates
+        budget._claim_income_rows chooses among) is one the walk may
+        project that money under, on whatever day it is due; unless its
+        money ended (`stopped`), what the check carries above its size
+        may be that series' own, so none of it is learned (the gloomy
+        side: two earners paid by one employer get no bonus inside the
+        check)."""
+        return any(q != p and q not in stopped
+                   for q in owners.get(x["id"], ()))
+
+    # a bonus paid inside a check: the part above the check's own size
+    over: dict[str, float] = {}
+    for p, took in took_of.items():
+        if p in stopped:
+            continue
+        over.update(check_overages(
+            [x for x in took if x["id"] not in cont
+             and not claimed_by_another(x, p)], payday_of,
+            [d for d in paydays[p] if d > since],
+            # a payday still ahead has not gone without its check
+            lambda d, p=p: d > until or checked(p, d)))
+    extra: dict[str, list[dict]] = {}
+    for x in deps:
+        if x["id"] in over:
+            extra.setdefault(x["key"], []).append(
+                dict(x, amount=over[x["id"]], over=True))
+            continue
+        if x["id"] in regular or moved_check(x):
+            continue
+        extra.setdefault(x["key"], []).append(x)
+    return extra, owners, sizes
+
+
+def quarterly_bonus(conn, checking_id: str | None, today: dt.date,
+                    claimants: list[dict],
+                    stopped: frozenset = frozenset()) -> dict | None:
+    """The next bonus of a payer whose income deposits beyond the regular
+    paycheck came about a quarter apart, as of the end of yesterday:
+    {"payer", "amount", "usual", "on", "due"} — half the median of its last
+    four, BONUS_LATE_DAYS after its usual date (the last arrival plus the
+    median gap) — or None. What is beyond the paycheck is
+    _beyond_paycheck's: a bonus paid under the paycheck's own name is
+    told apart by its pay period and its size, never its name, and one
+    paid inside the check by how far the check rose above its own size
+    (check_overages). `stopped`: the series whose money ended
+    (stopped_paychecks) — no bonus is learned from inside their checks.
+    None once the walked day has passed without it."""
+    if not checking_id:
+        return None
+    until = today - dt.timedelta(days=1)
+    since = until - dt.timedelta(days=BONUS_LOOKBACK_DAYS)
+    rows = conn.execute(
+        f"""SELECT t.id, t.date, t.amount, t.name, t.merchant_name,
+                  t.merchant_id::text AS merchant_id,
+                  {budget.MATCH_PAYEE_SQL} AS payee
+             FROM transactions t
+            WHERE t.account_id = %s AND t.removed = 0
+              AND COALESCE(t.pending, 0) = 0 AND t.amount <= %s
+              AND COALESCE(t.category_override, t.category_primary, '')
+                  = 'INCOME'
+              AND t.date > %s AND t.date <= %s
+            ORDER BY t.date, t.id""",
+        (checking_id, -BONUS_MIN, since, until)).fetchall()
+    deps = [_deposit(r) for r in rows]
+    extra, owners, sizes = _beyond_paycheck(deps, claimants, since, until,
+                                            stopped=stopped)
+    best = None
+    lo, hi = BONUS_GAP_DAYS
+    for key in sorted(extra):
+        xs = sorted(extra[key], key=lambda x: (x["date"], x["id"]))
+        # one arrival per day (a split deposit is one bonus)
+        days: dict[dt.date, float] = {}
+        for x in xs:
+            days[x["date"]] = days.get(x["date"], 0.0) + x["amount"]
+        seq = sorted(days.items())[-4:]
+        # the run of quarter-spaced arrivals ending at the latest
+        run = [seq[-1]]
+        for d, a in reversed(seq[:-1]):
+            if lo <= (run[0][0] - d).days <= hi:
+                run.insert(0, (d, a))
+            else:
+                break
+        if len(run) < BONUS_MIN_SEEN:
+            continue
+        gap = statistics.median((run[i + 1][0] - run[i][0]).days
+                                for i in range(len(run) - 1))
+        on = run[-1][0] + dt.timedelta(days=int(round(gap)))
+        due = on + dt.timedelta(days=BONUS_LATE_DAYS)
+        missed = due < today
+        if missed and due < today - dt.timedelta(days=BONUS_MISSED_SAY_DAYS):
+            continue
+        usual = round(statistics.median(a for _d, a in run), 2)
+        run_days = {d for d, _a in run}
+        # one name when the group's deposits can be matched under one
+        # (group_payers); otherwise its latest, as before
+        named = group_payers(xs)
+        cand = {"payer": named[0] if len(named) == 1 else xs[-1]["name"],
+                "usual": usual,
+                "amount": round(BONUS_SHARE * usual, 2), "on": on,
+                "due": due,
+                # the check sizes a bonus under a paycheck's own name was
+                # told apart from (bonus_arrived); none under its own name
+                "checks": sorted({c for x in xs if x["date"] in run_days
+                                  for p in owners.get(x["id"], ())
+                                  for c in sizes[p]}),
+                # the arrivals it was learned from: no other rule counts
+                # them (irregular_income's `skip`)
+                "ids": sorted(x["id"] for x in xs if x["date"] in run_days),
+                # its day passed without it: said, never walked
+                "missed": missed}
+        rank = (cand["missed"], cand["due"], cand["payer"])
+        if best is None or rank < (best["missed"], best["due"],
+                                   best["payer"]):
+            best = cand
+    return best
+
+
 # tenant -> (key, built forecast, expires at): the forecast a page's
 # requests share — Today, the Bills calendar and the Cash Flow tail each ask
 # for it, and the second asks while nothing it reads has been written.
@@ -3702,6 +4757,8 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
     amounts: dict[str, float] = {}
     # the days a paycheck lands in the walk (a payday payer's card rounds)
     paydays: set[dt.date] = set()
+    # each walked series' landing days (a bank transfer after payday)
+    series_days: dict[str, set[dt.date]] = {}
     # read a few days past the horizon: a payday just after it that falls
     # on a weekend or holiday lands inside it (payday_landing)
     paychecks = budget.upcoming_bill_occurrences(
@@ -3748,6 +4805,133 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
             estimated.add(label)
         events.append((day, amt, label))
         paydays.add(day)
+        series_days.setdefault(payee, set()).add(day)
+
+    # the bank's own transfers to savings (bank_sweeps), learned through
+    # yesterday: after each walked paycheck of a series, a fixed amount;
+    # at a month's start, what the walk's checking holds above a balance
+    # (each walk its own, in walk())
+    chk_id = None if no_checking else checking_pick(conn, cfg)[0]
+    until = today - dt.timedelta(days=1)
+    sweeps = {"payday": [], "month": [], "recent": 0.0}
+    if chk_id:
+        bkey, _p, bchk = yesterday_balances(conn, [], chk_id, today,
+                                            checking_bal)
+        past = {k: sorted({as_date(r["date"]) for r in rows
+                           if r["account_id"] == chk_id
+                           and as_date(r["date"]) <= until})
+                for k, rows in sorted(claims.items()) if k not in stopped}
+        sweeps = learned(
+            conn, cfg, today,
+            f"sweeps:{chk_id}:{bkey}:" + "|".join(sorted(past)),
+            lambda: bank_sweeps(
+                conn, cfg, chk_id, today, past, bchk,
+                {(d, _cents(a), acct) for hs in bills_paid([]).values()
+                 for d, a, acct in hs}))
+    for rule in sweeps["payday"]:
+        for day in sorted(series_days.get(rule["series"], ())):
+            d = day + dt.timedelta(days=int(rule["lag"]))
+            if d <= end:
+                events.append((d, -float(rule["amount"]), sweep_label(rule)))
+    # [(day of each month the walk sweeps, balance kept, label)]
+    month_caps = []
+    for rule in sweeps["month"]:
+        for y, m in budget.months_spanned(today + dt.timedelta(days=1), end):
+            d = dt.date(y, m, min(int(rule["day"]),
+                                  calendar.monthrange(y, m)[1]))
+            if today < d <= end:
+                month_caps.append((d, float(rule["keep"]),
+                                   sweep_label(rule)))
+    month_caps.sort()
+    caps_on: dict[dt.date, list[tuple[float, str]]] = {}
+    for cd, keep, lab in month_caps:
+        caps_on.setdefault(cd, []).append((keep, lab))
+
+    def bank_takes(d: dt.date, held: float) -> list[tuple[float, str]]:
+        """The month-start bank transfers of day `d` out of a checking
+        account that held `held` at the end of the day before, each with
+        its label: every one moves what checking still holds above the
+        balance it keeps, before anything else that day. The one rule
+        every walk and every payday-round decision applies."""
+        out = []
+        for keep, lab in caps_on.get(d, ()):
+            take = round(max(0.0, held - keep), 2)
+            if take > 0.005:
+                held -= take
+                out.append((take, lab))
+        return out
+
+    # deposits go to one rule each, in this order: a paycheck series
+    # (its matcher, or continuing it under another name), a bonus, then
+    # irregular income
+    claimants = budget._income_claimants(
+        conn, [p["occ"]["bill"] for p in paychecks], memo=memo)
+    walked_series = sorted(
+        {str(p["payee"]): p["occ"]["bill"] for p in paychecks
+         if p["payee"] not in stopped}.values(),
+        key=lambda b: str(b["payee"]))
+    # a bonus that came about every quarter beyond the paycheck
+    # (quarterly_bonus), learned through yesterday: half its usual size,
+    # a few days after it usually lands, labelled as an estimate
+    bonus_stopped = frozenset(str(k) for k in stopped)
+    bonus = (learned(
+        conn, cfg, today, f"bonus:{chk_id}:"
+        + "|".join(sorted(str(b["payee"]) for b in claimants)) + ":"
+        + "|".join(sorted(bonus_stopped)),
+        lambda: quarterly_bonus(conn, chk_id, today, claimants,
+                                bonus_stopped))
+        if chk_id else None)
+    bonus_ids = list((bonus or {}).get("ids") or [])
+    # a bonus whose day passed without it is said for a while, not walked
+    bonus_missed = ({"payer": bonus["payer"], "on": bonus["on"]}
+                    if bonus and bonus.get("missed") else None)
+    if bonus_missed:
+        bonus = None
+    # one that is landing — pending, dated today, or come early — is in
+    # the balance already
+    if bonus and bonus_arrived(
+            conn, chk_id, today,
+            bonus["on"] - dt.timedelta(days=BONUS_EARLY_DAYS), bonus,
+            claimants, bonus_stopped):
+        bonus = None
+    if bonus:
+        bday = max(bonus["due"], today + dt.timedelta(days=1))
+        if bday <= end:
+            label = f"{bonus['payer']}{BONUS_SUFFIX}"
+            events.append((bday, float(bonus["amount"]), label))
+            estimated.add(label)
+        else:
+            bonus = None
+
+    # income no paycheck series claims, at its slow pace
+    # (irregular_income), learned through yesterday: what 7 days of it
+    # bring at the end of every 7 days, the days left on the last day
+    irregular = (learned(
+        conn, cfg, today, f"irregular:{chk_id}:"
+        + "|".join(sorted(str(b["payee"]) for b in claimants)) + ":"
+        + "|".join(sorted(str(b["payee"]) for b in walked_series)) + ":"
+        + "|".join(bonus_ids),
+        lambda: irregular_income(conn, chk_id, today, claimants,
+                                 walked_series,
+                                 skip=frozenset(bonus_ids)))
+        if chk_id else None)
+    if irregular:
+        per_day = float(irregular["slow"]) / IRREGULAR_WINDOW_DAYS
+        # what of it already sits in today's balance (pending, or posted
+        # today) comes off the first weeks
+        held = arrived_since(conn, chk_id, today, today,
+                             set(irregular["payers"]),
+                             keys=frozenset(irregular.get("keys") or ()),
+                             claimants=claimants)
+        d = today
+        while d < end:
+            nxt = min(d + dt.timedelta(days=IRREGULAR_EVERY_DAYS), end)
+            amt = round(per_day * (nxt - d).days, 2)
+            take = min(held, amt)
+            held = round(held - take, 2)
+            if amt - take > 0.005:
+                events.append((nxt, round(amt - take, 2), IRREGULAR_LABEL))
+            d = nxt
 
     # --- daily burn rates ---------------------------------------------------
     st = budget.month_status(conn, today, memo=memo)
@@ -3769,13 +4953,15 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
     _sweep_goals = [g for g in hh_goals
                     if _savings.goal_mode(g) == "sweep"
                     and float(g.get("monthly_plan") or 0) > 0]
-    if _sweep_goals and st.get("plan_surplus") is not None:
+    _fp = plan_figures(st)
+    if _sweep_goals and _fp["surplus"] is not None:
         # the sweep lands at month END, so the current month's cap is the
         # surplus PROJECTED to that point (the standing surplus corrected
         # by today's pace variance — spending on-plan from here realizes
         # exactly it), not the smaller month-to-date accrual the Today
         # line quotes as "available so far"
-        cur_surplus = max(0.0, st["plan_surplus"] - (st.get("variance") or 0))
+        cur_surplus = max(0.0, _fp["surplus"]
+                          - (_fp["pace_variance"] or 0))
         # a future month is not this one: this month's surplus is built
         # from its own deposits (a third paycheck, a tax refund, a check
         # that has not landed yet), so the months after it take the
@@ -3853,9 +5039,20 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
     # today's effective envelope rate — feeds the reported burn `rate` only
     env_daily = env_by_day.get(today + dt.timedelta(days=1), 0.0)
 
+    # the income the walk counts as an estimate of what may come — the
+    # irregular income at its slow pace, the expected bonus — by day. No
+    # decision in a walk rests on it: every walk runs, and decides its
+    # month-start transfers, savings sweeps and card rounds, on the
+    # balance without it (`firm`, the walk a household gets if no estimate
+    # arrives); the drawn line is that same path plus the estimates
+    est_by_day: dict[dt.date, float] = {}
+    for d, amt, lab in events:
+        if is_estimate(lab, amt):
+            est_by_day[d] = est_by_day.get(d, 0.0) + amt
     by_day: dict[dt.date, float] = {}
-    for d, amt, _ in events:
-        by_day[d] = by_day.get(d, 0.0) + amt
+    for d, amt, lab in events:
+        if not is_estimate(lab, amt):
+            by_day[d] = by_day.get(d, 0.0) + amt
 
     card_by_day: dict[dt.date, float] = {}
     for d, amt, _ in card_events:
@@ -3869,22 +5066,37 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
         # `dated`, `env`: the walk's own checking events and envelope drip
         # (the card-aware walks pass theirs); `shown_rate` the spending
         # per day the walk reports when only part of `rate` is checking's
-        bal = start if start_val is None else start_val
+        start_bal = start if start_val is None else start_val
         dated = by_day if dated is None else dated
         env = env_by_day if env is None else env
-        # the chart anchors at TODAY's position — the
-        # walk itself still starts tomorrow (today's posted spend is
-        # already inside the starting balance)
-        dates = [today]
-        vals = [bal]
-        d = today
-        for _ in range(days):
-            d += dt.timedelta(days=1)
-            bal += dated.get(d, 0.0) - rate - env.get(d, 0.0)
-            if extra:
-                bal += extra.get(d, 0.0)
-            dates.append(d)
-            vals.append(bal)
+        # a month-start bank transfer moves what this walk's checking
+        # holds above its balance at the end of the day before; a walk
+        # that starts from checking less card balances reads it as checking
+        ck_off = checking_bal - start_bal
+
+        def run(out_on: dict[dt.date, float]):
+            # the chart anchors at TODAY's position — the walk itself
+            # still starts tomorrow (today's posted spend is already
+            # inside the starting balance); `out_on`: money the walk sends
+            # at the end of a day (the month-end sweeps, once decided)
+            bal = start_bal
+            dates, vals = [today], [bal]
+            banked: list[tuple[dt.date, float, str]] = []
+            d = today
+            for _ in range(days):
+                d += dt.timedelta(days=1)
+                for take, lab in bank_takes(d, bal + ck_off):
+                    bal -= take
+                    banked.append((d, -take, lab))
+                bal += dated.get(d, 0.0) - rate - env.get(d, 0.0)
+                if extra:
+                    bal += extra.get(d, 0.0)
+                if out_on:
+                    bal -= out_on.get(d, 0.0)
+                dates.append(d)
+                vals.append(bal)
+            return dates, vals, banked
+        dates, vals, banked = run({})
         # sweep pass, after the walk knows its own shape: each month-end
         # sweep is additionally capped so the walk's trough never moves —
         # a sweep goal only ever converts surplus the path can spare, so
@@ -3908,25 +5120,61 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
                     for i in range(idx, len(vals)):
                         vals[i] -= take
                     swept.append((due, -take, f"{name} (sweep savings)"))
-        lo_i = min(range(len(vals)), key=lambda i: vals[i])
-        # the balance ON the first-negative day — the walk can dip a little
-        # early and trough far deeper weeks later, and a message quoting
-        # min beside negative_date welds the wrong dollar to the wrong day
-        neg_i = next((i for i, v in enumerate(vals) if v < 0), None)
+        if swept and caps_on:
+            # a month-start bank transfer after a sweep moves only what
+            # the sweep left above its balance: walk again with the sweeps
+            # in, so each transfer is sized on the swept balance. Every
+            # day reads at most the sweeps lower than the walk they were
+            # decided on, so the trough rule above still holds
+            out_on: dict[dt.date, float] = {}
+            for dd, a, _p in swept:
+                out_on[dd] = out_on.get(dd, 0.0) - a
+            dates, vals, banked = run(out_on)
+        def low(vs: list[float]) -> dict:
+            lo_i = min(range(len(vs)), key=lambda i: vs[i])
+            # the balance ON the first-negative day — the walk can dip a
+            # little early and trough far deeper weeks later, and a message
+            # quoting min beside negative_date welds the wrong dollar to
+            # the wrong day
+            neg_i = next((i for i, v in enumerate(vs) if v < 0), None)
+            return {"min": round(vs[lo_i], 2),
+                    "min_date": dates[lo_i].isoformat(),
+                    "negative_date": (dates[neg_i].isoformat()
+                                      if neg_i is not None else None),
+                    "first_neg_amount": (round(vs[neg_i], 2)
+                                         if neg_i is not None else None)}
+        # every decision above was taken on the walk without the
+        # estimated income (est_by_day); the drawn line adds it back
+        firm_vals = vals
+        vals, held = [], 0.0
+        for i, (dd, v) in enumerate(zip(dates, firm_vals)):
+            if held and dd in caps_on:
+                # a month-start transfer moves the estimates that arrived
+                # before it too, whatever checking holds above its balance
+                f = firm_vals[i - 1] + ck_off
+                g = f + held
+                for take, _lab in bank_takes(dd, g):
+                    g -= take
+                for take, _lab in bank_takes(dd, f):
+                    f -= take
+                held = g - f
+            held += est_by_day.get(dd, 0.0) if dd > today else 0.0
+            vals.append(v + held)
         return {"series": [(dd.isoformat(), round(v, 2))
                            for dd, v in zip(dates, vals)],
-                "min": round(vals[lo_i], 2),
-                "min_date": dates[lo_i].isoformat(),
-                "negative_date": (dates[neg_i].isoformat()
-                                  if neg_i is not None else None),
-                "first_neg_amount": (round(vals[neg_i], 2)
-                                     if neg_i is not None else None),
+                **low(vals),
+                # its low without the irregular income and the expected
+                # bonus: what the notice and every low the page quotes read
+                "firm": low(firm_vals),
                 "end": round(vals[-1], 2),
                 "rate": round((rate if shown_rate is None else shown_rate)
                               + env_daily, 2),
                 # what this scenario actually swept, for the event list
                 "sweep_events": [(dd.isoformat(), round(a, 2), p)
-                                 for dd, a, p in swept]}
+                                 for dd, a, p in swept],
+                # the month-start bank transfers this walk made
+                "bank_events": [(dd.isoformat(), round(a, 2), p)
+                                for dd, a, p in banked]}
 
     # --- card spending leaves checking when the card is paid -------------
     # (specs/today-figures.md, "Card spending leaves checking when the
@@ -3985,8 +5233,9 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
         if ev in ck_events:
             ck_events.remove(ev)
     ck_by_day: dict[dt.date, float] = {}
-    for d, amt, _ in ck_events:
-        ck_by_day[d] = ck_by_day.get(d, 0.0) + amt
+    for d, amt, lab in ck_events:
+        if not is_estimate(lab, amt):
+            ck_by_day[d] = ck_by_day.get(d, 0.0) + amt
     shares = {k: v for k, v in (fpace.get("shares") or {}).items()
               if k == CHECKING or k in timing}
     share_ck = 1.0 - sum(v for k, v in shares.items() if k != CHECKING)
@@ -4158,8 +5407,9 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
                 today + dt.timedelta(days=1))
             pay_days = {max(business_days.add_business_days(p, 1), first)
                         for p in paydays | landed}
-            # checking as the walk will see it: its own events, its share
-            # of the spending and envelopes, and every card payment already
+            # checking as the walk will see it: the month-start bank
+            # transfers (bank_takes), its own events, its share of the
+            # spending and envelopes, and every card payment already
             # placed (the other cards' statements and lags, the pay-today
             # payoff)
             placed = dict(out_by_day)
@@ -4187,6 +5437,7 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
                 run = after
                 x = d + dt.timedelta(days=1)
                 while x < nxt and x <= end:
+                    run -= sum(t for t, _l in bank_takes(x, run))
                     run += step(x) - sum(e[2] for e in pool
                                          if e[2] > 0 and e[3] == x
                                          and id(e) not in mine)
@@ -4202,6 +5453,8 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
             d = today
             for _ in range(days):
                 d += dt.timedelta(days=1)
+                # the month-start bank transfer goes first, as in walk()
+                bal -= sum(t for t, _l in bank_takes(d, bal))
                 bal += step(d)
                 for e in pool:
                     if e[2] > 0 and e[3] <= d:
@@ -4303,10 +5556,14 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
         w["round_cards"] = {dd.isoformat(): cs
                             for dd, cs in round_cards.items()}
         names = {cid: t["name"] for cid, t in timing.items()}
+        # a payday round pays what the card will hold by then — today's
+        # balance plus the charges the walk expects until the round — so
+        # its row names the figure a projection, not what is owed today
         card_rows = sorted(
             ((day, -amt, f"{names[cid]} — "
               + ("paid in full" if kind == "payoff"
-                 else "paid after payday" if kind == "payday"
+                 else "projected balance, paid after payday"
+                 if kind == "payday"
                  else "usual payment" if kind == "carried"
                  else "statement due" if timing[cid]["due"]
                  else "card payment"))
@@ -4353,7 +5610,8 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
                  card_bills, key=lambda o: (o["due"], o["label"], o["planned"]))]
         w["checking_events"] = sorted(
             [(dd.isoformat(), round(a, 2), p) for dd, a, p in ck_events]
-            + w["sweep_events"], key=lambda e: (e[0], e[2], e[1]))
+            + w["sweep_events"] + w["bank_events"],
+            key=lambda e: (e[0], e[2], e[1]))
         return w
 
     plan = walk(plan_daily, start_val=checking_bal, extra=card_by_day)
@@ -4372,9 +5630,11 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
     pace_today = card_walk("usual", pace_daily, payoff=True)
     # the daily spending that keeps the usual walk at or above $0 through
     # the chart (slow_to_rate), when it dips
-    slow_to = (slow_to_rate(lambda r: card_walk("usual", r)["min"],
+    # decided on the walk without the estimated income (`firm`): advice
+    # that holds only if an estimate arrives is no advice
+    slow_to = (slow_to_rate(lambda r: card_walk("usual", r)["firm"]["min"],
                             pace_daily)
-               if pace_usual["negative_date"] else None)
+               if pace_usual["firm"]["negative_date"] else None)
     # the heavier-month line of each scenario: the same walk at the pace
     # times the household's own heavier-stretch factor
     heavy = learned(conn, cfg, today, "heavy",
@@ -4400,7 +5660,7 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
     # product shows as the realistic case
     events_out = ([(d.isoformat(), round(a, 2), p)
                    for d, a, p in sorted(events, key=lambda e: (e[0], e[2], e[1]))]
-                  + pace_usual["sweep_events"])
+                  + pace_usual["sweep_events"] + pace_usual["bank_events"])
     events_out.sort(key=lambda e: (e[0], e[2], e[1]))
     return {
         "start": round(start, 2), "days": days, "card_debt": round(card_debt, 2),
@@ -4412,6 +5672,21 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
         # stopped (stopped_paychecks), by payee, each with its last check
         "stopped_paychecks": [{"payee": k, "last": v.isoformat()}
                               for k, v in sorted(stopped.items())],
+        # the bank's own transfers to savings the walk moves (bank_sweeps)
+        "bank_sweeps": sweeps,
+        # income no paycheck series claims, walked at its slow pace
+        # (irregular_income), or None
+        # (the groups' keys are for matching here, not for the page)
+        "irregular_income": ({k: v for k, v in irregular.items()
+                              if k != "keys"} if irregular else irregular),
+        # the next quarterly bonus the walk counts (quarterly_bonus), with
+        # the day it is walked, or None
+        "quarterly_bonus": (dict(bonus, walked=max(
+            bonus["due"], today + dt.timedelta(days=1)))
+            if bonus else None),
+        # a bonus whose day passed without it, for BONUS_MISSED_SAY_DAYS:
+        # {payer, on}, or None
+        "bonus_missed": bonus_missed,
         # the window the pace was read over (forecast_pace)
         "pace_basis": {"basis": fpace["basis"], "days": fpace["days"],
                        "daily": round(pace_daily, 2)},
@@ -4453,7 +5728,8 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
         "pace_low": pace_low,
         "heavy": {k: {"series": w["series"], "min": w["min"],
                       "min_date": w["min_date"],
-                      "negative_date": w["negative_date"]}
+                      "negative_date": w["negative_date"],
+                      "firm": w["firm"]}
                   for k, w in heavy_walks.items()},
         "heavy_factor": heavy,
         # card spending a walk pays after its last day (the usual walk's)

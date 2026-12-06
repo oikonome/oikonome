@@ -1,8 +1,8 @@
 """On the Year page a sign means money kept or lost, nothing else.
 
-A judged month used to print its margin against the budget as "+$300"
+A judged month must not print its margin against the budget as "+$300"
 (red, overspent) beside a net month's "+$300" (green, kept), the same
-figure meaning opposite things. A judged cell now says "over by $X" or
+figure meaning opposite things. A judged cell says "over by $X" or
 "under by $X" in words, written by the server; only a net cell is signed.
 """
 import datetime as dt

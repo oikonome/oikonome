@@ -1,8 +1,8 @@
 -- The assistant keeps what it was asked and what it answered.
 --
--- The conversation used to live in the browser tab alone: a reload lost
--- it, the phone and the web never saw each other's questions, and a
--- chart drawn yesterday could not be found again. One row per answered
+-- A conversation that lives in the browser tab alone is lost on a
+-- reload, the phone and the web never see each other's questions, and a
+-- chart drawn yesterday cannot be found again. One row per answered
 -- question: who asked, when, the question, the prose, the validated
 -- chart/table blocks and the summaries that fed the answer. A failed or
 -- empty answer writes nothing. The household's own record, so every

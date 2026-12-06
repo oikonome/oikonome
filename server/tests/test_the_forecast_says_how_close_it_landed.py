@@ -10,6 +10,7 @@ invented."""
 import datetime as dt
 import json
 import random
+import re
 import unittest
 from unittest import mock
 
@@ -57,6 +58,63 @@ class TheSentences(unittest.TestCase):
                          "forecast landed within $250 of your real balance "
                          "4 times in 5.")
 
+    def test_the_quoted_low_is_said_only_once_enough_windows_close(self):
+        sc = {"horizon": 14, "within": 250.0, "window": "3 months",
+              "typical_horizon": None, "transfers_out": False, "bias": None,
+              "band": None, "first_night": "2026-01-01"}
+        # a score stored before the low was graded, and one whose windows
+        # have not passed the gate yet: nothing
+        self.assertIsNone(todayview.score_sentences(sc, TODAY)["low_text"])
+        early = {"n": 12, "span_days": 20, "independent": 1.3,
+                 "within": None, "typical": None, "held": None,
+                 "bias": None}
+        self.assertIsNone(todayview.score_sentences(
+            dict(sc, low=early), TODAY)["low_text"])
+
+    def test_the_quoted_low_in_words_once_enough_windows_close(self):
+        sc = {"horizon": 14, "within": 250.0, "window": "3 months",
+              "typical_horizon": None, "transfers_out": False, "bias": None,
+              "band": None, "first_night": "2026-01-01",
+              "low": {"n": 64, "span_days": 60, "age_days": 88,
+                      "independent": 2.5, "within": 300.0,
+                      "typical": 180.0, "held": 0.8, "bias": 95.5}}
+        out = todayview.score_sentences(sc, TODAY)
+        self.assertEqual(out["low_text"], "Over your last 13 weeks, the "
+                         "low point the forecast quoted was typically "
+                         "within $180 of your real low, and your real low "
+                         "usually stayed above it.")
+        # the weeks (counted back from today) and the figure are the
+        # data's
+        low = dict(sc["low"], age_days=50, typical=1300.0)
+        self.assertIn("Over your last 8 weeks, ", todayview.score_sentences(
+            dict(sc, low=low), TODAY)["low_text"])
+        self.assertIn("within $1,300 of", todayview.score_sentences(
+            dict(sc, low=low), TODAY)["low_text"])
+
+    def test_a_low_the_real_balance_mostly_fell_below_says_so(self):
+        sc = {"horizon": None, "typical_horizon": None, "bias": None,
+              "band": None, "first_night": "2026-01-01",
+              "low": {"n": 40, "span_days": 60, "age_days": 88,
+                      "independent": 2.5, "within": 400.0,
+                      "typical": 240.0, "held": 0.3, "bias": -160.0}}
+        out = todayview.score_sentences(sc, TODAY)
+        self.assertEqual(out["low_text"], "Over your last 13 weeks, the "
+                         "low point the forecast quoted was typically "
+                         "within $240 of your real low, and your real low "
+                         "usually came out below it.")
+
+    def test_a_low_the_real_balance_split_evenly_around_says_so(self):
+        sc = {"horizon": None, "typical_horizon": None, "bias": None,
+              "band": None, "first_night": "2026-01-01",
+              "low": {"n": 40, "span_days": 60, "age_days": 88,
+                      "independent": 2.5, "within": 400.0,
+                      "typical": 240.0, "held": 0.5, "bias": 0.0}}
+        out = todayview.score_sentences(sc, TODAY)
+        self.assertEqual(out["low_text"], "Over your last 13 weeks, the "
+                         "low point the forecast quoted was typically "
+                         "within $240 of your real low, and your real low "
+                         "came out above it about as often as below.")
+
     def test_the_first_weeks_and_a_new_household(self):
         self.assertIsNone(todayview.score_sentences(None, TODAY))
         sc = {"horizon": None, "first_night": (TODAY - dt.timedelta(
@@ -92,9 +150,10 @@ def _household(checking=5000.0):
     return conn
 
 
-def _plant_nights(conn, days, spread, *, miss=0.0, seed=1):
+def _plant_nights(conn, days, spread, *, miss=0.0, seed=1, low=None):
     """Kept nights whose 30-day (and every other) prediction landed within
-    `spread` of the next nights' balances."""
+    `spread` of the next nights' balances; with `low`, each night also
+    quoted a low that far under the (flat) real balance."""
     rng = random.Random(seed)
     first = TODAY - dt.timedelta(days=days)
     bal = {first + dt.timedelta(days=k): 5000.0 for k in range(days + 61)}
@@ -104,6 +163,8 @@ def _plant_nights(conn, days, spread, *, miss=0.0, seed=1):
                      + rng.uniform(-spread, spread)) * 100) for h in H]
         walks = {s: {"at": at, "cards_out": [0] * 5} for s in
                  ("usual", "now", "due", "low")}
+        if low is not None:
+            walks["usual"]["firm_min"] = round((bal[d] - low) * 100)
         conn.execute(
             "INSERT INTO forecast_nights (as_of, model, checking_id, "
             "start_checking, fresh, walks, pace) VALUES "
@@ -141,12 +202,14 @@ class WhatTheTodayPageSays(unittest.TestCase):
         sc = ctx["forecast_score"]
         # ninety days of 30-day misses are four separate stretches: the
         # frequency is the 14-day forecast's, the 30-day one its typical
-        self.assertRegex(sc["text"], r"^Over the last 3 months, the 14-day "
+        self.assertRegex(sc["text"], r"^Over your last \d+ weeks, the 14-day "
                          r"forecast landed within \$[\d,]+ of your real "
                          r"balance 4 times in 5\. Over your last \d+ weeks "
                          r"the 30-day forecast was typically within \$")
         self.assertEqual(sc["basis"], "own")
         self.assertIsNone(sc["note"])
+        # no quoted low kept on these nights: nothing said of it
+        self.assertIsNone(sc["low_text"])
         for s in ctx["scenarios"]:
             self.assertEqual(len(s["band"]["lo"]), len(s["series"]))
             self.assertEqual([d for d, _ in s["band"]["lo"]],
@@ -156,6 +219,80 @@ class WhatTheTodayPageSays(unittest.TestCase):
                 self.assertLessEqual(lo, v + 1e-6)
                 self.assertGreaterEqual(hi, v - 1e-6)
             self.assertEqual(s["band_text"], todayview.OWN_BAND_TEXT)
+
+    def test_the_typical_miss_counts_its_weeks_back_from_today(self):
+        conn = _household()
+        try:
+            _plant_nights(conn, 130, 150.0)
+            # the last three weeks not kept: the results the figure rests
+            # on reach back as far as before, so the period said does too
+            conn.execute("DELETE FROM forecast_nights WHERE as_of >= %s",
+                         (TODAY - dt.timedelta(days=21),))
+            ctx = _context(conn)
+            full = _household()
+            try:
+                _plant_nights(full, 130, 150.0)
+                whole = _context(full)["forecast_score"]["text"]
+            finally:
+                full.close()
+        finally:
+            conn.close()
+        text = ctx["forecast_score"]["text"]
+        weeks = re.search(r"Over your last (\d+) weeks the 30-day", text)
+        self.assertIsNotNone(weeks, text)
+        self.assertIn(f"Over your last {weeks.group(1)} weeks the 30-day",
+                      whole)
+
+    def test_the_frequency_counts_its_weeks_back_from_today(self):
+        conn = _household()
+        try:
+            _plant_nights(conn, 130, 150.0)
+            # the last three weeks not kept: the results the frequency
+            # rests on reach back as far as before, so the period said
+            # does too, though they are spread over fewer days
+            conn.execute("DELETE FROM forecast_nights WHERE as_of >= %s",
+                         (TODAY - dt.timedelta(days=21),))
+            gapped = _context(conn)["forecast_score"]["text"]
+            full = _household()
+            try:
+                _plant_nights(full, 130, 150.0)
+                whole = _context(full)["forecast_score"]["text"]
+            finally:
+                full.close()
+        finally:
+            conn.close()
+        weeks = re.search(r"^Over your last (\d+) weeks, the 14-day", whole)
+        self.assertIsNotNone(weeks, whole)
+        self.assertEqual(int(weeks.group(1)), 13)
+        # (fewer separate stretches: the frequency may be a shorter
+        # horizon's, over the same weeks)
+        self.assertRegex(gapped, rf"^Over your last {weeks.group(1)} weeks, "
+                         r"the \d+-day forecast landed within ")
+
+    def test_a_stored_frequency_without_the_age_keeps_its_window(self):
+        sc = {"horizon": 14, "within": 250.0, "window": "6 weeks",
+              "typical_horizon": None, "transfers_out": False, "bias": None,
+              "band": None, "first_night": "2026-01-01"}
+        self.assertEqual(todayview.score_sentences(sc, TODAY)["text"],
+                         "Over the last 6 weeks, the 14-day forecast landed "
+                         "within $250 of your real balance 4 times in 5.")
+        sc["age_days"] = 88
+        self.assertEqual(todayview.score_sentences(sc, TODAY)["text"],
+                         "Over your last 13 weeks, the 14-day forecast "
+                         "landed within $250 of your real balance 4 times "
+                         "in 5.")
+
+    def test_a_stored_score_without_the_age_keeps_its_weeks(self):
+        sc = {"horizon": None, "typical_horizon": 30, "typical": 600.0,
+              "typical_weeks": 11, "transfers_out": False, "bias": None,
+              "band": None, "first_night": "2026-01-01"}
+        self.assertEqual(todayview.score_sentences(sc, TODAY)["text"],
+                         "Over your last 11 weeks the 30-day forecast was "
+                         "typically within $600.")
+        sc["typical_age_days"] = 88
+        self.assertEqual(todayview.score_sentences(sc, TODAY)["text"],
+                         "Over your last 13 weeks the 30-day forecast was "
+                         "typically within $600.")
 
     def test_the_quiet_warning_reads_the_bands_low_edge(self):
         conn = _household(checking=2500.0)
@@ -190,7 +327,7 @@ class WhatTheTodayPageSays(unittest.TestCase):
     def test_the_emails_print_the_line_and_never_the_note(self):
         conn = _household()
         try:
-            _plant_nights(conn, 130, 150.0, miss=400.0)
+            _plant_nights(conn, 130, 150.0, miss=400.0, low=170.0)
             forecast.forget_learned()
             conn._memo = None
             st = report.gather(conn, TODAY, live=True)
@@ -205,10 +342,16 @@ class WhatTheTodayPageSays(unittest.TestCase):
         finally:
             conn.close()
         sc = ctx["forecast_score"]
-        for line in (sc["text"], sc["bias_text"]):
+        self.assertEqual(sc["low_text"], "Over your last 10 weeks, the "
+                         "low point the forecast quoted was typically "
+                         "within $170 of your real low, and your real low "
+                         "usually stayed above it.")
+        for line in (sc["text"], sc["bias_text"], sc["low_text"]):
             self.assertTrue(line)
             self.assertIn(line, plain)
             self.assertIn(line.replace("'", "&#39;"), html)
+        self.assertLess(plain.index(sc["bias_text"]),
+                        plain.index(sc["low_text"]))
         self.assertTrue(early["note"])
         self.assertNotIn("checks itself", plain2)
         self.assertNotIn("checks itself", html2)

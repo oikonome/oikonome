@@ -36,6 +36,7 @@ import logging
 import os
 
 from ..db import tenancy
+from ..envnum import env_int
 from ..sync import plaid
 from ..sync.base import get_access_token
 from .link_alert import _is_link_issue
@@ -45,13 +46,12 @@ log = logging.getLogger("oikonome.jobs")
 
 def reap_days() -> int:
     """Days of consecutive failure before an Item is released.
-    OIKONOME_PLAID_REAP_DAYS, default 30; 0 (or negative, or junk)
-    disables the reaper AND the orphan reconcile. It never stops the retry
-    of a release the household asked for (see `reap`)."""
-    try:
-        return int(os.environ.get("OIKONOME_PLAID_REAP_DAYS", "30"))
-    except ValueError:
-        return 0
+    OIKONOME_PLAID_REAP_DAYS, default 30; 0 (or negative) disables the
+    reaper AND the orphan reconcile. A value that is not a whole number is
+    logged and the default is used, as for every numeric knob — a typo
+    must not quietly leave failing connections billing. It never stops the
+    retry of a release the household asked for (see `reap`)."""
+    return env_int("OIKONOME_PLAID_REAP_DAYS", 30)
 
 
 def client_day_counts() -> dict:

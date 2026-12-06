@@ -79,6 +79,9 @@ export default function Transactions() {
   // flags only — works in both the month view and searches
   const [reimbF, setReimbF] = useState(sp.get("reimb") === "1");
   const [ownerF, setOwnerF] = useState(sp.get("owner") ?? "");
+  // whose the charge is: a person's id or "shared" (month view, like the
+  // owner lens it replaces once the household lists its people)
+  const [personF, setPersonF] = useState(sp.get("person") ?? "");
   // whose money the list shows: household + business (default — business
   // rows carry a named pill), household only, or business only. Business
   // rows never count toward the figures either way; this only decides
@@ -96,7 +99,7 @@ export default function Transactions() {
   // filter that is shaping what you are looking at.
   const [more, setMore] = useState(
     !!(sp.get("date_from") || sp.get("date_to") || sp.get("owner")
-       || sp.get("scope") || sp.get("channel") || sp.get("checks")
+       || sp.get("person") || sp.get("scope") || sp.get("channel") || sp.get("checks")
        || sp.get("reimb") === "1"));
   // month view renders a slice until asked for the rest: a few hundred
   // rows mounted in one pass is this page's own main-thread stall, and the
@@ -144,11 +147,12 @@ export default function Transactions() {
     setChecksF(sp.get("checks") === "1");
     setReimbF(sp.get("reimb") === "1");
     setOwnerF(sp.get("owner") ?? ""); setScopeF(sp.get("scope") ?? "");
+    setPersonF(sp.get("person") ?? "");
     // same rule as the mount state: a collapsed "more" panel must never
     // silently shape the results, so a link carrying one of its filters
     // opens it
     setMore(!!(sp.get("date_from") || sp.get("date_to") || sp.get("owner")
-               || sp.get("scope") || sp.get("channel") || sp.get("checks")
+               || sp.get("person") || sp.get("scope") || sp.get("channel") || sp.get("checks")
                || sp.get("reimb") === "1"));
     setPage(1); setShown(MONTH_CHUNK);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -182,6 +186,26 @@ export default function Transactions() {
   // paged, totalled list rather than the month browse
   const searching = !!(live || acct || cat || bucket || spend || df || dt_
                        || channelF || checksF);
+  // the household's people: once it lists any, the person filter takes
+  // the old owner lens's place
+  const peopleQ = useQuery({ queryKey: ["people"], queryFn: api.people });
+  // a person filter rides along only while by person is shown (or not yet
+  // known): the server refuses one otherwise, and a stale ?person= — a
+  // bookmark, a link, a person archived in another tab — would leave the
+  // whole ledger in error with its control hidden
+  const personOn = !!personF && (peopleQ.data
+    ? peopleQ.data.shown === true : !peopleQ.isError);
+  // once the server says by person is off, the filter is dropped, so it
+  // cannot come back on its own later (mobile same)
+  const peopleOff = !!peopleQ.data && peopleQ.data.shown !== true;
+  useEffect(() => { if (peopleOff && personF) setPersonF(""); },
+            [peopleOff, personF]);
+  // the mirror: an owner label filter set before a second person was
+  // added has no control once people are shown, so it is dropped
+  const peopleShown = peopleQ.data?.shown === true;
+  const ownerOn = !!ownerF && !peopleShown;
+  useEffect(() => { if (peopleShown && ownerF) setOwnerF(""); },
+            [peopleShown, ownerF]);
   const params: Record<string, string> = {
     ...(spend
       // a Spending figure IS the query: the server names its rows, and
@@ -211,7 +235,8 @@ export default function Transactions() {
     ...(bucket || spend || (counted && cat) ? {} : {
       ...(reimbF ? { reimb: "1" } : {}),
       // owner filter is a month-view lens (search path is owner-agnostic)
-      ...(ownerF && !searching ? { owner: ownerF } : {}),
+      ...(ownerOn && !searching ? { owner: ownerF } : {}),
+      ...(personOn && !searching ? { person: personF } : {}),
       ...(scopeF ? { scope: scopeF } : {}),
     }),
   };
@@ -220,7 +245,7 @@ export default function Transactions() {
     Object.entries(params).filter(([k]) => k !== "page")).toString();
   // A large ledger takes a few seconds before the file starts, and a
   // plain link gives no sign anything is happening, so a second click
-  // (or CSV then XLSX) used to start a second export beside the first.
+  // (or CSV then XLSX) would start a second export beside the first.
   // The download runs through fetch instead, with both links standing
   // down until it lands; the server also answers a second one with 429.
   const [exporting, setExporting] = useState<"csv" | "xlsx" | null>(null);
@@ -267,6 +292,10 @@ export default function Transactions() {
   const accts = useQuery({ queryKey: ["accounts"], queryFn: api.accounts });
   const noAccounts = useNoAccounts();
   const owners = useQuery({ queryKey: ["owners"], queryFn: api.owners });
+  const livePeople = (peopleQ.data?.people ?? []).filter((p) => !p.archived);
+  // by person is shown only when the server says so (two or more active
+  // people); a reply without `shown` is an older server: not shown
+  const byPerson = peopleQ.data?.shown === true;
   // count pill on the awaiting-reimbursement door. The business count that
   // sat beside it is gone: the Business tab is where that number lives,
   // and here it read as a claim about the month on screen.
@@ -349,7 +378,8 @@ export default function Transactions() {
   };
   // count of the filters hiding behind "more", so a collapsed panel can
   // never silently shape the results
-  const moreN = [df, dt_, ownerF, scopeF, channelF].filter(Boolean).length
+  const moreN = [df, dt_, ownerOn, personOn, scopeF, channelF]
+    .filter(Boolean).length
     + (reimbF ? 1 : 0) + (checksF ? 1 : 0);
   const rows = useMemo(() => query.data?.rows ?? [], [query.data]);
   // a stable slice identity lets the memoized table skip re-rendering when
@@ -358,6 +388,17 @@ export default function Transactions() {
   const monthRows = useMemo(
     () => (searching ? rows : rows.slice(0, shown)),
     [rows, searching, shown]);
+  // each day's rows in the whole month the page holds, so a day "show
+  // more" has cut names its part. A search page is the server's slice:
+  // its days' whole counts are the server's (day_rows, from the query its
+  // whole-day spend comes from), so a day the page boundary cuts says so
+  // too; an older server sends none and the rows sent are the count.
+  const dayRows = useMemo(() => {
+    if (searching) return query.data?.day_rows;
+    const n: Record<string, number> = {};
+    for (const r of rows) n[r.date.slice(0, 10)] = (n[r.date.slice(0, 10)] ?? 0) + 1;
+    return n;
+  }, [rows, searching, query.data]);
   // rendering a few hundred ledger rows in one synchronous pass is this
   // page's measured main-thread stall — deferring the table's copy of the
   // rows lets React time-slice that work (and keep showing the previous
@@ -375,13 +416,19 @@ export default function Transactions() {
     return () => cancelAnimationFrame(id);
   }, [shownTarget, shown, searching, tableRows]);
 
-  // the primary checking balance heads the ledger: the account the cash
-  // forecast starts from (the live pin, else the largest-balance pick),
-  // available balance first like the runway. Nothing when the household
-  // has no checking account; "balance not set" when the row has none yet
-  const primary = accts.data?.primary_checking_id
-    ? accts.data.accounts.find((a) => a.id === accts.data!.primary_checking_id)
+  // the primary checking balance heads the ledger: the account the
+  // household chose, as the server names it (ledger_checking_id),
+  // available balance first like the runway. While Today asks for a pick
+  // the header asks the same (ledger_checking_ask) and names no account.
+  // Nothing when the household has no checking account; "balance not
+  // set" when the row has none yet. older-server path: stands in for
+  // `ledger_checking_id` — the forecast's start account, as it always read
+  const headerId = accts.data?.ledger_checking_id !== undefined
+    ? accts.data.ledger_checking_id : accts.data?.primary_checking_id;
+  const primary = headerId
+    ? accts.data?.accounts.find((a) => a.id === headerId)
     : undefined;
+  const checkingAsk = primary ? null : (accts.data?.ledger_checking_ask ?? null);
   const primaryBal = primary
     ? (primary.balance_available ?? primary.balance_current) : null;
 
@@ -404,6 +451,10 @@ export default function Transactions() {
               {primaryBal == null ? "balance not set" : money(primaryBal)}
             </span>
           </Link>
+        )}
+        {checkingAsk && (
+          <Link to="/accounts" className="sub" style={{ color: "var(--amber)" }}>
+            {checkingAsk}</Link>
         )}
         <WaitingBadge />
         {canEdit(me) && <SnapReceiptButton />}
@@ -618,7 +669,7 @@ export default function Transactions() {
                   server's figure, spending only (card payments, transfers
                   and money in count nothing; a business's spending when
                   every listed row is a business's), as the phone prints it */}
-              {(ownerF || scopeF || reimbF) && query.data?.mode === "month" && (
+              {(ownerOn || personOn || scopeF || reimbF) && query.data?.mode === "month" && (
                 <> · <b style={{ color: "var(--ink)" }}>
                   {money(query.data.listed_spend)}</b>{" "}
                   {listedSpendWord(query.data.listed_scope)}</>
@@ -774,7 +825,18 @@ export default function Transactions() {
             <label className="mut" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
               to <input type="date" value={dt_}
                         onChange={(e) => set(setDt)(e.target.value)} /></label>
-            {(owners.data?.owners.length ?? 0) > 0 && (
+            {byPerson && (
+              <select aria-label="Person" value={personF}
+                      style={{ maxWidth: "9rem", fontSize: 12 }}
+                      title="whose the charge is (month view)"
+                      onChange={(e) => { leaveScope(); setPersonF(e.target.value); setPage(1); }}>
+                <option value="">all people</option>
+                {livePeople.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>))}
+                <option value="shared">Shared</option>
+              </select>
+            )}
+            {!byPerson && (owners.data?.owners.length ?? 0) > 0 && (
               <select aria-label="Owner" value={ownerF} style={{ maxWidth: "9rem", fontSize: 12 }}
                       title="owner lens — whose money (month view)"
                       onChange={(e) => { leaveScope(); setOwnerF(e.target.value); setPage(1); }}>
@@ -833,7 +895,7 @@ export default function Transactions() {
             action: the way out is the filter just used; "Connect or
             import" only when the household has no accounts at all */}
         {query.data && rows.length === 0 && (
-          searching || ownerF || scopeF || reimbF
+          searching || ownerOn || personOn || scopeF || reimbF
             ? <EmptyState title={EMPTY_LINES.filtered} />
             : noAccounts ? <NoAccountsLine />
             : <EmptyState title={EMPTY_LINES.monthNoTransactions} />
@@ -842,7 +904,7 @@ export default function Transactions() {
             is the one surface where a day divider is structure */}
         {query.data && rows.length > 0 && (
           <TxnTable rows={tableRows} showAccount={!acct} dayGroups
-                    daySpend={query.data?.day_spend} />
+                    daySpend={query.data?.day_spend} dayRows={dayRows} />
         )}
         {!searching && rows.length > monthRows.length && (
           <div className="sub" style={{ marginTop: ".6rem", display: "flex",

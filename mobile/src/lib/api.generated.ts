@@ -393,6 +393,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/accounts/{account_id}/person": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["account_person_set_api_accounts__account_id__person_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/accounts/{account_id}/remove": {
         parameters: {
             query?: never;
@@ -1065,6 +1081,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/business/entities/{entity_id}/equity/{movement_id}/pairing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["equity_pairing_answer_api_business_entities__entity_id__equity__movement_id__pairing_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/business/entities/{entity_id}/estimated-tax": {
         parameters: {
             query?: never;
@@ -1353,6 +1385,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/business/paycheck-series": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["se_paycheck_series_api_business_paycheck_series_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/business/summary": {
         parameters: {
             query?: never;
@@ -1571,6 +1619,22 @@ export interface paths {
         get: operations["debt_plan_api_api_debt_plan_get"];
         put?: never;
         post: operations["debt_plan_save_api_api_debt_plan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/debt-plan/same-payment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["debt_same_payment_api_api_debt_plan_same_payment_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3081,6 +3145,214 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["people_list_api_people_get"];
+        put?: never;
+        post: operations["people_add_api_people_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["people_accounts_api_people_accounts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/amazon-accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["people_amazon_accounts_api_people_amazon_accounts_get"];
+        put?: never;
+        post: operations["people_amazon_account_set_api_people_amazon_accounts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/card-users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["people_card_users_api_people_card_users_get"];
+        put?: never;
+        post: operations["people_card_user_set_api_people_card_users_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/order": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["people_order_api_people_order_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/roles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["people_roles_api_people_roles_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["people_rules_api_people_rules_get"];
+        put?: never;
+        post: operations["people_rule_set_api_people_rules_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/rules/{rule_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["people_rule_delete_api_people_rules__rule_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/rules/{rule_id}/enabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["people_rule_enabled_api_people_rules__rule_id__enabled_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/rules/{rule_id}/seen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["people_rule_seen_api_people_rules__rule_id__seen_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/{person_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["people_edit_api_people__person_id__post"];
+        delete: operations["people_remove_api_people__person_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/{person_id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["people_archive_api_people__person_id__archive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/{person_id}/unarchive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["people_unarchive_api_people__person_id__unarchive_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/receipts": {
         parameters: {
             query?: never;
@@ -3473,6 +3745,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["cashflow_flow_api_reports_cashflow_flow_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/reports/cashflow/people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["cashflow_people_api_reports_cashflow_people_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4169,6 +4457,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/transactions/{txn_id}/people": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["txn_people_set_api_transactions__txn_id__people_post"];
+        delete: operations["txn_people_clear_api_transactions__txn_id__people_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/transactions/{txn_id}/receipt": {
         parameters: {
             query?: never;
@@ -4720,6 +5024,52 @@ export interface components {
             /** Owner */
             owner: string | null;
         };
+        /**
+         * AccountPersonInput
+         * @description POST /api/accounts/{id}/person: a person's id, or null / "shared"
+         *     for Shared on purpose. Any member of a linked group may be named: the
+         *     answer is the whole group's. `count` false (the setup) saves at once
+         *     without counting the charges it moves; `dry_run` is a count, so it
+         *     cannot be sent with `count` false.
+         */
+        AccountPersonInput: {
+            /**
+             * Count
+             * @default null
+             */
+            count?: boolean | null;
+            /**
+             * Dry Run
+             * @default null
+             */
+            dry_run?: boolean | null;
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+        };
+        /** AccountPersonSet */
+        AccountPersonSet: {
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /** Saved */
+            saved: boolean;
+            /**
+             * Would Move
+             * @description charges whose people the change moves; null when not counted
+             * @default null
+             */
+            would_move?: number | null;
+        };
         /** AccountRemove */
         AccountRemove: {
             /**
@@ -4848,6 +5198,23 @@ export interface components {
         AccountsData: {
             /** Accounts */
             accounts: components["schemas"]["Account"][];
+            /**
+             * Ledger Checking Ask
+             * @description the header's words in place of an account: Today's own checklist
+             *     step, "Pick your primary checking", while no live pin exists
+             * @default null
+             */
+            ledger_checking_ask?: string | null;
+            /**
+             * Ledger Checking Id
+             * @description the account the Transactions header names as the household's
+             *     checking: only one the household chose (a live pin), never the
+             *     forecast's fall-through guess. Null with `ledger_checking_ask` set
+             *     while Today asks for a pick; both null with no checking account. An
+             *     older server sends neither, and the header reads primary_checking_id
+             * @default null
+             */
+            ledger_checking_id?: string | null;
             /** Primary Checking Id */
             primary_checking_id: string | null;
             /** Primary Pin Unused */
@@ -5078,6 +5445,70 @@ export interface components {
             /** Zero Day */
             zero_day: boolean;
         };
+        /**
+         * AmazonAccountInput
+         * @description POST /api/people/amazon-accounts: a person's id, or null / "shared"
+         *     for Shared on purpose, for the Amazon account `account`; with
+         *     `dry_run`, nothing is saved and `would_move` says how many charges
+         *     would change person.
+         */
+        AmazonAccountInput: {
+            /** Account */
+            account: string;
+            /**
+             * Dry Run
+             * @default null
+             */
+            dry_run?: boolean | null;
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /**
+             * Starts
+             * @description the first day the answer holds (YYYY-MM-DD); null or absent: every
+             *     order, and an earlier start day is cleared
+             * @default null
+             */
+            starts?: string | null;
+            /**
+             * Version
+             * @description the account's version as listed: an answer changed since (in
+             *     another tab, or on another device) is refused 409, nothing saved
+             * @default null
+             */
+            version?: string | null;
+        };
+        /** AmazonAccountSet */
+        AmazonAccountSet: {
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /** Saved */
+            saved: boolean;
+            /**
+             * Starts
+             * @default null
+             */
+            starts?: string | null;
+            /**
+             * Version
+             * @description the saved answer's version, what the next save sends (a dry run:
+             *     none)
+             * @default null
+             */
+            version?: string | null;
+            /** Would Move */
+            would_move: number;
+        };
         /** AmazonItems */
         AmazonItems: {
             /** Count */
@@ -5175,6 +5606,12 @@ export interface components {
             fixed: components["schemas"]["AnnualBucket"];
             food: components["schemas"]["AnnualBucket"];
             other: components["schemas"]["AnnualBucket"];
+            /**
+             * @description everyday spending against each budgeted month's own plan, whichever
+             *     way the month was budgeted
+             * @default null
+             */
+            variable?: components["schemas"]["AnnualBucket"] | null;
         };
         /** ApiToken */
         ApiToken: {
@@ -5515,6 +5952,13 @@ export interface components {
             /** Net */
             net: number;
             /**
+             * Questions
+             * @description owner transfers waiting for the person to say whether a movement
+             *     recorded by hand is the same money (Capital.questions)
+             * @default 0
+             */
+            questions?: number;
+            /**
              * Reconcile
              * @description why capital and net assets differ, in the sentences every surface
              *     prints
@@ -5602,7 +6046,9 @@ export interface components {
             disabled: boolean;
             /**
              * Due Label
-             * @description the Due column: "today", "tomorrow", else the date MM/DD/YY
+             * @description the Due column: "today", "tomorrow", else the date MM/DD/YY, and
+             *     for a bill due on a weekend or a bank holiday the day it posts
+             *     ("tomorrow · posts 11/30", the cash forecast's day)
              *     (api_bills.due_words); null on a closed month, an envelope or a row
              *     with no due date
              * @default null
@@ -5676,6 +6122,14 @@ export interface components {
             /** Payee */
             payee: string;
             /**
+             * @description with two or more people, a spending bill with a payment: whose its
+             *     payments are, decided by the rules that decide every charge — over
+             *     the month's payments, else its last matched payment. Absent for
+             *     income, for a bill never paid and below two people
+             * @default null
+             */
+            people_tag?: components["schemas"]["BillPeopleTag"] | null;
+            /**
              * Period Frac
              * @description an envelope's bar: how full its pool is, 0..1
              *     (budget.envelope_frac); null on a bill that is not an envelope
@@ -5688,6 +6142,67 @@ export interface components {
             period_months: number | null;
             /** Period Used */
             period_used: number | null;
+            /**
+             * Person
+             * @description with two or more people: the answer all the bill's store rules
+             *     agree on (a person's id or "shared"), else null
+             * @default null
+             */
+            person?: string | null;
+            /**
+             * Person Categories
+             * @description with two or more people, on a bill that pays no store and counts
+             *     every charge of its category (a category pool): the stored categories
+             *     it counts, each with its category rule's answer. Absent otherwise
+             * @default null
+             */
+            person_categories?: components["schemas"]["BillCategory"][] | null;
+            /**
+             * Person Part
+             * @description with a person filter: that person's part of `paid_amount` (each
+             *     bill's people and Shared add up to it to the cent)
+             * @default null
+             */
+            person_part?: number | null;
+            /**
+             * Person Split
+             * @description while every rule is on and says the same split: that split (the
+             *     state stays "mixed", which is all an older client knows of a split)
+             * @default null
+             */
+            person_split?: components["schemas"]["SharePart"][] | null;
+            /**
+             * Person State
+             * @description with two or more people: what the bill's stores (else its
+             *     categories) say together — "person" / "shared" (`person` names it)
+             *     when every rule is on and says it, "unset" when none has a rule,
+             *     "mixed" when they differ or a rule is a split or paused
+             * @default null
+             */
+            person_state?: ("person" | "shared" | "unset" | "mixed") | null;
+            /**
+             * Person Stores
+             * @description with two or more people: the stores the bill pays, each with its
+             *     store rule's answer (a bill names no one; its payments follow their
+             *     store's rule). Empty for a bill matched by its words alone, which has
+             *     no store to name; absent below two people
+             * @default null
+             */
+            person_stores?: components["schemas"]["BillStore"][] | null;
+            /**
+             * Person Text
+             * @description with a person filter: the part in words, "Sam's part $35.00 of
+             *     $70.00"
+             * @default null
+             */
+            person_text?: string | null;
+            /**
+             * Person Unplaced
+             * @description Shared only: the paid figure went wholly to Shared because no
+             *     counted charge carries it
+             * @default false
+             */
+            person_unplaced?: boolean;
             /** Pool */
             pool: number | null;
             /**
@@ -5736,6 +6251,31 @@ export interface components {
             status_tone: ("neg" | "pos" | "warn") | null;
             /** Sub */
             sub: string;
+        };
+        /**
+         * BillCategory
+         * @description One category a category-pool bill counts, and whose its category
+         *     rule says every charge in it is.
+         */
+        BillCategory: {
+            /**
+             * Answer
+             * @description the category rule's answer: a person's id, "shared", or null for
+             *     no rule in force (or a split between people)
+             * @default null
+             */
+            answer?: string | null;
+            /**
+             * Category
+             * @description the stored category, as a category rule keys it
+             */
+            category: string;
+            /**
+             * @description the category's rule as the rules list shows it; its version is
+             *     what a change through the rules door sends back
+             * @default null
+             */
+            rule?: components["schemas"]["PeopleRule"] | null;
         };
         /** BillDelete */
         BillDelete: {
@@ -5795,6 +6335,28 @@ export interface components {
             fee_total: number;
             /** Income */
             income: boolean;
+            /**
+             * Loan Account Id
+             * @description the loan this bill pays down (the Debt page walks it at the bill's
+             *     pace); null: none, or a link to a loan that is no longer open
+             * @default null
+             */
+            loan_account_id?: string | null;
+            /**
+             * Loan Part
+             * @description of each payment, the dollars the household says go to the loan
+             *     itself (not escrow, tax or insurance); null: not said, and the Debt
+             *     page does not use the link
+             * @default null
+             */
+            loan_part?: number | null;
+            /**
+             * Loans
+             * @description the open loans the bill editor's "This bill pays down" picker
+             *     offers
+             * @default []
+             */
+            loans?: components["schemas"]["LoanChoice"][];
             /** Match Category */
             match_category: boolean;
             /** Merchant */
@@ -5874,6 +6436,33 @@ export interface components {
         BillPayee: {
             /** Payee */
             payee: string;
+        };
+        /**
+         * BillPeopleTag
+         * @description Whose a bill's payments are, as the tag beside its name.
+         */
+        BillPeopleTag: {
+            /**
+             * Label
+             * @description the words: "Sam", "Shared", or the names joined, largest share
+             *     first ("Sam + Shared")
+             */
+            label: string;
+            /**
+             * Members
+             * @description the people's ids in the tag, Shared left out
+             */
+            members: string[];
+            /**
+             * Parts
+             * @description the tag's people in its order, each with their colour
+             */
+            parts: components["schemas"]["BillTagPart"][];
+            /**
+             * Shared
+             * @description whether Shared holds a part
+             */
+            shared: boolean;
         };
         /** BillProposal */
         BillProposal: {
@@ -5989,6 +6578,20 @@ export interface components {
              */
             income?: boolean | null;
             /**
+             * Loan Account Id
+             * @description the loan this bill pays down; "" or null clears it (and its part),
+             *     absent keeps it
+             * @default null
+             */
+            loan_account_id?: string | null;
+            /**
+             * Loan Part
+             * @description of each payment, the dollars that go to the loan itself; "" or null
+             *     clears it, absent keeps it
+             * @default null
+             */
+            loan_part?: number | string | null;
+            /**
              * Match Category
              * @default null
              */
@@ -6046,6 +6649,45 @@ export interface components {
              * @default false
              */
             restored?: boolean;
+        };
+        /**
+         * BillStore
+         * @description One store a bill pays, and whose its store rule says every charge
+         *     there is.
+         */
+        BillStore: {
+            /**
+             * Answer
+             * @description the store rule's answer: a person's id, "shared", or null for no
+             *     rule in force (or a split between people)
+             * @default null
+             */
+            answer?: string | null;
+            /** Merchant Id */
+            merchant_id: string;
+            /** Name */
+            name: string;
+            /**
+             * @description the store's rule as the rules list shows it; its version is what a
+             *     change through the rules door sends back
+             * @default null
+             */
+            rule?: components["schemas"]["PeopleRule"] | null;
+        };
+        /**
+         * BillTagPart
+         * @description One person (or Shared) in a bill's people tag.
+         */
+        BillTagPart: {
+            /** Colour */
+            colour: string | null;
+            /**
+             * Member
+             * @description a person's id; null for Shared
+             */
+            member: string | null;
+            /** Name */
+            name: string;
         };
         /** BillToggle */
         BillToggle: {
@@ -6235,6 +6877,12 @@ export interface components {
             month_calendar?: components["schemas"]["BillsCalendarDay"][] | null;
             /** Month Final */
             month_final: boolean;
+            /**
+             * @description with `person=`: the person the list is filtered by and the sum of
+             *     their parts
+             * @default null
+             */
+            person?: components["schemas"]["BillsPerson"] | null;
             /** Proposals */
             proposals: components["schemas"]["BillProposal"][];
             totals: components["schemas"]["BillsTotals"];
@@ -6344,6 +6992,39 @@ export interface components {
             payee: string;
             /** Y */
             y: number;
+        };
+        /**
+         * BillsPerson
+         * @description The person a Bills list is filtered by.
+         */
+        BillsPerson: {
+            /**
+             * Income Text
+             * @description that sum in words, null when none of the month's income is theirs
+             * @default null
+             */
+            income_text?: string | null;
+            /**
+             * Income Total
+             * @description the sum of the person's parts of the listed income rows' received
+             *     figures
+             * @default null
+             */
+            income_total?: number | null;
+            /**
+             * Member
+             * @description the person's id, or the word shared
+             */
+            member: string;
+            /** Name */
+            name: string;
+            /**
+             * Total
+             * @description the sum of the person's parts of the listed bills
+             */
+            total: number;
+            /** Total Text */
+            total_text: string;
         };
         /**
          * BillsTable
@@ -6511,12 +7192,30 @@ export interface components {
             /** Note */
             note: string | null;
             /**
+             * @description on an owner transfer: the movement recorded by hand taken to be
+             *     its record (books.cover_owner_transfers), or null
+             * @default null
+             */
+            owner_covered?: components["schemas"]["OwnerCover"] | null;
+            /**
              * Owner Recorded
              * @description the equity movement recorded for this row, if any (contribution,
              *     draw, distribution, reimbursement)
              * @default null
              */
             owner_recorded?: string | null;
+            /**
+             * Owner Recorded Id
+             * @description the id of the movement in `owner_recorded`
+             * @default null
+             */
+            owner_recorded_id?: string | null;
+            /**
+             * @description on a recorded owner transfer: the movement recorded by hand that
+             *     repeats it, or null
+             * @default null
+             */
+            owner_repeated?: components["schemas"]["OwnerRepeat"] | null;
             /**
              * Paid Personally
              * @description the row sits on an account that is not the business's
@@ -6536,6 +7235,15 @@ export interface components {
             role?: ("cost" | "revenue" | "refund" | "owner_in" | "owner_out" | "owner_side" | "internal" | "card_payment" | "owner_tax") | null;
             /** Sched C Line */
             sched_c_line: string | null;
+            /**
+             * Undecided
+             * @description a cost that still needs its Schedule C decision — no class, or
+             *     operating with no line — exactly the rows the Overview counts as
+             *     unclassified; a row with no class still counts in `effective_bucket`,
+             *     and the clients say that bucket was not chosen
+             * @default false
+             */
+            undecided?: boolean;
         };
         /** BizTxns */
         BizTxns: {
@@ -6849,6 +7557,43 @@ export interface components {
             /** Name */
             name: string;
         };
+        /**
+         * BudgetPerson
+         * @description One person's part of the month's spent figures (the Budget page's
+         *     "Spent by person"); `total` is their part of `variable_actual`.
+         */
+        BudgetPerson: {
+            /** Colour */
+            colour: string | null;
+            /** Member */
+            member: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Note
+             * @description the words to print beside an unplaced part, else null
+             */
+            note: string | null;
+            /**
+             * Rows
+             * @description this person's part of each plan row's actual, in the order of
+             *     `plan_rows`; null for a row that is no one's spending (Savings, the
+             *     plan's excess)
+             */
+            rows: (number | null)[];
+            /**
+             * Total
+             * @description this part of the page's total: on Spending the sum of its parts of
+             *     each category, on Budget its part of the variable spending
+             */
+            total: number;
+            /**
+             * Unplaced
+             * @description Shared only: a figure went wholly to Shared because no counted
+             *     charge carries it
+             */
+            unplaced: boolean;
+        };
         /** BudgetSnapshot */
         BudgetSnapshot: {
             /**
@@ -6857,6 +7602,14 @@ export interface components {
              * @default 0
              */
             bills_monthly?: number;
+            /**
+             * Budget Mode
+             * @description one_number: the month was judged against its income less bills
+             *     less savings; the category figures were not in use
+             * @default categories
+             * @enum {string}
+             */
+            budget_mode?: "categories" | "one_number";
             /** Captured At */
             captured_at: string;
             /** Food Monthly */
@@ -7335,6 +8088,14 @@ export interface components {
              * @description on, and nobody receiving it
              */
             warn: boolean;
+            /**
+             * Why
+             * @description beside a cadence nobody receives, what keeps the recipient list's
+             *     addresses off it, in words ("your address is muted, an invite is not
+             *     accepted yet"); absent when the list names nothing
+             * @default null
+             */
+            why?: string | null;
         };
         /**
          * CalendarData
@@ -7416,8 +8177,63 @@ export interface components {
              * @default 0
              */
             paid_personally?: number;
+            /**
+             * Questions
+             * @description owner transfers waiting for the person to say whether a movement
+             *     recorded by hand is the same money; the figures already count each
+             *     such pair once
+             * @default 0
+             */
+            questions?: number;
             /** Reimbursements */
             reimbursements: number;
+        };
+        /**
+         * CardUserInput
+         * @description POST /api/people/card-users: a person's id, or null / "shared" for
+         *     Shared on purpose, for the card user `token` on the card `account_id`
+         *     (any copy of a linked card).
+         */
+        CardUserInput: {
+            /** Account Id */
+            account_id: string;
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /** Token */
+            token: string;
+        };
+        /** CardUserLatest */
+        CardUserLatest: {
+            /**
+             * Amount
+             * @description positive: money out
+             */
+            amount: number;
+            /** Date */
+            date: string;
+            /**
+             * What
+             * @description the merchant, else the bank's words
+             */
+            what: string;
+        };
+        /** CardUserSet */
+        CardUserSet: {
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /** Saved */
+            saved: boolean;
         };
         /**
          * CashBand
@@ -7596,6 +8412,15 @@ export interface components {
              * @default null
              */
             card_debt?: number | null;
+            /**
+             * Depends On
+             * @description what the forecast counts on that would keep the notice from showing
+             *     ("the expected bonus from Acme Bonus", "your irregular income"):
+             *     the notice reads the walk without it, and `text` ends "… unless …
+             *     arrives."; null otherwise and from an older server
+             * @default null
+             */
+            depends_on?: string | null;
             /** Kind */
             kind: ("today" | "date" | "forecast" | "headroom") | null;
             /**
@@ -7744,6 +8569,56 @@ export interface components {
             ][];
         };
         /**
+         * CashflowPeople
+         * @description GET /api/reports/cashflow/people?year=: one year's income by
+         *     person. Below two people only `shown: false`.
+         */
+        CashflowPeople: {
+            /**
+             * Built At
+             * @default null
+             */
+            _built_at?: string | null;
+            /**
+             * By Person
+             * @default null
+             */
+            by_person?: components["schemas"]["IncomePerson"][] | null;
+            /**
+             * Months
+             * @description the year's months that have income, "YYYY-MM", in order
+             * @default null
+             */
+            months?: string[] | null;
+            /**
+             * Pay Series
+             * @description the year's paycheck series, each with the question that says whose
+             *     pay it is; answered through POST /api/business/paycheck-series with
+             *     this `year`
+             * @default null
+             */
+            pay_series?: components["schemas"]["PaycheckSeries"][] | null;
+            /**
+             * @description the household figures the parts were cut from, read in the same
+             *     request: the page prints these above the parts
+             * @default null
+             */
+            printed?: components["schemas"]["IncomePrinted"] | null;
+            /**
+             * Role Unset
+             * @description roles pay is answered for that nobody holds: the page asks who
+             * @default null
+             */
+            role_unset?: ("primary" | "spouse")[] | null;
+            /** Shown */
+            shown: boolean;
+            /**
+             * Year
+             * @default null
+             */
+            year?: number | null;
+        };
+        /**
          * CashflowReport
          * @description GET /api/reports/cashflow.
          */
@@ -7823,6 +8698,16 @@ export interface components {
                 number | null
             ][];
             /**
+             * Reported Wages By Person
+             * @description each Reported income year's wages by person, for a household of two
+             *     or more people with no active business (one with a business reads the
+             *     line in its tax estimate); absent otherwise
+             * @default null
+             */
+            reported_wages_by_person?: {
+                [key: string]: components["schemas"]["WagesByPerson"];
+            } | null;
+            /**
              * Savings By Year
              * @description [year, income, spending, saved, rate]; saved and rate are over the
              *     year's months with complete income, and income, saved and rate are
@@ -7893,6 +8778,14 @@ export interface components {
             moved_rows?: number | null;
             /** Parent */
             parent: string | null;
+            /**
+             * Person Spend
+             * @description with a person filter: that person's part of the store's spending
+             *     over the last 13 months (the Spending tab's rows, one sign); the
+             *     store's parts for every person and Shared add up to its figure
+             * @default null
+             */
+            person_spend?: number | null;
             /** Plaid */
             plaid: boolean;
             /** Rows */
@@ -7914,6 +8807,30 @@ export interface components {
             variants: string[];
             /** Website */
             website: string | null;
+        };
+        /**
+         * CatalogPerson
+         * @description The person a Merchants list is filtered by.
+         */
+        CatalogPerson: {
+            /**
+             * Label
+             * @description the heading of the person's figure, e.g. "Sam's spending, last 13
+             *     months"
+             */
+            label: string;
+            /**
+             * Member
+             * @description the person's id, or the word shared
+             */
+            member: string;
+            /** Name */
+            name: string;
+            /**
+             * Since
+             * @description the first day of the 13-month window (ISO date)
+             */
+            since: string;
         };
         /** Categories */
         Categories: {
@@ -8672,6 +9589,15 @@ export interface components {
             /** Extra Monthly */
             extra_monthly: number;
             /**
+             * Loan Name Note
+             * @description While two typed-in loans share a name: what is wrong and what to
+             *     do ("Two loans are both named "Brindlemoor Home Loan" — give one a
+             *     different name …"); each such loan is planned at an estimate with no saved
+             *     override. Null otherwise.
+             * @default null
+             */
+            loan_name_note?: string | null;
+            /**
              * Method
              * @enum {string}
              */
@@ -8690,6 +9616,12 @@ export interface components {
              *     plan as no interest
              */
             paid_in_full: components["schemas"]["DebtPaidInFull"][];
+            /**
+             * Paying Line
+             * @description the words under "Paying monthly": every minimum, each debt a linked
+             *     bill pays faster, and the extra on top
+             */
+            paying_line: string;
             plan: components["schemas"]["DebtSchedule"];
             saved: components["schemas"]["DebtSaved"];
             /** Saves Vs Minimums */
@@ -8782,22 +9714,98 @@ export interface components {
             name: string;
             /**
              * Origin
-             * @description hand_entered: a loan typed in on Net Worth (id `manual:<name>`)
+             * @description hand_entered: a loan typed in on Net Worth (id `manual:<name>`;
+             *     `manual:<name>#<n>`, a display key that takes no override, for loans
+             *     that share a name)
              * @enum {string}
              */
             origin: "account" | "hand_entered";
+            /**
+             * Payment
+             * @description what the walk pays each month: the minimum, or what the linked
+             *     bills' stated loan parts pay where that is more
+             */
+            payment: number;
+            /**
+             * Payment From
+             * @description the page's words for a bills payment ("from your Example Auto bill,
+             *     $180 of each payment, every 2 weeks"); null for the minimum
+             */
+            payment_from: string | null;
+            /**
+             * Payment Note
+             * @description a linked bill with no stated loan part (not used), or a mortgage's
+             *     stated part well above its minimum (used, worth a check); null
+             *     otherwise
+             */
+            payment_note: string | null;
             /**
              * Payment Reported
              * @description a mortgage servicer's whole monthly payment, escrow included
              */
             payment_reported: number | null;
             /**
+             * Payment Source
+             * @enum {string}
+             */
+            payment_source: "minimum" | "bills";
+            /**
              * Rate Needed
              * @description a hand-entered loan whose rate nobody has typed yet: the page asks
              */
             rate_needed: boolean;
+            /**
+             * @description several bills name this loan: the same-payment question or its
+             *     answer; null when there is nothing to say
+             * @default null
+             */
+            same_payment?: components["schemas"]["DebtSamePayment"] | null;
             /** Skip */
             skip: boolean;
+        };
+        /**
+         * DebtSamePayment
+         * @description Several bills name one loan (specs/debt-plan.md, "Two bills that
+         *     name one loan"): the question, or the household's answer, in the
+         *     server's words.
+         */
+        DebtSamePayment: {
+            /** Answer */
+            answer: ("same" | "separate") | null;
+            /**
+             * Bills
+             * @description the bills' uids, sent back with the answer
+             */
+            bills: string[];
+            /**
+             * Question
+             * @description "Two bills pay this loan — same payment?" while unanswered; null
+             *     once the household has answered
+             */
+            question: string | null;
+            /**
+             * Words
+             * @description which bills, and which of them count
+             */
+            words: string;
+        };
+        /**
+         * DebtSamePaymentAnswer
+         * @description POST /api/debt-plan/same-payment: whether the bills naming one loan
+         *     are the same payment (only the largest counts) or separate payments
+         *     (all count); null takes the answer back.
+         */
+        DebtSamePaymentAnswer: {
+            /** Account Id */
+            account_id: string;
+            /**
+             * Bills
+             * @description the uids the question listed; the answer is refused (409) when the
+             *     bills paying the loan are no longer these
+             */
+            bills: string[];
+            /** Same */
+            same: boolean | null;
         };
         /** DebtSaved */
         DebtSaved: {
@@ -9851,8 +10859,34 @@ export interface components {
             kind: string;
             /** Member Id */
             member_id: string | null;
+            /**
+             * Not Counted
+             * @description why the capital figures leave this movement out, as a sentence to
+             *     show under it, or null when they count it: its transfer was withdrawn
+             *     by the bank, or was withdrawn and has since left the ledger — then
+             *     it counts only once the person answers that a matching transfer is
+             *     the same money, and says so. A movement that counts while a pairing
+             *     question waits carries none
+             * @default null
+             */
+            not_counted?: string | null;
             /** Note */
             note: string | null;
+            /**
+             * @description the owner transfer this movement is taken to be, as a question for
+             *     the person, or null
+             * @default null
+             */
+            pairing?: components["schemas"]["OwnerPairing"] | null;
+            /**
+             * Stands Alone
+             * @description the person answered about this movement recorded by hand: with no
+             *     transaction linked, it is other money than any owner transfer; linked,
+             *     it is that transfer's record. Either way it is never asked about
+             *     again
+             * @default false
+             */
+            stands_alone?: boolean;
             /** Txn Id */
             txn_id: string | null;
         };
@@ -9940,6 +10974,23 @@ export interface components {
             next_deadline: string | null;
             /** Next Payment */
             next_payment: number | null;
+            /**
+             * Paycheck Series
+             * @description this year's paycheck series and the household's answer on each,
+             *     while their pay is what the estimate would count (the year in
+             *     progress, no confirmed W-2): the clients ask about each one not yet
+             *     answered, and let an answer be changed
+             * @default []
+             */
+            paycheck_series?: components["schemas"]["PaycheckSeries"][];
+            /**
+             * Profit Before Floor
+             * @description net profit less the deductions the line prints, before the floor at
+             *     0 that makes `taxable_profit`: negative is a loss, which the clients
+             *     print as one rather than "= $0"
+             * @default null
+             */
+            profit_before_floor?: number | null;
             /** Quarterly */
             quarterly: number;
             /** Se Tax */
@@ -9958,6 +11009,16 @@ export interface components {
              * @default null
              */
             ss_wages_note?: string | null;
+            /**
+             * Ss Wages Source
+             * @description where the Social Security wages the estimate starts after came
+             *     from: the year's confirmed W-2s, or (the year in progress, no W-2
+             *     yet) the regular checks received so far from series the household
+             *     said are the owner's job pay with Social Security withheld; null when
+             *     none are counted
+             * @default null
+             */
+            ss_wages_source?: ("w2" | "paychecks") | null;
             /** Startup Deduction */
             startup_deduction: number;
             /**
@@ -9977,6 +11038,13 @@ export interface components {
             vehicle_expenses_added_back: number;
             /** Vehicle Method */
             vehicle_method: ("standard_mileage" | "actual") | null;
+            /**
+             * @description the year's wages by person, for a household of two or more people:
+             *     its W-2 wages, or in the year in progress the pay each role has
+             *     received so far
+             * @default null
+             */
+            wages_by_person?: components["schemas"]["WagesByPerson"] | null;
             /** Year */
             year: number;
         };
@@ -10295,6 +11363,17 @@ export interface components {
             card_timing_note?: string | null;
             /** Checking */
             checking: number;
+            /**
+             * Counted Note
+             * @description the money the walk moves that no bill or paycheck names, in words
+             *     (todayview.counted_note): the bank's usual transfer to savings after
+             *     each paycheck or at the start of each month, income no paycheck
+             *     claims counted at its slow pace, and a quarterly bonus counted at half;
+             *     null when there is none, and from an
+             *     older server
+             * @default null
+             */
+            counted_note?: string | null;
             /** Days */
             days: number;
             /** One Offs */
@@ -10373,6 +11452,46 @@ export interface components {
             rebuilt: boolean;
         };
         /**
+         * ForecastLowGrade
+         * @description How close the low the page quoted landed against the lowest
+         *     balance that really arrived over its 60 days
+         *     (forecast_score.summarise_lows), over the windows that closed in the
+         *     last 90 days. The four figures are null until enough windows are
+         *     graded.
+         */
+        ForecastLowGrade: {
+            /**
+             * Bias
+             * @description the median of real low − quoted low
+             */
+            bias: number | null;
+            /**
+             * Held
+             * @description the share of windows whose real low stayed at or above the quoted
+             *     one
+             */
+            held: number | null;
+            /**
+             * Independent
+             * @description separate 60-day stretches the windows cover
+             */
+            independent: number;
+            /** N */
+            n: number;
+            /** Span Days */
+            span_days: number;
+            /**
+             * Typical
+             * @description the median |real low − quoted low|, rounded up
+             */
+            typical: number | null;
+            /**
+             * Within
+             * @description the 80th percentile of |real low − quoted low|, rounded up
+             */
+            within: number | null;
+        };
+        /**
          * ForecastMiss
          * @description "Why the forecast missed" (forecast_score.miss): the parts add up
          *     to `error` to the cent.
@@ -10414,9 +11533,10 @@ export interface components {
             diff: number;
             /**
              * Kind
+             * @description `bonus` only on a night that expected one or saw one arrive
              * @enum {string}
              */
-            kind: "paychecks" | "bills" | "card_payments" | "spending" | "transfers" | "other" | "pending";
+            kind: "paychecks" | "bills" | "card_payments" | "spending" | "transfers" | "other" | "pending" | "bonus";
             /** Label */
             label: string;
             /** Predicted */
@@ -10474,13 +11594,20 @@ export interface components {
             /** Horizon */
             horizon: number | null;
             /**
+             * Low Text
+             * @description how close the lowest balance the forecast quoted has landed, once
+             *     enough of its windows have closed; absent from an older server
+             * @default null
+             */
+            low_text?: string | null;
+            /**
              * Note
              * @description the first weeks' "checks itself" line (web and phone only)
              */
             note: string | null;
             /**
              * Text
-             * @description "Over the last 3 months, the 30-day forecast landed within $250 of
+             * @description "Over your last 13 weeks, the 30-day forecast landed within $250 of
              *     your real balance 4 times in 5.", once enough nights are graded
              */
             text: string | null;
@@ -10500,6 +11627,12 @@ export interface components {
             empty_text: string | null;
             /** History */
             history: components["schemas"]["ForecastHistoryDay"][];
+            /**
+             * @description the quoted low's grade; null before a night stores one, and from an
+             *     older server
+             * @default null
+             */
+            low?: components["schemas"]["ForecastLowGrade"] | null;
             /**
              * Model Changes
              * @description the days the forecast's model changed
@@ -10894,6 +12027,12 @@ export interface components {
              * @description 1 = still pending at the bank
              */
             pending: number;
+            /**
+             * @description whose the charge is: the people and their shares, the source that
+             *     decided it and the words to print (specs/person-attribution.md)
+             * @default null
+             */
+            people?: components["schemas"]["RowPeople"] | null;
             /**
              * Recurring Bill
              * @description the active bill whose matcher counts this row (⟳)
@@ -11316,6 +12455,48 @@ export interface components {
              * @default null
              */
             name?: string | null;
+        };
+        /**
+         * IncomePerson
+         * @description One person's part of a year's income: `total` is their part of the
+         *     year's figure.
+         */
+        IncomePerson: {
+            /** Colour */
+            colour: string | null;
+            /** Member */
+            member: string | null;
+            /**
+             * Months
+             * @description their part of each month's income, in the order of `months`
+             */
+            months: number[];
+            /** Name */
+            name: string;
+            /**
+             * Note
+             * @description the words to print beside an unplaced part, else null
+             */
+            note: string | null;
+            /**
+             * Total
+             * @description this part of the page's total: on Spending the sum of its parts of
+             *     each category, on Budget its part of the variable spending
+             */
+            total: number;
+            /**
+             * Unplaced
+             * @description Shared only: a figure went wholly to Shared because no counted
+             *     charge carries it
+             */
+            unplaced: boolean;
+        };
+        /** IncomePrinted */
+        IncomePrinted: {
+            /** Months */
+            months: number[];
+            /** Year */
+            year: number;
         };
         /** IncomeScenario */
         IncomeScenario: {
@@ -11764,6 +12945,12 @@ export interface components {
              *     because it is unknown, not because nothing is due.
              */
             bills_due_ok: boolean;
+            /**
+             * Budget Mode
+             * @description categories, or one_number: `pace` is then the one-number sentence
+             * @default categories
+             */
+            budget_mode?: string;
             /** @description null when the household has no cash runway to report. */
             cash: components["schemas"]["IntegrationCash"] | null;
             /** Connections */
@@ -12315,6 +13502,11 @@ export interface components {
             fixed: components["schemas"]["FixedBucket"];
             food: components["schemas"]["LensVariableBucket"];
             other: components["schemas"]["LensVariableBucket"];
+            /**
+             * @description only for a month that ran on one number
+             * @default null
+             */
+            variable?: components["schemas"]["OnePool"] | null;
         };
         /** LensEnvelope */
         LensEnvelope: {
@@ -12647,6 +13839,28 @@ export interface components {
             url: string;
         };
         /**
+         * LoanChoice
+         * @description An open loan a bill may name as the one it pays down.
+         */
+        LoanChoice: {
+            /** Id */
+            id: string;
+            /** Mask */
+            mask: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Prefill
+             * @description what the loan-part box may start with for this loan: the bill's
+             *     amount, for a loan kind that carries no escrow and a minimum no larger
+             *     than the bill; for a mortgage, a monthly bill less the escrow the
+             *     servicer's reported payment shows over principal and interest. null:
+             *     start empty. Stored only when the person saves
+             * @default null
+             */
+            prefill?: number | null;
+        };
+        /**
          * LogoutBody
          * @description POST /api/logout: this browser's own web-push endpoint, so its
          *     subscription goes with the session.
@@ -12677,6 +13891,14 @@ export interface components {
             kind?: string | null;
             /** Name */
             name: string;
+            /**
+             * Separate Loan
+             * @description A typed-in mortgage only: true when the household says it is a
+             *     different loan from the linked mortgage, so it counts beside it.
+             *     Absent is false; a save that leaves it out keeps the stored mark.
+             * @default null
+             */
+            separate_loan?: boolean | null;
             /** Value */
             value: number;
         };
@@ -13111,6 +14333,11 @@ export interface components {
             merchants: components["schemas"]["CatalogMerchant"][];
             /** Merges */
             merges: components["schemas"]["MergeProposal"][];
+            /**
+             * @description with `person=`: the person the list is filtered by
+             * @default null
+             */
+            person?: components["schemas"]["CatalogPerson"] | null;
             /** Recent */
             recent: components["schemas"]["MerchantRename"][];
         };
@@ -13593,6 +14820,13 @@ export interface components {
              */
             bills_source: "snapshot" | "live";
             buckets: components["schemas"]["LensBuckets"];
+            /**
+             * Budget Mode
+             * @description how this month was budgeted (a closed month: when it closed)
+             * @default categories
+             * @enum {string}
+             */
+            budget_mode?: "categories" | "one_number";
             /** Budget Set */
             budget_set: boolean;
             /**
@@ -13637,6 +14871,8 @@ export interface components {
              * @description Income less `spend_total`; null while income is unknown.
              */
             net: number | null;
+            /** @default null */
+            one_number?: components["schemas"]["OneNumber"] | null;
             /**
              * Pace Expected
              * @description where the hero bar's pace tick stands: the spend the pace expects
@@ -13853,6 +15089,21 @@ export interface components {
             ][];
             /** Full Trend Estimated Until */
             full_trend_estimated_until: number;
+            /**
+             * Linked Mortgage
+             * @description A linked mortgage is counted: the asset editor offers "a separate
+             *     loan" on mortgage rows.
+             * @default false
+             */
+            linked_mortgage?: boolean;
+            /**
+             * Loan Name Note
+             * @description While two typed-in loans share a name (stored before the settings
+             *     save refused it, or restored): what is wrong and what to do, the
+             *     Debt page's line. Null otherwise.
+             * @default null
+             */
+            loan_name_note?: string | null;
             /** Month Change */
             month_change: number | null;
             /**
@@ -13878,6 +15129,18 @@ export interface components {
              * @default null
              */
             mortgage_entered_text?: string | null;
+            /**
+             * Mortgage Note
+             * @description While a linked mortgage is counted: each typed-in mortgage it
+             *     takes the place of, with how to keep one that is a different loan
+             *     ("Brindlemoor Home Loan is not counted because a linked mortgage
+             *     takes its place. If it is a different loan, mark it 'a separate
+             *     loan' under Edit assets."), and each one marked a separate loan, as
+             *     counted.
+             *     Null otherwise.
+             * @default null
+             */
+            mortgage_note?: string | null;
             /** Mortgage Payoff */
             mortgage_payoff: number;
             /**
@@ -14112,6 +15375,13 @@ export interface components {
             /** Bills */
             bills: number;
             /**
+             * Budget Ask
+             * @description the step that stands in for "set a budget" while a one-number
+             *     household has no income to plan on; null otherwise
+             * @default null
+             */
+            budget_ask?: string | null;
+            /**
              * Budgets Saved By User
              * @description the household saved a plan itself (budget.budgets_saved_by_user) —
              *     unlike budgets_set, never true for the first-run seed the server
@@ -14152,6 +15422,91 @@ export interface components {
             };
         };
         /**
+         * OneNumber
+         * @description The one-number month (budget.one_number_month): every figure and
+         *     sentence a surface prints in this mode. Clients print these and work
+         *     out none of their own.
+         */
+        OneNumber: {
+            /**
+             * Allowed
+             * @description what there is for everything else this month; null with no income
+             */
+            allowed: number | null;
+            /**
+             * Day Line
+             * @description "$110 a day for the 17 days left"; null when over or closed
+             */
+            day_line: string | null;
+            /** Days Left */
+            days_left: number | null;
+            /**
+             * Headline
+             * @description "$1,870 of $2,000 left this month" / "Over by $130 this month"
+             */
+            headline: string;
+            /**
+             * Income Source
+             * @description paychecks, scenario, typed, or standing (the ordinary month's
+             *     income, when this month's is not yet readable)
+             */
+            income_source: string | null;
+            /**
+             * Left
+             * @description never negative
+             */
+            left: number;
+            legs: components["schemas"]["OneNumberLegs"];
+            /**
+             * Line
+             * @description "$4,000 in − $1,500 bills − $500 savings = $2,000 for everything
+             *     else"
+             */
+            line: string | null;
+            /** Note */
+            note: string | null;
+            /** Over By */
+            over_by: number;
+            /**
+             * Paced From
+             * @description the day the number is paced from when the ledger began inside the
+             *     month
+             */
+            paced_from: string | null;
+            /** Per Day */
+            per_day: number | null;
+            /**
+             * Short By
+             * @description no_room: how far bills and savings exceed the income
+             */
+            short_by: number | null;
+            /** Spent */
+            spent: number;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "ok" | "over" | "no_room" | "no_income";
+        };
+        /**
+         * OneNumberLegs
+         * @description The line the one number is made of, in whole dollars that add up
+         *     as printed: income − bills − saved = allowed.
+         */
+        OneNumberLegs: {
+            /** Allowed */
+            allowed: number | null;
+            /** Bills */
+            bills: number;
+            /** Income */
+            income: number | null;
+            /**
+             * Saved
+             * @description null when the plan has no monthly savings
+             */
+            saved: number | null;
+        };
+        /**
          * OneOffCharge
          * @description A charge the forecast's daily pace leaves out
          *     (forecast.window_one_offs).
@@ -14165,6 +15520,25 @@ export interface components {
             payee: string;
             /** Txn Id */
             txn_id: string;
+        };
+        /**
+         * OnePool
+         * @description The one-number plan's single pool: all of the month's everyday
+         *     spending against the one number.
+         */
+        OnePool: {
+            /** Actual */
+            actual: number;
+            /** Expected */
+            expected: number;
+            /** Month Budget */
+            month_budget: number;
+            /**
+             * Paced Budget
+             * @description the number itself: month_budget at the month's share (Today)
+             * @default null
+             */
+            paced_budget?: number | null;
         };
         /**
          * OutboundPaused
@@ -14246,6 +15620,32 @@ export interface components {
             /** Resumed */
             resumed: boolean;
         };
+        /** OwnerCover */
+        OwnerCover: {
+            /**
+             * Amount
+             * @description the movement's amount
+             * @default null
+             */
+            amount?: number | null;
+            /**
+             * Date
+             * @description the movement's date
+             */
+            date: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "contribution" | "draw" | "distribution";
+            /**
+             * Movement Id
+             * @description the movement recorded by hand: the transfer's row asks whether it
+             *     is the same money
+             * @default null
+             */
+            movement_id?: string | null;
+        };
         /**
          * OwnerInput
          * @description An empty string clears the owner.
@@ -14267,6 +15667,85 @@ export interface components {
              */
             value: "primary" | "spouse" | "unknown";
         };
+        /**
+         * OwnerPairing
+         * @description A movement recorded by hand, with no transaction linked, and an
+         *     owner transfer of the same direction and amount dated within a few
+         *     days: taken to be the same money until the person answers.
+         */
+        OwnerPairing: {
+            /**
+             * Amount
+             * @description the transfer's amount, positive
+             */
+            amount: number;
+            /**
+             * Date
+             * @description the transfer's date
+             */
+            date: string | null;
+            /**
+             * Movement Id
+             * @description the movement recorded by hand
+             */
+            movement_id: string;
+            /**
+             * Recorded Confirmed
+             * @description repeats: that record is the person's own earlier answer. It is
+             *     kept and counted; "same" removes THIS movement, which is the one left
+             *     out until answered
+             * @default false
+             */
+            recorded_confirmed?: boolean;
+            /**
+             * Recorded Id
+             * @description repeats: that movement's id; the answer sends it back, so a page
+             *     that saw another record is refused
+             * @default null
+             */
+            recorded_id?: string | null;
+            /**
+             * Recorded Kind
+             * @description repeats: the kind of the movement already recorded for the
+             *     transfer
+             * @default null
+             */
+            recorded_kind?: string | null;
+            /**
+             * State
+             * @description covers: the transfer has no movement recorded, and this one is
+             *     taken to be its record; repeats: the transfer is already recorded by
+             *     another movement (`recorded_kind`), which is left out of the figures
+             *     while this one is counted
+             * @enum {string}
+             */
+            state: "covers" | "repeats";
+            /**
+             * Txn Id
+             * @description the transfer
+             */
+            txn_id: string;
+        };
+        /** OwnerRepeat */
+        OwnerRepeat: {
+            /**
+             * Confirmed
+             * @description the record is the person's own earlier answer: it is kept, and
+             *     the repeating movement is the one left out until answered
+             * @default false
+             */
+            confirmed?: boolean;
+            /**
+             * Movement Id
+             * @description the movement recorded by hand that repeats the transfer
+             */
+            movement_id: string;
+            /**
+             * Recorded Id
+             * @description the movement recorded for the transfer
+             */
+            recorded_id: string;
+        };
         /** OwnerTransfer */
         OwnerTransfer: {
             /**
@@ -14283,10 +15762,24 @@ export interface components {
              */
             offer: "contribution" | "draw";
             /**
+             * @description the movement recorded by hand, with no transaction linked, that is
+             *     taken to be this transfer's record (same amount, within a few days):
+             *     the clients ask whether it is the same money and offer nothing to
+             *     record; null when none is
+             * @default null
+             */
+            owner_covered?: components["schemas"]["OwnerCover"] | null;
+            /**
              * Owner Recorded
              * @description the movement already recorded for it, or null
              */
             owner_recorded: string | null;
+            /**
+             * @description a recorded transfer that a movement recorded by hand repeats, or
+             *     null
+             * @default null
+             */
+            owner_repeated?: components["schemas"]["OwnerRepeat"] | null;
             /** Payee */
             payee: string;
             /**
@@ -14327,6 +15820,58 @@ export interface components {
             daily: number;
             /** Days */
             days: number;
+        };
+        /**
+         * PairingAnswer
+         * @description POST …/equity/{movement id}/pairing: whether the movement recorded
+         *     by hand is the same money as the transfer.
+         */
+        PairingAnswer: {
+            /**
+             * Answer
+             * @enum {string}
+             */
+            answer: "same" | "separate";
+            /**
+             * Expect
+             * @description the state the person was shown; anything else now answers 409
+             * @enum {string}
+             */
+            expect: "covers" | "repeats";
+            /**
+             * Recorded Id
+             * @description repeats: the `recorded_id` of the question the person was shown;
+             *     another record on the transfer now answers 409. A client that sends
+             *     none is answered against the record there now
+             * @default null
+             */
+            recorded_id?: string | null;
+            /** Txn Id */
+            txn_id: string;
+        };
+        /** PairingAnswered */
+        PairingAnswered: {
+            /** @description the movement recorded by hand, as it now stands */
+            movement: components["schemas"]["EquityMovement"];
+            /**
+             * @description separate, on a covers pair: that other movement's question
+             * @default null
+             */
+            pairing?: components["schemas"]["OwnerPairing"] | null;
+            /**
+             * @description separate, on a covers pair: the transfer's own record, written now,
+             *     or null when another movement recorded by hand is now taken to be it
+             * @default null
+             */
+            recorded?: components["schemas"]["EquityMovement"] | null;
+            /**
+             * Removed
+             * @description same, on a repeats pair: the movement now deleted — the one
+             *     recorded from the transfer, or this one when the transfer's record
+             *     is an earlier answer (then `movement` is that record)
+             * @default null
+             */
+            removed?: string | null;
         };
         /**
          * PasskeyAdded
@@ -14628,6 +16173,230 @@ export interface components {
             webhooks_paused: number;
         };
         /**
+         * PaycheckSeries
+         * @description One paycheck series of the year: a payer's deposits into one
+         *     account under one bank description (paychecks.deposit_key).
+         */
+        PaycheckSeries: {
+            /**
+             * Account
+             * @description the account they land in
+             */
+            account: string | null;
+            /**
+             * Answer
+             * @description the household's answer: that person's job pay with Social Security
+             *     withheld, or not wages with Social Security withheld; null when not
+             *     asked yet
+             */
+            answer: ("primary" | "spouse" | "no" | "joint") | null;
+            /**
+             * Answers
+             * @description the answers the clients offer, in order, with their words
+             * @default []
+             */
+            answers?: components["schemas"]["SeriesAnswerWord"][];
+            /**
+             * Cadence
+             * @description "every two weeks", "every month", …; null when no regular cadence
+             */
+            cadence: string | null;
+            /**
+             * Description
+             * @description the bank's description of its deposits, a card number cut to its
+             *     last four: printed under the payer, so two employers paid through one
+             *     processor are told apart
+             */
+            description: string | null;
+            /**
+             * Descriptions
+             * @description a grouped row's descriptions, one line per description the
+             *     normalising tells apart (a trace number does not), the largest first
+             *     (at most 12), which the clients print in place of `description` so
+             *     a person sees each check they answer for; empty for a row that did
+             *     not group
+             * @default []
+             */
+            descriptions?: components["schemas"]["SeriesDescription"][];
+            /**
+             * Descriptions Hidden
+             * @description the words for any description past `descriptions_rest`; null when
+             *     "show all" lists every one
+             * @default null
+             */
+            descriptions_hidden?: string | null;
+            /**
+             * Descriptions More
+             * @description the words for the descriptions the list left out ("and 3 more
+             *     descriptions, 4 checks"); null when none were
+             * @default null
+             */
+            descriptions_more?: string | null;
+            /**
+             * Descriptions Rest
+             * @description the descriptions past the first 12, which a client lists when the
+             *     person asks to see all of them (at most 88 more)
+             * @default []
+             */
+            descriptions_rest?: components["schemas"]["SeriesDescription"][];
+            /**
+             * Employer
+             * @description when the payer has more than one series of the year (a payroll
+             *     processor paying two employers): the words of the description this
+             *     row prints that the payer's other series do not share, a bank line's
+             *     name and id fields left out, which the clients print after the
+             *     payer; null when the descriptions cannot tell them apart
+             * @default null
+             */
+            employer?: string | null;
+            /**
+             * @description the Income page's by-person list only: who holds each role over
+             *     this series' own deposits, in the server's words ("Sam", "Alex until
+             *     06/30/2026, Sam from 07/01/2026", "not set — Shared")
+             * @default null
+             */
+            holders?: components["schemas"]["SeriesHolders"] | null;
+            /** Key */
+            key: string;
+            /**
+             * Members
+             * @description the member keys the first view shows: those of the lines in
+             *     `descriptions`. A client that shows that view sends
+             *     them back with the answer, which then covers only those (a check
+             *     under a description not listed, or that joined after the list
+             *     loaded, waits); empty for a row that did not group
+             * @default []
+             */
+            members?: string[];
+            /**
+             * Members All
+             * @description the same for the view with `descriptions_rest` listed too: what a
+             *     client sends once it shows all of them
+             * @default []
+             */
+            members_all?: string[];
+            /**
+             * Name
+             * @description the payer as the income list names it
+             */
+            name: string | null;
+            /**
+             * Problem
+             * @description why a series answered as a person's still counts nothing
+             * @default null
+             */
+            problem?: ("two_people" | "irregular") | null;
+            /**
+             * Question
+             * @description the question the clients print for this series, as sent: a series
+             *     paid every week is asked whether ALL of it is one person's
+             * @default
+             */
+            question?: string;
+            /**
+             * Suggested
+             * @description "no" when the bank tags the deposits as a pension, benefits or a
+             *     refund: the clients preselect it
+             * @default null
+             */
+            suggested?: "no" | null;
+            /**
+             * Typical
+             * @description the usual check
+             */
+            typical: number | null;
+            /**
+             * Uncovered
+             * @description this year's checks of an answered series that no answer covers
+             *     (they joined it since it was answered): not counted; said beside
+             *     the answer (`uncovered_note`), or, from a server that sends no
+             *     note, the clients show the picker as not answered
+             * @default 0
+             */
+            uncovered?: number;
+            /**
+             * Uncovered Action
+             * @description the button beside `uncovered_note` ("Count them too"): the
+             *     clients first list `uncovered_descriptions` under the note, then it
+             *     posts the row's answer again for the members the row shows and
+             *     `uncovered_members`. The same answer posted again only adds
+             *     members, so a shorter view never takes coverage back
+             * @default null
+             */
+            uncovered_action?: string | null;
+            /**
+             * Uncovered Descriptions
+             * @description the lines of a grouped row whose checks of the year wait (as far
+             *     as "show all" lists them), each with how many of the year's checks
+             *     wait under it: what a client shows before "Count them too" covers
+             *     them; empty when nothing waits
+             * @default []
+             */
+            uncovered_descriptions?: components["schemas"]["SeriesDescription"][];
+            /**
+             * Uncovered Members
+             * @description the member keys of `uncovered_descriptions`, which "Count them
+             *     too" posts beside the members the row shows
+             * @default []
+             */
+            uncovered_members?: string[];
+            /**
+             * Uncovered Note
+             * @description the server's words for `uncovered` beside an answered row ("2 more
+             *     checks under this pay are not counted yet"), printed as sent; null
+             *     when nothing waits. The clients then keep the row's answer showing
+             *     (its covered checks still count)
+             * @default null
+             */
+            uncovered_note?: string | null;
+        };
+        /**
+         * PaycheckSeriesAnswer
+         * @description POST /api/business/paycheck-series: whether one paycheck series is
+         *     a person's job pay with Social Security withheld.
+         */
+        PaycheckSeriesAnswer: {
+            /**
+             * Answer
+             * @description that person's job pay with Social Security withheld; "no": not
+             *     wages with Social Security withheld; "joint": two people's pay in one
+             *     deposit; "none" forgets the answer
+             * @enum {string}
+             */
+            answer: "primary" | "spouse" | "no" | "joint" | "none";
+            /**
+             * Key
+             * @description the series' key, as `paycheck_series` sends it
+             */
+            key: string;
+            /**
+             * Members
+             * @description a grouped row's `members` as the list showed them: the answer
+             *     covers those still in the row; absent, every member it has now
+             * @default null
+             */
+            members?: string[] | null;
+            /**
+             * Year
+             * @description the year whose list showed the series (the Income page's by-person
+             *     view shows past years); absent, this year
+             * @default null
+             */
+            year?: number | null;
+        };
+        /** PaycheckSeriesAnswered */
+        PaycheckSeriesAnswered: {
+            /** Answer */
+            answer: ("primary" | "spouse" | "no" | "joint") | null;
+            /** Key */
+            key: string;
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+        };
+        /**
          * PendingReimb
          * @description A charge flagged as awaiting reimbursement.
          */
@@ -14692,6 +16461,591 @@ export interface components {
             ok: true;
         };
         /**
+         * People
+         * @description GET /api/people: the people (live first, in their order; archived
+         *     after), the two tax roles, the colours new people are given in turn,
+         *     and the bounds the doors hold to. `shown` is whether anything by
+         *     person is shown: the household lists two or more active people. A
+         *     reply without it (an older server) reads as false. `open`, sent only
+         *     while shown, counts what the short setup would still ask.
+         */
+        People: {
+            bounds: components["schemas"]["PeopleBounds"];
+            /** @default null */
+            open?: components["schemas"]["PeopleOpen"] | null;
+            /** Palette */
+            palette: string[];
+            /** People */
+            people: components["schemas"]["Person"][];
+            /**
+             * @description each role's periods in date order; an empty role lists none
+             * @default null
+             */
+            role_timeline?: components["schemas"]["RoleTimelines"] | null;
+            /** @default null */
+            role_version?: components["schemas"]["RoleVersions"] | null;
+            roles: components["schemas"]["PeopleRoles"];
+            /**
+             * Roles Set
+             * @description the roles some period names someone in
+             * @default null
+             */
+            roles_set?: ("primary" | "spouse")[] | null;
+            /**
+             * Shown
+             * @default false
+             */
+            shown?: boolean;
+        };
+        /**
+         * PeopleAccount
+         * @description One account the household counts, as its person state: a person
+         *     (`member`, who may be archived), Shared on purpose, or never
+         *     answered. A linked group is one row: its person is decided from every
+         *     member's answer.
+         */
+        PeopleAccount: {
+            /** Id */
+            id: string;
+            /**
+             * Mask
+             * @default null
+             */
+            mask?: string | null;
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /** Name */
+            name: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "person" | "shared" | "unanswered";
+        };
+        /**
+         * PeopleAccounts
+         * @description GET /api/people/accounts: every account that can have a person,
+         *     never answered first, then by name. Below two active people it is
+         *     `{shown: false}` alone.
+         */
+        PeopleAccounts: {
+            /**
+             * Accounts
+             * @default null
+             */
+            accounts?: components["schemas"]["PeopleAccount"][] | null;
+            /** Shown */
+            shown: boolean;
+        };
+        /**
+         * PeopleAmazonAccount
+         * @description One Amazon account the household's orders came from, by the label
+         *     the order import gives it.
+         */
+        PeopleAmazonAccount: {
+            /**
+             * Account
+             * @description the account's label: what names it to the naming door
+             */
+            account: string;
+            /**
+             * Charges
+             * @description charges matched to its orders
+             */
+            charges: number;
+            /**
+             * Latest
+             * @description its latest order's date
+             * @default null
+             */
+            latest?: string | null;
+            /**
+             * Member
+             * @description the person, when one person has it
+             * @default null
+             */
+            member?: string | null;
+            /** Orders */
+            orders: number;
+            /**
+             * Starts
+             * @description the first day the answer holds (YYYY-MM-DD); earlier orders are
+             *     decided as if the account were not named. Null: every order
+             * @default null
+             */
+            starts?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "person" | "shared" | "unnamed";
+            /**
+             * Version
+             * @description the answer as listed; a save sending it back is refused 409 when
+             *     the answer changed since
+             */
+            version: string;
+        };
+        /**
+         * PeopleAmazonAccounts
+         * @description GET /api/people/amazon-accounts: every Amazon account, those not
+         *     named yet first. Below two active people it is `{shown: false}`
+         *     alone.
+         */
+        PeopleAmazonAccounts: {
+            /**
+             * Amazon Accounts
+             * @default null
+             */
+            amazon_accounts?: components["schemas"]["PeopleAmazonAccount"][] | null;
+            /** Shown */
+            shown: boolean;
+        };
+        /** PeopleBounds */
+        PeopleBounds: {
+            /** Live Max */
+            live_max: number;
+            /** Name Max */
+            name_max: number;
+        };
+        /**
+         * PeopleCardUser
+         * @description One cardholder a bank named on a card's charges, by its letter on
+         *     the card (never by name). A linked card is one card: its card users
+         *     are listed once, under the account to name them by.
+         */
+        PeopleCardUser: {
+            /** Account Id */
+            account_id: string;
+            /** Card */
+            card: string;
+            /** Charges */
+            charges: number;
+            /**
+             * Label
+             * @description "Card user A on Blue card", to print as it is
+             */
+            label: string;
+            /** @default null */
+            latest?: components["schemas"]["CardUserLatest"] | null;
+            /** Letter */
+            letter: string;
+            /**
+             * Mask
+             * @default null
+             */
+            mask?: string | null;
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "person" | "shared" | "unnamed";
+            /**
+             * Token
+             * @description what names the card user to the naming door; not a name
+             */
+            token: string;
+        };
+        /**
+         * PeopleCardUsers
+         * @description GET /api/people/card-users: every card user found on a card the
+         *     household counts, by card then letter. Below two active people it is
+         *     `{shown: false}` alone. `known_from` is the first charge any card says
+         *     the card user of (charges stored before carry none), null when none.
+         */
+        PeopleCardUsers: {
+            /**
+             * Card Users
+             * @default null
+             */
+            card_users?: components["schemas"]["PeopleCardUser"][] | null;
+            /**
+             * Known From
+             * @default null
+             */
+            known_from?: string | null;
+            /** Shown */
+            shown: boolean;
+        };
+        /** PeopleLine */
+        PeopleLine: {
+            /** Line */
+            line: number;
+            /** Parts */
+            parts: components["schemas"]["PeoplePart"][];
+            /**
+             * Source
+             * @description user | user_split | card_user | merchant | category | account |
+             *     shared, or lines when a split charge's lines differ
+             */
+            source: string;
+            /** Words */
+            words: string;
+        };
+        /**
+         * PeopleOpen
+         * @description What is still to be answered while by person is shown: accounts
+         *     with no person yet (never answered — Shared on purpose is an answer),
+         *     and card users not named yet.
+         */
+        PeopleOpen: {
+            /** Accounts */
+            accounts: number;
+            /**
+             * Card Users
+             * @default 0
+             */
+            card_users?: number;
+        };
+        /**
+         * PeopleOrder
+         * @description POST /api/people/order: every live person's id once, in the new
+         *     order.
+         */
+        PeopleOrder: {
+            /** Ids */
+            ids: string[];
+        };
+        /** PeoplePart */
+        PeoplePart: {
+            /**
+             * Colour
+             * @default null
+             */
+            colour?: string | null;
+            /**
+             * Member
+             * @description null: Shared
+             * @default null
+             */
+            member?: string | null;
+            /** Name */
+            name: string;
+            /** Pct */
+            pct: number;
+        };
+        /**
+         * PeopleRoleSet
+         * @description POST /api/people/roles, one of three bodies, each one request:
+         *
+         *     - a step on one role: `role`, `seen`, and either `member` (from
+         *       `from` until the role's next period start, the holder is `member`;
+         *       `from` left out is the period holding today, "start" the opening
+         *       one) or `to` (the move dated `from` starts on `to` instead);
+         *     - a swap: `swap_from` ("start" or a date), `seen_primary` and
+         *       `seen_spouse` — both holders exchanged from that day on;
+         *     - the older form, `primary` and/or `spouse` and no `role`: each role
+         *       whose value differs from today's holder is given to it from the
+         *       period holding today.
+         *
+         *     `dry_run` checks the change and saves nothing.
+         */
+        PeopleRoleSet: {
+            /**
+             * Dry Run
+             * @default null
+             */
+            dry_run?: boolean | null;
+            /**
+             * From
+             * @description "start" or an ISO date
+             * @default null
+             */
+            from?: string | null;
+            /**
+             * Member
+             * @description a person's id, or null / "none" for no one
+             * @default null
+             */
+            member?: string | null;
+            /**
+             * Primary
+             * @default null
+             */
+            primary?: string | null;
+            /**
+             * Role
+             * @default null
+             */
+            role?: ("primary" | "spouse") | null;
+            /**
+             * Seen
+             * @default null
+             */
+            seen?: string | null;
+            /**
+             * Seen Primary
+             * @default null
+             */
+            seen_primary?: string | null;
+            /**
+             * Seen Spouse
+             * @default null
+             */
+            seen_spouse?: string | null;
+            /**
+             * Spouse
+             * @default null
+             */
+            spouse?: string | null;
+            /**
+             * Swap From
+             * @default null
+             */
+            swap_from?: string | null;
+            /**
+             * To
+             * @default null
+             */
+            to?: string | null;
+        };
+        /**
+         * PeopleRoles
+         * @description Which person holds each tax role on the household's today, archived
+         *     included: a person's id, or null for no one.
+         */
+        PeopleRoles: {
+            /**
+             * Primary
+             * @default null
+             */
+            primary?: string | null;
+            /**
+             * Spouse
+             * @default null
+             */
+            spouse?: string | null;
+        };
+        /**
+         * PeopleRolesSaved
+         * @description The whole list after a role change. A dry run also says how many
+         *     pay deposits the change moves to another person.
+         */
+        PeopleRolesSaved: {
+            bounds: components["schemas"]["PeopleBounds"];
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /** @default null */
+            open?: components["schemas"]["PeopleOpen"] | null;
+            /** Palette */
+            palette: string[];
+            /** People */
+            people: components["schemas"]["Person"][];
+            /**
+             * @description each role's periods in date order; an empty role lists none
+             * @default null
+             */
+            role_timeline?: components["schemas"]["RoleTimelines"] | null;
+            /** @default null */
+            role_version?: components["schemas"]["RoleVersions"] | null;
+            roles: components["schemas"]["PeopleRoles"];
+            /**
+             * Roles Set
+             * @description the roles some period names someone in
+             * @default null
+             */
+            roles_set?: ("primary" | "spouse")[] | null;
+            /**
+             * Saved
+             * @default true
+             */
+            saved?: boolean;
+            /**
+             * Shown
+             * @default false
+             */
+            shown?: boolean;
+            /**
+             * Would Move
+             * @default null
+             */
+            would_move?: number | null;
+            /**
+             * Would Move Text
+             * @description a dry run's count in words, printed as sent
+             * @default null
+             */
+            would_move_text?: string | null;
+        };
+        /** PeopleRule */
+        PeopleRule: {
+            /**
+             * Disabled Reason
+             * @description why the app turned the rule off (a merchant folded into one with a
+             *     rule of its own); null when a person did, or it is on
+             * @default null
+             */
+            disabled_reason?: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Id */
+            id: string;
+            /**
+             * Key
+             * @description a merchant's id, or a stored category
+             */
+            key: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "merchant" | "category";
+            /** Label */
+            label: string;
+            /**
+             * Matches Nothing
+             * @description no live charge carries the rule's merchant or category
+             * @default false
+             */
+            matches_nothing?: boolean;
+            /** People */
+            people: components["schemas"]["SharePart"][];
+            /**
+             * Reason Seen
+             * @description the person has marked that reason seen (the Doctor no longer names
+             *     the rule)
+             * @default false
+             */
+            reason_seen?: boolean;
+            /**
+             * Version
+             * @description what the rule decides as one string; a change sends it back, and
+             *     one sent from a version the rule no longer has is refused 409
+             * @default
+             */
+            version?: string;
+            /** Words */
+            words: string;
+        };
+        /** PeopleRuleEnabled */
+        PeopleRuleEnabled: {
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Version
+             * @description the rule's version as listed; a changed one is refused 409
+             * @default null
+             */
+            version?: string | null;
+        };
+        /**
+         * PeopleRuleInput
+         * @description POST /api/people/rules: one rule per kind and key; dry_run answers
+         *     would_move and saves nothing.
+         */
+        PeopleRuleInput: {
+            /**
+             * Dry Run
+             * @default null
+             */
+            dry_run?: boolean | null;
+            /**
+             * Enabled
+             * @default null
+             */
+            enabled?: boolean | null;
+            /** Key */
+            key: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "merchant" | "category";
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /**
+             * New
+             * @description an add: refused 409 when the store or category already has a rule
+             * @default null
+             */
+            new?: boolean | null;
+            /**
+             * People
+             * @default null
+             */
+            people?: components["schemas"]["SharePart"][] | null;
+            /**
+             * Version
+             * @description an edit: the rule's version as listed — a rule changed or deleted
+             *     since is refused 409 and never recreated
+             * @default null
+             */
+            version?: string | null;
+        };
+        /** PeopleRuleSaved */
+        PeopleRuleSaved: {
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /** @default null */
+            rule?: components["schemas"]["PeopleRule"] | null;
+            /** Saved */
+            saved: boolean;
+            /**
+             * Would Move
+             * @description charges whose people the change moves (counted before it is saved)
+             */
+            would_move: number;
+        };
+        /** PeopleRules */
+        PeopleRules: {
+            /** Rules */
+            rules: components["schemas"]["PeopleRule"][];
+        };
+        /**
+         * PeopleSaved
+         * @description The whole list again, after a change that moves several people.
+         */
+        PeopleSaved: {
+            bounds: components["schemas"]["PeopleBounds"];
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /** @default null */
+            open?: components["schemas"]["PeopleOpen"] | null;
+            /** Palette */
+            palette: string[];
+            /** People */
+            people: components["schemas"]["Person"][];
+            /**
+             * @description each role's periods in date order; an empty role lists none
+             * @default null
+             */
+            role_timeline?: components["schemas"]["RoleTimelines"] | null;
+            /** @default null */
+            role_version?: components["schemas"]["RoleVersions"] | null;
+            roles: components["schemas"]["PeopleRoles"];
+            /**
+             * Roles Set
+             * @description the roles some period names someone in
+             * @default null
+             */
+            roles_set?: ("primary" | "spouse")[] | null;
+            /**
+             * Shown
+             * @default false
+             */
+            shown?: boolean;
+        };
+        /**
          * PeriodProfit
          * @description books.period_profit: a period's operating profit by the P&L's
          *     rules.
@@ -14701,6 +17055,82 @@ export interface components {
             net_operating: number;
             /** Period */
             period: string;
+        };
+        /**
+         * Person
+         * @description One person of the household. Shared is never a person.
+         */
+        Person: {
+            /**
+             * Archived
+             * @description archived people keep their figures and are offered for nothing new
+             */
+            archived: boolean;
+            /**
+             * Colour
+             * @description #rrggbb
+             */
+            colour: string;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Sort */
+            sort: number;
+        };
+        /**
+         * PersonAdd
+         * @description POST /api/people. Without a colour the next palette colour no live
+         *     person uses is given.
+         */
+        PersonAdd: {
+            /**
+             * Colour
+             * @default null
+             */
+            colour?: string | null;
+            /** Name */
+            name: string;
+        };
+        /**
+         * PersonEdit
+         * @description POST /api/people/{id}; a field left out is left as it was.
+         */
+        PersonEdit: {
+            /**
+             * Colour
+             * @default null
+             */
+            colour?: string | null;
+            /**
+             * Name
+             * @default null
+             */
+            name?: string | null;
+        };
+        /** PersonRemoved */
+        PersonRemoved: {
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+        };
+        /** PersonSaved */
+        PersonSaved: {
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            person: components["schemas"]["Person"];
+            /**
+             * Setup
+             * @description true only on the add that made the second active person: the
+             *     client opens the short setup. A reply without it reads as false.
+             * @default false
+             */
+            setup?: boolean;
         };
         /** PlaidKeys */
         PlaidKeys: {
@@ -16575,6 +19005,42 @@ export interface components {
             /** Total */
             total: number;
         };
+        /**
+         * RolePeriod
+         * @description One period of a role: from `from` (the start of history, or an ISO
+         *     date) until the next period starts, the holder is `member` (null: no
+         *     one). A role first held from a date opens with its never-set part as
+         *     a period of its own.
+         */
+        RolePeriod: {
+            /** Archived */
+            archived: boolean;
+            /**
+             * From
+             * @description "start" or an ISO date
+             */
+            from: string;
+            /** Member */
+            member: string | null;
+        };
+        /** RoleTimelines */
+        RoleTimelines: {
+            /** Primary */
+            primary: components["schemas"]["RolePeriod"][];
+            /** Spouse */
+            spouse: components["schemas"]["RolePeriod"][];
+        };
+        /**
+         * RoleVersions
+         * @description Each role's version as shown: sent back as `seen` on a change, so a
+         *     change made on a stale page is refused. An empty role's is "none".
+         */
+        RoleVersions: {
+            /** Primary */
+            primary: string;
+            /** Spouse */
+            spouse: string;
+        };
         /** Rollback */
         Rollback: {
             /** Batch Id */
@@ -16596,6 +19062,28 @@ export interface components {
             ok: true;
             /** Warning */
             warning: string | null;
+        };
+        /**
+         * RowPeople
+         * @description A ledger row's `people`: the whole charge's answer, and each split
+         *     line's own (null for an unsplit charge).
+         */
+        RowPeople: {
+            /**
+             * Lines
+             * @default null
+             */
+            lines?: components["schemas"]["PeopleLine"][] | null;
+            /** Parts */
+            parts: components["schemas"]["PeoplePart"][];
+            /**
+             * Source
+             * @description user | user_split | card_user | merchant | category | account |
+             *     shared, or lines when a split charge's lines differ
+             */
+            source: string;
+            /** Words */
+            words: string;
         };
         /**
          * RowStatus
@@ -17054,6 +19542,37 @@ export interface components {
                 string
             ][];
         };
+        /** SeriesAnswerWord */
+        SeriesAnswerWord: {
+            /** Label */
+            label: string;
+            /**
+             * Value
+             * @enum {string}
+             */
+            value: "primary" | "spouse" | "no" | "joint";
+        };
+        /** SeriesDescription */
+        SeriesDescription: {
+            /**
+             * Count
+             * @description how many of the row's deposits carry it
+             */
+            count: number;
+            /**
+             * Text
+             * @description a bank description as the row prints it: a card number cut to its
+             *     last four, the first 80 characters
+             */
+            text: string;
+        };
+        /** SeriesHolders */
+        SeriesHolders: {
+            /** Primary */
+            primary: string;
+            /** Spouse */
+            spouse: string;
+        };
         /** SeriesSpec */
         SeriesSpec: {
             /** Name */
@@ -17188,6 +19707,11 @@ export interface components {
             biz_wizard_steps: {
                 [key: string]: string | null;
             } | null;
+            /**
+             * Budget Mode
+             * @default null
+             */
+            budget_mode?: "one_number" | null;
             /** Budgeted Income Monthly */
             budgeted_income_monthly: number | null;
             /**
@@ -17323,6 +19847,13 @@ export interface components {
              * @default null
              */
             llm_vision_model?: string | null;
+            /**
+             * Loan Override Notes
+             * @description the save's reply only: the overrides a save that gave two typed-in
+             *     loans their own names cleared, in words the page prints as sent
+             * @default null
+             */
+            loan_override_notes?: string[] | null;
             /** Manual Assets */
             manual_assets: components["schemas"]["ManualAsset"][] | null;
             /** Merchant Logos */
@@ -17438,6 +19969,20 @@ export interface components {
             timezone: string | null;
             /** Today View */
             today_view: ("summary" | "detail") | null;
+        };
+        /**
+         * SharePart
+         * @description One part of a split: a person's id, or null for Shared, and its
+         *     percent. The parts add to exactly 100.
+         */
+        SharePart: {
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /** Pct */
+            pct: number;
         };
         /**
          * ShownList
@@ -17611,6 +20156,41 @@ export interface components {
             previous: number;
         };
         /**
+         * SpendingPerson
+         * @description One person's part of the Spending tab's window.
+         */
+        SpendingPerson: {
+            /**
+             * Categories
+             * @description this person's part of each category, in the order of the window's
+             *     `categories`
+             */
+            categories: number[];
+            /** Colour */
+            colour: string | null;
+            /** Member */
+            member: string | null;
+            /** Name */
+            name: string;
+            /**
+             * Note
+             * @description the words to print beside an unplaced part, else null
+             */
+            note: string | null;
+            /**
+             * Total
+             * @description this part of the page's total: on Spending the sum of its parts of
+             *     each category, on Budget its part of the variable spending
+             */
+            total: number;
+            /**
+             * Unplaced
+             * @description Shared only: a figure went wholly to Shared because no counted
+             *     charge carries it
+             */
+            unplaced: boolean;
+        };
+        /**
          * SpendingReport
          * @description GET /api/reports/spending.
          */
@@ -17675,6 +20255,22 @@ export interface components {
                 string,
                 number
             ][];
+            /**
+             * By Person
+             * @description With ?by=person while two or more people are listed: each person's
+             *     part (and Shared's) of the total and of every category, the people
+             *     first in the household's order and Shared last. Absent otherwise,
+             *     and on a range longer than a year (`by_person_note`).
+             * @default null
+             */
+            by_person?: components["schemas"]["SpendingPerson"][] | null;
+            /**
+             * By Person Note
+             * @description With ?by=person on a range longer than a year: the words saying by
+             *     person covers up to a year. Absent otherwise.
+             * @default null
+             */
+            by_person_note?: string | null;
             /**
              * Categories
              * @description [category, spent, previous window's spend]; categories spent on only
@@ -17802,8 +20398,32 @@ export interface components {
             /** Total */
             total: number;
         };
+        /**
+         * SplitDrop
+         * @description An old line whose people a re-split drops.
+         */
+        SplitDrop: {
+            /** Amount */
+            amount: number;
+            /** Category */
+            category: string;
+            /** Line */
+            line: number;
+            /**
+             * Words
+             * @description whose the line was, in words
+             */
+            words: string;
+        };
         /** SplitInput */
         SplitInput: {
+            /**
+             * Dry Run
+             * @description check the parts and say whose lines the split would drop; save
+             *     nothing
+             * @default null
+             */
+            dry_run?: boolean | null;
             /** Parts */
             parts: components["schemas"]["SplitPart"][];
         };
@@ -17820,6 +20440,12 @@ export interface components {
         };
         /** SplitSaved */
         SplitSaved: {
+            /**
+             * Drops
+             * @description with dry_run: the lines whose people the split would drop
+             * @default null
+             */
+            drops?: components["schemas"]["SplitDrop"][] | null;
             /**
              * Ok
              * @constant
@@ -17917,7 +20543,12 @@ export interface components {
             stored_label: string;
             /** W2S */
             w2s: components["schemas"]["StoredDocW2"][];
-            /** Whose Label */
+            /**
+             * Whose Label
+             * @description whose the document is. A current client leaves it out of a row
+             *     whose W-2s carry `owner_note` (each W-2's picker names the owner);
+             *     an installed one prints it as before
+             */
             whose_label: string | null;
             /** Years */
             years: number[];
@@ -18032,6 +20663,26 @@ export interface components {
              * @enum {string}
              */
             owner: "primary" | "spouse" | "unassigned";
+            /**
+             * Owner Chosen
+             * @description a person said whose it is (the upload's answer, an owner change or
+             *     "Confirm whose"): only then do its wages count in a self-employment
+             *     estimate. Never true for an unassigned W-2. The clients offer "Confirm
+             *     whose" on a W-2 under a person that is not; an older server sends
+             *     none, and no control is drawn
+             * @default false
+             */
+            owner_chosen?: boolean;
+            /**
+             * Owner Note
+             * @description the words beside the picker when the owner is not settled: a guess
+             *     nobody confirmed (with a business, left out of its tax estimate until
+             *     then) or nobody named; null once a person confirmed it. Its presence
+             *     tells a current client the picker is the one place the owner is
+             *     stated
+             * @default null
+             */
+            owner_note?: string | null;
             /** Year */
             year: number;
         };
@@ -18100,6 +20751,14 @@ export interface components {
              * @default 0
              */
             other_monthly?: number;
+            /**
+             * Savings Basis
+             * @description The planner's words beside `savings_monthly`, naming the history's
+             *     income it is measured on (budget.savings_basis_words). Absent when the
+             *     take-home typed in the planner is what it is measured on.
+             * @default null
+             */
+            savings_basis?: string | null;
             /**
              * Savings Monthly
              * @description What a planner seeded from history offers to save a month:
@@ -18348,6 +21007,15 @@ export interface components {
             covered: number;
             /** Held */
             held: number;
+            /**
+             * Nothing Owed
+             * @description The card's words after "$X set aside — " when nothing is owed
+             *     (selfemploy.nothing_owed_words): the estimate is $0, no payment is
+             *     due and this page estimates every tax the profit could owe. Null
+             *     otherwise, when a $0 card says only what is set aside.
+             * @default null
+             */
+            nothing_owed?: string | null;
             /** Paid */
             paid: number;
             /** Rate Of Profit */
@@ -18524,6 +21192,12 @@ export interface components {
             fixed: components["schemas"]["FixedBucket"];
             food: components["schemas"]["TodayVariableBucket"];
             other: components["schemas"]["TodayVariableBucket"];
+            /**
+             * @description only while the household budgets by one number; Food and
+             *     Everything else then carry no budget
+             * @default null
+             */
+            variable?: components["schemas"]["OnePool"] | null;
         };
         /**
          * TodayFull
@@ -18569,6 +21243,21 @@ export interface components {
              */
             bills_weight: string | null;
             buckets: components["schemas"]["TodayBuckets"];
+            /**
+             * Budget Mode
+             * @description how the household budgets; the Budget page and Today pick their
+             *     view from this, the reply their figures come from
+             * @default categories
+             * @enum {string}
+             */
+            budget_mode?: "categories" | "one_number";
+            /**
+             * By Person
+             * @description With ?by=person while two or more people are listed: each person's
+             *     part (and Shared's) of what the month spent. Absent otherwise.
+             * @default null
+             */
+            by_person?: components["schemas"]["BudgetPerson"][] | null;
             /**
              * @description the heavier-month line under the notice; null when quiet or when
              *     the cash notice speaks
@@ -18663,6 +21352,11 @@ export interface components {
             ][];
             /** Next Paycheck */
             next_paycheck: string | null;
+            /**
+             * @description the one-number month; null by category
+             * @default null
+             */
+            one_number?: components["schemas"]["OneNumber"] | null;
             /** Overdue Unpaid */
             overdue_unpaid: [
                 string,
@@ -18724,6 +21418,14 @@ export interface components {
              * @default null
              */
             savings_suggested?: number | null;
+            /**
+             * Savings Suggested Basis
+             * @description The planner's words beside `savings_suggested`, naming the ordinary
+             *     month's income it is measured on (budget.savings_basis_words). Null
+             *     when there is no suggestion.
+             * @default null
+             */
+            savings_suggested_basis?: string | null;
             /** Scheduled Month */
             scheduled_month: number;
             simple: components["schemas"]["SimpleFace"];
@@ -18768,6 +21470,12 @@ export interface components {
         TodayGlance: {
             /** As Of */
             as_of: string;
+            /**
+             * Budget Mode
+             * @default categories
+             * @enum {string}
+             */
+            budget_mode?: "categories" | "one_number";
             /** Budgets Set */
             budgets_set: boolean;
             /**
@@ -18782,6 +21490,12 @@ export interface components {
              * @default 0
              */
             day_allow?: number;
+            /**
+             * Day Line
+             * @description one number: "$110 a day for the 17 days left", under pace_line
+             * @default null
+             */
+            day_line?: string | null;
             /**
              * Day Spent
              * @default 0
@@ -19239,6 +21953,12 @@ export interface components {
              */
             pending: number;
             /**
+             * @description whose the charge is: the people and their shares, the source that
+             *     decided it and the words to print (specs/person-attribution.md)
+             * @default null
+             */
+            people?: components["schemas"]["RowPeople"] | null;
+            /**
              * Recurring Bill
              * @description the active bill whose matcher counts this row (⟳)
              * @default null
@@ -19457,6 +22177,16 @@ export interface components {
              */
             counted?: boolean;
             /**
+             * Day Rows
+             * @description How many rows each listed day (ISO date) holds in the whole result,
+             *     pages and "show more" chunks not yet shown included: a divider whose
+             *     day shows fewer rows says it shows only part of them.
+             * @default {}
+             */
+            day_rows?: {
+                [key: string]: number;
+            };
+            /**
              * Day Spend
              * @description Each listed day's spending (ISO date → amount) over ALL of that
              *     day's rows in the result, pages and "show more" chunks not yet shown
@@ -19505,7 +22235,8 @@ export interface components {
             /**
              * Listed Spend
              * @description What the listed rows spent (their spend_amount summed): the line a
-             *     month narrowed by a lens prints. When every listed row is a
+             *     month narrowed by a lens prints. Under a person filter, that person's
+             *     part of each listed row, the same cut Spending by person makes. When every listed row is a
              *     business's, that business spending instead (see listed_scope).
              * @default 0
              */
@@ -19579,6 +22310,44 @@ export interface components {
             year?: number;
         };
         /**
+         * TxnPeopleInput
+         * @description POST /api/transactions/{id}/people: `people` (a % split) or one
+         *     `member` (an id, or null / "shared"); `line` names a split line, 0 or
+         *     left out the whole charge.
+         */
+        TxnPeopleInput: {
+            /**
+             * Line
+             * @default null
+             */
+            line?: number | null;
+            /**
+             * Member
+             * @default null
+             */
+            member?: string | null;
+            /**
+             * People
+             * @default null
+             */
+            people?: components["schemas"]["SharePart"][] | null;
+        };
+        /** TxnPeopleSet */
+        TxnPeopleSet: {
+            /**
+             * Id
+             * @description the live row the edit landed on
+             */
+            id: string;
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /** @default null */
+            people?: components["schemas"]["RowPeople"] | null;
+        };
+        /**
          * TxnReceipts
          * @description GET /api/transactions/{txn_id}/receipts.
          */
@@ -19612,8 +22381,34 @@ export interface components {
             kind: string;
             /** Member Id */
             member_id: string | null;
+            /**
+             * Not Counted
+             * @description why the capital figures leave this movement out, as a sentence to
+             *     show under it, or null when they count it: its transfer was withdrawn
+             *     by the bank, or was withdrawn and has since left the ledger — then
+             *     it counts only once the person answers that a matching transfer is
+             *     the same money, and says so. A movement that counts while a pairing
+             *     question waits carries none
+             * @default null
+             */
+            not_counted?: string | null;
             /** Note */
             note: string | null;
+            /**
+             * @description the owner transfer this movement is taken to be, as a question for
+             *     the person, or null
+             * @default null
+             */
+            pairing?: components["schemas"]["OwnerPairing"] | null;
+            /**
+             * Stands Alone
+             * @description the person answered about this movement recorded by hand: with no
+             *     transaction linked, it is other money than any owner transfer; linked,
+             *     it is that transfer's record. Either way it is never asked about
+             *     again
+             * @default false
+             */
+            stands_alone?: boolean;
             /** Txn Id */
             txn_id: string | null;
         };
@@ -19854,6 +22649,45 @@ export interface components {
             seen?: {
                 [key: string]: unknown;
             } | null;
+        };
+        /**
+         * WagesByPerson
+         * @description A tax year's household wages cut between the people (each role's
+         *     W-2 wages to whoever held the role; a year in which a role changed
+         *     hands is split at the change). The parts add up to `total`.
+         */
+        WagesByPerson: {
+            /**
+             * Note
+             * @description said beside the line: "split at the role move (07/01)", "W-2 wages
+             *     differ from the return's", or null
+             */
+            note: string | null;
+            /** Parts */
+            parts: components["schemas"]["WagesPart"][];
+            /**
+             * Text
+             * @description the line as the clients print it after "Wages by person: " — each
+             *     part that is not zero, then the note: "Sam $61,200.00 · Alex
+             *     $48,300.00 (split at the role move (07/01))"
+             */
+            text: string;
+            /** Total */
+            total: number;
+        };
+        /** WagesPart */
+        WagesPart: {
+            /** Amount */
+            amount: number;
+            /** Colour */
+            colour: string | null;
+            /**
+             * Member
+             * @description a person's id, or null for Shared
+             */
+            member: string | null;
+            /** Name */
+            name: string;
         };
         /** WaitingCandidate */
         WaitingCandidate: {
@@ -20468,6 +23302,13 @@ export interface components {
         YearLensData: {
             buckets_annual: components["schemas"]["AnnualBuckets"];
             /**
+             * Budget Mode
+             * @description how the latest budgeted month was budgeted: the map's rows follow
+             * @default categories
+             * @enum {string}
+             */
+            budget_mode?: "categories" | "one_number";
+            /**
              * Categories
              * @description [label, this year, last year, stored key]
              */
@@ -20503,6 +23344,12 @@ export interface components {
             /** First Year */
             first_year: number | null;
             /**
+             * @description the categories past `categories`, this year's or last year's, as
+             *     one row; null when the table lists them all
+             * @default null
+             */
+            other_categories?: components["schemas"]["YearOtherCategories"] | null;
+            /**
              * Plan Caption
              * @description Which months the Yearly budget card covers ("Aug–Nov, the months
              *     with a budget"); null when there is no map.
@@ -20527,6 +23374,37 @@ export interface components {
             totals: components["schemas"]["YearTotals"];
             /** Y */
             y: number;
+        };
+        /**
+         * YearOtherCategories
+         * @description The Year table's row for the categories past its largest twelve,
+         *     this year's or last year's. Every row is rounded on its own, so the
+         *     rows need not add to the Total spend row to the dollar.
+         */
+        YearOtherCategories: {
+            /**
+             * Amount
+             * @description those categories' spend this year
+             */
+            amount: number;
+            /** @description this year against last (reporting.change) */
+            change: components["schemas"]["Change"] | null;
+            /**
+             * Count
+             * @description how many categories, this year's or last year's, the table does
+             *     not list (at least one)
+             */
+            count: number;
+            /**
+             * Label
+             * @description the row's label, "Other categories".
+             */
+            label: string;
+            /**
+             * Prev
+             * @description their spend over last year's comparable span
+             */
+            prev: number;
         };
         /** YearTotals */
         YearTotals: {
@@ -21438,6 +24316,41 @@ export interface operations {
             };
         };
     };
+    account_person_set_api_accounts__account_id__person_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccountPersonInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountPersonSet"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     accounts_remove_api_api_accounts__account_id__remove_post: {
         parameters: {
             query?: never;
@@ -21852,6 +24765,8 @@ export interface operations {
         parameters: {
             query?: {
                 month?: string | null;
+                person?: string;
+                income?: boolean;
             };
             header?: never;
             path?: never;
@@ -22936,6 +25851,42 @@ export interface operations {
             };
         };
     };
+    equity_pairing_answer_api_business_entities__entity_id__equity__movement_id__pairing_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                entity_id: string;
+                movement_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PairingAnswer"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PairingAnswered"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     se_estimated_tax_api_business_entities__entity_id__estimated_tax_get: {
         parameters: {
             query?: {
@@ -23639,6 +26590,39 @@ export interface operations {
             };
         };
     };
+    se_paycheck_series_api_business_paycheck_series_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PaycheckSeriesAnswer"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PaycheckSeriesAnswered"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     business_summary_api_business_summary_get: {
         parameters: {
             query?: never;
@@ -24081,6 +27065,39 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["DebtPlanSave"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebtPlan"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    debt_same_payment_api_api_debt_plan_same_payment_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DebtSamePaymentAnswer"];
             };
         };
         responses: {
@@ -26324,6 +29341,8 @@ export interface operations {
                 sort?: string | null;
                 filter?: string;
                 offset?: number;
+                picker?: boolean;
+                person?: string;
             };
             header?: never;
             path?: never;
@@ -26887,6 +29906,531 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PasswordChanged"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_list_api_people_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["People"];
+                };
+            };
+        };
+    };
+    people_add_api_people_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonAdd"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_accounts_api_people_accounts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleAccounts"];
+                };
+            };
+        };
+    };
+    people_amazon_accounts_api_people_amazon_accounts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleAmazonAccounts"];
+                };
+            };
+        };
+    };
+    people_amazon_account_set_api_people_amazon_accounts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AmazonAccountInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AmazonAccountSet"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_card_users_api_people_card_users_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleCardUsers"];
+                };
+            };
+        };
+    };
+    people_card_user_set_api_people_card_users_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CardUserInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CardUserSet"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_order_api_people_order_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PeopleOrder"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_roles_api_people_roles_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PeopleRoleSet"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleRolesSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_rules_api_people_rules_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleRules"];
+                };
+            };
+        };
+    };
+    people_rule_set_api_people_rules_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PeopleRuleInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleRuleSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_rule_delete_api_people_rules__rule_id__delete: {
+        parameters: {
+            query?: {
+                version?: string;
+            };
+            header?: never;
+            path: {
+                rule_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleRuleSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_rule_enabled_api_people_rules__rule_id__enabled_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rule_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PeopleRuleEnabled"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleRuleSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_rule_seen_api_people_rules__rule_id__seen_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rule_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeopleRuleSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_edit_api_people__person_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                person_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonEdit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_remove_api_people__person_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                person_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonRemoved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_archive_api_people__person_id__archive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                person_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonSaved"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    people_unarchive_api_people__person_id__unarchive_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                person_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonSaved"];
                 };
             };
             /** @description Validation Error */
@@ -27674,6 +31218,37 @@ export interface operations {
             };
         };
     };
+    cashflow_people_api_reports_cashflow_people_get: {
+        parameters: {
+            query?: {
+                year?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashflowPeople"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     fees_api_reports_fees_get: {
         parameters: {
             query?: never;
@@ -27780,6 +31355,7 @@ export interface operations {
         parameters: {
             query?: {
                 range?: string;
+                by?: string;
             };
             header?: never;
             path?: never;
@@ -28429,6 +32005,7 @@ export interface operations {
         parameters: {
             query?: {
                 date?: string;
+                by?: string;
             };
             header?: never;
             path?: never;
@@ -28716,6 +32293,7 @@ export interface operations {
                 spend?: string;
                 merchant?: string;
                 side?: string;
+                person?: string;
             };
             header?: never;
             path?: never;
@@ -28798,6 +32376,7 @@ export interface operations {
                 spend?: string;
                 merchant?: string;
                 side?: string;
+                person?: string;
             };
             header?: never;
             path?: never;
@@ -29051,6 +32630,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TxnOwnerSet"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    txn_people_set_api_transactions__txn_id__people_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                txn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TxnPeopleInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TxnPeopleSet"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    txn_people_clear_api_transactions__txn_id__people_delete: {
+        parameters: {
+            query?: {
+                line?: number;
+            };
+            header?: never;
+            path: {
+                txn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TxnPeopleSet"];
                 };
             };
             /** @description Validation Error */

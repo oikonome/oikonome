@@ -62,7 +62,7 @@ class SuggestionSourceTests(unittest.TestCase):
                          ("Other expenses", "kind", "software and hosting"))
 
     def test_an_accepted_category_guess_is_not_learned(self):
-        # an earlier row saved on the line the bank category used to
+        # an earlier row saved on the line the bank category alone would
         # suggest: not the owner's own choice, so not repeated as "learned"
         old = add_txn(self.conn, TODAY, 20.0, "Example Ads Network",
                       account="chk", primary="GENERAL_SERVICES")

@@ -1,9 +1,9 @@
 """A relay saved in Settings never sends from an empty From.
 
-An empty From used to become oikonome@localhost, which an authenticated
+An empty From must not become oikonome@localhost, which an authenticated
 relay refuses (the account does not own it) and a recipient's DMARC check
-drops, so the daily email silently stopped. The setup wizard already filled
-an empty From from the relay username; the settings door now does the
+drops, so the daily email silently stops. The setup wizard fills
+an empty From from the relay username; the settings door does the
 same, and refuses the save when the username is not an address to fill it
 with. A relay stored empty before that still sends as its own account.
 """

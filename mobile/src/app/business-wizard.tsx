@@ -32,6 +32,7 @@ import { patchList, patchQuery, SETTINGS_SAVES, saveSettings, bizKeys, personalK
 import { plaidHostedLink } from "../lib/plaid";
 import { bankAwaitsConfirm, bizSetupEntity, bizWizardEntryStep }
   from "../lib/pure";
+import { useSingleFlight } from "../lib/single-flight";
 import { useSession } from "../lib/session";
 import { C } from "../lib/theme";
 import { checkbox } from "../lib/a11y";
@@ -250,6 +251,7 @@ function BusinessWizard({ resume, owner, flagged }: {
                        qc.invalidateQueries({ queryKey: ["accounts"] }); },
     onError: fail,
   });
+  const addAcctOnce = useSingleFlight(addAcct);
   // the shared demonstration login is refused the bank link (it plants a
   // credential that outlives the login), so the button says so in place
   const credentialLock = useSharedLock("credential");
@@ -480,7 +482,7 @@ function BusinessWizard({ resume, owner, flagged }: {
             <Pressable accessibilityRole="button" style={[s.btn, (busy || !newName.trim())
                          && { opacity: 0.5 }]}
                        disabled={busy || !newName.trim()}
-                       onPress={() => addAcct.mutate()}>
+                       onPress={() => addAcctOnce()}>
               <Text style={s.btnText}>
                 {addAcct.isPending ? "adding…" : "Add account"}
               </Text>

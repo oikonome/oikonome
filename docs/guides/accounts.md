@@ -312,7 +312,8 @@ at read time, so flapping sources can't corrupt anything.
 
 Connected accounts get balances from the provider each sync. File-only
 and manual accounts start at $0 — edit the account and type the real
-balance, and mark your **primary checking** account so the cash
+balance (for a credit card or a loan, the amount you owe: the box reads
+**amount owed**, and a minus sign typed there is ignored), and mark your **primary checking** account so the cash
 forecast anchors on it. The edit row offers that switch only on a bank
 account, and **excl. from budget** on every account whose transactions
 can count as spending — bank accounts and cards, and also investment and

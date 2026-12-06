@@ -99,8 +99,8 @@ class FlowBreakdownTests(unittest.TestCase):
 
     def test_closed_months_are_cached_and_the_live_month_is_not(self):
         """A wide window re-fetched moments later must not re-walk every
-        closed month (that walk is seconds on a long ledger — the reason
-        the All toggle used to look dead) — but the CURRENT month's fixed
+        closed month (that walk is seconds on a long ledger, long enough
+        for the All toggle to look dead) — but the CURRENT month's fixed
         total must always be computed live."""
         from unittest import mock
         from oikonome.engine import budget

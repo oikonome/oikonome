@@ -1,9 +1,9 @@
 """Today's bills still due is one figure on the money map, the cash tiles
 and the email: the bill occurrences not yet paid through month end plus
 what is left of the envelopes (report.bills_remaining_month). The map's
-Bills row used to print its schedule less what posted, so a bill that
-posted a little under its plan still counted the difference as due, and
-the two figures disagreed. Beside the plan line's bills (the evened
+Bills row does not print its schedule less what posted: a bill that
+posts a little under its plan would still count the difference as due, and
+the two figures would disagree. Beside the plan line's bills (the evened
 average), the page, the app and both emails say whether this month is
 light or heavy against it. Figures are invented."""
 
@@ -109,6 +109,47 @@ class StillDueTests(unittest.TestCase):
         self.assertIn("$450 still due", html)
         # the table is not mailed
         self.assertNotIn("Under plan", html)
+
+
+class TheMonthsWeightClaimsNoSumWithTheCaptions(unittest.TestCase):
+    """The plan line's month figure counts bills by the month they are
+    due; the Bills caption's plan counts them by the month a payment was
+    homed in. A bill due this month and paid at the end of the last one
+    is in the first and not the second, so the page must not call the two
+    one plan or claim that the captions add up to the plan line's figure.
+    Figures are invented."""
+
+    def setUp(self):
+        self.conn = make_db()
+        write_config(self.conn)
+        add_bill(self.conn, "Rent", 1800.0, next_due=dt.date(2026, 5, 1),
+                 by_month_day=1, last_seen=dt.date(2026, 1, 1))
+        add_bill(self.conn, "Phone", 70.0, next_due=dt.date(2026, 5, 20),
+                 by_month_day=20, last_seen=dt.date(2026, 1, 1))
+        add_bill(self.conn, "Insurance", 2400.0, frequency="YEARLY",
+                 next_due=dt.date(2027, 3, 10),
+                 last_seen=dt.date(2026, 3, 10))
+        add_txn(self.conn, dt.date(2026, 6, 1), 1800.0, "RENT PAYMENT")
+        # July's rent, paid two days early
+        add_txn(self.conn, dt.date(2026, 6, 29), 1800.0, "RENT PAYMENT")
+        add_txn(self.conn, dt.date(2026, 6, 20), 70.0, "PHONE CO")
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_the_weight_is_not_called_the_plan_beside_a_different_plan(self):
+        st = report.gather(self.conn, dt.date(2026, 7, 15))
+        fixed = st["buckets"]["fixed"]
+        # the two counts really differ in this month
+        self.assertNotAlmostEqual(st["scheduled_month"],
+                                  fixed["occ_budget"], places=0)
+        weight = todayview.bills_weight(st)
+        self.assertEqual(
+            weight, "evened out; this month lighter: "
+                    f"{charts._money(st['scheduled_month'])}")
+        ctx = todayview.build_context(st)
+        said = [weight] + [r.get("caption") or "" for r in ctx["map"]["rows"]]
+        self.assertFalse([t for t in said if "this month's plan" in t])
 
 
 if __name__ == "__main__":

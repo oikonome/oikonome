@@ -196,7 +196,9 @@ def balance_sheet(conn, entity_id: str) -> dict:
             "reconcile": reconcile_lines(
                 gap, cap.get("paid_personally") or 0.0,
                 books.unrecorded_owner_money(lifetime),
-                has_accounts=bool(rows)),
+                has_accounts=bool(rows))
+            + pairing_lines(cap.get("questions") or 0),
+            "questions": cap.get("questions") or 0,
             # the household member's share of it, when one is marked and
             # carries an ownership percentage
             "household_share_pct": cap.get("household_share_pct"),
@@ -236,6 +238,19 @@ def reconcile_lines(gap: float, paid_personally: float, unrecorded: float,
     return out
 
 
+def pairing_lines(questions: int) -> list[str]:
+    """The balance sheet's line while owner transfers wait for the person
+    to say whether a movement recorded by hand is the same money
+    (books.cover_owner_transfers): the figures already count each such
+    pair once, and the answer is under Owner equity."""
+    if questions <= 0:
+        return []
+    return [f"{questions} owner transfer"
+            + (" is" if questions == 1 else "s are")
+            + " taken to be money recorded by hand for a nearby day — "
+            "answer under Owner equity."]
+
+
 # ---- quarterly estimated taxes ---------------------------------------------
 
 def quarterly_deadlines(tax_year: int) -> list[dt.date]:
@@ -249,18 +264,24 @@ def quarterly_deadlines(tax_year: int) -> list[dt.date]:
         dt.date(tax_year, 9, 15), dt.date(tax_year + 1, 1, 15))]
 
 
-def _se_tax(se_base: float, year: int, w2_ss_wages: float = 0.0) -> float:
+def _se_tax(se_base: float, year: int, w2_ss_wages: float = 0.0, *,
+            room: float | None = None,
+            combined: float | None = None) -> float:
     """One person's self-employment tax on their net SE earnings.
     Social Security (12.4%) applies only to what the person's own W-2
     Social Security wages left open of the year's wage base (Schedule SE;
     `owner_w2_wages`), and Medicare (2.9%) has no cap, so a flat 15.3%
-    overstates it for higher earners. IRC §1402(b)(2): none at all under
-    $400, or a first-year or hobby-scale entity is told to send quarterly
-    payments it does not owe."""
-    if se_base < 400:
+    overstates it for higher earners. `room`, when given, is this
+    business's share of that open base (`person_se_room`), and `combined`
+    the person's earnings across the businesses sharing it. IRC
+    §1402(b)(2): none at all when the person's earnings are under $400, or
+    a first-year or hobby-scale entity is told to send quarterly payments
+    it does not owe."""
+    if (se_base if combined is None else max(se_base, combined)) < 400:
         return 0.0
-    room = max(0.0, ss_wage_base(year) - max(0.0, w2_ss_wages or 0.0))
-    ss = min(se_base, room) * SS_RATE
+    if room is None:
+        room = max(0.0, ss_wage_base(year) - max(0.0, w2_ss_wages or 0.0))
+    ss = min(se_base, max(0.0, room)) * SS_RATE
     return round(ss + se_base * MEDICARE_RATE, 2)
 
 
@@ -285,7 +306,12 @@ def _amount(v) -> float | None:
     return v if math.isfinite(v) and v >= 0 and _money(v) else None
 
 
-def owner_w2_wages(conn, entity_id: str, year: int) -> dict:
+def _letters(text) -> str:
+    return "".join(c for c in str(text or "").lower() if c.isalnum())
+
+
+def owner_w2_wages(conn, entity_id: str, year: int, *,
+                   today: dt.date | None = None) -> dict:
     """THE rule for the W-2 wages a business owner's self-employment
     Social Security starts after (specs/business-books.md, "Social
     Security after the owner's W-2 wages"). The business says whose it is
@@ -298,15 +324,15 @@ def owner_w2_wages(conn, entity_id: str, year: int) -> dict:
     earlier year's wages are a guess that reads the estimate low when the
     job ended or the wage base moved.
 
-    Only a W-2 a PERSON said is theirs counts. 'spouse' is only ever a
-    person's answer (the upload's whose-is-it question, the stored list's
-    owner change, an archive of either). 'primary' is not: an app older
-    than the question, and a restore of an older archive, file a W-2
-    under the primary earner when the year has none yet
-    (`taxdocs.unsaid_owner`), a spouse's included, and the stored row does
-    not record which happened. So a primary earner's W-2 is never netted
-    (`unproven` counts them); netting one could read the estimate low. It
-    needs a stored mark that the owner was chosen.
+    Only a W-2 a PERSON said is theirs counts, for either person: one
+    marked `income_documents.owner_chosen` (the upload's whose-is-it
+    answer, the stored list's owner change or "Confirm whose", an archive
+    of either; specs/w2-wages.md, "Confirmed whose"). An app older than
+    the question, and a restore of an older archive, file a W-2 under the
+    primary earner when the year has none yet (`taxdocs.unsaid_owner`), a
+    spouse's included, and leave it unmarked: netting it could read the
+    estimate low. `unproven` counts the owner's unmarked W-2s of the year,
+    `unconfirmed` every person's.
 
     One W-2 stored twice counts once (`folded`), by the tax documents' own
     "looks like the same W-2" (`taxdocs.w2_matches`: the same read box 1,
@@ -314,25 +340,45 @@ def owner_w2_wages(conn, entity_id: str, year: int) -> dict:
     3, since counting a form twice would read the estimate low. A W-2 not
     yet marked whose counts for nobody.
 
-    Returns {owner, ss_wages, from_year (`year` when its W-2s were netted,
-    else None), unproven, unread, folded, unassigned (the year's W-2s marked for
-    nobody), on_file (the household holds W-2 wages of any year), others
-    (the owner's other active businesses that owe SE tax)}."""
+    For the year in progress (`today`'s), while the owner has no
+    confirmed W-2 of it, the regular checks already received this year
+    from paycheck series the household said are the owner's job pay with
+    Social Security withheld stand in (`paychecks.received`; source
+    "paychecks"); pay still to come is not counted. Once the year's W-2
+    is stored and confirmed it replaces that figure (source "w2").
+
+    Returns {owner, ss_wages, source ("w2", "paychecks" or None),
+    from_year (`year` when its W-2s were netted, else None), unproven,
+    unconfirmed, unread, folded, unassigned (the year's W-2s marked for
+    nobody), same_employer (confirmed W-2s taken as one job's original
+    and correction, [{employer, n}]), paycheck_series (this year's
+    paycheck series with the household's answer on each, while paychecks
+    are what would count), series_problems (the owner's answered series
+    that cannot count), uncovered (checks of the owner's answered series
+    that no answer covers, `paychecks.deposit_answers`),
+    on_file (the household holds W-2 wages of any year), others (the
+    owner's other active businesses that owe SE tax)}."""
     row = conn.execute("SELECT owner FROM business_entity WHERE id = %s",
                        (entity_id,)).fetchone()
     owner = (row["owner"] if row and row.get("owner") in _PERSON
              else "unknown")
-    unassigned = conn.execute(
-        "SELECT COUNT(*) AS n FROM income_documents WHERE year = %s "
-        "AND form = 'W-2' AND owner = 'unassigned'", (year,)).fetchone()["n"]
+    counts = conn.execute(
+        "SELECT COUNT(*) FILTER (WHERE owner = 'unassigned') AS unassigned, "
+        "COUNT(*) FILTER (WHERE owner IN ('primary', 'spouse') "
+        "AND NOT owner_chosen) AS unconfirmed "
+        "FROM income_documents WHERE year = %s AND form = 'W-2'",
+        (year,)).fetchone()
     on_file = bool(conn.execute(
         "SELECT 1 FROM income_documents WHERE form = 'W-2' LIMIT 1"
     ).fetchone() or conn.execute(
         "SELECT 1 FROM income_annual WHERE COALESCE(primary_wages, 0) > 0 "
         "OR COALESCE(spouse_wages, 0) > 0 LIMIT 1").fetchone())
-    out = {"owner": owner, "ss_wages": 0.0, "from_year": None,
-           "unproven": 0, "unread": 0,
-           "folded": 0, "unassigned": int(unassigned), "on_file": on_file,
+    out = {"owner": owner, "entity_id": str(entity_id), "ss_wages": 0.0,
+           "source": None, "from_year": None, "paycheck_series": [],
+           "series_problems": [], "same_employer": [],
+           "unproven": 0, "unconfirmed": int(counts["unconfirmed"]),
+           "unread": 0, "folded": 0,
+           "unassigned": int(counts["unassigned"]), "on_file": on_file,
            "others": 0}
     if owner == "unknown":
         return out
@@ -341,13 +387,25 @@ def owner_w2_wages(conn, entity_id: str, year: int) -> dict:
         "AND id <> %s AND status = 'active' AND structure <> 's_corp'",
         (owner, entity_id)).fetchone()["n"])
     docs = conn.execute(
-        "SELECT id, ein_last4, primary_amount, amounts "
+        "SELECT id, payer, ein_last4, primary_amount, amounts, owner_chosen "
         "FROM income_documents WHERE form = 'W-2' AND owner = %s "
         "AND year = %s ORDER BY id", (owner, year)).fetchall()
+    out["unproven"] = sum(1 for d in docs if not d["owner_chosen"])
+    docs = [d for d in docs if d["owner_chosen"]]
     if not docs:
-        return out
-    if owner != "spouse":
-        out["unproven"] = len(docs)
+        today = today or dt.date.today()
+        if int(year) == today.year:
+            from . import people
+            from .paychecks import received
+            # a household read by person is also offered "two people's pay"
+            pay = received(conn, owner, int(year), today,
+                           people_words=people.shown(conn))
+            out["paycheck_series"] = pay["listed"]
+            out["series_problems"] = pay["problems"]
+            out["weekly"] = pay["weekly"]
+            out["uncovered"] = pay["uncovered"]
+            if pay["series"]:
+                out["ss_wages"], out["source"] = pay["total"], "paychecks"
         return out
     from .taxdocs import w2_matches
     ids = {d["id"] for d in docs}
@@ -370,7 +428,7 @@ def owner_w2_wages(conn, entity_id: str, year: int) -> dict:
                 amounts = None
         box3[d["id"]] = (_amount(amounts.get("3"))
                          if isinstance(amounts, dict) else None)
-    ss = 0.0
+    value: dict = {}
     for first in sorted(set(group.values())):
         members = [i for i, g in group.items() if g == first]
         out["folded"] += len(members) - 1
@@ -378,29 +436,75 @@ def owner_w2_wages(conn, entity_id: str, year: int) -> dict:
         if len(read) < len(members):
             out["unread"] += 1
         # unread counts as none, so the group's smallest is what counts
-        ss += 0.0 if len(read) < len(members) else min(read)
+        value[first] = 0.0 if len(read) < len(members) else min(read)
+    # Two forms of one year from one employer (the same EIN last four, or
+    # the same name) are taken as an original and its correction: only
+    # the smaller counts, since summing them would count one job twice.
+    by_id = {d["id"]: d for d in docs}
+    employer: dict = {}                  # group -> its employer's group
+    firsts = sorted(value)
+    for i, a in enumerate(firsts):
+        employer.setdefault(a, a)
+        for b in firsts[i + 1:]:
+            if b in employer:
+                continue
+            da, db = by_id[a], by_id[b]
+            same = ((da["ein_last4"] and da["ein_last4"] == db["ein_last4"])
+                    or (_letters(da["payer"])
+                        and _letters(da["payer"]) == _letters(db["payer"])))
+            if same:
+                employer[b] = employer[a]
+    ss = 0.0
+    out["same_employer"] = []
+    for head in sorted(set(employer.values())):
+        groups = [g for g, e in employer.items() if e == head]
+        ss += min(value[g] for g in groups)
+        if len(groups) > 1:
+            out["same_employer"].append(
+                {"employer": by_id[head]["payer"] or "one employer",
+                 "n": len(groups)})
     out["ss_wages"] = round(ss, 2)
-    out["from_year"] = int(year)
+    out["source"], out["from_year"] = "w2", int(year)
     return out
 
 
 def _ss_wages_note(wages: dict, year: int, structure: str | None,
-                   nets: bool, unavailable: str | None) -> str | None:
+                   nets: bool, unavailable: str | None,
+                   shared: dict | None = None) -> str | None:
     """The sentence the clients print under the SE tax line, exactly as
     sent (`owner_w2_wages`; specs/business-books.md): whose W-2 wages were
     counted, named from the business's own setting, and how much of the
     tax year's wage base they left; or why no W-2 wages are
-    counted, and that the estimate may be high. None when the business is
-    not set and the household has no W-2 wages on file."""
+    counted, and that the estimate may be high; this business's share of
+    the wage base it shares with the person's other businesses (`shared`,
+    from `person_se_room`). None when the business is not set and the
+    household has no W-2 wages on file."""
     parts = []
     owner, base = wages["owner"], ss_wage_base(year)
     person = _PERSON.get(owner)
+
+    def unconfirmed() -> None:
+        if wages["unconfirmed"]:
+            n = wages["unconfirmed"]
+            many = n > 1
+            parts.append(
+                f"{n} W-2{'s' if many else ''} for {year} "
+                f"{'are' if many else 'is'} not confirmed whose, so "
+                f"{'they are' if many else 'it is'} not counted and the "
+                "estimate may be high. Confirm whose "
+                f"{'each is' if many else 'it is'} under Stored tax & "
+                "income documents on the Import page.")
     if owner == "unknown":
         if wages["on_file"]:
             parts.append(
                 "W-2 wages are not counted: this business does not say "
                 "whose it is, so the estimate may be high. Set whose "
                 "business it is in the business's details.")
+        # the W-2's own reason too, as the Import page says both — unless
+        # a partnership's missing household mark means confirming would
+        # not count it either
+        if unavailable is None:
+            unconfirmed()
         return " ".join(parts) or None
     src = wages["from_year"]
     if not nets:
@@ -415,15 +519,35 @@ def _ss_wages_note(wages: dict, year: int, structure: str | None,
                 f"{cap}'s {year} W-2 wages are not counted: no member of "
                 "this business is marked as this household. The estimate "
                 "may be high.")
+    elif wages.get("source") == "paychecks":
+        who = (f"This business is set as {person}'s"
+               if structure in _ONE_OWNER else
+               "The member marked as this household is set as "
+               f"{person}")
+        ss = wages["ss_wages"]
+        weekly = (" — including weekly pay you said is all theirs —"
+                  if wages.get("weekly") else ",")
+        got = (f"{who}: the estimate counts ${ss:,.0f} of {year} pay you "
+               f"said is their job pay with Social Security withheld{weekly}"
+               " received so far, as their W-2 Social Security wages")
+        room = max(0.0, base - ss)
+        if room > 0:
+            parts.append(
+                f"{got}, leaving ${room:,.0f} of the ${base:,.0f} Social "
+                "Security wage base. Pay still to come is not counted, so "
+                "the estimate may be high.")
+        else:
+            parts.append(
+                f"{got}, which already reaches the ${base:,.0f} Social "
+                "Security wage base, so the profit is charged Medicare "
+                "only.")
     elif src is None and wages["unproven"]:
         set_as = (f"This business is set as {person}'s"
                   if structure in _ONE_OWNER else
                   f"The member marked as this household is set as {person}")
         parts.append(
-            f"{set_as}, but their {year} W-2 wages are not counted: a W-2 "
-            f"filed under {person} cannot yet be told apart from one an "
-            "older app filed there without asking whose it was. The "
-            "estimate may be high.")
+            f"{set_as}, but their {year} W-2 wages are not counted until a "
+            "W-2 is confirmed as theirs.")
     elif src is None:
         set_as = (f"This business is set as {person}'s"
                   if structure in _ONE_OWNER else
@@ -463,6 +587,7 @@ def _ss_wages_note(wages: dict, year: int, structure: str | None,
             "Social Security wages (box 3) read, so "
             f"{'they count' if many else 'it counts'} as none. The estimate "
             "may be high.")
+    unconfirmed()
     if wages["unassigned"]:
         n = wages["unassigned"]
         many = n > 1
@@ -470,8 +595,48 @@ def _ss_wages_note(wages: dict, year: int, structure: str | None,
             f"{n} W-2{'s' if many else ''} for {year} {'are' if many else 'is'}"
             f" not marked whose, so {'they are' if many else 'it is'} not "
             "counted. The estimate may be high.")
-    if wages["others"]:
-        n = wages["others"]
+    for e in wages.get("same_employer") or []:
+        parts.append(
+            f"{e['n']} W-2s from {e['employer']} are stored for {year}; the "
+            f"{'smaller' if e['n'] == 2 else 'smallest'} is counted — remove "
+            "the one that was replaced.")
+    if nets:
+        for pr in wages.get("series_problems") or []:
+            why = ("it arrives as two sets of checks in the same pay "
+                   "periods, and the app cannot tell two people's pay apart "
+                   "from one payer" if pr["problem"] == "two_people" else
+                   "it does not yet arrive as one regular paycheck")
+            parts.append(f"The pay from {pr['name'] or 'one payer'} is not "
+                         f"counted: {why}. The estimate may be high.")
+        # a series the bank tags as a pension, benefits or a refund is
+        # offered as "no" and not asked about here
+        n = sum(1 for x in wages.get("paycheck_series") or []
+                if x["answer"] is None and x["suggested"] is None)
+        # and the checks of a row answered as theirs that no answer covers
+        # (one that joined a folded series since it was answered)
+        n += wages.get("uncovered") or 0
+        if n:
+            many = n > 1
+            parts.append(
+                f"{n} paycheck{'s' if many else ''} this year "
+                f"{'have' if many else 'has'} not been said to be job pay "
+                "with Social Security withheld, so "
+                f"{'they are' if many else 'it is'} not counted and the "
+                "estimate may be high. Answer beside this estimate.")
+    mine = (shared or {}).get("businesses", {}).get(wages.get("entity_id"))
+    inside = len(shared["businesses"]) - 1 if mine else 0
+    if inside > 0:
+        many = inside > 1
+        left = ("left after W-2 wages"
+                if nets and wages["ss_wages"] > 0 else "wage base")
+        parts.append(
+            f"{inside} other business{'es' if many else ''} "
+            f"{'are' if many else 'is'} set as {person}'s, and together "
+            "they share one wage base: this business's share of the "
+            f"${shared['room']:,.0f} {left} is ${mine['room']:,.0f}, in "
+            "proportion to each one's profit.")
+    if wages["others"] > inside:
+        n = wages["others"] - inside
         many = n > 1
         parts.append(
             f"{n} other business{'es' if many else ''} set as {person}'s "
@@ -479,6 +644,36 @@ def _ss_wages_note(wages: dict, year: int, structure: str | None,
             "they may be charged Social Security past the wage base: the "
             "estimate may be high.")
     return " ".join(parts) or None
+
+
+def _nets_owner_wages(structure: str | None, members: list[dict]) -> bool:
+    """Whether a business's estimate nets its owner's W-2 Social Security
+    wages (`_tax_on`): the sole owner's, or the member marked as the
+    household when the shares are complete (`members`, `_member_shares`
+    of a multi-member LLC, else empty). An S corporation and a partnership
+    with nobody marked net nobody's."""
+    return (structure in _ONE_OWNER
+            or (structure == "multi_member_llc"
+                and any(m.get("is_household") for m in members)))
+
+
+def owner_wages_netted(conn, owner) -> bool:
+    """Whether a confirmed W-2 under `owner` would be netted in some
+    business's estimate: an active business set as that person's whose
+    estimate nets its owner's wages (`_nets_owner_wages`, the predicate
+    `estimated_tax` applies; `owner_w2_wages` nets nothing for a business
+    whose owner is unknown). What a W-2's note may promise
+    (`taxdocs.owner_note`)."""
+    if owner not in _PERSON:
+        return False
+    for r in conn.execute(
+            "SELECT id, structure FROM business_entity WHERE owner = %s "
+            "AND status = 'active' ORDER BY id", (owner,)).fetchall():
+        members = (_member_shares(conn, str(r["id"]))
+                   if r["structure"] == "multi_member_llc" else [])
+        if _nets_owner_wages(r["structure"], members):
+            return True
+    return False
 
 
 def _member_shares(conn, entity_id: str) -> list[dict]:
@@ -529,7 +724,7 @@ def _household_unavailable(conn, entity_id: str, structure: str | None,
 
 def _tax_on(taxable: float, year: int, rate: float | None,
             structure: str | None, members: list[dict],
-            w2_ss_wages: float = 0.0) -> dict:
+            w2_ss_wages: float = 0.0, shared: dict | None = None) -> dict:
     """SE + income tax on one year's taxable business profit.
 
     What is modelled, by structure:
@@ -546,7 +741,8 @@ def _tax_on(taxable: float, year: int, rate: float | None,
     the deductible half of the SE tax. `w2_ss_wages` are the owner's W-2
     Social Security wages (`owner_w2_wages`): they close the wage base of
     the sole owner, or of the member marked as the household, and of no
-    other member.
+    other member. `shared` ({room, combined}) is that person's share of
+    the base they share with their other businesses (`person_se_room`).
 
     When one member is marked as the HOUSEHOLD (is_household), the
     headline figures — se_tax, income_tax, total — are that member's
@@ -562,14 +758,18 @@ def _tax_on(taxable: float, year: int, rate: float | None,
         se_tax = 0.0
         for m in members:
             share = round(taxable * m["ownership_pct"] / 100.0, 2)
+            ours = bool(m.get("is_household"))
             t = _se_tax(round(share * SE_BASE_FACTOR, 2), year,
-                        w2_ss_wages if m.get("is_household") else 0.0)
+                        w2_ss_wages if ours else 0.0,
+                        **(shared if ours and shared else {}))
             shares.append({**m, "share_of_profit": share, "se_tax": t})
             se_tax += t
         se_tax = round(se_tax, 2)
     else:
+        one = structure in _ONE_OWNER
         se_tax = _se_tax(round(taxable * SE_BASE_FACTOR, 2), year,
-                         w2_ss_wages if structure in _ONE_OWNER else 0.0)
+                         w2_ss_wages if one else 0.0,
+                         **(shared if one and shared else {}))
     income_tax = None
     if rate is not None:
         income_base = max(0.0, taxable - se_tax / 2)
@@ -600,31 +800,17 @@ def _tax_on(taxable: float, year: int, rate: float | None,
 MIN_PROJECTION_DAYS = 90
 
 
-def estimated_tax(conn, entity_id: str, year: int | None = None, *,
-                  today: dt.date | None = None, _lifetime=None) -> dict:
-    """Estimate self-employment + income tax on the business's net profit, net
-    of the mileage, home-office and start-up/organizational deductions. Income tax uses the entity's
-    assumed effective rate (income_tax_rate); without it only SE tax is shown.
-    Estimate only — not tax advice.
-
-    `se_tax`, `income_tax` and `total_estimated` are owed on the profit
-    earned so far in `year`. For the year in progress that is not the
-    year's profit, so `quarterly` is a quarter of `annualized_total`: the
-    same tax on the year-to-date profit projected over the whole year by
-    the share of the year elapsed. A finished year is not projected.
-    Until MIN_PROJECTION_DAYS have passed the projection stands on last
-    year's tax when the business had one (`basis` "prior_year": paying a
-    quarter of last year's tax is also the IRS's safe harbour), else on
-    the year so far spread over at least that many days ("projected").
-    `next_deadline` is the next 1040-ES due date and `next_payment` the
-    installment it is for: from January 1 to 15 that is LAST year's fourth
-    installment — a quarter of last year's tax, never more than is still
-    unpaid — not a quarter of the new year's projection.
-    `covers` says whose tax the figure is: `owner`, or `all_members` for a
-    structure that can have several owners."""
+def _profit(conn, entity_id: str, year: int, today: dt.date,
+            lifetime=None) -> dict:
+    """The taxable profit a business's estimate taxes, before any tax: the
+    P&L's net profit less the vehicle (one method, the larger), home-office
+    and start-up/organizational deductions, floored at 0
+    (`taxable`); and, for the year in progress, that profit projected over
+    the whole year by the share of it elapsed (`projected_taxable`, never
+    from fewer than MIN_PROJECTION_DAYS). `estimated_tax` reads it for the
+    business it estimates and `person_se_room` for the person's other
+    businesses, so both see one figure."""
     from . import books
-    today = today or dt.date.today()
-    year = year or today.year
     ent = conn.execute(
         "SELECT income_tax_rate, home_office_sqft, structure "
         "FROM business_entity WHERE id = %s", (entity_id,)).fetchone()
@@ -635,7 +821,7 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
     # The entity's whole history is read once and shared with the prior
     # year's estimate this one may need: each figure is that history
     # filtered by year, the same rows entity_transactions(year) returns.
-    lifetime = (_lifetime if _lifetime is not None
+    lifetime = (lifetime if lifetime is not None
                 else books.entity_transactions(conn, entity_id, None))
     ytxns = [t for t in lifetime
              if t["date"] and int(t["date"][:4]) == year]
@@ -666,26 +852,164 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
     vehicle_adj = round(mileage - added_back, 2)
     taxable = max(0.0, round(p["net_operating"] - vehicle_adj - home
                              - startup, 2))
+    projected = taxable
+    if year == today.year:
+        start = dt.date(year, 1, 1)
+        days = (dt.date(year + 1, 1, 1) - start).days
+        elapsed = (today - start).days + 1
+        factor = days / max(elapsed, MIN_PROJECTION_DAYS)
+        # profit that accrues through the year (net of the vehicle
+        # deduction) scales with the year's elapsed share
+        projected = max(0.0, round(
+            (p["net_operating"] - vehicle_adj) * factor - home - startup, 2))
     rate = float(ent["income_tax_rate"]) if ent and ent["income_tax_rate"] \
         is not None else None
+    return {"ent": ent, "structure": structure, "lifetime": lifetime,
+            "p": p, "mileage": mileage, "logged": logged, "method": method,
+            "added_back": added_back, "home": home, "startup": startup,
+            "taxable": taxable, "projected_taxable": projected,
+            "rate": rate}
+
+
+def _household_se_earnings(conn, entity_id: str, structure: str | None,
+                           taxable: float) -> float | None:
+    """This household's net SE earnings from a business's taxable profit,
+    figured as `_tax_on` figures them: the whole profit's 92.35% for one
+    owner, the marked member's share of it for a partnership with complete
+    shares. None when it cannot be told (a partnership with nothing marked
+    or shares incomplete, an S corporation)."""
+    if structure in _ONE_OWNER:
+        return round(taxable * SE_BASE_FACTOR, 2)
+    if structure != "multi_member_llc":
+        return None
+    ours = next((m for m in _member_shares(conn, entity_id)
+                 if m["is_household"]), None)
+    if ours is None:
+        return None
+    share = round(taxable * ours["ownership_pct"] / 100.0, 2)
+    return round(share * SE_BASE_FACTOR, 2)
+
+
+def _split_room(room: float, earnings: dict[str, float]) -> dict[str, float]:
+    """`room` shared out in proportion to each key's earnings (each at or
+    above 0), in whole cents: every key gets the floor of its exact share
+    and the leftover cents go to the largest remainders, ties by key, so
+    the shares add up to `room` exactly and no order of the keys changes
+    them. With earnings beyond the room, no share exceeds its earnings;
+    with none at all, every key may use the whole room (nothing is
+    charged)."""
+    cents = max(0, int(round(room * 100)))
+    earn = {k: max(0, int(round(v * 100))) for k, v in earnings.items()}
+    total = sum(earn.values())
+    if total == 0:
+        return {k: cents / 100 for k in earn}
+    share = {k: cents * e // total for k, e in earn.items()}
+    left = cents - sum(share.values())
+    for k in sorted(earn, key=lambda k: (-(cents * earn[k] % total), k)):
+        if left <= 0:
+            break
+        share[k] += 1
+        left -= 1
+    return {k: v / 100 for k, v in share.items()}
+
+
+def person_se_room(conn, person: str, year: int, w2_ss_wages: float, *,
+                   today: dt.date | None = None,
+                   known: dict | None = None) -> dict:
+    """THE one place the Social Security wage base is split between one
+    person's businesses (specs/business-books.md, "One wage base per
+    person"): Schedule SE adds a person's net SE earnings across all their
+    businesses before the base applies once. The room is the year's base
+    less `w2_ss_wages` (`owner_w2_wages`), shared by every active business
+    set as `person` whose household earnings can be told
+    (`_household_se_earnings`; S corporations aside), each in proportion
+    to its earnings (`_split_room`), a loss counted as 0 so it never
+    lowers another business's estimate. A business not set, or whose
+    household share cannot be told, is not in it and is charged as if
+    alone. Profit so far is split by profit so far, the year-in-progress
+    projection by each business's projection. `known` maps an entity id
+    to its `_profit` already read.
+
+    Returns {room, combined, combined_projected (the shared earnings so
+    far and projected), businesses: {entity_id: {earnings, room,
+    projected_room}}}; `estimated_tax` is the only caller."""
+    today = today or dt.date.today()
+    known = known or {}
+    room = max(0.0, ss_wage_base(year) - max(0.0, w2_ss_wages or 0.0))
+    so_far: dict[str, float] = {}
+    ahead: dict[str, float] = {}
+    for r in conn.execute(
+            "SELECT id, structure FROM business_entity WHERE owner = %s "
+            "AND status = 'active' AND structure <> 's_corp' ORDER BY id",
+            (person,)).fetchall():
+        eid = str(r["id"])
+        if _household_se_earnings(conn, eid, r["structure"], 0.0) is None:
+            continue
+        f = known.get(eid) or _profit(conn, eid, year, today)
+        so_far[eid] = _household_se_earnings(conn, eid, r["structure"],
+                                             f["taxable"])
+        ahead[eid] = _household_se_earnings(conn, eid, r["structure"],
+                                            f["projected_taxable"])
+    rooms, rooms_ahead = _split_room(room, so_far), _split_room(room, ahead)
+    return {"room": round(room, 2),
+            "combined": round(sum(so_far.values()), 2),
+            "combined_projected": round(sum(ahead.values()), 2),
+            "businesses": {k: {"earnings": so_far[k], "room": rooms[k],
+                               "projected_room": rooms_ahead[k]}
+                           for k in so_far}}
+
+
+def estimated_tax(conn, entity_id: str, year: int | None = None, *,
+                  today: dt.date | None = None, _lifetime=None) -> dict:
+    """Estimate self-employment + income tax on the business's net profit, net
+    of the mileage, home-office and start-up/organizational deductions. Income tax uses the entity's
+    assumed effective rate (income_tax_rate); without it only SE tax is shown.
+    Estimate only — not tax advice.
+
+    `se_tax`, `income_tax` and `total_estimated` are owed on the profit
+    earned so far in `year`. For the year in progress that is not the
+    year's profit, so `quarterly` is a quarter of `annualized_total`: the
+    same tax on the year-to-date profit projected over the whole year by
+    the share of the year elapsed. A finished year is not projected.
+    Until MIN_PROJECTION_DAYS have passed the projection stands on last
+    year's tax when the business had one (`basis` "prior_year": paying a
+    quarter of last year's tax is also the IRS's safe harbour), else on
+    the year so far spread over at least that many days ("projected").
+    `next_deadline` is the next 1040-ES due date and `next_payment` the
+    installment it is for: from January 1 to 15 that is LAST year's fourth
+    installment — a quarter of last year's tax, never more than is still
+    unpaid — not a quarter of the new year's projection.
+    `covers` says whose tax the figure is: `owner`, or `all_members` for a
+    structure that can have several owners."""
+    today = today or dt.date.today()
+    year = year or today.year
+    f = _profit(conn, entity_id, year, today, _lifetime)
+    structure, lifetime, p = f["structure"], f["lifetime"], f["p"]
+    mileage, logged, method = f["mileage"], f["logged"], f["method"]
+    added_back, home, startup = f["added_back"], f["home"], f["startup"]
+    taxable, rate = f["taxable"], f["rate"]
     members = (_member_shares(conn, entity_id)
                if structure == "multi_member_llc" else [])
-    wages = owner_w2_wages(conn, entity_id, year)
+    wages = owner_w2_wages(conn, entity_id, year, today=today)
     w2 = wages["ss_wages"]
-    so_far = _tax_on(taxable, year, rate, structure, members, w2)
-    nets = (structure in _ONE_OWNER
-            or any(m.get("is_household") for m in so_far["members"]))
+    # the person's one wage base, shared with their other businesses
+    shared = (person_se_room(conn, wages["owner"], year, w2, today=today,
+                             known={entity_id: f})
+              if wages["owner"] in _PERSON else None)
+    mine = shared["businesses"].get(entity_id) if shared else None
+    so_far = _tax_on(taxable, year, rate, structure, members, w2,
+                     {"room": mine["room"], "combined": shared["combined"]}
+                     if mine else None)
+    nets = _nets_owner_wages(structure, members)
 
-    # Projection for the year in progress. Profit that accrues through the
-    # year (net of the vehicle deduction) scales with the year's elapsed share; the home
-    # office and start-up allowances are annual amounts and do not.
+    # Projection for the year in progress (`_profit`'s projected_taxable).
+    # The home office and start-up allowances are annual amounts and do
+    # not scale with the share of the year elapsed.
     annualized = year == today.year
     basis = "projected" if annualized else "year"
     prior = None
     if annualized:
-        start = dt.date(year, 1, 1)
-        days = (dt.date(year + 1, 1, 1) - start).days
-        elapsed = (today - start).days + 1
+        elapsed = (today - dt.date(year, 1, 1)).days + 1
         if elapsed < MIN_PROJECTION_DAYS or today <= dt.date(year, 1, 15):
             prior = estimated_tax(conn, entity_id, year - 1, today=today,
                                   _lifetime=lifetime)
@@ -694,15 +1018,19 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
             a_taxable = prior["taxable_profit"]
             projected = {"total": prior["total_estimated"]}
         else:
-            factor = days / max(elapsed, MIN_PROJECTION_DAYS)
-            a_taxable = max(0.0, round(
-                (p["net_operating"] - vehicle_adj) * factor - home
-                - startup, 2))
-            projected = _tax_on(a_taxable, year, rate, structure, members,
-                                w2)
+            a_taxable = f["projected_taxable"]
+            projected = _tax_on(
+                a_taxable, year, rate, structure, members, w2,
+                {"room": mine["projected_room"],
+                 "combined": shared["combined_projected"]}
+                if mine else None)
     else:
         a_taxable, projected = taxable, so_far
     quarterly = round(projected["total"] / 4, 2)
+    # W-2 wages only move the Social Security part of a profit: with no
+    # profit to tax so far or in the projection, nothing they say could
+    # make the estimate high
+    taxed = taxable > 0 or (annualized and a_taxable > 0)
     # Last year's fourth installment is this year's next payment only while
     # it is still ahead in the year it falls in. For a future year every
     # deadline of the year before is "ahead" too, and reaching back from
@@ -744,6 +1072,8 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
                       if share is not None else p["net_operating"])
     covered_paid = (round(paid * share / 100.0, 2)
                     if share is not None else paid)
+    before_floor = round(p["net_operating"] - startup - mileage - home
+                         + added_back, 2)
     return {"year": year, "net_profit": p["net_operating"],
             "covered_profit": covered_profit,
             "covered_tax_paid": covered_paid,
@@ -762,15 +1092,24 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
             "startup_label": _startup_label(p),
             # a loss is not "$0 taxable" with nothing said: whose return
             # it lands on
-            "loss_note": _loss_note(structure, p["net_operating"] - startup
-                                    - mileage - home + added_back),
+            "loss_note": _loss_note(structure, before_floor),
+            # the line's sum before it is floored at 0, so a loss reads as
+            # one instead of "= $0"
+            "profit_before_floor": before_floor,
             "taxable_profit": taxable, "se_tax": so_far["se_tax"],
             "se_tax_applies": so_far["se_tax_applies"],
             # which W-2 wages the Social Security part starts after, in
             # the server's words (owner_w2_wages)
             "ss_wages_note": (_ss_wages_note(wages, year, structure, nets,
-                                             unavailable)
-                              if so_far["se_tax_applies"] else None),
+                                             unavailable, shared)
+                              if so_far["se_tax_applies"] and taxed
+                              else None),
+            # where the Social Security wages came from, and the paycheck
+            # payers of the year nobody has said whose they are
+            "ss_wages_source": (wages["source"] if nets else None),
+            "paycheck_series": (wages["paycheck_series"]
+                                if nets and so_far["se_tax_applies"]
+                                else []),
             "structure": structure,
             # whose tax the figure is: the owner's; the household member's
             # share, when one member is marked as the household; or every
@@ -819,6 +1158,25 @@ def _loss_note(structure: str | None, profit: float) -> str | None:
             "return through their Schedule K-1.")
 
 
+def nothing_owed_words(est: dict) -> str | None:
+    """The set-aside card's claim that nothing is owed, for the estimate
+    `est` (estimated_tax), or None when it cannot be made: only when the
+    estimate is $0, no payment is due (last year's basis can ask for one
+    while this year's tax so far is $0), and this page estimates every tax
+    the profit could owe — an S corp with no income-tax rate estimates
+    nothing, so its $0 says nothing about what is owed."""
+    rate = est.get("income_tax_rate")
+    profit = float(est.get("covered_profit") or 0)
+    if (float(est.get("total_estimated") or 0) > 0
+            or any(float(est.get(k) or 0) > 0
+                   for k in ("quarterly", "next_payment", "annualized_total"))
+            or not (est.get("se_tax_applies") or rate is not None)
+            or (profit > 0 and rate is None)):
+        return None
+    return ("nothing is owed on a loss"
+            if float(est.get("net_profit") or 0) < 0 else "nothing is owed")
+
+
 def tax_set_aside(conn, entity_id: str, est: dict) -> dict:
     """The "Set aside for tax" card's figures for the estimate `est`
     (estimated_tax), on the estimate's own footing: when it is the
@@ -836,7 +1194,8 @@ def tax_set_aside(conn, entity_id: str, est: dict) -> dict:
       is the household's; `account` names the reserve, `stale` says a
       nomination no longer points at one.
     - `covered`: the printed held less the printed still to pay, in whole
-      dollars, so the card adds up as shown; negative is a shortfall."""
+      dollars, so the card adds up as shown; negative is a shortfall.
+    - `nothing_owed`: nothing_owed_words, or null when no such claim holds."""
     from . import books, links
     from .reporting import whole_dollars
     share = (est["household"]["ownership_pct"]
@@ -872,7 +1231,8 @@ def tax_set_aside(conn, entity_id: str, est: dict) -> dict:
             "account": ({"id": reserve["id"], "name": reserve["name"],
                          "mask": reserve["mask"]} if reserve else None),
             "stale": bool(nominated) and reserve is None,
-            "covered": whole_dollars(held) - whole_dollars(still_due)}
+            "covered": whole_dollars(held) - whole_dollars(still_due),
+            "nothing_owed": nothing_owed_words(est)}
 
 
 # ---- 1099-NEC vendor tracking ----------------------------------------------
@@ -1251,6 +1611,10 @@ def follow_merchant(conn, display: str, old_ids, survivor: tuple,
     the marks go to, as (id, name). `raws` journals which strings moved
     (empty when the move is not one a person can undo)."""
     sid, sname = str(survivor[0]), survivor[1]
+    # the household's person rules are held by merchant id too and follow
+    # in the same step
+    from . import attribution
+    attribution.follow_merchant(conn, old_ids, sid, sname, raws)
     old = {str(i) for i in old_ids if i}
     rows = conn.execute(
         "SELECT id, entity_id, merchant, merchant_id::text AS mid, "
@@ -1329,6 +1693,11 @@ def follow_merchant_split(conn, old_id, old_name: str, parts: list,
     reportable when the old one was, and the flags it had are journalled
     so undo can give them back. The old mark goes once the old merchant
     has nothing left (`keep_old` false). Returns how many marks changed."""
+    # the household's person rules are held by merchant id too and are
+    # copied in the same step
+    from . import attribution
+    attribution.follow_merchant_split(conn, old_id, [p[0] for p in parts],
+                                      keep_old)
     from .compat import jsonb
     old_id = str(old_id)
     olds = conn.execute(

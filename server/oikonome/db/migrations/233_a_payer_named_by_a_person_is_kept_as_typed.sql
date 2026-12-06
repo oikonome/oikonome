@@ -3,7 +3,7 @@
 -- reads a stored payer as an IRS transcript prints it (a parenthesised
 -- part is the real name, a few capitals are the name control, another
 -- form under the same EIN may carry the longer name), and a renamed payer
--- read that way was shown as something the person never typed. A marked
+-- read that way would show as something the person never typed. A marked
 -- name is shown whole, never as an abbreviation, and is the name the
 -- other forms under its EIN are shown by (taxdocs.payer_shown).
 --

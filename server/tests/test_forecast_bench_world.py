@@ -222,6 +222,65 @@ class EachPersonaDoesWhatItsNameSays(unittest.TestCase):
         self.assertTrue(rows)
         self.assertTrue(all(t.date.month in (3, 6, 9, 12) for t in rows))
 
+    def test_a_bonus_under_the_payroll_name_is_its_own_deposit(self):
+        w = sim("commission_same_name")
+        rows = _payer_rows(w, "Brightline Payroll")
+        bonus_days = {o.day for s in w.schedule if not s.plantable
+                      for o in s.occurrences}
+        check_days = {o.day for s in w.schedule if s.plantable
+                      and s.kind == "income" for o in s.occurrences}
+        self.assertTrue(bonus_days)
+        self.assertFalse(bonus_days & check_days)
+        on_bonus = [t for t in rows if t.date in bonus_days]
+        self.assertEqual(len(on_bonus), len(bonus_days))
+        self.assertEqual({t.name for t in on_bonus}, {"BRIGHTLINE PAYROLL"})
+        # the forecast's primary paydays are the regular check's only
+        self.assertEqual(set(w._plan.paydays), check_days)
+
+    def test_a_bonus_paid_in_the_check_is_one_row_on_that_payday(self):
+        w = sim("commission_in_check")
+        bonus = {o.day: o.amount for s in w.schedule if not s.plantable
+                 for o in s.occurrences}
+        check = {o.day: o.amount for s in w.schedule if s.plantable
+                 and s.kind == "income" for o in s.occurrences}
+        self.assertTrue(bonus)
+        for day, amt in bonus.items():
+            rows = [t for t in w.ledger if t.kind == "paycheck"
+                    and t.date == day]
+            self.assertEqual(len(rows), 1, day)
+            self.assertEqual(rows[0].name, "BRIGHTLINE PAYROLL")
+            self.assertAlmostEqual(-rows[0].amount, check[day] + amt,
+                                   places=2)
+
+    def test_a_split_check_arrives_as_two_deposits_summing_to_it(self):
+        w = sim("split_check")
+        check = {o.day: o.amount for s in w.schedule if s.kind == "income"
+                 for o in s.occurrences}
+        self.assertGreater(len(check), 25)
+        for day, amt in check.items():
+            rows = [t for t in w.ledger if t.kind == "paycheck"
+                    and t.date == day]
+            self.assertEqual(len(rows), 2, day)
+            self.assertEqual({t.name for t in rows}, {"BRIGHTLINE PAYROLL"})
+            self.assertAlmostEqual(-sum(t.amount for t in rows), amt,
+                                   places=2)
+            self.assertIn(600.0, [-t.amount for t in rows])
+
+    def test_overtime_lifts_the_checks_around_every_quarter_end(self):
+        w = sim("hourly_overtime")
+        busy, quiet = [], []
+        for s in w.schedule:
+            if s.kind != "income":
+                continue
+            for o in s.occurrences:
+                d = o.day
+                ((busy if (d.month in (3, 6, 9, 12) and d.day >= 10) or (
+                    d.month in (1, 4, 7, 10) and d.day <= 15) else quiet)
+                 .append(o.amount))
+        self.assertGreater(len(busy), 20)
+        self.assertGreater(statistics.mean(busy),
+                           1.2 * statistics.mean(quiet))
+
     def test_the_retiree_benefit_follows_its_weekday_rule(self):
         w = sim("retiree")
         for s in w.schedule:

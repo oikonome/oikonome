@@ -232,8 +232,9 @@ class WithdrawnDeposits(unittest.TestCase):
 
     # the repair, for a ledger written before the rule
     def _as_before_the_rule(self):
-        """Both scenarios as the old code left them: a doubled charge and a
-        stamp on a charge whose deposit is gone, in a closed month."""
+        """Both scenarios as a ledger without the rule holds them: a doubled
+        charge and a stamp on a charge whose deposit is gone, in a closed
+        month."""
         old = (self.day - dt.timedelta(days=40)).replace(day=3)
         c1 = add_txn(self.conn, old, 60.0, "HARDWARE")
         a = add_txn(self.conn, old, -50.0, "CLAIM PAYMENT", primary="INCOME",

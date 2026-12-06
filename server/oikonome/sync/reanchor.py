@@ -169,12 +169,14 @@ def stranded(conn, ids: list[str] | None = None) -> list[dict]:
         f"""SELECT t.id, t.account_id, t.date, t.amount, t.name,
                    COALESCE(t.merchant_name, t.name) AS mname,
                    t.merchant_name_set_aside AS aside,
-                   t.category_override, t.owner_override, t.entity_id
+                   t.category_override, t.owner_override, t.entity_id,
+                   t.people_override
               FROM transactions t
              WHERE t.removed <> 0 AND t.retired_at IS NULL {scope}
                AND (t.category_override IS NOT NULL
                     OR t.override_source IS NOT NULL
                     OR t.owner_override IS NOT NULL
+                    OR t.people_override IS NOT NULL
                     OR t.entity_id IS NOT NULL OR {refs})""",
         ((ids,) if ids is not None else ())).fetchall()
 
@@ -282,6 +284,21 @@ def hold_pairing_lock(conn) -> None:
     conn.execute(_REIMB_LOCK)
 
 
+def hold_pairing_and_people_locks(conn) -> None:
+    """`hold_pairing_lock`, then the household's people lock, for a step
+    that moves a charge or an account with whatever names its person (a
+    twin's or a hold's people, a re-id's copy, a relink's or a merge's
+    account person): the people lock straight after pairing, before any
+    row and before the settings row, the one order every holder keeps
+    (specs/person-attribution.md, "Locks"), so a person's removal never
+    reads the id between its old place and its new one. Unbounded: a
+    sync, a worker or the CLI waits; a person's door holds neither for
+    longer than its own short write."""
+    hold_pairing_lock(conn)
+    from ..engine import people as _people
+    _people._lock(conn)
+
+
 # How long a person's request waits for a household lock (pairing,
 # storage, identity) before it answers "busy, try again".
 REQUEST_LOCK_WAIT_MS = 5 * 1000
@@ -326,8 +343,9 @@ def hold_pairing_lock_for_request(conn) -> None:
 
 def _move(conn, old_id: str, new_id: str) -> dict | None:
     """The move itself; `carry` holds the transaction around it."""
-    # before the row locks below, in the one order every pairing writer uses
-    hold_pairing_lock(conn)
+    # before the row locks below, in the one order every pairing writer
+    # uses; the people lock next, as the move carries the charge's people
+    hold_pairing_and_people_locks(conn)
     state = {r["id"]: r["removed"] for r in conn.execute(
         "SELECT id, removed FROM transactions WHERE id = ANY(%s) "
         "ORDER BY id FOR UPDATE", ([old_id, new_id],)).fetchall()}
@@ -348,6 +366,10 @@ def _move(conn, old_id: str, new_id: str) -> dict | None:
                override_source   = CASE WHEN {took}
                     THEN l.override_source ELSE k.override_source END,
                owner_override    = COALESCE(k.owner_override, l.owner_override),
+               people_override   = COALESCE(k.people_override, l.people_override),
+               -- who used the card: a fact the feed sent, kept when the
+               -- survivor's copy did not say
+               card_user         = COALESCE(k.card_user,      l.card_user),
                entity_id         = COALESCE(k.entity_id,      l.entity_id)
            FROM transactions l WHERE k.id = %s AND l.id = %s""",
         (new_id, old_id))
@@ -456,6 +478,9 @@ def _move(conn, old_id: str, new_id: str) -> dict | None:
                owner_override = CASE
                     WHEN k.owner_override IS NOT DISTINCT FROM l.owner_override
                     THEN NULL ELSE l.owner_override END,
+               people_override = CASE
+                    WHEN k.people_override IS NOT DISTINCT FROM l.people_override
+                    THEN NULL ELSE l.people_override END,
                entity_id = CASE
                     WHEN k.entity_id IS NOT DISTINCT FROM l.entity_id
                     THEN NULL ELSE l.entity_id END

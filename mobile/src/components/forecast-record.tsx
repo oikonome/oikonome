@@ -69,7 +69,8 @@ function WhyItMissed({ client, day }: { client: Client; day: string }) {
   const q = useQuery({ queryKey: ["forecast-miss", day],
                        queryFn: () => client.forecastMiss(day, 30) });
   const m = q.data;
-  if (q.isError) return <Text style={{ color: C.bad, fontSize: 11 }}>{errText(q.error)}</Text>;
+  // a failed background refetch keeps the explanation already on screen
+  if (q.isLoadingError) return <Text style={{ color: C.bad, fontSize: 11 }}>{errText(q.error)}</Text>;
   if (!m) return null;
   return (
     <View style={{ marginTop: 6 }}>

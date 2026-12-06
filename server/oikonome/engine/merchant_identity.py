@@ -104,6 +104,17 @@ def _lock_identity(conn) -> None:
         (_IDENTITY_LOCK_SPACE,))
 
 
+def lock_identity_for_request(conn) -> None:
+    """`_lock_identity` for a person's request (the merchant rename, merge
+    and undo doors): the same lock, waited on at most the request bound,
+    then LockNotAvailable — answered 409 "busy" — so a door behind a
+    restore, which holds this lock for minutes, never pins a pooled
+    connection. Workers, syncs and the restore keep the unbounded wait."""
+    from ..sync.reanchor import bounded_lock_wait
+    with bounded_lock_wait(conn):
+        _lock_identity(conn)
+
+
 # counterparty types that ARE the merchant vs. those that only sit in front
 IDENTITY_KINDS = ("merchant", "marketplace", "delivery_service", "income_source")
 CONTEXT_KINDS = ("payment_app", "payment_terminal")
@@ -1738,7 +1749,9 @@ def resolve(conn, *, txn_ids: list[str] | None = None,
                                                        as_of, merchant_id)
                        VALUES (%s,%s,'layer1',now(),%s)
                        ON CONFLICT (tenant_id, raw_merchant) DO UPDATE SET
-                           merchant_id = EXCLUDED.merchant_id""",
+                           merchant_id = EXCLUDED.merchant_id
+                        WHERE merchant_canonical.merchant_id
+                              IS DISTINCT FROM EXCLUDED.merchant_id""",
                     (raw_key, mname, mid))
             else:
                 stats["overruled"] = stats.get("overruled", 0) + len(group)
@@ -1764,7 +1777,9 @@ def resolve(conn, *, txn_ids: list[str] | None = None,
                        VALUES (%s,%s,'layer1',now(),%s)
                        ON CONFLICT (tenant_id, raw_merchant) DO UPDATE SET
                            merchant_id = EXCLUDED.merchant_id
-                        WHERE merchant_canonical.method = 'layer1'""",
+                        WHERE merchant_canonical.method = 'layer1'
+                          AND merchant_canonical.merchant_id
+                              IS DISTINCT FROM EXCLUDED.merchant_id""",
                     (g["bank"], mname, mid))
             ids = [r["id"] for r in group]
             if moved:
@@ -1785,12 +1800,18 @@ def resolve(conn, *, txn_ids: list[str] | None = None,
                               merchant_name_set_aside = COALESCE(
                                   merchant_name, merchant_name_set_aside),
                               merchant_name = NULL
-                        WHERE id = ANY(%s)""",
-                    (mid, ids))
+                        WHERE id = ANY(%s)
+                          AND (merchant_id IS DISTINCT FROM %s
+                               OR merchant_name IS NOT NULL)""",
+                    (mid, ids, mid))
             else:
+                # a row already filed here is left as it is: the hourly
+                # feed re-resolves its whole window, and a rewrite of an
+                # unchanged row moves every stamp keyed on the ledger
                 conn.execute(
-                    "UPDATE transactions SET merchant_id=%s WHERE id = ANY(%s)",
-                    (mid, ids))
+                    "UPDATE transactions SET merchant_id=%s WHERE id = ANY(%s)"
+                    " AND merchant_id IS DISTINCT FROM %s",
+                    (mid, ids, mid))
             stats["rows"] += len(ids)
 
         # A posted charge repeating the stray name its own hold set aside is
@@ -2003,6 +2024,10 @@ def fold_twins(conn, limit: int = 50) -> dict:
         survivor, losers = g["ids"][0], list(g["ids"][1:])
         with conn.transaction():
             _lock_identity(conn)
+            # a fold may carry person rules: the people lock next, before
+            # anything is read (unbounded: the nightly pass waits)
+            from . import people as _people
+            _people._lock(conn)
             # The groups above were read with no lock held. A merge or a
             # rename from the Merchants page (POST /merchants/merge,
             # /merchants/rename) can land in the gap, and it moves rows and
@@ -2027,6 +2052,12 @@ def fold_twins(conn, limit: int = 50) -> dict:
                                  if live[x]["plaid_entity_id"]) > 1:
                 stats["skipped_moved"] += 1
                 continue
+            # person rules follow first, while the charges still carry the
+            # losers' ids and the ones that change person can be counted
+            from . import attribution
+            attribution.follow_merchant(conn, losers, survivor, conn.execute(
+                "SELECT name FROM merchants WHERE id = %s",
+                (survivor,)).fetchone()["name"])
             conn.execute("UPDATE transactions SET merchant_id=%s "
                          "WHERE merchant_id = ANY(%s)", (survivor, losers))
             conn.execute("UPDATE merchant_canonical SET merchant_id=%s "
@@ -2192,6 +2223,11 @@ def re_resolve_recleaned(conn, was: dict) -> list[dict]:
     raws = list(was)
     with conn.transaction():
         _lock_identity(conn)
+        # a person rule on a merchant losing strings follows them: the
+        # people lock after identity, before anything is read or moved;
+        # unbounded, as the nightly pass that runs this waits
+        from . import people as _people
+        _people._lock(conn)
         # the offers and bills a split rewrites are locked before any row
         # moves, in id order, as rename() takes them: an approval holds
         # its offer and its bill while it stamps that bill's charges
@@ -2307,6 +2343,19 @@ def _follow_split(conn, old_mid, parts: dict, *, keep_old: bool) -> None:
 
 
 def reconcile_raws(conn, raws: list[str]) -> dict:
+    """`_reconcile` for a move forward (a rename, a merge, a reviewed name
+    map): a person rule the old merchant holds follows its strings."""
+    return _reconcile(conn, raws, carry_rules=True)
+
+
+def reconcile_raws_back(conn, raws: list[str]) -> dict:
+    """`_reconcile` for an undo: the strings go back, and no rule is
+    carried forward with them — the undo replays the rename's own journal
+    of the person rules it moved (merchant_dedup.undo)."""
+    return _reconcile(conn, raws, carry_rules=False)
+
+
+def _reconcile(conn, raws: list[str], *, carry_rules: bool) -> dict:
     """After a rename/merge/undo touched these raw keys, re-point their rows
     at the merchant their (new) canonical names.
 
@@ -2323,6 +2372,14 @@ def reconcile_raws(conn, raws: list[str]) -> dict:
         # The same household lock resolve() takes, before the rows are
         # read, so a concurrent pass re-reads what this one wrote.
         _lock_identity(conn)
+        # Every move of a bank string between merchants comes through
+        # here (a rename, a merge, an undo, a reviewed name map), and a
+        # person rule held by the merchant follows the string: the people
+        # lock next, before anything is read (unbounded; a door took it
+        # bounded first, and the re-take is free).
+        from . import people as _people
+        _people._lock(conn)
+        held = _rule_holders(conn, raws) if carry_rules else {}
         # LEFT JOIN and chain-follow for the same reason resolve() does: the
         # id on an alias may name a merchant that was merged away, or (from
         # a restored archive) one that never arrived
@@ -2393,7 +2450,62 @@ def reconcile_raws(conn, raws: list[str]) -> dict:
                 "AND t.removed = 0", (orphan,)).fetchall()]
             resolve(conn, txn_ids=ids, only_unresolved=False)
             stats["raws"] += len(orphan)
+        if held:
+            _rules_follow_strings(conn, raws, held)
     return stats
+
+
+def _rule_holders(conn, raws: list[str]) -> dict:
+    """{raw key: merchant id} for each of `raws` whose rows sit under a
+    merchant holding a person rule — read before a move, so the move can
+    carry the rule. Empty (and no ledger read) when the household has no
+    merchant rule."""
+    if not conn.execute("SELECT 1 FROM person_rules WHERE kind = 'merchant' "
+                        "LIMIT 1").fetchone():
+        return {}
+    return {r["raw"]: r["mid"] for r in conn.execute(
+        f"""SELECT DISTINCT {merchant_sql.RAW_KEY} AS raw,
+                   t.merchant_id::text AS mid
+              FROM transactions t
+             WHERE {merchant_sql.RAW_KEY} = ANY(%s) AND t.removed = 0
+               AND t.merchant_id IS NOT NULL
+               AND t.merchant_id::text IN (SELECT key FROM person_rules
+                                            WHERE kind = 'merchant')""",
+        (raws,)).fetchall()}
+
+
+def _rules_follow_strings(conn, raws: list[str], held: dict) -> None:
+    """After `raws` moved: a merchant that lost strings hands its person
+    rule to where they went — moved to the survivor when it was retired
+    into it (the survivor's own rule stands, the other is turned off
+    saying so), copied to each new home while it keeps rows of its own."""
+    from . import attribution
+    now: dict = {}
+    for r in conn.execute(
+            f"""SELECT DISTINCT {merchant_sql.RAW_KEY} AS raw,
+                       t.merchant_id::text AS mid
+                  FROM transactions t
+                 WHERE {merchant_sql.RAW_KEY} = ANY(%s) AND t.removed = 0
+                   AND t.merchant_id IS NOT NULL""",
+            (list(held),)).fetchall():
+        now.setdefault(r["raw"], set()).add(r["mid"])
+    went: dict = {}
+    for raw, old in held.items():
+        for new in now.get(raw, ()):
+            if new != old:
+                went.setdefault(old, set()).add(new)
+    for old in sorted(went):
+        into = _survivor(conn, old)
+        if into is not None and str(into) != old \
+                and str(into) in went[old] and len(went[old]) == 1:
+            name = conn.execute("SELECT name FROM merchants WHERE id = %s",
+                                (into,)).fetchone()["name"]
+            attribution.follow_merchant(conn, [old], str(into), name,
+                                        sorted(r for r in held
+                                               if held[r] == old))
+        else:
+            attribution.follow_merchant_split(
+                conn, old, sorted(went[old]), keep_old=True)
 
 
 def _retire_if_empty(conn, mid, survivor) -> None:

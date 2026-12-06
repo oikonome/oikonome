@@ -94,7 +94,7 @@ a new ledger the projection is the plan itself, unless even the plan's
 pace is over.
 
 The card shows: the money map for the month, **bills paid vs planned**
-(each posted payment, anything due but not posted, the plan's set-aside
+(each posted payment, under the bill's name as the Bills page lists it, anything due but not posted, the plan's set-aside
 for the envelopes apart from the bills plan, and each pool as what it
 paid out this month of what it held, with any spill past it; once the month has ended nothing is "due" any more — the card
 names a bill only when no payment for it was found that month, *not
@@ -116,7 +116,10 @@ end and any bill late from an earlier month, the figure Today, Budget
 and Bills print. A month that is over says instead how it came out, in
 a phrase or two — *$X not paid*, *$Y under plan* or *over plan by $Y* —
 and a month still running says *over plan by $Y* too once the bills that
-posted already came to more than its plan. The caption names the
+posted already came to more than its plan. On the Year, whose row sets
+what posted against the whole year's plan, a year still running also
+names the parts of that plan its table lists between those figures:
+*$N not paid in earlier months* and *$Y under plan*. The caption names the
 *awaiting* part of still due (due already, not posted) when there is
 one. **How this adds up**, under the row, opens a small table of the
 month's bills that adds up to its plan, each row with its + or −: what
@@ -182,7 +185,10 @@ month end, and the card's caption says so) — each of its
 labels opens that bucket's rows for the year, the same months summed —
 annual totals
 — income, spend, left over, savings rate — and the top twelve spending
-categories next to the prior year's figures, with a Total spend row. Annual income and spend use the Cash Flow
+categories next to the prior year's figures, then an *Other categories*
+row for every category past them (this year's or last year's), and a
+Total spend row. Each row is rounded to the dollar on its own, so the
+rows can differ from the total by a dollar or two. Annual income and spend use the Cash Flow
 report's definitions (see the cash-flow guide), and the totals are the
 sum of the twelve cells, with a bill counted in the month it belongs to
 rather than the day it was paid. A month with no bank data has

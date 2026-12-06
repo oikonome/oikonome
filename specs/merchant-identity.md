@@ -173,14 +173,50 @@ for the same purchase prints "JUNIPERS MARKET", and the two have to clean
 to one string or one business is two merchants. It is the reading
 `merchant_identity` already compares descriptors under.
 
-A second rule of the same kind: a **short number that leads a brand name
-is part of the brand**. A one or two digit number before a distinctive
-word binds to it ("7 ELEVEN", "7-ELEVEN" and "SEVEN ELEVEN" are one
-merchant, as are "99 RANCH MARKET" and its hyphenated spelling), rather
-than being dropped as a store number, which would leave one business under
-several names. A number of three or more digits is still a store number; one
-before only generic words, before a street, or before more digits is
-still a reference.
+A second rule of the same kind decides **which leading digits are name**.
+It stays as narrow as the harm it answers. Most digits a bank prints in
+front of a payee are references (an order, terminal, ticket or lane
+number, a spaced date or time), and keeping one splits a business into a
+merchant per order or per day, which costs a household more than a fused
+pair does. So:
+
+* An **ordinal** before the first word is name ("2ND STREET CAFE" and
+  "4TH STREET CAFE" are two merchants, "1ST BANK" is not "Bank"): an order
+  number is never written as an ordinal. Not before a bank word or a word
+  that makes the ordinal a count ("2ND NOTICE", "1ST QTR", "3RD PARTY",
+  "21ST NOV"); "1ST MORTGAGE" and "2ND MORTGAGE" stay two.
+* A short **letter-and-digit code** before the first word ("A1", "3M",
+  "B2B") is name only where dropping it would leave nothing, or one word
+  that names a kind of business ("A1 STORAGE" is "A-1 Storage";
+  "T1 BLUE KETTLE" and "K2 ACME" are Blue Kettle and Acme). It prints in
+  its hyphen spelling, so "A1" and "A-1" are one merchant. A line whose
+  other words are all a bank's ("1ST AUTO PMT", "A1 WEB") keeps its old
+  reading, and so does a code beside only numbers ("W2 2025"), which would
+otherwise fuse every payer printing it; only the bare sign ("3M", "A1
+#0042") is its own name. A bank shorthand glued on by an asterisk ("DD
+*2ND STREET CAFE") is read past like a wrapper. Known limit: two codes
+  before one kind word ("T1 STORAGE", "T2 STORAGE") read as two
+  businesses.
+* A **processor wrapper** in front changes none of this: what follows it
+  is the merchant's own name, so "SQ *2ND STREET CAFE" and "2ND STREET
+  CAFE" are one merchant.
+* **Plain numbers** keep their old reading: a one or two digit number
+  before a distinctive word binds to it ("7 ELEVEN", "7-ELEVEN" and
+  "SEVEN ELEVEN" are one merchant, and "76 - SPRINGFIELD" binds like
+  "76 SPRINGFIELD"), a short one beside a lone generic word stays
+  ("76 FUEL", "MOTEL 9"), and every other number, as well as every digit
+  after the first word, is a reference.
+
+The cleaned name is a fixed point: cleaning it again gives itself.
+
+The merge proposer drops every digit from its normal form, so on its own it
+would read "2nd Street Cafe" and "4th Street Cafe" as one name. A pair that
+differs only by a leading ordinal or code the clean keeps is therefore
+vetoed (`merchant_merge._told_apart_by_number_head`). A name with such a
+head is never gathered onto a different head, or onto the headless name,
+through a third member: pairs that share a head join first, a pair across
+heads stands only as a family of its own two, and the families beside it
+keep their offers.
 
 A changed canonical moves its rows to the merchant the new string names
 (`merchant_identity.re_resolve_recleaned`), and two things attached to the

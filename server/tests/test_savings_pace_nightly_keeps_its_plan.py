@@ -445,13 +445,17 @@ class UndeliveredNightTests(unittest.TestCase):
         self.conn = make_db()
         self.tid = self.conn.execute(
             "SELECT current_setting('app.tenant_id') AS t").fetchone()["t"]
+        # the goals the stored state is kept for; g1's terms are PLAN's
+        write_config(self.conn, savings_goals=[
+            {"name": "g1", "target": 5000.0, "target_date": "2027-03-02",
+             "account_id": "sav", "tokens": [], "start_balance": 0.0},
+            {"name": "g2", "target": 1000.0, "account_id": "chk"}])
 
     def tearDown(self):
         self.conn.close()
 
     def _night(self, results, state):
-        with mock.patch("oikonome.engine.savings.goals", return_value=[1]), \
-             mock.patch("oikonome.engine.savings.check_milestones",
+        with mock.patch("oikonome.engine.savings.check_milestones",
                         return_value=(["g1: 50% funded"], state)), \
              mock.patch("oikonome.web.report.resolve_smtp",
                         return_value=RELAY), \

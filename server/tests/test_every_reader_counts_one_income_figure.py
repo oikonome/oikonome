@@ -2,10 +2,10 @@
 
 The Bills headline, the budget planner's suggested income and the
 forecast's standing surplus all quote "what the income series bring in a
-month". Each used to build its own series set: the planner kept series the
-household had switched off, the headline and planner counted deposits into
-excluded accounts the forecast dropped. A switched-off pension that has not
-started then read as income in the plan and not on the Bills page.
+month". None builds its own series set: a planner that keeps series the
+household has switched off, or a headline that counts deposits into
+excluded accounts the forecast drops, reads a switched-off pension that has
+not started as income in the plan and not on the Bills page.
 
 A daily or weekly cadence never lines up with twelve calendar months: a
 twelve-month window that opens on a payday holds 27 biweekly checks, so the

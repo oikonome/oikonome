@@ -17,6 +17,15 @@ import time
 
 from oikonome.db import tenancy
 
+# The backends of this suite: this database, and the application name the
+# suite gives every connection it opens (tests/__init__.py). pg_locks spans
+# the whole server and pg_stat_activity every database on it, so a read of
+# either without this sees other suites' sessions. Use as `pid IN <this>`.
+THIS_SUITES_BACKENDS = (
+    "(SELECT pid FROM pg_stat_activity"
+    " WHERE datname = current_database()"
+    " AND application_name = current_setting('application_name'))")
+
 
 def tenant_of(conn) -> str:
     return conn.execute(
@@ -70,11 +79,15 @@ def deadlocks_since(before: int, settle: float = 5.0) -> int:
 
 
 def stuck_backends(observer) -> list[str]:
-    """Every other backend of this database left idle inside a transaction,
+    """Every other backend of this suite left idle inside a transaction,
     or idle while it holds an advisory lock: a pooled connection in either
     state hands its locks to whoever borrows it next
     (specs/invariants-and-fuzzing.md, L6 and F5). `observer` is an admin
-    connection; each entry reads "<pid> <state> advisory=<keys> <query>"."""
+    connection of this process; each entry reads
+    "<pid> <state> advisory=<keys> <query>". Only backends of this database
+    that carry the observer's own application name count: another suite
+    on the same server, or another process on this database, is not this
+    suite's leak."""
     rows = observer.execute(
         """SELECT a.pid, a.state,
                   (SELECT string_agg(l.classid || ':' || l.objid, ',')
@@ -83,7 +96,7 @@ def stuck_backends(observer) -> list[str]:
                       AND l.locktype = 'advisory') AS advisory,
                   left(a.query, 80) AS q
              FROM pg_stat_activity a
-            WHERE a.datname = current_database()
+            WHERE a.pid IN """ + THIS_SUITES_BACKENDS + """
               AND a.pid <> pg_backend_pid()
               AND a.backend_type = 'client backend'""").fetchall()
     return [f"{r['pid']} {r['state']} advisory={r['advisory']} {r['q']}"

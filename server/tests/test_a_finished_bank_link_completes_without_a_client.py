@@ -1,11 +1,11 @@
 """A bank link the person finished at Plaid arrives whether or not a client
 is still polling for it.
 
-The exchange of a public token used to run only inside the client's status
-poll, against a session held in the web process's memory. A closed tab, a
+The exchange of a public token does not depend on the client's status
+poll or on a session held in the web process's memory. A closed tab, a
 phone that dropped the app mid-OAuth, a client that gave up, or a web
-restart all left the Item created and billed at Plaid with nothing here to
-exchange its token. The session is on record now, and must be finishable
+restart would otherwise leave the Item created and billed at Plaid with
+nothing here to exchange its token. The session is on record, and must be finishable
 by every door — exactly once:
 
 * a poll after the web process lost its memory picks the recorded session

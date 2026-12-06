@@ -6,6 +6,61 @@ then **This month** — the plan tracked in its own categories — and
 below it **Your plan**, the planner, so the plan and reality speak one
 language.
 
+## One number, or by category
+
+There are two ways to budget, and **Budget style** at the top of the
+Budget page (and of the phone's Budget screen) switches between them:
+
+- **By category** — a budget for Food, one for Everything else, and any
+  categories you carve out. The rest of this guide describes it.
+- **One number** — no category budgets at all. The app works out one
+  figure for the month and tells you whether you are over it.
+
+The one number is **this month's income, less this month's bills, less
+what you plan to save**. A household that takes home $4,000, pays $1,500
+of bills and saves $500 has **$2,000 for everything else**. Nobody types
+that figure: it moves when a bill, your pay or your savings plan moves.
+
+- Today then reads **"$1,870 of $2,000 left this month"** and, under it,
+  **"$133 a day for the 14 days left"**. Once you pass the figure it
+  reads **"Over by $130 this month"**, the day it happens. It never says
+  "under budget", and it does not judge you against how far through the
+  month you are.
+- Every purchase that is not a bill or a savings transfer comes out of
+  the one total. Purchases keep their categories, so Spending and
+  Transactions still show where the money went; there is only no budget
+  per category.
+- **Bills are this month's real bills**: what a paid bill actually cost,
+  the planned amount of one still due. A bill paid early for next month
+  counts next month. A monthly envelope takes its whole amount; a yearly
+  one counts only in the month you use it.
+- **A one-off deposit raises this month's number** when the app is
+  reading your income from your paychecks (Bills & Income). If you typed
+  a monthly income or use an income scenario, that figure is the income
+  and a stray deposit does not move it.
+- A paycheck that is a day or two late is still counted for three
+  business days, so the number does not collapse while a deposit clears.
+- If bills and savings take more than the income, the page says
+  **"Nothing left this month"** and by how much they exceed it. It never
+  prints a negative amount.
+- One number needs an income to start from. Without a paycheck, a typed
+  income or a scenario, the switch asks you to add your paycheck under
+  Bills & Income first.
+
+- The one row, **Everything else**, says what is left of the number or
+  how far past it you are. It never talks about pace.
+- A year in which you switched style part-way shows both on the Year
+  page: the category rows for the months budgeted by category, and an
+  **Everything else (one number)** row for the others.
+- If you later remove the income the number starts from, the daily email
+  keeps coming and asks you to add your paycheck.
+
+Switching does not touch your category budgets. Turn One number off and
+the category plan is back exactly as you left it. A month that has
+closed keeps the style it closed under, so last month's verdict does not
+change when you switch; a past month you **backfill** from the budget
+history card is recorded in the style in force on the day you backfill.
+
 ## The planner
 
 - **Income** — the planner and the line above it always plan on the
@@ -18,7 +73,8 @@ language.
   the planner shows this month's actual income (not typeable; you change
   it on Bills): the deposits that
   have landed plus the paychecks still due before month end, each at
-  your latest deposit amount (the line under the plan shows the two
+  the size of your regular check (your latest deposit, less a bonus
+  that came with it; the line under the plan shows the two
   halves; a paycheck already posted as pending counts as landed), so a three-paycheck month shows three checks and a check that
   changed carries its new size forward. A check counts for the month
   it pays, not the day it lands: a paycheck due Sunday the 1st that the
@@ -243,6 +299,16 @@ Each goal has a **contribution mode**:
   availability isn't known yet — flipping to "swept $X to savings this
   month" once the real transfer posts; the posted transfer is what
   marks the month done.
+
+## Spent by person
+
+With two or more people in the household (see [people.md](people.md)),
+the Budget page adds **Spent by person**: each person's part, and
+Shared's, of what the month spent — the variable spending and each plan
+row's actual — cut over the very charges the row counts, so the parts
+add up to the row to the cent. Pick a person to see their part of every
+row. Only spending is divided: the plans, caps, pools and savings stay the
+whole household's.
 
 ## Gotchas
 

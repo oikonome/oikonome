@@ -42,9 +42,9 @@ class PlaidEnvTests(unittest.TestCase):
             conn.close()
 
     def test_an_unrecognised_instance_env_is_refused_with_the_allowed_values(self):
-        """A typo'd or retired env name used to fall back to production
-        silently, so sandbox keys went to production.plaid.com and every
-        link failed with an unrelated key error."""
+        """A typo'd or retired env name must not fall back to production
+        silently: sandbox keys would go to production.plaid.com and every
+        link fail with an unrelated key error."""
         conn = make_db()
         try:
             for bad in ("Sandbox", "development", "'sandbox'"):

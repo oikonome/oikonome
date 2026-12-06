@@ -15,12 +15,10 @@ area by area, and how a stale generated file fails the suite. Nothing a user
 sees changes, and nothing on the wire changes: the work adds descriptions of
 what the server already sends and checks that the descriptions are true.
 
-The precedent was the ledger row: a hand-kept JSON Schema
-(`specs/ledger-row.schema.json`) from which a small script wrote `Txn` into
-both clients, with a test that failed when the copies were stale or the
-API's keys differed from the schema. This design is that pattern, widened
-to the whole client-facing API; the row is now the `Txn` model like every
-other shape, and the schema and its script are gone.
+The pattern is one schema from which a script writes each shape into
+both clients, with a test that fails when the copies are stale or the
+API's keys differ from the schema — applied to the whole client-facing
+API. The ledger row is the `Txn` model like every other shape.
 
 ## 1. Where the server stands today
 

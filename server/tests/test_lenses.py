@@ -69,7 +69,8 @@ class TestMonthFinality(LensBase):
         self.assertEqual(r["bills"]["posted"], 2000.0)
         self.assertEqual(r["bills"]["paid"],
                          [{"date": "2026-06-01", "amount": 2000.0,
-                           "payee": "RENT",
+                           # the bill's own name, as the Bills page lists it
+                           "payee": "Rent",
                            "category": "GENERAL MERCHANDISE",
                            "detailed": None}])
 

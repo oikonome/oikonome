@@ -79,10 +79,9 @@ All API modules register on ONE `APIRouter(prefix="/api")`, defined in
 still mounts `api.router` exactly once, at the same place among the app's
 routers.
 
-Each area module's routes register when it is imported. `api.py` imports an
-area module at the point in the file where its routes used to be, so the
-router's route list (the order Starlette tries patterns in) stays exactly as
-it was. `api.py` is a docstring, a list of
+Each area module's routes register when it is imported. `api.py` imports
+the area modules in a fixed order, so the router's route list (the order
+Starlette tries patterns in) is fixed with it. `api.py` is a docstring, a list of
 imports in route order, and the compatibility re-exports.
 
 ### Any API module can be imported first

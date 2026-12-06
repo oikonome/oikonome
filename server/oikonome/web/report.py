@@ -257,15 +257,31 @@ def gather(conn, today: dt.date, *, live: bool = True,
         real_today = localtime.now_local(cfg).date()
         historical = ((today.year, today.month)
                       != (real_today.year, real_today.month))
-    status = budget.month_status(conn, today, historical=historical,
-                                 cfg=cfg, memo=memo)
+    # A month that closed under a frozen budget is read as it closed
+    # whenever one number is in play on either side — the style it closed
+    # under or today's: the Month lens's own reading
+    # (budget.closed_month_status), so a household that has changed how
+    # it budgets since is not told ON BUDGET here and OVER there. A
+    # household that has only ever budgeted by category keeps the past
+    # day's own reading below.
+    status = None
+    if historical:
+        snap = budget.snapshot_config_once(conn, today.year, today.month,
+                                           memo)
+        if snap is not None and "one_number" in (budget.budget_mode(cfg),
+                                                 budget.budget_mode(snap)):
+            status = budget.closed_month_status(
+                conn, today.year, today.month, memo=memo)[0]
+    if status is None:
+        status = budget.month_status(conn, today, historical=historical,
+                                     cfg=cfg, memo=memo)
     status["today"] = today
     # what the planner offers to save a month on the saved plan: an
     # ordinary month's, not this one's (forecast.plan_savings_suggestion).
     # A now-fact, so none on a past day.
-    status["savings_suggested"] = (
-        forecast.plan_savings_suggestion(conn, status, today, memo=memo,
-                                         cfg=cfg) if live else None)
+    status["savings_suggested"], status["savings_suggested_basis"] = (
+        forecast.plan_savings_offer(conn, status, today, memo=memo, cfg=cfg)
+        if live else (None, None))
     # which hero face the PAGE shows (today_view setting; absent =
     # simple). The daily email's face is the separate
     # email_schedule.daily.summary setting — the email sweep passes its
@@ -691,6 +707,14 @@ def build(d: dict, *, summary: bool = False) -> tuple:
     subject = (f"{emoji} {verdict.capitalize()} — {_d(d['today'])}: "
                f"{_money(spent_yday)} {win_label}"
                + (f", {v_detail}" if verdict != "ON BUDGET" else ""))
+    # one number: the subject is the hero's own sentence
+    one = d.get("one_number")
+    if one is not None:
+        # with no income to judge against the subject asks, it does not
+        # judge: no green mark over a month nobody has measured
+        mark = "⚪" if one["state"] == "no_income" else emoji
+        subject = (f"{mark} {one['headline'].rstrip('.')} — "
+                   f"{_d(d['today'])}: {_money(spent_yday)} {win_label}")
 
     var_budget_total = (d["buckets"]["food"]["month_budget"]
                         + d["buckets"]["other"]["month_budget"])
@@ -775,9 +799,18 @@ def build(d: dict, *, summary: bool = False) -> tuple:
                + (f"; {a['recover_note']}" if a.get("recover_note") else "")
                + ")" if a.get("daily_note") else "")
             for label, a in day_ctx["allow_tiles"])
-    plain += [f"{state} — {day_ctx['pace_line']} · "
-              f"{_money(abs(remaining))} {day_ctx['month_words']}",
-              f">> {day_ctx['left_label'].upper()}: {tile_line} <<"]
+    if one is not None:
+        # the block's sentences, as the HTML and the page print them
+        plain += [one["headline"]
+                  + (f" · {one['day_line']}" if one.get("day_line") else "")]
+        if one.get("note"):
+            plain += [one["note"]]
+        # (no "left to spend today" tiles: the two sentences above are
+        # the whole hero in this mode, as on the page)
+    else:
+        plain += [f"{state} — {day_ctx['pace_line']} · "
+                  f"{_money(abs(remaining))} {day_ctx['month_words']}",
+                  f">> {day_ctx['left_label'].upper()}: {tile_line} <<"]
     # pinned bills (bill setting "pin to Today") — the same server-composed
     # card sentences the page and the HTML render
     if day_ctx["bill_cards"]:
@@ -827,6 +860,10 @@ def build(d: dict, *, summary: bool = False) -> tuple:
     # excess, as the HTML prints it — and, like the HTML, only when there
     # is a plan line (no income yet: no line)
     pl = d.get("plan_line")
+    if one is not None and one.get("line") and view == "detail":
+        plain += ["", f"Plan: {one['line']}"
+                  + (f" · {day_ctx['sweep_line']}"
+                     if day_ctx.get("sweep_line") else "")]
     if pl and view == "detail":
         # this month's schedule against the average, in the words the
         # page and the HTML print beside the bills (todayview.bills_weight)
@@ -963,7 +1000,8 @@ def build(d: dict, *, summary: bool = False) -> tuple:
             plain += [f"  {ctx['pace_note']}"]
         # the forecast's track record, as the HTML prints it
         sc = ctx.get("forecast_score") or {}
-        for line in (sc.get("text"), sc.get("bias_text")):
+        for line in (sc.get("text"), sc.get("bias_text"),
+                     sc.get("low_text")):
             if fc and line:
                 plain += [f"  {line}"]
         if fc and ctx["card_timing_note"]:
@@ -971,6 +1009,9 @@ def build(d: dict, *, summary: bool = False) -> tuple:
         # a paycheck left out because it stopped arriving, as the HTML
         if fc and ctx.get("stopped_paychecks_note"):
             plain += [f"  {ctx['stopped_paychecks_note']}"]
+        # money the walk moves that no bill names, as the HTML
+        if fc and ctx.get("counted_note"):
+            plain += [f"  {ctx['counted_note']}"]
         # own-account transfers the forecast leaves out, as the HTML
         if fc and ctx.get("transfers_note"):
             plain += [f"  {ctx['transfers_note']}"]
@@ -1415,6 +1456,32 @@ def inline_data_images(html: str) -> tuple[str, list[tuple[str, str, bytes]]]:
 # relay there waits for a ClientHello and never sends the plaintext greeting
 # smtplib.SMTP waits for, so every send would time out.
 IMPLICIT_TLS_PORT = 465
+
+
+def _relay_sealed(c: dict) -> bool:
+    """Whether a relay setup sends over an encrypted connection: implicit
+    TLS on its port, or STARTTLS (on unless switched off)."""
+    try:
+        port = int(c.get("smtp_port") or 587)
+    except (TypeError, ValueError, OverflowError):
+        port = 587
+    return port == IMPLICIT_TLS_PORT or c.get("smtp_starttls", True) is not False
+
+
+def relay_moved(was: dict, now: dict) -> bool:
+    """Whether the relay setup `now` sends a login and password stored for
+    `was` somewhere they were not given for: another host (trimmed, any
+    case), or the same host over a connection that is no longer encrypted.
+    A port move that stays encrypted is the same server under the same
+    protection. A key `now` leaves out keeps `was`'s value. One rule for
+    the settings save, the restore and the connections bundle."""
+    host = now.get("smtp_host", was.get("smtp_host"))
+    if (str(host or "").strip().lower()
+            != str(was.get("smtp_host") or "").strip().lower()):
+        return True
+    merged = {**was, **{k: now[k] for k in ("smtp_port", "smtp_starttls")
+                        if k in now}}
+    return _relay_sealed(was) and not _relay_sealed(merged)
 
 
 class _PinnedSMTPSSL(smtplib.SMTP_SSL):

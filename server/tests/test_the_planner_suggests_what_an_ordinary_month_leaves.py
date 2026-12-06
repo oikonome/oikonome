@@ -110,6 +110,17 @@ class ASavedPlan(unittest.TestCase):
         self.assertIsNone(past["savings_suggested"])
         self.assertIn("savings_suggested", TodayFull.model_fields)
 
+    def test_the_suggestion_names_the_income_it_is_measured_on(self):
+        """This month's excess is measured on this month's income, the
+        suggestion on an ordinary month's: the words say which, so the two
+        figures side by side do not read as a mistake."""
+        _household(self.conn)
+        _refund(self.conn)
+        live = report.gather(self.conn, TODAY)
+        self.assertEqual(live["savings_suggested_basis"],
+                         "Suggested from an ordinary month's income of $4,000.")
+        self.assertIn("savings_suggested_basis", TodayFull.model_fields)
+
 
 class AFirstRun(unittest.TestCase):
     """Nothing saved: the planner is seeded from history, so the suggestion
@@ -143,6 +154,9 @@ class AFirstRun(unittest.TestCase):
         self.assertEqual(again["savings_monthly"], 1600)
         self.assertEqual(
             SuggestedBudgets.model_validate(again).savings_monthly, 1600)
+        self.assertEqual(
+            SuggestedBudgets.model_validate(again).savings_basis,
+            "Suggested from an ordinary month's income of $4,000.")
 
     def test_history_with_no_income_suggests_none(self):
         self.conn.execute("DELETE FROM bills WHERE type = 'INCOME'")
@@ -159,6 +173,7 @@ class AFirstRun(unittest.TestCase):
                                      typed_income=3000.0)["suggestions"]
         self.assertEqual(sug["savings_monthly"], 3000 - 1200 - 500 - 700)
         self.assertNotIn("income_monthly", sug)
+        self.assertNotIn("savings_basis", sug)
         # a typed take-home that the plan spends whole suggests $0
         low = budget.suggest_budgets(self.conn, TODAY,
                                      typed_income=1000.0)["suggestions"]
@@ -240,6 +255,8 @@ class NeitherClientWorksItOut(unittest.TestCase):
             src = (_ROOT / rel).read_text()
             self.assertIn("suggestions.savings_monthly", src, rel)
             self.assertIn("savings_suggested", src, rel)
+            self.assertIn("savings_basis", src, rel)
+            self.assertIn("savings_suggested_basis", src, rel)
             # the excess with the goal at $0 was the client's own figure
             self.assertNotIn("preview(0)", src, rel)
             self.assertNotIn("What's left, automatically", src, rel)

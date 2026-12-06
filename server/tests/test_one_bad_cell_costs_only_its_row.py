@@ -1,8 +1,8 @@
 """One archived cell the database will not take costs only its own row.
 
 The restore is one transaction, so any write the database refused (text
-in a uuid column, a whole number past what an INTEGER holds) used to roll
-back every other row of the archive. Each row is now judged against the
+in a uuid column, a whole number past what an INTEGER holds) would roll
+back every other row of the archive. Each row is judged against the
 columns it writes, as the catalogue declares them, before the write: a
 cell a required column cannot take refuses its row (malformed, the
 column and its type named in the summary, never the value), and one an

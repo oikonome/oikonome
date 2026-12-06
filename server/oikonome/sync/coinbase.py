@@ -57,8 +57,8 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from ..engine.compat import as_date, jsonb
 from .coinbase_push import ledger_amount, transfer_label
-from .base import (MERCHANT_NAME_ON_CONFLICT, get_access_token, log_sync,
-                   upsert_item)
+from .base import (MAX_DESCRIPTOR, MERCHANT_NAME_ON_CONFLICT,
+                   get_access_token, log_sync, upsert_item)
 
 HOST = "api.coinbase.com"
 INSTITUTION = "Coinbase"
@@ -340,7 +340,10 @@ def _upsert_txn(conn, aid: str, t: dict) -> None:
     cat = transfer_label(amount)
     date = as_date((t.get("created_at") or "")[:10] or None)
     pending = 0 if t.get("status") == "completed" else 1
-    name = f"Coinbase {ttype}" + (f" {code}" if code else "")
+    # cut as the shared upsert cuts every other door's name: this door
+    # writes its rows itself, from fields the exchange sent
+    name = (f"Coinbase {ttype}" + (f" {code}" if code else ""))[
+        :MAX_DESCRIPTOR]
     conn.execute(
         """INSERT INTO transactions
                (id, account_id, date, amount, name, merchant_name,
@@ -361,7 +364,8 @@ def _upsert_txn(conn, aid: str, t: dict) -> None:
                             THEN 1 ELSE 0 END,
                raw=EXCLUDED.raw""",
         (f"coinbase:{t['id']}", aid, date, amount, name, "Coinbase",
-         cat, f"COINBASE_{ttype.upper()}", pending, jsonb(t)))
+         cat, f"COINBASE_{ttype.upper()}"[:MAX_DESCRIPTOR], pending,
+         jsonb(t)))
     # category_override deliberately untouched — sacred, never synced
 
 

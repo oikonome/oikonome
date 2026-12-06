@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from . import Shape
 from .ledger import Txn
+from .people import ByPersonPart
 from .reports import Change
 
 Verdictish = str
@@ -107,10 +108,65 @@ class TodayVariableBucket(Shape):
     paced_remaining_budget: float
 
 
+class OnePool(Shape):
+    """The one-number plan's single pool: all of the month's everyday
+    spending against the one number."""
+    actual: float
+    expected: float
+    month_budget: float
+    paced_budget: float | None = None
+    """the number itself: month_budget at the month's share (Today)"""
+
+
 class TodayBuckets(Shape):
     fixed: FixedBucket
     food: TodayVariableBucket
     other: TodayVariableBucket
+    variable: OnePool | None = None
+    """only while the household budgets by one number; Food and
+    Everything else then carry no budget"""
+
+
+class OneNumberLegs(Shape):
+    """The line the one number is made of, in whole dollars that add up
+    as printed: income − bills − saved = allowed."""
+    income: int | None
+    bills: int
+    saved: int | None
+    """null when the plan has no monthly savings"""
+    allowed: int | None
+
+
+class OneNumber(Shape):
+    """The one-number month (budget.one_number_month): every figure and
+    sentence a surface prints in this mode. Clients print these and work
+    out none of their own."""
+    state: Literal["ok", "over", "no_room", "no_income"]
+    legs: OneNumberLegs
+    allowed: int | None
+    """what there is for everything else this month; null with no income"""
+    spent: int
+    left: int
+    """never negative"""
+    over_by: int
+    short_by: int | None
+    """no_room: how far bills and savings exceed the income"""
+    paced_from: str | None
+    """the day the number is paced from when the ledger began inside the
+    month"""
+    per_day: int | None
+    days_left: int | None
+    day_line: str | None
+    """"$110 a day for the 17 days left"; null when over or closed"""
+    headline: str
+    """"$1,870 of $2,000 left this month" / "Over by $130 this month" """
+    note: str | None
+    line: str | None
+    """"$4,000 in − $1,500 bills − $500 savings = $2,000 for everything
+    else" """
+    income_source: str | None
+    """paychecks, scenario, typed, or standing (the ordinary month's
+    income, when this month's is not yet readable)"""
 
 
 OverdueEntry = tuple[str, float, str, str | None]
@@ -522,6 +578,11 @@ class CashNotice(Shape):
     cash card's "card debt", posted balances and pending charges
     (forecast.card_debt_total); null for the other kinds and from an
     older server"""
+    depends_on: str | None = None
+    """what the forecast counts on that would keep the notice from showing
+    ("the expected bonus from Acme Bonus", "your irregular income"):
+    the notice reads the walk without it, and `text` ends "… unless …
+    arrives."; null otherwise and from an older server"""
 
 
 class DayMeter(Shape):
@@ -672,10 +733,13 @@ class ForecastScore(Shape):
     """How close the forecast has landed on this household
     (todayview.score_sentences); every sentence printed as sent."""
     text: str | None
-    """"Over the last 3 months, the 30-day forecast landed within $250 of
+    """"Over your last 13 weeks, the 30-day forecast landed within $250 of
     your real balance 4 times in 5.", once enough nights are graded"""
     bias_text: str | None
     """only when the misses lean one way"""
+    low_text: str | None = None
+    """how close the lowest balance the forecast quoted has landed, once
+    enough of its windows have closed; absent from an older server"""
     note: str | None
     """the first weeks' "checks itself" line (web and phone only)"""
     horizon: int | None
@@ -714,6 +778,13 @@ class Forecast(Shape):
     """which paychecks the forecast leaves out because their money stopped
     arriving (todayview.stopped_paychecks_note); null while every paycheck
     is walked, and from an older server"""
+    counted_note: str | None = None
+    """the money the walk moves that no bill or paycheck names, in words
+    (todayview.counted_note): the bank's usual transfer to savings after
+    each paycheck or at the start of each month, income no paycheck
+    claims counted at its slow pace, and a quarterly bonus counted at half;
+    null when there is none, and from an
+    older server"""
     after_cards_label: str | None = None
     """the heading of the scenario rows' after_cards column ("after card
     balances")"""
@@ -734,6 +805,27 @@ class ForecastHistoryDay(Shape):
     """the real balance was rebuilt from the next night's"""
 
 
+class ForecastLowGrade(Shape):
+    """How close the low the page quoted landed against the lowest
+    balance that really arrived over its 60 days
+    (forecast_score.summarise_lows), over the windows that closed in the
+    last 90 days. The four figures are null until enough windows are
+    graded."""
+    n: int
+    span_days: int
+    independent: float
+    """separate 60-day stretches the windows cover"""
+    within: float | None
+    """the 80th percentile of |real low − quoted low|, rounded up"""
+    typical: float | None
+    """the median |real low − quoted low|, rounded up"""
+    held: float | None
+    """the share of windows whose real low stayed at or above the quoted
+    one"""
+    bias: float | None
+    """the median of real low − quoted low"""
+
+
 class ForecastScorePanel(Shape):
     """"How has the forecast done?" (forecast_score.panel)."""
     history: list[ForecastHistoryDay]
@@ -744,11 +836,15 @@ class ForecastScorePanel(Shape):
     model_changes: list[str]
     """the days the forecast's model changed"""
     empty_text: str | None
+    low: ForecastLowGrade | None = None
+    """the quoted low's grade; null before a night stores one, and from an
+    older server"""
 
 
 class ForecastMissPart(Shape):
     kind: Literal["paychecks", "bills", "card_payments", "spending",
-                  "transfers", "other", "pending"]
+                  "transfers", "other", "pending", "bonus"]
+    """`bonus` only on a night that expected one or saw one arrive"""
     label: str
     predicted: float
     actual: float
@@ -810,9 +906,21 @@ class SavingsGoalProgress(Shape):
     saved_this_month: float | None
 
 
+class BudgetPerson(ByPersonPart):
+    """One person's part of the month's spent figures (the Budget page's
+    "Spent by person"); `total` is their part of `variable_actual`."""
+    rows: list[float | None]
+    """this person's part of each plan row's actual, in the order of
+    `plan_rows`; null for a row that is no one's spending (Savings, the
+    plan's excess)"""
+
+
 class TodayFull(Shape):
     """GET /api/today/full: the Today page (and the back-navigated day
     with ?date=)."""
+    by_person: list[BudgetPerson] | None = None
+    """With ?by=person while two or more people are listed: each person's
+    part (and Shared's) of what the month spent. Absent otherwise."""
     date: str
     is_today: bool
     real_today: str
@@ -822,6 +930,11 @@ class TodayFull(Shape):
     day_of_month: int
     days_in_month: int
     verdict: Verdictish
+    budget_mode: Literal["categories", "one_number"] = "categories"
+    """how the household budgets; the Budget page and Today pick their
+    view from this, the reply their figures come from"""
+    one_number: OneNumber | None = None
+    """the one-number month; null by category"""
     today_view: Literal["summary", "detail"]
     simple: SimpleFace
     variance: float
@@ -843,6 +956,10 @@ class TodayFull(Shape):
     own deposits) with the plan's own Savings goal put back, in whole
     dollars and never below 0 (forecast.plan_savings_suggestion). Null
     with no income to plan on, and on a past day."""
+    savings_suggested_basis: str | None = None
+    """The planner's words beside `savings_suggested`, naming the ordinary
+    month's income it is measured on (budget.savings_basis_words). Null
+    when there is no suggestion."""
     avg_bills: float
     plan_variable: float
     scheduled_month: float
@@ -937,6 +1054,9 @@ class TodayGlance(Shape):
     days_left: int = 0
     pace_line: str = ""
     chips: list[Chip] = []
+    budget_mode: Literal["categories", "one_number"] = "categories"
+    day_line: str | None = None
+    """one number: "$110 a day for the 17 days left", under pace_line"""
 
 
 # ---- the lenses ------------------------------------------------------------
@@ -981,6 +1101,8 @@ class LensBuckets(Shape):
     fixed: FixedBucket
     food: LensVariableBucket
     other: LensVariableBucket
+    variable: OnePool | None = None
+    """only for a month that ran on one number"""
 
 
 class LensPaidBill(Shape):
@@ -1121,6 +1243,9 @@ class MonthLensData(Shape):
     status: str
     as_of: str
     days_in_month: int
+    budget_mode: Literal["categories", "one_number"] = "categories"
+    """how this month was budgeted (a closed month: when it closed)"""
+    one_number: OneNumber | None = None
     verdict: str | None
     variance: float
     tolerance: float
@@ -1234,6 +1359,9 @@ class AnnualBuckets(Shape):
     food: AnnualBucket
     other: AnnualBucket
     fixed: AnnualBucket
+    variable: AnnualBucket | None = None
+    """everyday spending against each budgeted month's own plan, whichever
+    way the month was budgeted"""
 
 
 class YearChanges(Shape):
@@ -1242,6 +1370,23 @@ class YearChanges(Shape):
     """In the order of `categories`."""
     spend: Change | None
     """The total spend's."""
+
+
+class YearOtherCategories(Shape):
+    """The Year table's row for the categories past its largest twelve,
+    this year's or last year's. Every row is rounded on its own, so the
+    rows need not add to the Total spend row to the dollar."""
+    label: str
+    """the row's label, "Other categories"."""
+    count: int
+    """how many categories, this year's or last year's, the table does
+    not list (at least one)"""
+    amount: float
+    """those categories' spend this year"""
+    prev: float
+    """their spend over last year's comparable span"""
+    change: Change | None
+    """this year against last (reporting.change)"""
 
 
 class YearLensData(Shape):
@@ -1256,10 +1401,15 @@ class YearLensData(Shape):
     prev_through: str | None
     categories: list[tuple[str, float, float, str | None]]
     """[label, this year, last year, stored key]"""
+    other_categories: YearOtherCategories | None = None
+    """the categories past `categories`, this year's or last year's, as
+    one row; null when the table lists them all"""
     changes: YearChanges
     saved_ytd: float | None
     savings_goal: LensGoal | None
     buckets_annual: AnnualBuckets
+    budget_mode: Literal["categories", "one_number"] = "categories"
+    """how the latest budgeted month was budgeted: the map's rows follow"""
     plan_rows: list[ServerPlanRow] | None
     """The year's money map rows over its elapsed budgeted months; null
     when none has elapsed (no map)."""
@@ -1291,6 +1441,9 @@ class BudgetSnapshot(Shape):
     status_text: str | None = None
     """"so far" for the month still running (re-frozen nightly until it
     closes); null for a closed month"""
+    budget_mode: Literal["categories", "one_number"] = "categories"
+    """one_number: the month was judged against its income less bills
+    less savings; the category figures were not in use"""
 
 
 class BudgetSnapshots(Shape):
@@ -1315,6 +1468,10 @@ class SuggestedBudgets(Shape):
     `income_monthly` less the bills, the suggested food and everything-else
     budgets and the other goals' plans, in whole dollars and never below 0
     (budget.suggested_savings). Absent when history names no income."""
+    savings_basis: str | None = None
+    """The planner's words beside `savings_monthly`, naming the history's
+    income it is measured on (budget.savings_basis_words). Absent when the
+    take-home typed in the planner is what it is measured on."""
     unallocated_monthly: float = 0.0
     """history's Everything else beside the saved categories: other_monthly
     less each saved everything-else category's own suggestion; the hint

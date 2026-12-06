@@ -27,6 +27,7 @@ import { EMAIL_KIND_LABEL, EMAIL_KINDS, inviteOutcome, kindOffNote, localDayOf,
          membersRemovedNote, oneTimeCodeDigits, prefOn,
          signedOutOthers, svgFromDataUri, type InviteOutcome }
   from "../lib/pure";
+import { useSingleFlight } from "../lib/single-flight";
 import { CADENCES, cadenceOf } from "../lib/schedule";
 import { useSession } from "../lib/session";
 import { C, mmddyy } from "../lib/theme";
@@ -57,10 +58,10 @@ export default function Security() {
   const qc = useQueryClient();
   const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
     enabled: !!client });
-  // Two questions on this screen. Changing your own login email is
-  // yours as long as you can change anything at all (a view-only login
-  // cannot). The household roster, and which of Delete-account /
-  // Leave-household you are offered, key on being the OWNER.
+  // Two questions on this screen. The household roster is hidden from a
+  // view-only login; which of Delete-account / Leave-household you are
+  // offered keys on being the OWNER. Your own login (password, address,
+  // second factor) is every role's to change.
   const mayEdit = !useViewer();
   const owner = useOwner();
   const demo = !!me.data?.demo;
@@ -150,12 +151,13 @@ export default function Security() {
             style={demo ? { opacity: 0.55 } : undefined}>
         <SharedLock note={lockLogin}>
           <PasswordCard />
-          {/* a view-only login cannot change its own address — the server
-              403s it, so mirror the web and don't offer the card */}
-          {mayEdit && <EmailCard email={me.data?.email ?? ""}
-                                  pending={me.data?.pending_email ?? null}
-                                  pendingUntil={
-                                    me.data?.pending_email_expires_at ?? null} />}
+          {/* every role changes its own address, a view-only login
+              included: the server keeps that door open, and the "email
+              isn't arriving" banner sends them here to fix it */}
+          <EmailCard email={me.data?.email ?? ""}
+                     pending={me.data?.pending_email ?? null}
+                     pendingUntil={
+                       me.data?.pending_email_expires_at ?? null} />
           {me.data?.factor_reset_pending ? (
             <PendingRecoveryCard lands={me.data.factor_reset_pending} />
           ) : null}
@@ -984,6 +986,7 @@ function FamilyCard({ owner }: { owner: boolean }) {
     },
     onError: stepFail,
   });
+  const mintOnce = useSingleFlight(mint);
   const revoke = useMutation({
     mutationFn: (hash: string) => client!.inviteRevoke(hash),
     onSuccess: (_r, hash) => {
@@ -1194,7 +1197,7 @@ function FamilyCard({ owner }: { owner: boolean }) {
                        marginTop: 6 },
                        mint.isPending && { opacity: 0.5 }]}
                      disabled={mint.isPending}
-                     onPress={() => mint.mutate()}>
+                     onPress={() => mintOnce()}>
             <Text style={s.btnText}>
               {mint.isPending ? (hosted ? "sending…" : "creating…")
                 : hosted ? "Send invitation" : "Create invite link"}

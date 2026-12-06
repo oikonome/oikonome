@@ -55,7 +55,7 @@ _ORDER = ["faq", "quickstart", "importing", "troubleshooting",
 _GUIDE_ORDER = ["today", "forecast-record", "lenses", "concepts", "budget", "bills",
                 "money-map", "cash-flow", "debt", "transactions", "merchants",
                 "rules", "net-worth", "retirement", "business", "accounts",
-                "owners", "reimbursements", "receipts", "alerts",
+                "people", "owners", "reimbursements", "receipts", "alerts",
                 "assistant", "security", "continuity-packet", "import-history"]
 
 # root docs split into sidebar groups; guides are group "guides".

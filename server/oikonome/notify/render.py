@@ -57,6 +57,16 @@ def short_daily(d: dict, bucket_names: bool = True) -> str:
     verdict = d.get("verdict", "")
     variance = d.get("variance", 0) or 0
     lines = []
+    one = d.get("one_number")
+    if one is not None:
+        # one number: the hero's own sentence and its per-day line; no
+        # bucket is named, so there is nothing to fold for the push
+        lines.append(f"Oikonome: {one['headline'].rstrip('.')}.")
+        if one.get("day_line"):
+            lines.append(f"{one['day_line']}.")
+        elif one.get("note"):
+            lines.append(f"{one['note']}.")
+        return "\n".join(lines)
     if verdict == "OVER BUDGET":
         lines.append(f"Oikonome: OVER budget by {_m(variance)}.")
     elif verdict == "UNDER BUDGET":
@@ -144,6 +154,13 @@ def short_monthly(d: dict, label: str) -> str:
                 f"{_m(d.get('spend_total'))}.")
     verdict = d.get("verdict", "")
     variance = d.get("variance", 0) or 0
+    if d.get("budget_mode") == "one_number":
+        over = variance >= 1
+        return (f"Oikonome, {label}: "
+                + (f"over by {_m(variance)}" if over else
+                   f"spent {_m(d.get('variable_actual'))} of "
+                   f"{_m(d.get('variable_budget'))}")
+                + f".\nTotal out {_m(d.get('spend_total'))}.")
     return (f"Oikonome, {label}: {verdict_phrase(verdict)} "
             f"({_sign(variance)}).\n"
             f"Variable {_m(d.get('variable_actual'))} of "

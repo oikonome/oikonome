@@ -112,6 +112,11 @@ charges began two years ago), the window and its total stay as they are
 and the per-month figure is over the months with spending, and says so:
 "$250/mo over the 24 months with spending".
 
+With two or more people in the household (see [people.md](people.md)),
+a **By person** card shows each person's part, and Shared's, of the
+window's total and of every category — on ranges up to one year (a longer
+range says "By person covers up to a year — pick 1Y or shorter.").
+
 ### What counts as spend
 
 Every number here comes from the same filter, applied identically
@@ -246,6 +251,14 @@ cards live behind **Records**: **career earnings** from an imported
 SSA record, **reported income** from imported tax documents (total,
 wages, investment and tax paid per year — joint returns are marked),
 and investment funding by year.
+
+With two or more people in the household (see
+[people.md](people.md#income-by-person)), an **Income by person** card
+shows one year at a time — each month's income and the year's, by person,
+beside the household's figure — and lists the year's paychecks under
+**Whose pay is each paycheck?** so you can say whose each one is. Under
+reported income, a year whose W-2 wages are in adds a **Wages by person**
+line.
 
 ## The lenses
 

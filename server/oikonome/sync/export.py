@@ -20,6 +20,10 @@ log = logging.getLogger(__name__)
 DATA_MAP = {
     "items": "bank/brokerage connections (one row per institution login)",
     "accounts": "your accounts — names, types, balances",
+    "household_members": "the people of the household money is "
+                         "attributed to (Shared is no one)",
+    "member_roles": "which person is the primary earner and which the "
+                    "spouse, from which date (a blank person is no one)",
     "transactions": "every transaction (amount positive = money out)",
     "bills": "recurring bills and income the app tracks",
     "bill_proposals": "recurring bills the app offered to track, and what "
@@ -67,6 +71,13 @@ DATA_MAP = {
     "mileage_log": "business mileage entries",
     "vendor_1099": "1099 vendor records",
     "transaction_notes": "your notes on transactions",
+    "person_rules": "your rules saying whose a merchant's, a category's "
+                    "or an Amazon account's charges are (each person's "
+                    "share in percent; a blank person is Shared)",
+    "card_users": "who uses each card: each cardholder a bank named on a "
+                  "card's charges, as a keyed token (never the name), and "
+                  "the person you said they are (a blank person with a "
+                  "time is Shared)",
     "transaction_splits": "charges split across categories, the parts in "
                           "order — split by hand (source user) or from a "
                           "store receipt's items (source amazon/costco; a "
@@ -145,7 +156,9 @@ def _control_csv(conn, table: str) -> str:
     was restored into — an invite answered on a copy the recipient has never
     heard of. `invited_by` travels as the inviter's ADDRESS, not their user
     id: the ZIP carries no users, so the id would point at nothing (and at
-    the wrong person on a destination that happens to reuse it).
+    the wrong person on a destination that happens to reuse it). An inviter
+    who has since moved to another household travels as nobody: their row,
+    and whatever address it carries now, is that household's.
     """
     if table != "recipient_invites":                # pragma: no cover
         raise ValueError(f"no control-plane export defined for {table}")
@@ -166,6 +179,7 @@ def _control_csv(conn, table: str) -> str:
                           i.last_sent_at, i.send_count
                      FROM recipient_invites i
                      LEFT JOIN users u ON u.id = i.invited_by
+                                      AND u.tenant_id = i.tenant_id
                     WHERE i.tenant_id = %s
                     ORDER BY i.email""", (tid,)).fetchall()
         finally:

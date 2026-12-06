@@ -1,9 +1,8 @@
 """Act from the daily email — the "Needs you" section at its foot.
 
-The verdict email used to open with the alert strip and end there: every
-line that asked for a decision ("12 proposed recurring changes awaiting
-review", an uncategorized charge, a warning worth silencing) sent the
-reader to sign in and find the page. This module puts those lines at the
+A line that asks for a decision ("12 proposed recurring changes awaiting
+review", an uncategorized charge, a warning worth silencing) should not
+send the reader to sign in and find the page. This module puts those lines at the
 BOTTOM of the mail, after the verdict and the timeline, and gives each one
 a button that does the thing: confirm or refuse a proposed bill, put a
 category on an uncategorized charge, mute an alert. One tap, a small page
@@ -299,6 +298,8 @@ def gather(conn, d: dict) -> dict:
                  "uncategorized": [], "alerts": list(d.get("alerts") or [])}
     try:
         pend = bills.pending_proposals(conn, d.get("today"))
+        offers = bills.merchant_offer_summaries(
+            conn, [p for p in pend[:MAX_PROPOSALS] if p["kind"] == "merchant"])
         for p in pend[:MAX_PROPOSALS]:
             ev = as_dict(p["evidence"]) or {}
             income = bool(ev.get("income"))
@@ -313,8 +314,7 @@ def gather(conn, d: dict) -> dict:
                 "bill_payee": ev.get("bill_payee"),
                 "cadence": _cadence_label(p["frequency"], p["interval"],
                                           bills.offer_days(p)),
-                "summary": (bills.merchant_offer_summary(conn, p)
-                            if p["kind"] == "merchant"
+                "summary": (offers[p["id"]] if p["kind"] == "merchant"
                             else _proposal_summary(p)),
                 "yes": yes, "no": no})
         out["more_proposals"] = max(0, len(pend) - MAX_PROPOSALS)

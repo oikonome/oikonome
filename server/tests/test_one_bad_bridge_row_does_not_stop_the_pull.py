@@ -2,10 +2,10 @@
 
 A bridge pull carries every bank under the token. A row with no id, no
 amount or an amount that is not a number, or a balance that is not a
-number, used to raise out of the pull: the bridge read as failed for every
-bank, and since the bad row stays in the next window, it failed the same
-way every hour. A balance of NaN or infinity parsed cleanly and was stored,
-and then every reply carrying that account failed to serialise.
+number, must not raise out of the pull: the bridge would read as failed for
+every bank, and since the bad row stays in the next window, fail the same
+way every hour. A balance of NaN or infinity parses cleanly; stored, it
+makes every reply carrying that account fail to serialise.
 """
 import copy
 import math

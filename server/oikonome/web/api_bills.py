@@ -15,11 +15,13 @@ from fastapi.responses import JSONResponse
 
 from . import data, demoguard
 from ..engine import activity as _activity
+from ..engine import forecast as _forecast
 from ..sync.base import MAX_DESCRIPTOR
 from .api_common import (_category_long_ok, _category_name, _category_why,
                          _ck_ym, _conn, _log_proposal, _may_edit,
                          MERCHANT_NAME_MAX, _merchant_name_or_400, router,
-                         _ser, _stamp_recurring, _today, _user)
+                         _ser, _stamp_people, _stamp_recurring, _today,
+                         _user)
 from .fields import Fields, json_fields, json_fields_or_empty
 from .schemas import documented
 from .schemas.bills import (BillDelete, BillDeleted, BillDetail, BillHint,
@@ -47,7 +49,8 @@ _EMPTY_BILL_STATS = {"occurrences": 0, "paid": 0, "paid_amount": 0.0,
 
 def _month_bill_stats(conn, cfg: dict, today: dt.date, *,
                      closed: bool = False,
-                     events: list | None = None) -> dict[str, dict]:
+                     events: list | None = None,
+                     paid_rows: dict | None = None) -> dict[str, dict]:
     """Per-bill occurrence/envelope detail for the current month — the Bills
     page's columns (Paid x/y; envelope Used/Chgs/Paid), computed once per
     request from the same engine passes month_status runs. Caps apply;
@@ -74,7 +77,12 @@ def _month_bill_stats(conn, cfg: dict, today: dt.date, *,
     the month it pays: one that landed outside it sits on the month's
     nearest day, "landed 04/30"), and per bill the month left unpaid (on
     its due day, "not paid") — from the same occurrences the stats
-    count."""
+    count.
+
+    `paid_rows`, when given, receives each bill's rows behind its
+    `paid_amount` ({payee: [row]}): exactly the payments, the fees that
+    rode with them and the settled fees the figure sums, so a figure cut
+    by person is cut over the money it prints."""
     from ..engine import budget
     from ..engine.compat import as_date
     month_start = today.replace(day=1)
@@ -229,9 +237,12 @@ def _month_bill_stats(conn, cfg: dict, today: dt.date, *,
                 # the fees that rode with it are part of what was paid —
                 # those dated in this month: a fee posted the day before
                 # the 1st is last month's cash, as it is in the verdict
-                e["paid_amount"] += sum(r["amount"]
-                                        for r in occ.get("companions") or []
-                                        if _dated_here(r))
+                fees = [r for r in occ.get("companions") or []
+                        if _dated_here(r)]
+                e["paid_amount"] += sum(r["amount"] for r in fees)
+                if paid_rows is not None:
+                    paid_rows.setdefault(occ["bill"]["payee"], []).extend(
+                        [occ["txn"], *fees])
         elif (not occ["floored"]
               and (e["next_unpaid"] is None or occ["due"] < e["next_unpaid"])):
             e["next_unpaid"] = occ["due"]
@@ -243,6 +254,9 @@ def _month_bill_stats(conn, cfg: dict, today: dt.date, *,
     for payee, fee in settled_fees.items():
         e = per.setdefault(payee, dict(_EMPTY_BILL_STATS))
         e["paid_amount"] += fee
+        if paid_rows is not None:
+            paid_rows.setdefault(payee, []).extend(
+                occ_pass["settled_fee_rows"].get(payee) or ())
     for e in per.values():
         e["paid_amount"] = round(e["paid_amount"], 2)
         if e["next_unpaid"] is not None:
@@ -260,6 +274,10 @@ def _month_bill_stats(conn, cfg: dict, today: dt.date, *,
         for r in st["rows"]:
             if r.get("category"):
                 cats[r["category"]] = cats.get(r["category"], 0) + 1
+        if paid_rows is not None:
+            # used + overflow: the pool's rows and the slices beyond it
+            paid_rows[st["bill"]["payee"]] = [*st["rows"],
+                                              *st["overflow_rows"]]
         per[st["bill"]["payee"]] = {
             "charges_category": (max(sorted(cats), key=cats.get)
                                  if cats else None),
@@ -350,12 +368,18 @@ def _cycle_days(row: dict) -> float:
     return per * iv
 
 
-def due_words(row: dict, today: dt.date, *, live: bool) -> dict:
+def due_words(row: dict, today: dt.date, *, live: bool,
+              walked: set | None = None) -> dict:
     """When a bill row is due, in the words both clients print
     (specs/honest-figures.md, "A bill row says when in the server's
     words"), counted from the household's day:
 
     - `due_label`: the Due column — "today", "tomorrow", else MM/DD/YY;
+      a bill due on a weekend or a bank holiday adds the day it posts
+      ("tomorrow · posts 11/30") when the cash forecast walks it on that
+      day — `walked` holds (payee, day) for every bill occurrence the
+      forecast walks (walked_bill_days); a bill paid this cycle or left
+      out of the budget is in none, and with no `walked` nothing is added;
     - `due_text`: the countdown beside the cycle bar — "due today", "due
       tomorrow", "in 12 days", "1 day late", "3 days late" (income says
       "today" / "tomorrow"); null once the month's occurrences are paid;
@@ -372,9 +396,16 @@ def due_words(row: dict, today: dt.date, *, live: bool) -> dict:
     if (not live or not due or row.get("used") is not None
             or row.get("bill_type") == "envelope"):
         return out
-    n = (dt.date.fromisoformat(due) - today).days
+    due_d = dt.date.fromisoformat(due)
+    n = (due_d - today).days
     out["due_label"] = ("today" if n == 0 else "tomorrow" if n == 1
-                        else dt.date.fromisoformat(due).strftime("%m/%d/%y"))
+                        else due_d.strftime("%m/%d/%y"))
+    # a paycheck's landing follows its own deposit history (payday_landing),
+    # and a late bill is already past the day it would have posted
+    if n >= 0 and not row.get("income") and walked:
+        lands = _forecast.bill_landing(due_d)
+        if lands != due_d and (row.get("payee"), lands) in walked:
+            out["due_label"] += f" · posts {lands.strftime('%m/%d')}"
     cyc = _cycle_days(row)
     out["cycle_frac"] = (0.0 if cyc <= 0
                          else round(min(1.0, max(0.0, 1 - n / cyc)), 4))
@@ -392,6 +423,21 @@ def due_words(row: dict, today: dt.date, *, live: bool) -> dict:
                        else "late" if n < 0
                        else "soon" if n <= SOON_DAYS else "ok")
     return out
+
+
+def walked_bill_days(conn, cfg: dict, today: dt.date,
+                     until: dt.date) -> set:
+    """(payee, day) for every bill occurrence the cash forecast walks
+    through `until`, no further than its own horizon
+    (forecast.HORIZON_DAYS): the forecast's occurrences
+    (budget.upcoming_bill_occurrences — paid, disabled and floored ones
+    already out) on the day it walks each (forecast.bill_landing), a
+    landing past the horizon leaving the walk as it does there."""
+    from ..engine import budget
+    end = min(until, today + dt.timedelta(days=_forecast.HORIZON_DAYS))
+    days = {(o["payee"], _forecast.bill_landing(o["due"]))
+            for o in budget.upcoming_bill_occurrences(conn, cfg, today, end)}
+    return {(p, d) for p, d in days if d <= end}
 
 
 # the health verdicts that put a bill in the attention queue — the
@@ -599,10 +645,129 @@ def _due_row(bd: dict, envelopes_due: int | None = None) -> dict:
             "note": " + ".join(bits) + pools, "tone": ""}
 
 
+def _part_money(v: float) -> str:
+    return f"-${-v:,.2f}" if v < 0 else f"${v:,.2f}"
+
+
+def _bills_for_person(conn, rows: list[dict], paid_rows: dict,
+                      who: str, *,
+                      with_income: bool = False) -> tuple[list[dict], dict]:
+    """The Bills list for one person (an id) or Shared: each bill's paid
+    figure — and each income row's received figure — cut over the rows it
+    sums (attribution.by_person_rows: every row's people and Shared add
+    up to its `paid_amount` to the cent), kept where that person's part
+    is not zero. A paid figure no counted row carries goes wholly to
+    Shared, said so. Returns the kept rows and the `person` field, whose
+    `total` is the bills' and `income_total` the income's. Income rows
+    and the income figure are there only `with_income`: a client that
+    does not ask for them lists every row it is sent under the bills'
+    total."""
+    from ..engine import attribution, people as _people
+    member = None if who == attribution.SHARED else _people.parse_id(who)
+    name = "Shared"
+    if member is not None:
+        hit = conn.execute("SELECT name FROM household_members WHERE id = %s",
+                           (member,)).fetchone()
+        if hit is None:
+            raise HTTPException(400, "person is a person's id or shared")
+        name = hit["name"]
+    if not with_income:
+        rows = [r for r in rows if not r["income"]]
+    figures = {r["payee"]: (r["paid_amount"],
+                            paid_rows.get(r["payee"]) or [])
+               for r in rows if r["paid_amount"]}
+    cut = attribution.by_person_rows(conn, figures) if figures else None
+    kept, total, income = [], 0, 0
+    for r in rows:
+        cents = (cut.per_group.get(r["payee"], {}).get(member, 0)
+                 if cut and r["payee"] in figures else 0)
+        if not cents:
+            continue
+        if r["income"]:
+            income += cents
+        else:
+            total += cents
+        part = cents / 100
+        unplaced = member is None and r["payee"] in cut.unplaced
+        who_words = f"{name}'s part" if member is not None else "Shared"
+        text = (f"{who_words} {_part_money(part)} of "
+                f"{_part_money(r['paid_amount'])}"
+                + (" received" if r["income"] else ""))
+        if unplaced:
+            text += f" — {attribution.UNPLACED_WORDS}"
+        kept.append({**r, "person_part": part, "person_unplaced": unplaced,
+                     "person_text": text})
+    t, i = total / 100, income / 100
+    lead = f"{name}'s part" if member is not None else "Shared part"
+    named = {"member": who, "name": name, "total": t,
+             "total_text": f"{lead} of the month's bills: " + _part_money(t)}
+    if with_income:
+        named.update(
+            income_total=i,
+            income_text=(f"{lead} of the month's income received: "
+                         + _part_money(i)) if income else None)
+    return kept, named
+
+
+def people_tags(conn, rows: list[dict], paid_rows: dict,
+                health: dict) -> dict[str, dict]:
+    """Whose each spending bill's payments are, as the tag beside its
+    name: {payee: {"label", "members", "shared", "parts"}}. Decided by
+    the rules that decide every charge (attribution.by_person_rows) over
+    the rows behind the month's paid figure (`paid_rows`), or, when the
+    month on view has none, over the charges of the bill's last matched
+    payment (the health verdict's `last_match_txns`). One person → that
+    name; all Shared → "Shared"; several → the names joined, the largest
+    share first. A bill never paid gets no tag, and income none (whose
+    a paycheck is shows on the Income page and in a list filtered to a
+    person). Empty below two people. A fixed number of statements
+    however many bills."""
+    from ..engine import attribution, people as _people
+    if not _people.shown(conn):
+        return {}
+    figures: dict = {}
+    for r in rows:
+        if r["income"]:
+            continue
+        mine = paid_rows.get(r["payee"]) or (
+            (health.get(r["payee"]) or {}).get("last_match_txns") or [])
+        if not mine:
+            continue
+        total = sum(float(x.get("amount") or 0) for x in mine)
+        if total:
+            figures[r["payee"]] = (total, mine)
+    if not figures:
+        return {}
+    cut = attribution.by_person_rows(conn, figures)
+    names = attribution._names(conn)
+
+    def _name(m) -> str:
+        return names.get(m, ("Shared", None))[0] if m else "Shared"
+    out: dict[str, dict] = {}
+    for payee, per in cut.per_group.items():
+        if payee in cut.unplaced or payee not in figures:
+            continue
+        sign = -1 if figures[payee][0] < 0 else 1
+        kept = [(m, c * sign) for m, c in per.items() if c * sign > 0]
+        if not kept:
+            continue
+        kept.sort(key=lambda mc: (-mc[1], _name(mc[0]).lower()))
+        parts = [{"member": str(m) if m else None, "name": _name(m),
+                  "colour": names.get(m, (None, None))[1] if m else None}
+                 for m, _c in kept]
+        out[payee] = {"label": " + ".join(p["name"] for p in parts),
+                      "members": [p["member"] for p in parts if p["member"]],
+                      "shared": any(p["member"] is None for p in parts),
+                      "parts": parts}
+    return out
+
+
 @router.get("/bills")
 @documented(response=BillsData)
 def bills_list(user: dict = Depends(_user()),
-               month: str | None = Query(None)):
+               month: str | None = Query(None),
+               person: str = "",
+               income: bool = False):
     """Proposals + bills — the SPA Bills page's data. Each bill row
     carries health, this month's occurrence/envelope stats (Paid x/y,
     envelope Used/Chgs/Paid), and the ledger-fit hint (💡): the fit summary,
@@ -618,7 +783,19 @@ def bills_list(user: dict = Depends(_user()),
     week ahead. The bill rows and their health are the live schedule (a
     bill added since shows with no occurrence in a month it did not exist
     for). The answer names the month it describes (`month`) and whether
-    it is closed (`month_final`)."""
+    it is closed (`month_final`).
+
+    `person` (a person's id or "shared", shown with two or more people)
+    lists only the bills with a payment or fee this month holding a share
+    of that person, each with that person's part of its paid figure
+    (`person_part`, `person_text`), and `person` carries the sum of those
+    parts. Whose each payment is comes from the rules that decide every
+    charge; a bill names no one. With `income=1` an income row is cut
+    the same way over the deposits behind its received figure (whose a
+    paycheck is: the answer given for its pay series), summed apart as
+    `income_total`; without it a filtered list holds bills only, as it
+    always did. Offers and archived bills are left out of a filtered
+    list. Without `person` the reply does not change."""
     import calendar as _calendar
     from ..engine import bills, budget
     from ..engine.compat import as_dict
@@ -635,6 +812,10 @@ def bills_list(user: dict = Depends(_user()),
         want_month = (yy, mm)
     conn = _conn(user)
     try:
+        who = None
+        if person:
+            from .api_ledger import _person_filter
+            who, _ = _person_filter(conn, person, "")
         # payday roll: a received paycheck's Next date
         # advances the moment the page loads, not at the nightly pass —
         # idempotent and income-rows-only, so cheap on a read path.
@@ -650,6 +831,9 @@ def bills_list(user: dict = Depends(_user()),
         cfg = budget.load_config(conn)
         from .. import localtime
         today = localtime.now_local(cfg).date()
+        pend = bills.pending_proposals(conn, today)
+        offers = bills.merchant_offer_summaries(
+            conn, [p for p in pend if p["kind"] == "merchant"])
         props = [{"id": p["id"], "kind": p["kind"],
                   "bill_type": p["bill_type"], "payee": p["payee"],
                   "amount": p["amount"],
@@ -672,10 +856,9 @@ def bills_list(user: dict = Depends(_user()),
                   "llm_tag": p["llm_tag"],
                   # the row's words, written once for both clients
                   **bills.offer_words(p, as_dict(p["evidence"]) or {}),
-                  "summary": (bills.merchant_offer_summary(conn, p)
-                              if p["kind"] == "merchant"
+                  "summary": (offers[p["id"]] if p["kind"] == "merchant"
                               else _proposal_summary(p))}
-                 for p in bills.pending_proposals(conn, today)]
+                 for p in pend]
         health = bills.analyze_bills(conn, today)
         dismissed = cfg.get("dismissed_hints") or {}
         dismissed_health = cfg.get("dismissed_health") or {}
@@ -690,8 +873,11 @@ def bills_list(user: dict = Depends(_user()),
             as_of = dt.date(yy, mm, _calendar.monthrange(yy, mm)[1])
             month_key, month_final = f"{yy:04d}-{mm:02d}", True
         month_events: list | None = [] if month_final else None
+        # the rows behind each paid figure: the person filter cuts them,
+        # and each row's people tag reads whose they are
+        paid_rows: dict | None = {}
         stats = _month_bill_stats(conn, cfg, as_of, closed=month_final,
-                                  events=month_events)
+                                  events=month_events, paid_rows=paid_rows)
         caps = cfg.get("occurrence_caps") or {}
         listed = conn.execute(
             "SELECT payee, amount, frequency, due_on, raw, category, "
@@ -711,6 +897,15 @@ def bills_list(user: dict = Depends(_user()),
                 ({**r, "frequency": None, "due_on": None} for r in frozen
                  if r["payee"] not in live),
                 key=lambda r: ((r["amount"] or 0) > 0, r["payee"]))
+        # the forecast's own walk, read only when some bill falls on a
+        # closed bank day (due_words says the day it posts)
+        closed_days = [b["due_on"] for b in listed
+                       if not month_final and b["due_on"]
+                       and b["due_on"] >= today
+                       and _forecast.bill_landing(b["due_on"]) != b["due_on"]]
+        walked = (walked_bill_days(conn, cfg, today,
+                                   _forecast.bill_landing(max(closed_days)))
+                  if closed_days else set())
         rows = []          # response rows ("bills" key) — `bills` is the module
         for b in listed:
             raw = as_dict(b["raw"])
@@ -813,8 +1008,19 @@ def bills_list(user: dict = Depends(_user()),
                 h["withdrawn_on"].isoformat() if h.get("withdrawn_on")
                 else None)
             rows[-1].update(due_words(rows[-1], today,
-                                      live=not month_final))
+                                      live=not month_final, walked=walked))
             rows[-1]["attention_text"] = attention_words(rows[-1])
+        # whose each bill is: the store rules of the stores it pays, with
+        # two or more people (the edit form's "Whose bill is this?")
+        from .api_people import bill_stores
+        whose = bill_stores(conn, listed)
+        for r in rows:
+            r.update(whose.get(r["payee"]) or {})
+        # whose the bill's payments ARE: the tag beside its name
+        tags = people_tags(conn, rows, paid_rows, health)
+        for r in rows:
+            if r["payee"] in tags:
+                r["people_tag"] = tags[r["payee"]]
         archived = [{"payee": r["payee"], "amount": r["amount"],
                      "frequency": r["frequency"],
                      "synced_at": (r["synced_at"].isoformat()
@@ -879,9 +1085,15 @@ def bills_list(user: dict = Depends(_user()),
         totals["attention"] = sum(
             1 for r in rows
             if queued(r))
+        named = None
+        if who:
+            rows, named = _bills_for_person(conn, rows, paid_rows or {}, who,
+                                            with_income=income)
+            props, archived = [], []
         out = {"proposals": props, "bills": rows, "archived": archived,
                "totals": totals, "cadences": CADENCES,
-               "month": month_key, "month_final": month_final}
+               "month": month_key, "month_final": month_final,
+               **({"person": named} if named else {})}
         if month_final:
             out["month_calendar"] = _calendar_days(month_events or [])
         return out
@@ -1235,15 +1447,14 @@ def _parse_cadence(value: str) -> tuple[str, int]:
     """A CADENCES value ("<FREQ>:<interval>") → (FREQ, interval), or a 400.
     Both doors that write a bill's schedule read it here: the bill save and
     an approved offer the person adjusted first."""
-    from ..engine import bills
+    from ..engine import recurrence
     freq, _, iv = str(value or "").partition(":")
     freq = freq.strip().upper()
     # Allowlist the frequency BEFORE any mutation: an unknown token (e.g.
     # "HOURLY") is not ONE_TIME/ENVELOPE, so it reaches PER_YEAR[freq] in
     # recurring._monthly and raises KeyError → a 500 that lands AFTER the
     # rename/config migration has already committed (partial mutation).
-    if freq not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY",
-                    "ONE_TIME", "ENVELOPE"):
+    if freq not in recurrence.FREQUENCIES + ("ONE_TIME", "ENVELOPE"):
         raise HTTPException(400, "bad cadence frequency")
     try:
         interval = int(iv or 1)
@@ -1254,7 +1465,7 @@ def _parse_cadence(value: str) -> tuple[str, int]:
     # Today render), and a count that is modest for MONTHLY is centuries for
     # YEARLY — the nightly roll would carry the due date past any date the
     # product can read. Twenty years is well past any real bill cadence.
-    if interval < 1 or bills.cadence_too_long(freq, interval):
+    if not 1 <= interval <= recurrence.max_interval(freq):
         raise HTTPException(400, "cadence interval out of range")
     return freq, interval
 
@@ -1281,6 +1492,28 @@ def _save_payee_config(conn, mutate) -> None:
         mutate(cfg)
 
 
+def _save_cap(conn, payee: str, cap_n) -> None:
+    """Set (or, with None, clear) a bill's occurrence cap. Called inside the
+    save's transaction while it holds the bill row, and after the bill's own
+    locks, so the settings row is taken last as a rename or purge takes it:
+    the cap commits with the bill it names, and a rename from another device
+    waits for it and carries it, never leaving it on the old name."""
+    def _set_cap(cfg):
+        caps = cfg.get("occurrence_caps") or {}
+        if cap_n is not None:
+            caps[payee] = cap_n
+        elif payee in caps:
+            caps.pop(payee)
+        else:
+            return False
+        if caps:
+            cfg["occurrence_caps"] = caps
+        else:
+            cfg.pop("occurrence_caps", None)
+        return True
+    _save_payee_config(conn, _set_cap)
+
+
 @router.get("/bills/bill")
 @documented(response=BillDetail)
 def bills_bill_api(user: dict = Depends(_user()), payee: str = ""):
@@ -1290,13 +1523,23 @@ def bills_bill_api(user: dict = Depends(_user()), payee: str = ""):
     from ..engine.compat import as_dict
     conn = _conn(user)
     try:
-        row = bills.get_bill(conn, payee)
+        row = bills.named_bill(conn, payee)
         if row is None:
             raise HTTPException(404, "no such bill")
         raw = as_dict(row["raw"])
         cfg = budget.load_config(conn)
+        from ..engine import debt
+        loans = [{"id": c["id"], "name": c["name"], "mask": c["mask"],
+                  "prefill": debt.loan_part_prefill(
+                      conn, cfg, c, abs(row["amount"] or 0),
+                      payee=row["payee"], bill_raw=raw)}
+                 for c in bills.loan_choices(conn, cfg)]
     finally:
         conn.close()
+    # a link to a loan that is no longer open reads as none, as the Debt
+    # page reads it
+    link = bills.loan_link_of(raw)
+    linked = link if any(c["id"] == link for c in loans) else None
     return {"payee": row["payee"],
             "amount": abs(row["amount"] or 0),
             "income": (row["amount"] or 0) > 0,
@@ -1322,7 +1565,22 @@ def bills_bill_api(user: dict = Depends(_user()), payee: str = ""):
                             "window_days": c["window_days"]}
                            for c in bills.companions_of(raw)],
             "fee_total": bills.fee_total(raw),
-            "cadences": CADENCES}
+            "cadences": CADENCES,
+            "loan_account_id": linked,
+            # the household's own statement, never a suggestion
+            "loan_part": bills.loan_part_of(raw) if linked else None,
+            "loans": loans}
+
+
+def _stored_name(conn, payee: str) -> str:
+    """The name the bill a request names is stored under — the request's
+    own when no bill answers to it. Every door here that takes a bill's
+    name reads it through this (or `bills.named_bill` itself), never by
+    matching the trimmed request string against the stored name: a stored
+    name can carry whitespace a request body never does."""
+    from ..engine import bills
+    row = bills.named_bill(conn, payee)
+    return row["payee"] if row is not None else payee
 
 
 class _ArchivedBillExists(Exception):
@@ -1346,8 +1604,11 @@ def bills_save_api(user: dict = Depends(_user()),
     (bool), orig_payee (set on rename), cap (int occurrence cap; ""/null clears; only touched when the
     key is present), merchant (match key for NEW bills only), merchants
     (the display names of the merchants the bill pays — its identity),
-    show_today / match_category (bools) and category (string) — each only
-    touched when its key is present. An add (no orig_payee) over an
+    show_today / match_category (bools), category (string) and
+    loan_account_id (the loan the bill pays down; "" or null clears it
+    and its part) and loan_part (dollars of each payment that go to the
+    loan itself; "" or null clears) —
+    each only touched when its key is present. An add (no orig_payee) over an
     archived bill's name answers 409 {detail, archived: true, payee} unless
     the body carries restore: true, which brings the bill back with the
     values sent."""
@@ -1448,6 +1709,17 @@ def bills_save_api(user: dict = Depends(_user()),
             _merchant_name_or_400("merchant", m, max_len=None)
             if m.strip():
                 merchants_v.append(m.strip())
+    # the loan the bill pays down: only touched when the key is present
+    # (absent keeps it); "" or null clears it. Checked inside the save's
+    # transaction, so a refusal takes the rest of the edit with it.
+    loan_v = None
+    if body.present("loan_account_id"):
+        loan_v = body.text("loan_account_id", 200) or ""
+    # how much of each payment goes to the loan itself; only touched when
+    # the key is present, "" or null clears it
+    part_sent = body.present("loan_part")
+    part_v = (body.money("loan_part", msg="loan_part must be a dollar amount")
+              if part_sent else None)
     days_v = body.list_of("by_month_day", int, 2, msg=_RULE_DAYS_MSG)
     if days_v is not None:
         days_v = _rule_days_or_400(days_v)
@@ -1459,18 +1731,15 @@ def bills_save_api(user: dict = Depends(_user()),
     next_due_in = next_due_d.isoformat() if next_due_d else ""
     conn = _conn(user)
     try:
-        if orig_payee and bills.get_bill(conn, orig_payee) is None:
+        if orig_payee:
             # The form carries the bill's name as the list showed it, and
             # names are read trimmed here, so a stored name that carries
-            # stray whitespace never matches by string and the edit reads
-            # as "deleted" though the row is right there. The slug ignores
-            # whitespace: resolve the row by it and edit under the name
-            # the row really holds — which makes this save a rename onto
-            # the trimmed name, so the stray whitespace leaves with it.
-            stored = conn.execute("SELECT payee FROM bills WHERE id=%s",
-                                  (bills._slug(orig_payee),)).fetchone()
-            if stored is not None and (stored["payee"] or "").strip() == orig_payee:
-                orig_payee = stored["payee"]
+            # stray whitespace never matches by string and the edit would
+            # read as "deleted" though the row is right there. The edit
+            # runs under the name the row really holds (bills.named_bill)
+            # — which makes this save a rename onto the trimmed name, so
+            # the stray whitespace leaves with it.
+            orig_payee = _stored_name(conn, orig_payee)
         # what the bill was before this edit, for the log's sentence — read
         # under the name the client edited (a rename moves it below)
         _was = _activity.bill_snapshot(
@@ -1636,27 +1905,29 @@ def bills_save_api(user: dict = Depends(_user()),
                     merchants=merchants_v, revive=revive)
             except ValueError as e:     # $0 amount / slug collision / bad date
                 raise HTTPException(400, str(e))
+            if body.present("cap"):
+                _save_cap(conn, payee, cap_n)
+            if loan_v is not None or part_sent:
+                held_raw = as_dict(bills.get_bill(conn, payee)["raw"])
+                link_to = (loan_v if loan_v is not None
+                           else bills.loan_link_of(held_raw) or "")
+                # a part is stated for one loan: naming another loan
+                # without a part leaves the new link without one
+                same_loan = link_to == (bills.loan_link_of(held_raw) or "")
+                part_to = (part_v if part_sent
+                           else bills.loan_part_of(held_raw) if same_loan
+                           else None)
+                try:
+                    bills.set_loan_link(conn, payee, link_to or None,
+                                        part_to if link_to else None)
+                except ValueError as e:     # not an open loan / bad part
+                    raise HTTPException(400, str(e))
         # (a rename moved its payee-keyed settings inside bills.rename_bill)
         # (re)stamp this bill's rows right away — an edit that sets or
         # changes the transaction category should show on the ledger on
         # the next load, not after the nightly pass. Also on a plain edit:
         # a changed amount changes what the bill matches.
         bills.apply_txn_categories(conn, bill_id=bills._slug(payee))
-        if body.present("cap"):
-            def _set_cap(cfg):
-                caps = cfg.get("occurrence_caps") or {}
-                if cap_n is not None:
-                    caps[payee] = cap_n
-                elif payee in caps:
-                    caps.pop(payee)
-                else:
-                    return False
-                if caps:
-                    cfg["occurrence_caps"] = caps
-                else:
-                    cfg.pop("occurrence_caps", None)
-                return True
-            _save_payee_config(conn, _set_cap)
         _now = _activity.bill_snapshot(bills.get_bill(conn, payee))
         _activity.record(conn, user, "bill",
                          "restored" if revive
@@ -1688,6 +1959,7 @@ def bills_delete_api(user: dict = Depends(_user()),
     mode = body.one_of("mode", ("archive", "purge"), default="archive")
     conn = _conn(user)
     try:
+        payee = _stored_name(conn, payee)
         if mode == "purge":
             # drops the payee-keyed config with the row
             n = bills.delete_bill(conn, payee)
@@ -1714,6 +1986,7 @@ def bills_restore_api(user: dict = Depends(_user()),
         raise HTTPException(400, "payee required")
     conn = _conn(user)
     try:
+        payee = _stored_name(conn, payee)
         try:
             n = bills.restore_bill(conn, payee)
         except ValueError as e:     # past the active-bill ceiling
@@ -1744,17 +2017,28 @@ def bills_toggle_api(user: dict = Depends(_user()),
         # an explicit target state makes a retried or duplicated request
         # idempotent — a bare flip would net a double-click to no change
         want = body.flag("disabled")
-        # only a bill the household has can be paused: the list is the
-        # settings document's, read on every request, so a payee no bill
-        # carries would be stored for nothing. Resuming one already in the
-        # list stays possible after its bill is gone.
-        is_bill = bills.get_bill(conn, payee) is not None
-
+        asked = payee
         def _flip(cfg):
+            nonlocal payee
             dis = list(cfg.get("disabled_bills") or [])
+            # the pause is kept under the name the bill's row holds, which
+            # is the name the list reads it back by; the row is read here,
+            # under the settings row (see below)
+            held = bills.named_bill(conn, asked)
+            payee = held["payee"] if held is not None else asked
             to_disabled = (payee not in dis) if want is None else want
-            if to_disabled and payee not in dis and not is_bill:
-                raise HTTPException(404, "no such bill")
+            # only a bill the household has can be paused: the list is the
+            # settings document's, read on every request, so a payee no bill
+            # carries would be stored for nothing. Resuming one already in
+            # the list stays possible after its bill is gone. A pause, or a
+            # resume of a name the list does not hold, asks for the bill
+            # under the settings row a rename or purge takes to move or drop
+            # the list: a bill renamed or purged a moment ago is seen gone,
+            # and refused, rather than paused under the name it just left
+            # or reported resumed while its new name stays paused.
+            if payee not in dis and held is None:
+                raise HTTPException(
+                    404, "this bill was renamed or deleted — reload")
             state["changed"] = to_disabled != (payee in dis)
             if not to_disabled:
                 dis = [p for p in dis if p != payee]
@@ -1857,11 +2141,27 @@ def bills_hint_api(user: dict = Depends(_user()),
         # here could cross a threshold the household's day had not, and
         # store a signature the list then refuses to honour
         today = _today(conn)
+        asked = payee
 
         def _apply(cfg):
+            nonlocal payee
             key = "dismissed_health" if target == "health" \
                 else "dismissed_hints"
             dismissed = cfg.get(key, {})
+            # kept under the name the row holds: the list looks a
+            # dismissal up by it. The row is read here, under the settings
+            # row a rename or purge takes to move or drop what is kept by
+            # name (as the pause door reads it): a bill renamed a moment
+            # ago is followed to its new name, and one no longer there is
+            # refused rather than answered as done with nothing stored.
+            # Restoring a name the document still holds stays possible
+            # after its bill is gone.
+            held = bills.named_bill(conn, asked)
+            payee = held["payee"] if held is not None else asked
+            if held is None and not (action == "restore"
+                                     and payee in dismissed):
+                raise HTTPException(
+                    404, "this bill was renamed or deleted — reload")
             if action == "restore":
                 dismissed.pop(payee, None)
             elif target == "health":
@@ -1930,9 +2230,13 @@ def bills_history_api(user: dict = Depends(_user()), payee: str = "",
         # row displays has nothing to merge)
         merchant_in_use = bool(payee.strip()) and merchant_dedup.display_in_use(
             conn, payee)
+        # a bill is read under the name its row holds, so its history, its
+        # health and its dismissed hint are the ones the Bills list shows
+        bill = bills.named_bill(conn, payee)
+        if bill is not None:
+            payee = bill["payee"]
         hist = bills.merchant_history(
             conn, payee, window=window if window in bills.HISTORY_WINDOWS else "all")
-        bill = bills.get_bill(conn, payee)
         # a merchant clicked from Transactions may already be covered by a
         # bill under a different display name — link to it instead of
         # offering a duplicate add. Uses the bill's REAL matcher.
@@ -1978,8 +2282,9 @@ def bills_history_api(user: dict = Depends(_user()), payee: str = "",
                          "tol": budget.bill_tolerance(abs(bill["amount"] or 0))}
         props = [p for p in bills.pending_proposals(conn)
                  if (p["payee"] or "").lower() == payee.lower()]
-        summaries = {p["id"]: (bills.merchant_offer_summary(conn, p)
-                               if p["kind"] == "merchant"
+        offers = bills.merchant_offer_summaries(
+            conn, [p for p in props if p["kind"] == "merchant"])
+        summaries = {p["id"]: (offers[p["id"]] if p["kind"] == "merchant"
                                else _proposal_summary(p)) for p in props}
         # highlight: rows the bill/proposal matcher would count — by charge
         # SIZE, as bill_info reads it: an empty amount (a restore can land
@@ -2003,6 +2308,7 @@ def bills_history_api(user: dict = Depends(_user()), payee: str = "",
         for o in txns:
             o["category_why"] = _category_why(o)
         _stamp_recurring(conn, txns)
+        _stamp_people(conn, txns)
     finally:
         conn.close()
     for row in txns:
@@ -2017,7 +2323,10 @@ def bills_history_api(user: dict = Depends(_user()), payee: str = "",
             "logo": hist.get("logo"),
             "fit": hist["fit"], "lifetime": _ser(hist["lifetime"]),
             "inflow": hist["inflow"], "bill": bill_info,
-            "health": _ser(health) if health else None,
+            # the charges behind the last match stay on the server
+            "health": (_ser({k: v for k, v in health.items()
+                             if k != "last_match_txns"})
+                       if health else None),
             "proposals": [{"id": p["id"], "kind": p["kind"],
                            "bill_type": p["bill_type"], "payee": p["payee"],
                            "amount": p["amount"],

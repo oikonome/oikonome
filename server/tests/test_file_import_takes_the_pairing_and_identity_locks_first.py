@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from oikonome.db import tenancy
 
 from .util import _ensure_db, seed_accounts
+from .lock_order_util import THIS_SUITES_BACKENDS
 
 PW = "correct-horse-battery"
 CSV = (b"Date,Description,Amount\n"
@@ -86,7 +87,8 @@ class FileImportLockOrderTests(unittest.TestCase):
             for _ in range(200):
                 if admin.execute(
                         "SELECT 1 FROM pg_locks WHERE locktype='advisory'"
-                        " AND NOT granted AND pid <> %s",
+                        " AND NOT granted AND pid <> %s"
+                        " AND pid IN " + THIS_SUITES_BACKENDS,
                         (holder_pid,)).fetchone():
                     return True
                 time.sleep(0.05)

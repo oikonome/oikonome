@@ -1,4 +1,4 @@
-"""Four figures and lists both clients used to work out themselves now
+"""Four figures and lists neither client works out itself: they
 come from the server, which says them once:
 
 - the Budget page's summary line for a plan with no income

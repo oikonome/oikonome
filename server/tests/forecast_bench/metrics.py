@@ -87,6 +87,51 @@ def _by_day(series: list) -> dict[dt.date, float]:
     return out
 
 
+def _is_estimate():
+    """The engine's own test for income it only estimates, or None for an
+    engine that has none (every walk is then its own firm path)."""
+    try:
+        from oikonome.engine import forecast
+    except Exception:                                    # noqa: BLE001
+        return None
+    return getattr(forecast, "is_estimate", None)
+
+
+def firm_series(fc: dict, walk: dict, day: dt.date) -> list:
+    """The walk's path without the income the engine only estimates (its
+    `firm`, whose points the reply does not carry), rebuilt the way the
+    engine draws its line: each point less every estimated event
+    (forecast.is_estimate, money in) dated after `day` and on or before
+    it. The walk's own series when there is none."""
+    series = walk.get("series") or []
+    test = _is_estimate()
+    est: dict[dt.date, float] = {}
+    if test is not None:
+        for ev in fc.get("events") or []:
+            try:
+                d = dt.date.fromisoformat(str(ev[0]))
+                a, lab = float(ev[1]), str(ev[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if d > day and test(lab, a):
+                est[d] = est.get(d, 0.0) + a
+    if not est:
+        return series
+    out, held = [], 0.0
+    for row in series:
+        try:
+            d = dt.date.fromisoformat(str(row[0]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        held += est.get(d, 0.0)
+        out.append((row[0], round(float(row[1]) - held, 2)))
+    return out
+
+
+def _has_firm(walk: dict) -> bool:
+    return isinstance(walk.get("firm"), dict)
+
+
 def band_lo(fc: dict) -> tuple[str, dict] | None:
     band = fc.get("band")
     if isinstance(band, dict) and isinstance(band.get("lo"), list):
@@ -132,6 +177,13 @@ def sample(world, fc: dict, day: dt.date) -> dict:
             if t in got and t in truth:
                 errs[str(h)] = (got[t] - truth[t]) / scale
         out["walks"][name] = errs
+        # the cautious path beside it, when the engine keeps one
+        w = _walk_of(fc, name)
+        if _has_firm(w):
+            got = _by_day(firm_series(fc, w, day))
+            out["walks"][f"{name}:firm"] = {
+                str(h): (got[t] - truth[t]) / scale for h in HORIZONS
+                if (t := day + dt.timedelta(days=h)) in got and t in truth}
     head = headline(fc)
     out["headline"] = head
     if head is None:
@@ -162,6 +214,15 @@ def sample(world, fc: dict, day: dt.date) -> dict:
             pmin_day, pmin = min(pred, key=lambda r: r[1])
             out["low_amt"] = abs(pmin - truth[tmin_day]) / scale
             out["low_days"] = abs((pmin_day - tmin_day).days)
+        if _has_firm(hw):
+            fgot = _by_day(firm_series(fc, hw, day))
+            fpred = [(x, fgot[x]) for x in window if x in fgot]
+            if fpred:
+                fmin_day, fmin = min(fpred, key=lambda r: r[1])
+                out["firm_low_amt"] = abs(fmin - truth[tmin_day]) / scale
+                out["firm_low_days"] = abs((fmin_day - tmin_day).days)
+            out["firm_pred_short"] = (hw["firm"].get("negative_date")
+                                      is not None)
         cf = world.counterfactual(day)
         cf_neg = next((x for x in window if cf.get(x, 0.0) < 0), None)
         real_neg = next((x for x in window if truth[x] < 0), None)
@@ -255,6 +316,23 @@ def aggregate(samples: list[dict]) -> dict:
         m["sf_positives"] = pos
         prec, rec, _ = _pr(heads, "pred_short", "real_short")
         m["sf_real_precision"], m["sf_real_recall"] = _r(prec), _r(rec)
+        # the same for the cautious path, when the engine keeps one
+        firm = per_walk.get(f"{head}:firm")
+        if firm:
+            for h in HORIZONS:
+                cell = firm.get(str(h))
+                m[f"firm_nmae_{h}"] = cell["nmae"] if cell else None
+                m[f"firm_bias_{h}"] = cell["bias"] if cell else None
+            fl = [s["firm_low_amt"] for s in heads if "firm_low_amt" in s]
+            m["firm_low_amt"] = _r(statistics.mean(fl)) if fl else None
+            fd = [s["firm_low_days"] for s in heads if "firm_low_days" in s]
+            m["firm_low_days"] = _r(statistics.median(fd)) if fd else None
+            fs_ = [s for s in heads if "firm_pred_short" in s]
+            prec, rec, _ = _pr(fs_, "firm_pred_short", "cf_short")
+            m["firm_sf_precision"], m["firm_sf_recall"] = _r(prec), _r(rec)
+            prec, rec, _ = _pr(fs_, "firm_pred_short", "real_short")
+            m["firm_sf_real_precision"] = _r(prec)
+            m["firm_sf_real_recall"] = _r(rec)
         fits = [s["fit_due_30"] for s in heads if "fit_due_30" in s]
         m["fit_due_30"] = _r(statistics.mean(fits)) if fits else None
         leads = [s["lead"] for s in heads if s.get("lead") is not None]
@@ -304,6 +382,8 @@ CEILING_RECALL_MIN_POSITIVES = 3
 
 
 def _kind(metric: str) -> str:
+    # the cautious path's metrics are held like their drawn twins
+    metric = metric.removeprefix("firm_")
     if metric.startswith(("nmae_", "low_amt")):
         return "error"
     if metric.startswith("bias_"):
@@ -346,7 +426,7 @@ def worse_by(metric: str, base, cur) -> float | None:
 
 # reported, never held: one line's own warning (the household sees the
 # combined alarm, alarm_*), the shortfall flags of the headline alone
-INFO_PREFIXES = ("sf_",)
+INFO_PREFIXES = ("sf_", "firm_sf_")
 
 
 def compare(base: dict, cur: dict) -> dict[str, float]:
@@ -362,9 +442,10 @@ def compare(base: dict, cur: dict) -> dict[str, float]:
         w = worse_by(k, base.get(k), cur.get(k))
         if w is None:
             continue
-        if k.startswith("bias_") and w > 0:
-            e = worse_by("nmae_" + k[5:], base.get("nmae_" + k[5:]),
-                         cur.get("nmae_" + k[5:]))
+        pre = "firm_" if k.startswith("firm_") else ""
+        if k.startswith(pre + "bias_") and w > 0:
+            twin = pre + "nmae_" + k[len(pre) + 5:]
+            e = worse_by(twin, base.get(twin), cur.get(twin))
             if e is not None and e < 0:
                 w = 0.0
         out[k] = w

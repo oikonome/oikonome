@@ -117,7 +117,7 @@ class AccentFoldTests(unittest.TestCase):
     def test_accented_and_plain_spellings_are_one_name(self):
         for accented, plain in (("Café Contoso", "CAFE CONTOSO"),
                                 ("Jalapeño Grill", "JALAPENO GRILL"),
-                                ("Pokémon Center", "POKEMON CENTER"),
+                                ("Crémerie Lune", "CREMERIE LUNE"),
                                 ("Häagen-Dazs", "HAAGEN-DAZS"),
                                 ("Señor Taco", "SENOR TACO")):
             self.assertEqual(canonical_merchant(accented),

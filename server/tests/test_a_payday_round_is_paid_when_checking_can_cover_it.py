@@ -171,7 +171,7 @@ def assert_rounds_keep_coming(case, f, pay_period=14):
     # the round days of each card, by its name as the rows say it
     days_of: dict[str, list] = {}
     for d0, _a, p in usual["card_rows"]:
-        if p.endswith("— paid after payday"):
+        if p.endswith(", paid after payday"):
             days_of.setdefault(p.split(" — ")[0], []).append(
                 D.fromisoformat(d0))
     for name, c in by_name.items():

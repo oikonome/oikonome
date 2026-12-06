@@ -182,6 +182,9 @@ services:
       # liabilities + investments). "none" is the opt-out.
       OIKONOME_PLAID_PRODUCTS_EXTRA: ${OIKONOME_PLAID_PRODUCTS_EXTRA:-}
       OIKONOME_PLAID_REAP_DAYS: ${OIKONOME_PLAID_REAP_DAYS:-30}
+      # "off" stops the sync reading each card's history again for who
+      # used the card; empty (the default) is on
+      OIKONOME_CARD_USER_HISTORY: ${OIKONOME_CARD_USER_HISTORY:-}
       # The worker's poll interval, read here too: the Today page and the
       # alert strip judge a connection stale against it, and with the
       # default alone a slower poll reads as stale for part of every cycle.
@@ -336,6 +339,9 @@ services:
       # container); the opt-out is the word "none".
       OIKONOME_PLAID_PRODUCTS_EXTRA: ${OIKONOME_PLAID_PRODUCTS_EXTRA:-}
       OIKONOME_PLAID_REAP_DAYS: ${OIKONOME_PLAID_REAP_DAYS:-30}
+      # "off" stops the sync reading each card's history again for who
+      # used the card; empty (the default) is on
+      OIKONOME_CARD_USER_HISTORY: ${OIKONOME_CARD_USER_HISTORY:-}
       # The one lever on total aggregator traffic — buckets × 5 minutes IS
       # the poll interval (12 = hourly), tunable on a busy instance without
       # a deploy. Empty = the code's 12.

@@ -192,6 +192,16 @@ export default function YearLens({ y, onMonth }: {
                   <YearChange ch={d.changes.categories[i]} />
                 </tr>
               ))}
+              {/* every category past the table, one row the server sums,
+                  so the rows add up to the total beneath them */}
+              {d.other_categories && (
+                <tr>
+                  <td className="mut">{d.other_categories.label}</td>
+                  <td className="num">{money(d.other_categories.amount)}</td>
+                  <td className="num mut">{money(d.other_categories.prev)}</td>
+                  <YearChange ch={d.other_categories.change} />
+                </tr>
+              )}
               {pt.spend > 0 && (
                 <tr>
                   <td><b>Total spend</b></td>

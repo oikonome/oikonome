@@ -8,7 +8,7 @@
 // adoptsDeviceZone, the reimbursement matcher's reimbCandidateWhy,
 // pairGapHint and reimbLeft, receiptDetailsDraft, and the whole-value
 // save rebase (rebaseFields, rebaseKeyed, rebaseNamedList, rebaseNamedSave,
-// assetListLanded), the planner's historyBasisNote, the words after a
+// assetListLanded, sharedLoanName, assetValueText), the planner's historyBasisNote, the words after a
 // narrowed month's listed spending (listedSpendWord), and the compare-and-swap for the four whole-list settings
 // (listVersionsFor, remergeWholeList, settingsMovedOf, saveWholeLists,
 // SETTINGS_MOVED_TEXT), and the sentence naming the stored credentials a
@@ -26,6 +26,7 @@ export function moneyCases(impl, assert) {
           spendPickerGroups, localYmd, adoptsDeviceZone, reimbCandidateWhy,
           pairGapHint, reimbLeft, receiptDetailsDraft, rebaseFields,
           rebaseKeyed, rebaseNamedList, rebaseNamedSave, assetListLanded,
+          sharedLoanName, assetValueText,
           historyBasisNote, listedSpendWord, listVersionsFor, remergeWholeList,
           settingsMovedOf, saveWholeLists, SETTINGS_MOVED_TEXT,
           droppedCredentialsNote, importCountText, mergeBucketRules,
@@ -454,6 +455,47 @@ export function moneyCases(impl, assert) {
       const retry = rebaseNamedSave(kept, first.baseline, opened, first.list);
       assert.deepEqual(retry.list, first.list);
       assert.equal(assetListLanded(first.list, opened), false);
+    },
+    "two loans of one name stop the save in the server's words": () => {
+      assert.equal(sharedLoanName([
+        { name: "Quillon Loans", kind: "other", value: -12000 },
+        { name: " quillon  LOANS ", kind: "mortgage", value: 8000 }]),
+        'Two loans are both named "Quillon Loans" — give one a different '
+        + "name so the debt plan can tell them apart.");
+      // rows the debt plan does not read may share a name
+      assert.equal(sharedLoanName([
+        { name: "Car", kind: "vehicle", value: 9000 },
+        { name: "car", kind: "vehicle", value: 4000 },
+        { name: "Car", kind: "other", value: -3000 }]), null);
+    },
+    "a mortgage typed positive has landed when the server stored it owed": () => {
+      // the server stores a mortgage as -|value| whatever sign was typed;
+      // a retry after a lost reply must see the save landed, or it adds
+      // the loan a second time
+      const sent = [{ name: "Brindlemoor Loan", kind: "mortgage", value: 215000 }];
+      const stored = [{ name: "Brindlemoor Loan", kind: "mortgage", value: -215000,
+                        as_of: "2030-03-01" }];
+      assert.equal(assetListLanded(sent, stored), true);
+      const row = { ...sent[0], sent: 0 };
+      const again = rebaseNamedSave([row], [], stored, sent);
+      assert.equal(again.list.length, 1);
+      // any other kind is stored as typed
+      assert.equal(assetListLanded(
+        [{ name: "Boat", kind: "vehicle", value: 9000 }],
+        [{ name: "Boat", kind: "vehicle", value: -9000 }]), false);
+    },
+    "a saved mortgage's balance shows owed as a positive figure and saves back unchanged": () => {
+      const stored = [{ name: "Brindlemoor Loan", kind: "mortgage", value: -215000,
+                        as_of: "2030-03-01" }];
+      const shown = assetValueText(stored[0]);
+      assert.equal(shown, "215000");
+      // typed back as shown, it is the stored list again
+      assert.equal(assetListLanded(
+        [{ ...stored[0], value: parseMoneyDraft(shown) }], stored), true);
+      // any other kind shows its value as stored, sign and all
+      assert.equal(assetValueText({ name: "Boat", kind: "vehicle",
+                                    value: -9000 }), "-9000");
+      assert.equal(assetValueText({ name: "Home", value: 380000 }), "380000");
     },
     "a receipt's typed details are money in, a real day and a short store": () => {
       assert.deepEqual(receiptDetailsDraft("$12.34", "2030-03-01"),

@@ -3,8 +3,8 @@
 A household may keep several businesses, so the create door cannot refuse a
 second one. But a double tap, a second tab running the setup flow, or a
 client retry after a lost response sends the SAME create again within
-moments, and each used to insert a new row: two businesses with one name, the
-books split between them. An identical active business created moments ago
+moments, and each must not insert a new row: two businesses with one name,
+the books split between them. An identical active business created moments ago
 is that request repeated, so the door answers it with the business it already
 made. A different business, or the same name once the first is closed, is
 still a new one.

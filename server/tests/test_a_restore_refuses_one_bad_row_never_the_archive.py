@@ -1,7 +1,7 @@
 """A restore judges each archived row on its own: a row no door of the app
 would write is refused and counted, and every other row lands.
 
-Four ways a single row used to cost the household the whole archive, or
+Four ways a single row could cost the household the whole archive, or
 slip in where the live doors refuse it:
 
 - a compliance obligation carrying a link that is not http(s), a

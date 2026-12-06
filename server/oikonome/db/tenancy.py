@@ -100,7 +100,8 @@ def shadow_ids_sql() -> str:
           LEFT JOIN items i ON i.id = a.item_id
     ), effective_primary AS (
         SELECT DISTINCT ON (group_id) group_id, account_id
-          FROM member ORDER BY group_id, healthy DESC, visible DESC, home_rank
+          FROM member ORDER BY group_id, healthy DESC, visible DESC, home_rank,
+                               account_id
     )
     SELECT string_agg(id, ',') FROM (
         SELECT m.account_id AS id FROM member m
@@ -173,8 +174,8 @@ atexit.register(_close_pools)
 # The report aggregates carry correlated reimbursement subplans that the
 # planner prices far above jit_above_cost, so PostgreSQL's JIT compiles a
 # hundred-odd functions to run a query that reads a few thousand rows: on a
-# real ledger the compile was ~45 ms of a ~50 ms income query, every time a
-# request landed on a fresh connection. No query here is long enough to
+# household-sized ledger the compile is most of an income query's time, every
+# time a request lands on a fresh connection. No query here is long enough to
 # repay a compile. Set at connect (as the control pool's limits are), so a
 # RESET on return to the pool cannot drop it and no database-level ALTER is
 # needed on a managed server.

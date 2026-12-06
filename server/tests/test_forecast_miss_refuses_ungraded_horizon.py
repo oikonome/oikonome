@@ -1,7 +1,7 @@
 """The "why it missed" door answers only for a horizon the grading keeps.
 
-Grading records a fixed set of horizons; any other number in range used to
-reach the engine and come back as a 404 that read "too old to explain",
+Grading records a fixed set of horizons; any other number in range must not
+reach the engine and come back as a 404 that reads "too old to explain",
 which is not why. The door refuses it with a 422 that names the horizons it
 does answer for, before opening a connection."""
 import unittest

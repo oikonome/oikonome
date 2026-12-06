@@ -15,7 +15,9 @@ import Sparkline from "../components/sparkline";
 import { EmptyState, FailedLine, NoAccountsLine, StaleLine, useNoAccounts }
   from "../components/loaded";
 import { Card, H, KV, Skeleton } from "../components/ui";
-import type { Change, FlowKey } from "../lib/api";
+import type { Change, FlowKey, SpendingPerson, SpendingWindow } from "../lib/api";
+import { PersonDot, PersonPicker, partKey } from "../components/people-editor";
+import { usePeople } from "../lib/people";
 import { catLabel, changeLook, EMPTY_LINES, rangeCaption, spendDrillOffered,
          spendDrillParams,
          trendRangeOf, windowLabel, windowSoFar }
@@ -102,9 +104,13 @@ export default function Spending() {
   const [range, setRange] = useState<FlowKey>(() => trendRangeOf(linked));
   const [allMerch, setAllMerch] = useState(false);
   const router = useRouter();
+  // by person is asked for only while the server shows it (two or more
+  // people); its parts ride the same reply as the figures they cut
+  const peopleQ = usePeople();
+  const byPerson = peopleQ.data?.shown === true;
   const query = useQuery({
-    queryKey: ["report", "spending-window", range],
-    queryFn: () => client!.reportSpendingWindow(range),
+    queryKey: ["report", "spending-window", range, byPerson ? "by-person" : ""],
+    queryFn: () => client!.reportSpendingWindow(range, byPerson),
     enabled: !!client,
     // previous window stays on screen while a wide one computes
     placeholderData: (prev) => prev,
@@ -245,6 +251,14 @@ export default function Spending() {
           )}
         </Card>
       )}
+
+      {byPerson && w && !emptyWindow && w.by_person && w.by_person.length > 0 && (
+        <SpendingByPerson w={w} parts={w.by_person} />)}
+      {/* a range longer than a year is not cut by person: the server's
+          words say so (as on the web) */}
+      {byPerson && w && !emptyWindow && w.by_person_note ? (
+        <Card><H>By person</H>
+          <Text style={s.mut}>{w.by_person_note}</Text></Card>) : null}
 
       {movers.length > 0 && w && (
         <Card>
@@ -419,6 +433,53 @@ const s2 = StyleSheet.create({
           paddingVertical: 3, fontVariant: ["tabular-nums"] },
   head: { color: C.text, fontWeight: "600" },
 });
+
+/** Each person's part of the window: everyone's totals, or one person's
+ *  part of every category — the server's cuts of the printed figures,
+ *  adding up to each (the web's By person card). */
+function SpendingByPerson({ w, parts }: {
+  w: SpendingWindow; parts: SpendingPerson[];
+}) {
+  const [pick, setPick] = useState("");
+  const one = parts.find((p) => partKey(p) === pick);
+  const top = Math.max(...parts.map((p) => p.total), 1);
+  return (
+    <Card>
+      <H>By person</H>
+      <PersonPicker parts={parts} value={one ? pick : ""} onChange={setPick} />
+      {!one ? parts.map((p) => (
+        <View key={partKey(p)} style={s.barRow}>
+          <View style={s.barMeta}>
+            <View style={{ flexDirection: "row", alignItems: "center",
+                           flexShrink: 1 }}>
+              <PersonDot colour={p.colour} />
+              <Text style={s.barLabel}>{p.name}
+                {p.note ? <Text style={s.mut}> — {p.note}</Text> : null}</Text>
+            </View>
+            <Text style={s.barValue}>{m$(p.total)}</Text>
+          </View>
+          <View style={s.track}>
+            <View style={[s.fill, { backgroundColor: p.colour ?? C.mut,
+              width: `${Math.max(2, (Math.max(p.total, 0) / top) * 100)}%` }]} />
+          </View>
+        </View>)) : (
+        <>
+          <Text style={[s.mut, { marginTop: 8 }]}>
+            {one.name}&apos;s part{" "}
+            <Text style={{ color: C.text, fontWeight: "600" }}>
+              {m$(one.total)}</Text> of {m$(w.total)}
+            {one.note ? ` — ${one.note}` : ""}</Text>
+          {w.categories.map(([c, v], i) => ({ c, v, mine: one.categories[i] }))
+            .filter((r) => r.mine)
+            .map(({ c, v, mine }) => (
+              <View key={c} style={[s.barMeta, s.barRow]}>
+                <Text style={s.barLabel}>{catLabel(c)}</Text>
+                <Text style={s.barValue}>{m$(mine)} of {m$(v)}</Text>
+              </View>))}
+        </>)}
+    </Card>
+  );
+}
 
 const s = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: C.bg },

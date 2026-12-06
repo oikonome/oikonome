@@ -431,9 +431,42 @@ export function rebaseNamedList<T extends { name: string }>(
   return Object.values(rebaseKeyed(mine, byNameKey(baseline), byNameKey(live)));
 }
 
+/** The words that stop an asset Save when two loan rows — the rows the
+ *  debt plan reads: kind mortgage, or a negative value — share a name,
+ *  case and spacing not counted (the server's refusal, as it words it);
+ *  null when every loan's name is its own. */
+export function sharedLoanName(
+  rows: readonly { name: string; kind?: string | null; value?: unknown }[],
+): string | null {
+  const first = new Map<string, string>();
+  for (const r of rows) {
+    if (r.kind !== "mortgage" && !(Number(r.value ?? 0) < 0)) continue;
+    const name = String(r.name ?? "").trim().slice(0, 60);
+    const key = name.split(/\s+/).filter(Boolean).join(" ").toLowerCase();
+    if (!key) continue;
+    const was = first.get(key);
+    if (was !== undefined) {
+      return `Two loans are both named "${was}" — give one a different `
+        + "name so the debt plan can tell them apart.";
+    }
+    first.set(key, name);
+  }
+  return null;
+}
+
+/** The text an asset's value box opens on. The server stores a mortgage
+ *  as owed (-|value|) and its box reads "Balance owed", so a saved
+ *  mortgage shows the balance as a positive figure; saved back as shown
+ *  it is stored as before. Any other kind shows its value as stored. */
+export function assetValueText(a: { kind?: string | null;
+                                    value?: number | null }): string {
+  return String(a.kind || "other").trim() === "mortgage"
+    ? String(Math.abs(Number(a.value ?? 0))) : String(a.value);
+}
+
 /** Whether the stored asset list reads as `sent`, the list a Save wrote:
  *  compared the way the server stores a row (name trimmed and cut to 60,
- *  kind defaulted, value to the cent). A row sent without a date comes
+ *  kind defaulted, value to the cent, a mortgage as owed: -|value|). A row sent without a date comes
  *  back stamped with today, so its date is compared only when it had one. */
 export function assetListLanded(
   sent: readonly { name: string }[], live: readonly { name: string }[],
@@ -442,9 +475,12 @@ export function assetListLanded(
   return sent.length === live.length && sent.every((s, i) => {
     const a = s as Record<string, unknown>;
     const b = live[i] as Record<string, unknown>;
+    const kind = String(a.kind || "other").trim().slice(0, 30);
+    const value = kind === "mortgage" ? -Math.abs(Number(a.value ?? 0))
+      : a.value;
     return String(a.name ?? "").trim().slice(0, 60) === b.name
-      && String(a.kind || "other").trim().slice(0, 30) === b.kind
-      && cents(a.value) === cents(b.value)
+      && kind === b.kind
+      && cents(value) === cents(b.value)
       && (!a.as_of || String(a.as_of) === String(b.as_of))
       && (!a.acquired_on || String(a.acquired_on) === String(b.acquired_on));
   });

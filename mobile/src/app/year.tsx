@@ -51,6 +51,9 @@ export default function YearLens() {
     placeholderData: (prev) => prev,
   });
   const d = query.data;
+  // older-server path: stands in for `other_categories` — an older server
+  // sends no such row, and the list then ends at its largest twelve, as it did
+  const other = d?.other_categories ?? null;
   const atNow = y >= now.getFullYear();
   const floor = d?.first_year ?? 1990;
   // the web's year dropdown: any year of the ledger, one tap away
@@ -285,6 +288,14 @@ export default function YearLens() {
                     // the change's colour, as the web's Δ column
                     tone={yearChangeTone(d.changes?.categories[i])} />
               ))}
+              {/* every category past the list, one row the server sums,
+                  so the rows add up to the total beneath them */}
+              {other && (
+                <KV k={other.label}
+                    v={`${money(other.amount, false)}  ·  ${priorYearLabel(d)} ${
+                        money(other.prev, false)}${
+                        yearChangeText(other.change)}`}
+                    tone={yearChangeTone(other.change)} />)}
               {d.prev_totals.spend > 0 && (
                 <KV k="Total spend"
                     v={`${money(d.totals.spend, false)}  ·  ${priorYearLabel(d)} ${

@@ -3,8 +3,8 @@ retried until it is gone.
 
 An erasure (or a data reset) removes every Item at Plaid and then deletes
 the household's rows — and the rows are where the access tokens live. A
-single timeout at that moment used to leave the Item billing at Plaid with
-no token anywhere on the instance, so nothing could ever remove it: the
+single timeout at that moment must not leave the Item billing at Plaid with
+no token anywhere on the instance, where nothing could ever remove it: the
 per-household reaper only sees the rows of households that still exist.
 
 The invariants:

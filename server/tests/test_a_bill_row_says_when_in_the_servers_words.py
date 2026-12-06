@@ -2,9 +2,9 @@
 ledger shows, in the server's words (specs/honest-figures.md, "A bill row
 says when in the server's words").
 
-Both clients used to count the days to a due date on the device and word
-the countdown, its colour, the cycle bar and the queue's sentences each in
-their own copy of the rule — from a clock that is not the household's day.
+Neither client counts the days to a due date on the device or words the
+countdown, its colour, the cycle bar and the queue's sentences in its own
+copy of the rule: the device's clock is not the household's day.
 """
 
 import datetime as dt
@@ -14,7 +14,7 @@ from oikonome import localtime
 from oikonome.engine import budget
 from oikonome.web import api, api_bills  # noqa: F401 — api first
 
-from .util import add_bill, make_db, write_config
+from .util import add_bill, add_txn, make_db, write_config
 
 DAY = dt.date(2026, 4, 10)
 
@@ -52,9 +52,43 @@ class DueWordsTests(unittest.TestCase):
                          "tomorrow")
 
     def test_the_due_column_names_today_tomorrow_or_the_date(self):
-        self.assertEqual(self.words(_row(DAY))["due_label"], "today")
-        self.assertEqual(self.words(_row(_in(1)))["due_label"], "tomorrow")
-        self.assertEqual(self.words(_row(_in(9)))["due_label"], "04/19/26")
+        # counted from a Tuesday, so every date below is a business day
+        tue = dt.date(2026, 4, 7)
+
+        def label(days):
+            return api_bills.due_words(
+                _row(tue + dt.timedelta(days=days)), tue,
+                live=True)["due_label"]
+        self.assertEqual(label(0), "today")
+        self.assertEqual(label(1), "tomorrow")
+        self.assertEqual(label(9), "04/16/26")
+
+    def test_a_bill_due_on_a_closed_bank_day_names_the_day_it_posts(self):
+        # the cash forecast walks such a bill on the business day after
+        # (forecast.bill_landing); the row says the same day, not another
+        walk = {("Kestrel Power", dt.date(2026, 12, 28)),
+                ("Kestrel Power", dt.date(2026, 4, 13)),
+                ("Kestrel Power", dt.date(2026, 4, 20))}
+
+        def words(due, today=DAY, walked=walk, **over):
+            return api_bills.due_words(_row(due, payee="Kestrel Power",
+                                            **over), today, live=True,
+                                       walked=walked)
+        eve = dt.date(2026, 12, 24)       # Christmas falls on a Friday
+        w = words(dt.date(2026, 12, 25), today=eve)
+        self.assertEqual(w["due_label"], "tomorrow · posts 12/28")
+        self.assertEqual(w["due_text"], "due tomorrow")
+        # a Saturday due date posts the Monday after
+        self.assertEqual(words(_in(1))["due_label"], "tomorrow · posts 04/13")
+        self.assertEqual(words(_in(9))["due_label"], "04/19/26 · posts 04/20")
+        # an occurrence the forecast does not walk (paid, left out of the
+        # budget) has no posting day to name
+        self.assertEqual(words(_in(1), walked=set())["due_label"], "tomorrow")
+        self.assertEqual(words(_in(1), walked=None)["due_label"], "tomorrow")
+        # a paycheck's landing follows its own history, not this rule
+        self.assertEqual(words(_in(1), income=True)["due_label"], "tomorrow")
+        # a late bill is past its posting day already
+        self.assertEqual(words(_in(-6))["due_label"], "04/04/26")
 
     def test_a_late_charge_the_feed_withdrew_is_its_own_tone(self):
         w = self.words(_row(_in(-2), withdrawn_on=_in(-2).isoformat()))
@@ -142,6 +176,49 @@ class BillsReplyTests(unittest.TestCase):
         self.assertEqual(row["due_text"], "in 2 days")
         self.assertEqual(row["due_tone"], "soon")
         self.assertIn("attention_text", row)
+
+    def test_posts_is_said_only_of_a_bill_the_forecast_walks(self):
+        """A bill due on a closed bank day names the day it posts only
+        when the cash forecast walks that occurrence: one already paid
+        this cycle, or one left out of the budget, has no such day."""
+        conn = make_db()
+        self.addCleanup(conn.close)
+        write_config(conn)
+        today = localtime.now_local(budget.load_config(conn)).date()
+        sat = today + dt.timedelta(days=3)
+        while sat.weekday() != 5:
+            sat += dt.timedelta(days=1)
+        for payee in ("Kestrel Power", "Juniper Water", "Orbit Gym"):
+            add_bill(conn, payee, 80.0, next_due=sat)
+        add_txn(conn, today - dt.timedelta(days=1), 80.0, "JUNIPER WATER",
+                primary="RENT_AND_UTILITIES")
+        cfg = budget.load_config(conn)
+        cfg["disabled_bills"] = ["Orbit Gym"]
+        budget.save_config(conn, cfg)
+        conn.commit()
+        out = api_bills.bills_list(user=_user(conn), month=None)
+        label = {r["payee"]: r["due_label"] for r in out["bills"]}
+        mon = (sat + dt.timedelta(days=2)).strftime("%m/%d")
+        self.assertTrue(label["Kestrel Power"].endswith(f" · posts {mon}"),
+                        label)
+        self.assertNotIn("posts", label["Juniper Water"] or "")
+        self.assertNotIn("posts", label["Orbit Gym"] or "")
+
+    def test_a_bill_past_the_forecasts_horizon_names_no_posting_day(self):
+        from oikonome.engine import forecast
+        conn = make_db()
+        self.addCleanup(conn.close)
+        write_config(conn)
+        today = localtime.now_local(budget.load_config(conn)).date()
+        sat = today + dt.timedelta(days=forecast.HORIZON_DAYS + 10)
+        while sat.weekday() != 5:
+            sat += dt.timedelta(days=1)
+        add_bill(conn, "Kestrel Power", 80.0, next_due=sat,
+                 frequency="YEARLY")
+        conn.commit()
+        out = api_bills.bills_list(user=_user(conn), month=None)
+        row = next(r for r in out["bills"] if r["payee"] == "Kestrel Power")
+        self.assertNotIn("posts", row["due_label"] or "")
 
 
 if __name__ == "__main__":

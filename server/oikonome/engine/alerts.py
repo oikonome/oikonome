@@ -200,12 +200,14 @@ def reimb_received_pct(amount: float, expected: float | None,
     """How much of a flagged charge has come back, as the row's "got $A of
     $B (P%)" prints it: what was received over what is expected back (the
     charge itself when nothing narrower was given), in whole percent
-    rounded halves up, never past 100."""
-    import math
+    rounded DOWN and worked in cents, so it reads 100 only once what came
+    back reaches what is expected (as savings._funded_pct): a charge still
+    awaiting $3 of $700 is 99%, never "100%" on a row still owed."""
     expect = expected if expected is not None else abs(amount)
-    if expect <= 0:
+    expect_c, got_c = round(expect * 100), round((received or 0) * 100)
+    if expect_c <= 0:
         return 0
-    return min(100, int(math.floor((received or 0) / expect * 100 + 0.5)))
+    return min(100, got_c * 100 // expect_c)
 
 
 # ---- the strip ---------------------------------------------------------

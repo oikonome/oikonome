@@ -1,8 +1,8 @@
 """A category reads one way wherever it is printed.
 
-The bank's keys are upper-case with underscores, and each surface used to
-open the underscores and stop, so the ledger pages shouted FOOD AND DRINK
-beside a Budget page in Title Case. The invariant: the display form is
+The bank's keys are upper-case with underscores, and a surface that opens
+the underscores and stops prints FOOD AND DRINK beside a Budget page in
+Title Case. The invariant: the display form is
 Title Case for a bank key, a name somebody typed is left exactly as typed,
 and the two clients carry the same rule as the server."""
 import pathlib

@@ -1,7 +1,7 @@
 """A money cell written with a decimal comma is read as that amount.
 
-An export from a locale that writes "12,50" or "1.234,56" used to have
-every comma deleted, so a $12.50 charge was stored as $1,250 and
+An export from a locale that writes "12,50" or "1.234,56" must not have
+every comma deleted: a $12.50 charge would be stored as $1,250 and
 "1.234,56" as 1.23456 — plausible, silently wrong numbers that flow into
 every total and into deduplication against the bank feed. Each separator
 convention is read explicitly; a cell that fits neither is refused.

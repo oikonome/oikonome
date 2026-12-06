@@ -117,6 +117,34 @@ class DemoHouseholdRefreshTests(unittest.TestCase):
         # second factor included
         self.assertEqual(self._users(), before)
 
+    def test_refresh_rewrites_the_same_two_people_and_their_answers(self):
+        from oikonome import demo
+
+        from .test_demo_household import (assert_demo_people,
+                                          demo_people_answers)
+        tid = self._ensure_seeded()["tenant_id"]
+        seen = []
+        for _ in range(2):
+            demo.refresh_demo_household(self.VIEWER, years=2, seed=99)
+            conn = tenancy.tenant_connect(tid)
+            try:
+                seen.append(demo_people_answers(conn))
+                total = conn.execute(
+                    "SELECT count(*) AS n FROM household_members"
+                ).fetchone()["n"]
+            finally:
+                conn.close()
+            self.assertEqual(total, 2)
+        assert_demo_people(self, seen[0])
+        self.assertEqual(seen[0], seen[1])
+        # seeding the people again over a seeded household changes nothing
+        conn = tenancy.tenant_connect(tid)
+        try:
+            demo._seed_people(conn)
+            self.assertEqual(demo_people_answers(conn), seen[1])
+        finally:
+            conn.close()
+
     def test_refresh_keeps_every_control_plane_row(self):
         """Only household data is regenerated. What the logins hold — the
         home-screen widget's token, the browser's push subscription, a

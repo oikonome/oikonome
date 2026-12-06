@@ -128,10 +128,14 @@ def _service_rows(conn, now, demo: bool = False,
                         "sync/detection/email cannot run"))
     # the export keeps its findings in job_runs too, but a download is a
     # request, not the worker: counting it would call a dead worker alive
+    # …and so does a card's history read, which the operator's command
+    # stamps as well as the worker
+    from ..sync.card_user_history import MARK as CARD_HISTORY_MARK
     from .pages import EXPORT_LAST_JOB
     last = conn.execute(
-        "SELECT MAX(ran_at) AS t FROM job_runs WHERE job <> %s",
-        (EXPORT_LAST_JOB,)).fetchone()["t"]
+        "SELECT MAX(ran_at) AS t FROM job_runs WHERE job <> %s "
+        "AND NOT starts_with(job, %s)",
+        (EXPORT_LAST_JOB, CARD_HISTORY_MARK)).fetchone()["t"]
     if last is None:
         if demo:
             # a fresh demo has no connections to sync — nothing has had a
@@ -701,7 +705,7 @@ def checks(tenant_id: str, public: bool = False,
                        "it off")
                 out.append(_row("Jobs", "daily email (worker)", False,
                                 d + f" · {_reach.NOBODY}: {why}, and "
-                                "no browser or phone takes its push "
+                                f"{_reach.NO_PUSH_TARGET} "
                                 "(Settings → Email & Push)", "warn"))
             else:
                 out.append(_row("Jobs", "daily email (worker)", ok,
@@ -913,6 +917,40 @@ def checks(tenant_id: str, public: bool = False,
                    "contributions or reimbursements have")
                 + " lost the charge they were recorded for and still "
                 "count — review them under Unlinked capital", "warn"))
+        # a rule a merge turned off moved charges to another person; it is
+        # named until the person says they have seen it (re-enabling one
+        # whose merchant or category is gone is refused)
+        # (named only while by person is shown: two active people)
+        from ..engine import people as _people
+        merged = _people.shown(conn) and conn.execute(
+            "SELECT count(*) AS n FROM person_rules WHERE NOT enabled AND "
+            "disabled_reason IS NOT NULL AND NOT reason_seen").fetchone()["n"]
+        if merged:
+            out.append(_row(
+                "Data", "people rules turned off by a merge", False,
+                f"{merged} rule" + (" was" if merged == 1 else "s were")
+                + " turned off when merchants or categories merged, and "
+                "charges changed person — change the person of the store or "
+                "category it was merged into, or mark it seen, under "
+                "Settings → Household → Store and category rules",
+                "warn"))
+        # a linked group whose accounts were answered with different
+        # people (before they were linked, or by a restore): it reads the
+        # most recently answered one's until it is answered once
+        split = _people.disagreeing_groups(conn) if _people.shown(conn) \
+            else []
+        if split:
+            # the bundle names no account (bank and household-typed names)
+            names = (f"{len(split)} linked account group"
+                     + ("" if len(split) == 1 else "s")) if public else (
+                ", ".join(split[:3]) + (
+                    f" and {len(split) - 3} more" if len(split) > 3 else ""))
+            out.append(_row(
+                "Data", "linked accounts with different people", False,
+                f"{names}: linked accounts answered with different people "
+                "— the most recently answered one is used; answer "
+                + ("it" if len(split) == 1 else "each") + " once under "
+                "Settings → Household → Accounts so they agree", "warn"))
     finally:
         conn.close()
     # latest first, so each insertion leaves the earlier positions put

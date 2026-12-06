@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, assistant as assistantApi, errText, type Batch, type TaxdocPlan, type TaxdocRow, type StoredDoc, type W2Match, mmdd, type ImportOutcome, type AccountChoice, money, bulkJobLive, type BulkJob, type BulkJobStatus, type ColumnMappingNeeded, type MappingNeeded, type YnabAccountsNeeded, type YnabDestination } from "../api/client";
 import { EMPTY_LINES, importCountText, parseMoneyDraft }
   from "../moneymath";
-import { removeFromList } from "../api/cache";
+import { invalidateAfterRestore, removeFromList } from "../api/cache";
 import DemoLock from "../components/DemoLock";
 import { FailedLine, StaleLine } from "../components/Loaded";
 import { keptRowsNote, keptRowsQuestion } from "../components/RemoveAccountPanel";
@@ -64,6 +64,11 @@ const SIGNS: [string, string][] = [
 // instance will hold a response open). This watches it to the
 // end, so the page says where the restore is instead of looking hung — and
 // so a slow restore is never mistaken for a failed one and uploaded twice.
+// The restore this tab last refreshed after, by its start time: the server
+// keeps reporting a finished job, and coming back to this page must not
+// throw the cache away again for the same one.
+let refreshedRestore: string | null = null;
+
 function RestoreProgressCard({ onDone }: { onDone: () => void }) {
   const [seenDone, setSeenDone] = useState(false);
   const q = useQuery({
@@ -74,9 +79,14 @@ function RestoreProgressCard({ onDone }: { onDone: () => void }) {
   });
   const st = q.data;
   useEffect(() => {
-    if (st && (st.state === "done" || st.state === "error") && !seenDone) {
-      setSeenDone(true); onDone();
-    }
+    if (!st || (st.state !== "done" && st.state !== "error") || seenDone)
+      return;
+    setSeenDone(true);
+    // an older server sends no start time; then once per visit, as before
+    const key = st.started_at ?? null;
+    if (key !== null && refreshedRestore === key) return;
+    if (key !== null) refreshedRestore = key;
+    onDone();
   }, [st, seenDone, onDone]);
   if (!st || st.state === "idle") return null;
   if (st.state === "error")
@@ -229,6 +239,12 @@ const isRestoreRow = (f: { kind: string; oversized?: boolean;
                            restore_door?: string }) =>
   f.kind === "Oikonome export ZIP" && (!!f.oversized || !!f.restore_door);
 
+// A photo in the plan (the server's kind "photo"): never imported, and
+// never read on its own. "Read as tax document" on its row hands that one
+// file to the tax card, and only that press does (specs/tax-documents.md,
+// "A photo in a folder").
+const isPlanPhoto = (f: { kind: string }) => f.kind === "photo";
+
 type BulkPlanFile = Awaited<ReturnType<typeof api.bulkAnalyze>>["files"][number];
 
 // One line under each account a refusal asks the person to choose: what
@@ -285,14 +301,28 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
   const [plan, setPlan] = useState<Awaited<
     ReturnType<typeof api.bulkAnalyze>> | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  // the photo rows already handed to the tax card, so one press is one read
+  const [photosRead, setPhotosRead] = useState<number[]>([]);
+  // the files the plan on screen was analysed from: its rows index into
+  // these, never into a later drop's files. A row acts on its file only
+  // while the plan is the current drop's (`current`).
+  const [analysed, setAnalysed] = useState<File[]>([]);
+  const current = analysed === files;
+  const readPhoto = (i: number) => {
+    if (!current || photosRead.includes(i) || !analysed[i]) return;
+    setPhotosRead([...photosRead, i]);
+    onTaxDocs([analysed[i]]);
+  };
   // an import leaves out rows older than the STORED history window, read
   // when it runs — a history choice still saving waits for its write
   const saving = useHistorySaving();
 
   const analyze = useMutation({
     mutationFn: (files: File[]) => api.bulkAnalyze(files),
-    onSuccess: (p) => {
+    onSuccess: (p, files) => {
       setErr(null);
+      setPhotosRead([]);
+      setAnalysed(files);
       const tax = p.files.filter((f) => f.kind === "tax document"
                                         && files[f.index]);
       if (tax.length) onTaxDocs(tax.map((f) => files[f.index]));
@@ -308,7 +338,8 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
       setPlan(rest.length ? { ...p, files: p.files.map((f) => (
         tax.includes(f) ? { ...f, action: "skip" as const } : f)) } : null);
     },
-    onError: (e) => {
+    onError: (e, files) => {
+      setPhotosRead([]);
       // one archive too large for this door: the refusal names the
       // restore door, which streams it to disk under a far larger cap
       if ((e as { restoreDoor?: string }).restoreDoor && files.length === 1
@@ -374,7 +405,8 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
                       checked={f.action === "import"}
                       /* can't import an unsupported or oversized
                          (empty-staged) file — keep the box disabled */
-                      disabled={f.kind === "unsupported" || f.oversized}
+                      disabled={f.kind === "unsupported" || f.oversized
+                                || isPlanPhoto(f)}
                       onChange={(e) => patch(f.index,
                         { action: e.target.checked ? "import" : "skip" })} /></td>
                     <td style={{ maxWidth: "16rem", overflow: "hidden",
@@ -438,9 +470,16 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
                         style={{ color: "var(--amber)" }}> ⚠</span>}
                     </td>
                     <td className="mut">{f.note}
-                      {isRestoreRow(f) && onRestore && files[f.index] && <>
+                      {isPlanPhoto(f) && current && analysed[f.index] && <>
+                        {" "}{photosRead.includes(f.index)
+                          ? "Opened under Tax & income document below."
+                          : <button type="button"
+                              onClick={() => readPhoto(f.index)}>
+                              Read as tax document</button>}</>}
+                      {isRestoreRow(f) && onRestore && current
+                        && analysed[f.index] && <>
                         {" "}<button type="button"
-                          onClick={() => onRestore(files[f.index])}>
+                          onClick={() => onRestore(analysed[f.index])}>
                           restore it on its own</button></>}</td>
                   </tr>
                 ))}
@@ -469,9 +508,12 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
 // "2023_TaxReturn.pdf"). An XML file is always an income record: the
 // statement importer reads none, and ssa.gov hands earnings out as XML.
 const TAXDOC_RE =
-  /(?:^|[^a-z0-9])(w-?2|1099(?:-?[a-z]+)?|1040|ssa|earnings|transcript|tax[-_ ]?return)(?=[^a-z0-9]|$)/i;
-const isTaxDoc = (f: File) =>
-  TAXDOC_RE.test(f.name) || /\.xml$/i.test(f.name) || /\bxml\b/i.test(f.type);
+  /(?:^|[^a-z0-9])(w-?2|1040|ssa|earnings|transcript|tax[-_ ]?return)(?=[^a-z0-9]|$)/i;
+// A photo never goes by its name: a camera file such as "IMG_1040.JPG"
+// is not a tax form. Photos reach the plan and wait for their button.
+const PHOTO_NAME_RE = /\.(jpe?g|png|webp|gif|heic)$/i;
+const isTaxDoc = (f: File) => !PHOTO_NAME_RE.test(f.name)
+  && (TAXDOC_RE.test(f.name) || /\.xml$/i.test(f.name) || /\bxml\b/i.test(f.type));
 // A single export ZIP goes straight to the restore door, which streams it
 // to disk under the restore cap; the plan's analyze step reads each file
 // into memory under the much smaller statement cap.
@@ -521,7 +563,7 @@ function DropZone({ onFiles, busy, mayRestore = true }: {
         Mint / YNAB / Monarch / Copilot / Simplifi exports ·
         {mayRestore
           ? " an Oikonome export ZIP to restore ·"
-          : ""} W-2, 1099, 1040 and ssa.gov earnings records.
+          : ""} W-2, 1040 and ssa.gov earnings records.
         {!mayRestore && (
           <div style={{ marginTop: ".25rem" }}>Restoring an Oikonome export
             over this household is the account owner's — ask them.</div>
@@ -795,7 +837,7 @@ export default function Import({ heading = "Import",
           the only way to learn it was still going would be to drop the same
           archive again and be refused. The card renders null while the
           job is idle, so there is nothing to gate. */}
-      <RestoreProgressCard onDone={refresh} />
+      <RestoreProgressCard onDone={() => invalidateAfterRestore(qc)} />
 
       <BulkJobCard onSettled={bulkSettled} />
 
@@ -923,6 +965,8 @@ function StoredDocuments() {
     qc.invalidateQueries({ queryKey: ["taxdoc-w2s"] });
     qc.invalidateQueries({ queryKey: ["report", "cashflow"] });
     qc.invalidateQueries({ queryKey: ["retirement"] });
+    // a confirmed W-2 counts in a business's self-employment estimate
+    qc.invalidateQueries({ queryKey: ["esttax"] });
   };
   const failed = (e: unknown) => {
     setErr(errText(e));
@@ -1001,7 +1045,11 @@ function StoredDocuments() {
                                     disabled={busy}
                                     aria-label={`Rename the payer ${d.employer_shown}`}
                                     onClick={() => rename.mutate(d)}>rename payer</button></>)}</>}
-                        {d.whose_label && <span className="sub"> · {d.whose_label}</span>}
+                        {/* each W-2's picker names its owner on a server
+                            that sends owner_note; older-server path: stands
+                            in for `owner_note` — the title says whose */}
+                        {d.whose_label && !d.w2s.some((w) => w.owner_note !== undefined)
+                          && <span className="sub"> · {d.whose_label}</span>}
                         <div className="sub" style={{ fontSize: 12 }}>
                           {d.removed_label ?? d.stored_label}
                           {d.filename && <span className="hide-m"> · {d.filename}</span>}
@@ -1024,6 +1072,24 @@ function StoredDocuments() {
                               {(list.data?.w2_people ?? []).map((p) =>
                                 <option key={p.owner} value={p.owner}>{p.label}</option>)}
                             </select>
+                            {/* an owner that is not settled, in the
+                                server's words: a guess nobody confirmed (left
+                                out of the business tax estimate until then)
+                                or nobody named */}
+                            {w.owner_note && (
+                              <span style={{ color: "var(--amber)" }}> {w.owner_note}</span>)}
+                            {/* nobody has said this W-2 is this person's
+                                (an older app filed it here without asking):
+                                its wages count in no business's tax
+                                estimate until confirmed. An older server
+                                sends no owner_chosen, and nothing is drawn */}
+                            {w.owner_chosen === false && w.owner !== "unassigned" && (
+                              <>{" "}<button type="button" className="as-link sub"
+                                      disabled={busy}
+                                      aria-label={`Confirm this W-2 is ${W2_WHOSE[w.owner]}'s`}
+                                      onClick={() => assign.mutate(
+                                        { w, owner: w.owner as W2Person })}>
+                                Confirm whose</button></>)}
                           </div>
                         ))}
                       </td>

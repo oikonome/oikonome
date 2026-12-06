@@ -770,14 +770,15 @@ def _seed_locked(admin, *, seed: int | None, email: str,
     return out
 
 
-def reset(seed_value: int | None = None, years: int = 10) -> dict:
+def reset(seed_value: int | None = None, years: int | None = None) -> dict:
     """Wipe the demo household and regenerate it in place — the hourly
     pristine reset. Re-seed, not restore: the generator is deterministic per
     seed and date-relative, so the same seed replays an identical,
     always-current household. Login credentials survive (same
     email/password, pre-filled on the login page); sessions are dropped by
     design — a reset IS a fresh start. Refuses on anything that isn't a
-    single-tenant demo instance.
+    single-tenant demo instance. `seed_value` and `years`, when given,
+    replace the stored ones for this and every later reset.
 
     The tenant itself stays: its data is rebuilt in one transaction (see
     _rebuild_household), so a visitor signing in while the reset runs sees
@@ -820,7 +821,10 @@ def reset(seed_value: int | None = None, years: int = 10) -> dict:
             seed_value = cfg.get("demo_seed")
         if seed_value is None:
             seed_value = secrets.randbelow(1_000_000)
-        years = cfg.get("demo_years") or years
+        # as the seed: the value given wins and becomes the stored one,
+        # none given replays the household's own length
+        if years is None:
+            years = cfg.get("demo_years") or 10
         rng = random.Random(seed_value)
         today = dt.date.today()
         # generated and hashed before anything changes: the generator is
@@ -1081,7 +1085,9 @@ def _rebuild_household(admin, tid: str, g: _Gen, rng: random.Random,
         # bill-claim lock taken before any other lock (erasure.py)
         with bills.bill_write(conn):
             # the household locks the rebuild's writes ask for later (its
-            # receipts and pairings, its merchants, its bills) come before
+            # receipts and pairings, its merchants, its people — the
+            # people lock after identity and before the bill ceiling, as
+            # in erasure.py — its bills) come before
             # the settings row read below, in the order every writer takes
             # them (erasure.py): asked for after the row, a visitor's edit
             # holding one of them and waiting for the settings row would
@@ -1278,13 +1284,14 @@ def _write(conn, g: _Gen, rng: random.Random, today: dt.date) -> None:
              round(wages * rng.uniform(0.16, 0.21), 2), wages, wages,
              round(min(wages, 168_600), 2), wages))
         # the primary earner's W-2 for each finished year (it arrives the
-        # next January): what the business's self-employment tax nets
+        # next January), confirmed as theirs: what the business's
+        # self-employment tax nets
         if y < today.year:
             box3 = round(wages, 2)
             conn.execute(
                 """INSERT INTO income_documents (id, year, form, owner,
-                       payer, primary_amount, amounts)
-                   VALUES (%s,%s,'W-2','primary','Acme Manufacturing',
+                       owner_chosen, payer, primary_amount, amounts)
+                   VALUES (%s,%s,'W-2','primary',true,'Acme Manufacturing',
                            %s,%s)""",
                 (y, y, round(wages * 0.94, 2), json.dumps(
                     {"1": round(wages * 0.94, 2), "3": box3, "5": box3})))
@@ -1618,6 +1625,71 @@ def _configure(conn, g: _Gen, rng: random.Random, today: dt.date,
                              ("appearance", "connect", "bills", "budgets",
                               "email", "finish")},
         })
+
+    _seed_people(conn)
+
+
+# The people the demo's money is for, so its Spending, Budgets and Bills
+# show their by-person parts: each card is one person's, the household's
+# own accounts are Shared on purpose, the business account stays the
+# business's (nobody's), and one store is the second person's by a rule.
+DEMO_PEOPLE = ("Alex", "Sam")
+DEMO_PRIMARY_EARNER = "Alex"
+DEMO_ACCOUNT_PEOPLE = {"demo-visa": "Alex", "demo-amex": "Sam",
+                       "demo-chk": None, "demo-sav": None,
+                       "demo-mort": None, "demo-auto": None,
+                       "demo-401k": None, "demo-roth": None,
+                       "demo-brok": None, "demo-cry": None}
+DEMO_STORE_PEOPLE = {"PetShield Pet Insurance": "Sam"}
+
+
+def _seed_people(conn) -> None:
+    """Write the demo's people and their answers through the people
+    engine's own doors. Idempotent: a person already listed is reused and
+    every answer is written as a whole, so a second run changes nothing.
+    The rebuild already holds the people lock (hold_ledger_write_locks, in
+    the order erasure.py writes down); each engine call takes it again."""
+    from .engine import attribution, bills, merchant_identity, people
+    have = {p["name"]: p["id"]
+            for p in people.list_people(conn, include_archived=False)}
+    for name in DEMO_PEOPLE:
+        if name not in have:
+            have[name] = people.add(conn, name)["id"]
+    people.set_roles(conn, have[DEMO_PRIMARY_EARNER], people.KEEP)
+    for account_id, who in DEMO_ACCOUNT_PEOPLE.items():
+        people.set_account_person(conn, account_id,
+                                  have[who] if who else None)
+    for store, who in DEMO_STORE_PEOPLE.items():
+        # a merchant rule names the store's merchant, so the store's rows
+        # are given theirs first (the resolver a sync runs on new rows)
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM transactions WHERE merchant_name = %s",
+            (store,))]
+        merchant_identity.resolve(conn, txn_ids=ids)
+        mids = [r["merchant_id"] for r in conn.execute(
+            "SELECT DISTINCT merchant_id FROM transactions WHERE "
+            "id = ANY(%s) AND merchant_id IS NOT NULL", (ids,))]
+        # the resolver tidies a name's case; the store reads as the demo
+        # spells it, the spelling its bill's payee carries
+        with conn.transaction():
+            merchant_identity._lock_identity(conn)
+            conn.execute("UPDATE merchants SET name = %s WHERE id = ANY(%s) "
+                         "AND name IS DISTINCT FROM %s", (store, mids, store))
+        shares = jsonb(attribution.stored_shares(
+            attribution.one_person(conn, have[who])))
+        with conn.transaction():
+            people.lock_for_request(conn)
+            for mid in mids:
+                conn.execute(
+                    "INSERT INTO person_rules (kind, key, shares, enabled) "
+                    "VALUES ('merchant', %s, %s, true) ON CONFLICT "
+                    "(tenant_id, kind, key) DO UPDATE SET shares = "
+                    "EXCLUDED.shares, enabled = true, disabled_reason = "
+                    "NULL", (str(mid), shares))
+    # the bills that pay those stores take them as their identity, as the
+    # nightly run does for any household, so "Whose bill is this?" reads
+    # the store's person
+    bills.reconcile_bill_merchants(conn)
 
 
 def _activity(conn, g: _Gen, rng: random.Random, today: dt.date,

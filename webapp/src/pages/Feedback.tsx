@@ -4,6 +4,7 @@ import { Link } from "react-router";
 import { api } from "../api/client";
 import { FailedLine } from "../components/Loaded";
 import { failLine } from "../moneymath";
+import { useSingleFlight } from "../useSingleFlight";
 import SegmentedControl from "../components/SegmentedControl";
 import Note from "../components/Note";
 
@@ -46,6 +47,7 @@ function FeedbackCard({ canEmail, feedbackTo }:
     onSuccess: () => { setMessage(""); setHappened(""); setExpected("");
                        setWhere(""); },
   });
+  const sendOnce = useSingleFlight(send);
   return (
     <div className="card" style={{ marginBottom: "1rem",
                                    borderColor: "rgba(230,177,89,.45)" }}>
@@ -114,7 +116,7 @@ function FeedbackCard({ canEmail, feedbackTo }:
           onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
         <button className="pri" style={{ marginLeft: "auto" }}
           disabled={send.isPending || !text.trim()}
-          onClick={() => send.mutate()}>
+          onClick={() => sendOnce()}>
           {send.isPending ? "packaging…"
             : canEmail ? (feedbackTo ? `Send to ${feedbackTo}` : "Send")
               : "Build my report .zip"}

@@ -2,9 +2,9 @@
 Calendar counts checking money once"): a bill a card pays is listed on
 the day the timeline lists it, as on the card, and is not in that day's
 "out" — the card payment that pays it is the money leaving checking. It
-used to be counted twice (on its own day and inside the card payment),
-and dated by the checking rule (rolled to a business day) while every
-timeline view dated it on the card's charge day. Figures and names are
+is never counted twice (on its own day and inside the card payment),
+nor dated by the checking rule (rolled to a business day) while every
+timeline view dates it on the card's charge day. Figures and names are
 invented."""
 
 import datetime as dt

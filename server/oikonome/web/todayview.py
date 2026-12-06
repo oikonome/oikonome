@@ -26,7 +26,7 @@ from jinja2 import (ChoiceLoader, Environment, FileSystemLoader,
 
 from .. import ext as _ext
 
-from ..engine import budget, forecast, merchant_sql
+from ..engine import budget, forecast
 from ..engine.compat import as_date
 from ..envnum import env_flag
 from . import charts
@@ -140,6 +140,16 @@ PAYCHECK_ASK = {
 }
 
 
+# What the one-number hero says in place of a number while the household
+# has no income to subtract its bills from (budget.one_number_month); the
+# onboarding card and the Budget page print the same sentence.
+ONE_NUMBER_ASK = budget.ONE_NUMBER_ASK
+# ...and the label of that plan's one row (the map rows take a `budget`
+# argument of their own, so the name is bound here)
+ONE_NUMBER_LABEL = budget.ONE_NUMBER_LABEL
+ONE_NUMBER_MIXED_LABEL = budget.ONE_NUMBER_MIXED_LABEL
+
+
 def paycheck_ask(st: dict) -> str | None:
     """The ask that replaces the cash notice, or None when a paycheck is
     scheduled (or the read could not tell)."""
@@ -248,7 +258,10 @@ def plan_total(rows: list[dict], basis: str = "budget") -> dict:
            "actual": round(sum(r["actual"] for r in judged), 2),
            "expected": round(sum(r["expected"] for r in judged), 2),
            "budget": round(sum(r["budget"] for r in judged), 2)}
-    out["status"] = row_status(out, basis)
+    # a one-number plan's rows are judged absolutely, and so is their sum
+    # (the mark is the judging's alone: the row is sent as it always was)
+    absolute = bool(judged) and all(r.get("absolute") for r in judged)
+    out["status"] = row_status(dict(out, absolute=absolute), basis)
     return out
 
 
@@ -282,7 +295,7 @@ def today_map(st: dict) -> tuple[list[dict], dict]:
                 bills_breakdown.apply_to_row(r, bd)
             else:
                 r["status"] = r["caption"] = None
-        elif id(r) in by_id:
+        elif id(r) in by_id and not r.get("absolute"):
             r["status"] = _pace_status(r, by_id[id(r)])
         else:
             r["status"] = row_status(r)
@@ -319,7 +332,8 @@ def with_envelopes(rows: list[dict], bd: dict | None, ledger) -> None:
     if at is None:
         at = max((i + 1 for i, r in enumerate(rows) if r["judged"]),
                  default=0)
-    rows.insert(at, envelope_breakdown.row(bd, to=ledger("envelopes")))
+    rows.insert(at, {**envelope_breakdown.row(bd, to=ledger("envelopes")),
+                     "bucket": "envelopes"})
 
 
 # How far this month's bill schedule may sit from the evened average
@@ -338,6 +352,9 @@ def bills_weight(st: dict) -> str | None:
     within BILLS_WEIGHT_MIN, or without the figures."""
     if st.get("scheduled_month") is None or st.get("avg_bills") is None:
         return None
+    if st.get("one_number") is not None:
+        # the one-number line's bills ARE this month's
+        return None
     weight = st["scheduled_month"] - st["avg_bills"]
     this_month = charts._money(st["scheduled_month"])
     if weight > BILLS_WEIGHT_MIN:
@@ -350,7 +367,9 @@ def bills_weight(st: dict) -> str | None:
 def map_rows(food: dict, other: dict, fixed: dict, *, ledger,
              budget=lambda v: v, pending: float = 0.0,
              savings: list[dict] = (), excess: float | None = None,
-             excess_gone: bool = False) -> list[dict]:
+             excess_gone: bool = False,
+             variable: dict | None = None,
+             beside_categories: bool = False) -> list[dict]:
     """A money map's rows in the wizard's order — categories (Food first,
     then carve-outs), Everything else, Bills, Savings, Excess — from one
     bucket set: Today's month, a Month lens's month or a Year lens's
@@ -361,10 +380,39 @@ def map_rows(food: dict, other: dict, fixed: dict, *, ledger,
     against (Today's paced share; a lens's buckets arrive paced); Bills,
     Savings and Excess are not paced. `ledger(bucket)` is the path a label
     opens. `savings` is the Savings row, if any (_savings_row on Today,
-    lenses.lens_savings_row on a lens)."""
+    lenses.lens_savings_row on a lens).
+
+    `variable`: the one-number plan's single pool (month_status's
+    `buckets.variable`, or a lens's sum of it). With it the map has ONE
+    judged row — everyday spending against the one number — and never the
+    Food and Everything-else rows: the single branch for Today, the Month
+    lens and the Year map.
+
+    `beside_categories`: a Year that ran some months by category and some
+    on one number. The category rows are drawn from the category months
+    and the one-number months' pool is its own row under them
+    (ONE_NUMBER_MIXED_LABEL), so the rows add up to the year's months
+    whichever way the household switched."""
     rows = []
+    if variable is not None and not beside_categories:
+        # judged absolutely, as the one-number verdict is: the row says
+        # what is left of the number or how far past it, never where it
+        # stands against a pace (`absolute`: row_status, today_map). Its
+        # `expected` is the number itself, so a reader that draws a pace
+        # tick or reads "ahead" from it finds neither.
+        allowed = budget(variable["month_budget"])
+        rows.append({"label": ONE_NUMBER_LABEL, "judged": True,
+                     "to": ledger("variable"), "bucket": "variable",
+                     "actual": variable["actual"],
+                     "expected": allowed, "budget": allowed,
+                     "absolute": True})
+        return rows + _unjudged_rows(fixed, ledger, pending, savings,
+                                     None, False)
     kids = food.get("children") or []
+    # `bucket`: the tile a row's figure is (budget.bucket_rows), for its
+    # cut by person; not sent (sent_plan_rows)
     rows.append({"label": "Food", "judged": True, "to": ledger("food"),
+                 "bucket": "food",
                  "actual": food["display_actual"] if kids else food["actual"],
                  "expected": (food["display_expected"] if kids
                               else food["expected"]),
@@ -374,14 +422,17 @@ def map_rows(food: dict, other: dict, fixed: dict, *, ledger,
         rows.append({"label": c["name"], "actual": c["actual"],
                      "expected": c["expected"],
                      "budget": budget(c["month_budget"]),
-                     "judged": True, "to": ledger(c["name"])})
+                     "judged": True, "to": ledger(c["name"]),
+                     "bucket": c["name"]})
     okids = other.get("children") or []
     for c in okids:
         rows.append({"label": c["name"], "actual": c["actual"],
                      "expected": c["expected"],
                      "budget": budget(c["month_budget"]),
-                     "judged": True, "to": ledger(c["name"])})
+                     "judged": True, "to": ledger(c["name"]),
+                     "bucket": c["name"]})
     row = {"label": "Everything else", "judged": True, "to": ledger("other"),
+           "bucket": "other",
            "actual": other["display_actual"] if okids else other["actual"],
            "expected": (other["display_expected"] if okids
                         else other["expected"]),
@@ -394,6 +445,24 @@ def map_rows(food: dict, other: dict, fixed: dict, *, ledger,
     if not (okids and other["remaining_budget"] <= 0.005
             and abs(other["display_actual"]) <= 0.005):
         rows.append(row)
+    if variable is not None:
+        allowed = budget(variable["month_budget"])
+        rows.append({"label": ONE_NUMBER_MIXED_LABEL, "judged": True,
+                     "to": ledger("variable"), "bucket": "variable",
+                     "actual": variable["actual"],
+                     "expected": allowed, "budget": allowed,
+                     "absolute": True,
+                     "caption": "the months budgeted by one number"})
+    return rows + _unjudged_rows(fixed, ledger, pending, savings, excess,
+                                 excess_gone)
+
+
+def _unjudged_rows(fixed: dict, ledger, pending: float,
+                   savings: list[dict], excess: float | None,
+                   excess_gone: bool) -> list[dict]:
+    """A money map's rows that are planned but never judged: Bills,
+    Savings and the plan's Excess, under either plan's judged rows."""
+    rows = []
     # the due-dated bills only: the envelopes are their own row
     # (with_envelopes); a bucket from before the split has only the
     # combined figures
@@ -406,7 +475,7 @@ def map_rows(food: dict, other: dict, fixed: dict, *, ledger,
                  "expected": fixed.get("occ_expected", fixed["expected"]),
                  "budget": fixed.get("occ_budget", fixed["month_budget"]),
                  "pending": pend,
-                 "to": ledger("fixed"),
+                 "to": ledger("fixed"), "bucket": "fixed",
                  "caption": (f"posted {charts._money(posted)}"
                              + (f" · awaiting {charts._money(pend)}"
                                 if pend > 0.005 else "")
@@ -476,7 +545,8 @@ def _plan_rows(st: dict) -> list[dict]:
                     pending=b["fixed"].get("unpaid_due") or 0,
                     savings=_savings_row(st),
                     excess=st.get("plan_surplus"),
-                    excess_gone=excess_used_up(st))
+                    excess_gone=excess_used_up(st),
+                    variable=b.get("variable"))
 
 
 def sent_plan_rows(rows: list[dict]) -> list[dict]:
@@ -597,7 +667,7 @@ def row_status(row: dict, basis: str = "budget") -> dict | None:
     `basis="pace"` (Today) judges a judged row against where it should
     be by today instead (_pace_status); the lenses keep the budget
     basis."""
-    if basis == "pace" and row["judged"]:
+    if basis == "pace" and row["judged"] and not row.get("absolute"):
         return _pace_status(row)
     if row["budget"] <= 0.005 or row.get("actual_label") == "—":
         return None
@@ -607,7 +677,8 @@ def row_status(row: dict, basis: str = "budget") -> dict | None:
         out = {"kind": "over",
                "amount": round(row["actual"] - row["budget"], 2),
                "pending": 0.0}
-    elif row["judged"] and row["actual"] > row["expected"] + 0.5:
+    elif (row["judged"] and not row.get("absolute")
+          and row["actual"] > row["expected"] + 0.5):
         out = {"kind": "ahead",
                "amount": round(row["actual"] - row["expected"], 2),
                "pending": 0.0}
@@ -716,8 +787,10 @@ def ledger_path(bucket: str, y: int, m: int | None = None,
 
 def _prep_row(r: dict, indent: bool) -> dict:
     extent = max(r["budget"], r["actual"] + (r.get("pending") or 0), 1)
+    # (an absolutely judged row has no pace to mark)
     pace = (100 * r["expected"] / extent
             if r["judged"] and r["expected"] > 0
+            and not r.get("absolute")
             and r["expected"] < extent - 0.5 else None)
     cells = _map_cells(r)
     if pace is not None:
@@ -745,15 +818,19 @@ def money_map(st: dict) -> dict:
     total = total if len(judged) > 1 else None
     # the hero's track is the month's spendable share, the "$X of $Y
     # left" the card prints beside it
-    var_budget = paced_budget(st, st["buckets"]["food"]["month_budget"]
-                              + st["buckets"]["other"]["month_budget"])
+    var_budget = (st["variable_budget_paced"]
+                  if st["buckets"].get("variable") is not None else
+                  paced_budget(st, st["buckets"]["food"]["month_budget"]
+                               + st["buckets"]["other"]["month_budget"]))
     # hero bar for the verdict card: the SAME number the pill judges —
     # expected = actual − the engine's own variance, one source
     hero = _prep_row({"label": "", "judged": True,
                       "actual": st["variable_actual"],
                       "expected": (st["variable_actual"]
                                    - (st.get("variance") or 0)),
-                      "budget": var_budget}, False)
+                      "budget": var_budget,
+                      "absolute": st.get("one_number") is not None},
+                     False)
     ordered = [_prep_row(total, False)] if total else []
     ordered += [_prep_row(r, bool(total)) for r in judged]
     ordered += [_prep_row(r, False) for r in unjudged]
@@ -931,6 +1008,21 @@ def allowances(st: dict) -> tuple[dict, list, list]:
 
     allow = {}
     allow_kids = []
+    one = st["buckets"].get("variable")
+    if one is not None:
+        # one number: the one pool rides in the "other" slot — the row
+        # every client, an older one included, draws — and Food is a zero
+        # row marked empty, which a current client leaves off. So no
+        # surface can show a Food figure, or a Food "over".
+        allow["other"] = _allow(one["month_budget"], one["actual"],
+                                one["rows"])
+        allow["food"] = dict(_allow(0.0, 0.0, []), empty=True)
+        tiles = [("Food", allow["food"]),
+                 (ONE_NUMBER_LABEL, allow["other"])]
+        allow["food"]["to"] = allow["other"]["to"] = _ledger(st, "variable")
+        for e in (st.get("why") or {}).get("entries") or []:
+            e["to"] = _ledger(st, "variable")
+        return allow, allow_kids, tiles
     for k in ("food", "other"):
         b = st["buckets"][k]
         kids = b.get("children") or []
@@ -1191,6 +1283,35 @@ CASH_SCENARIOS = (("usual", "Your usual", "pace_usual"),
 AFTER_CARDS_LABEL = "after card balances"
 
 
+def firm_walk(walk: dict | None) -> dict | None:
+    """A walk as every alert and every quoted low reads it: its low point
+    without the income the walk counts as an estimate (forecast's `firm`:
+    the irregular income at its slow pace, an expected bonus). The series
+    stays the walk's own — the chart draws it. An older build sends no
+    `firm` and the walk is read as it is."""
+    if not walk or not walk.get("firm"):
+        return walk
+    return dict(walk, **walk["firm"])
+
+
+def estimate_words(fc: dict | None) -> tuple[str, str] | None:
+    """What the walk counts as an estimate, for the cash notice's "unless
+    … arrives": (what, verb) — "the expected bonus from Acme Bonus" /
+    "arrives", "your irregular income" / "arrives at its slow pace", both
+    joined with "arrive" — or None."""
+    fc = fc or {}
+    bonus = fc.get("quarterly_bonus")
+    irr = fc.get("irregular_income")
+    if bonus and irr:
+        return (f"the expected bonus from {bonus['payer']} and your "
+                "irregular income at its slow pace", "arrive")
+    if bonus:
+        return f"the expected bonus from {bonus['payer']}", "arrives"
+    if irr:
+        return "your irregular income", "arrives at its slow pace"
+    return None
+
+
 def low_words(walk: dict) -> str:
     """A walk's low point in the words every surface prints: "$3,270 on
     05/12/27", with "· below $0 from 05/06/27" when it goes negative."""
@@ -1393,6 +1514,12 @@ def transfers_note(st: dict, fc: dict | None) -> str | None:
     if not fc or not own:
         return None
     out, back = own.get("out") or 0.0, own.get("in") or 0.0
+    # the bank's own transfers the forecast walks (forecast.bank_sweeps)
+    # are in it: only the rest is said
+    sweeps = fc.get("bank_sweeps") or {}
+    walked = bool(sweeps.get("payday") or sweeps.get("month"))
+    if walked:
+        out = max(0.0, out - float(sweeps.get("recent") or 0.0))
     if max(out, back) < OWN_TRANSFER_NOTE_MIN:
         return None
     # a bill the household set up to move money to its own account is
@@ -1405,7 +1532,8 @@ def transfers_note(st: dict, fc: dict | None) -> str | None:
     if (fc.get("pace_usual") or {}).get("sweep_events"):
         return None
     money = charts._money
-    lead = ("Transfers between your own accounts are not in this forecast "
+    lead = (("Other transfers" if walked else "Transfers")
+            + " between your own accounts are not in this forecast "
             "unless you set one up as a bill "
             f"— over the last {_fs.OWN_TRANSFER_NOTE_DAYS} days ")
     ro, rb = round(out, -1), round(back, -1)
@@ -1415,6 +1543,70 @@ def transfers_note(st: dict, fc: dict | None) -> str | None:
     if ro >= rb:
         return lead + f"they moved about {money(ro)} out of checking."
     return lead + f"they moved about {money(rb)} into checking."
+
+
+def counted_note(fc: dict | None) -> str | None:
+    """The sentences naming money the walk moves that no bill or paycheck
+    the household set up names (specs/today-figures.md, "The bank's own
+    transfers to savings are walked and named"): the bank's usual
+    transfer after each paycheck ("This forecast includes your usual $310
+    transfer to Willow Savings after each paycheck.") and at the start of
+    each month ("This forecast includes the transfer to Willow Savings at
+    the start of each month of what checking holds above about $1,900."),
+    from forecast.bank_sweeps; and the income no paycheck series claims,
+    at its slow pace ("This forecast counts your irregular income from
+    Corvid Tutoring and Pebblebrook Deliveries at its slow pace: about
+    $1,800 every four weeks, where a usual four weeks has brought about
+    $1,800."), from forecast.irregular_income; and the next quarterly
+    bonus at half its size ("This forecast expects about $1,800 from
+    Acme Bonus on 08/23/26: half its usual size …"), from
+    forecast.quarterly_bonus. None when the walk moves none of it."""
+    sweeps = (fc or {}).get("bank_sweeps") or {}
+    money = charts._money
+    out = []
+    for r in sweeps.get("payday") or []:
+        out.append(f"This forecast includes your usual "
+                   f"{money(round(float(r['amount'])))} transfer to "
+                   f"{r['account_name']} after each paycheck.")
+    for r in sweeps.get("month") or []:
+        out.append(f"This forecast includes the transfer to "
+                   f"{r['account_name']} at the start of each month of what "
+                   f"checking holds above about "
+                   f"{money(round(float(r['keep']), -1))}.")
+    irr = (fc or {}).get("irregular_income")
+    if irr:
+        # `said` names a payer under many reference numbers once
+        names = list(irr.get("said") or irr.get("payers") or [])
+        if len(names) > 3:
+            more = len(names) - 3
+            who = (", ".join(names[:3])
+                   + f", and {more} other{'s' if more != 1 else ''}")
+        elif len(names) > 1:
+            who = ", ".join(names[:-1]) + " and " + names[-1]
+        else:
+            who = names[0] if names else "your payers"
+        out.append(f"This forecast counts your irregular income from {who} "
+                   f"at its slow pace: about "
+                   f"{money(round(float(irr['slow']), -1))} every four "
+                   f"weeks, where a usual four weeks has brought about "
+                   f"{money(round(float(irr['usual']), -1))}.")
+    bonus = (fc or {}).get("quarterly_bonus")
+    if bonus:
+        on = bonus["walked"]
+        on = on if isinstance(on, dt.date) else dt.date.fromisoformat(on)
+        out.append(f"This forecast expects about "
+                   f"{money(round(float(bonus['amount']), -1))} from "
+                   f"{bonus['payer']} on {on:%m/%d/%y}: half its usual size "
+                   "and a few days after it usually lands, since a bonus "
+                   "can come late, smaller or not at all.")
+    gone = (fc or {}).get("bonus_missed")
+    if gone:
+        on = gone["on"]
+        on = on if isinstance(on, dt.date) else dt.date.fromisoformat(on)
+        out.append(f"The bonus this forecast expected from {gone['payer']} "
+                   f"around {on:%m/%d/%y} has not arrived; it is no longer "
+                   "counted.")
+    return " ".join(out) or None
 
 
 def stopped_paychecks_note(fc: dict | None) -> str | None:
@@ -1449,11 +1641,16 @@ FIRST_RESULTS_DAYS = 7 + 45
 
 def score_sentences(score: dict | None, today: dt.date) -> dict | None:
     """The forecast's track record in words, decided once
-    (forecast_score.summarise): {text, bias_text, note, horizon, basis}.
-    `text` "Over the last 3 months, the 30-day forecast landed within $250
+    (forecast_score.summarise): {text, bias_text, low_text, note, horizon,
+    basis}.
+    `text` "Over your last 13 weeks, the 30-day forecast landed within $250
     of your real balance 4 times in 5." once a horizon qualifies;
     `bias_text` "Lately the 30-day forecast has come out about $250 above
-    your real balance." only when the misses lean; `note` (web and phone
+    your real balance." only when the misses lean; `low_text` "Over your
+    last 13 weeks, the low point the forecast quoted was typically
+    within $180 of your real low, and your real low usually stayed above
+    it." once enough quoted lows are graded (forecast_score.summarise_lows,
+    stored as the score's `low`); `note` (web and phone
     only) "The forecast now checks itself …" for the first 60 days before
     any result; `basis` "own" once the band is the forecast's own. None
     before the first night was kept: a new household is told nothing."""
@@ -1470,14 +1667,25 @@ def score_sentences(score: dict | None, today: dt.date) -> dict | None:
     if h:
         # a frequency only for a horizon with enough separate stretches
         # behind it (forecast_score.summarise)
-        parts.append(f"Over the last {score.get('window') or '3 months'}, "
+        # the weeks counted back from today to the oldest result's day,
+        # as the two sentences beside it count theirs; a score stored
+        # before the age was kept says its own window
+        age = score.get("age_days")
+        period = (f"your last {fs.weeks_back(age)} weeks"
+                  if isinstance(age, int)
+                  else f"the last {score.get('window') or '3 months'}")
+        parts.append(f"Over {period}, "
                      f"the {h}-day forecast landed within "
                      f"{money(score['within'])} of your real balance 4 "
                      f"times in 5{own}.")
     if th:
         # a longer horizon has too few separate stretches for a frequency:
         # its typical (median) miss, and the weeks it rests on
-        parts.append(f"Over your last {score['typical_weeks']} weeks the "
+        age = score.get("typical_age_days")
+        # a score stored before the age was kept keeps its own count
+        weeks = (fs.weeks_back(age) if isinstance(age, int)
+                 else score["typical_weeks"])
+        parts.append(f"Over your last {weeks} weeks the "
                      f"{th}-day forecast was typically within "
                      f"{money(score['typical'])}"
                      + (own if not h else "") + ".")
@@ -1489,6 +1697,23 @@ def score_sentences(score: dict | None, today: dt.date) -> dict | None:
                 f"come out about "
                 f"{money(fs.plain_up(abs(b['median'])))} {way} your real "
                 "balance.")
+    lo = score.get("low")
+    low_text = None
+    if (isinstance(lo, dict) and lo.get("typical") is not None
+            and isinstance(lo.get("age_days"), int)
+            and isinstance(lo.get("held"), (int, float))):
+        # counted back from today to the oldest window graded, so "your
+        # last N weeks" holds every window the figure rests on (a score
+        # stored before the age was kept says nothing until the next night)
+        weeks = fs.weeks_back(lo["age_days"])
+        held = lo["held"]
+        ending = ("usually stayed above it" if held > 0.5
+                  else "usually came out below it" if held < 0.5
+                  else "came out above it about as often as below")
+        low_text = (f"Over your last {weeks} weeks, the low point the "
+                    f"forecast quoted was typically within "
+                    f"{money(lo['typical'])} of your real low, and your real "
+                    f"low {ending}.")
     first = score.get("first_night")
     if not h and not th and first:
         since = (today - dt.date.fromisoformat(first)).days
@@ -1497,7 +1722,8 @@ def score_sentences(score: dict | None, today: dt.date) -> dict | None:
             note = ("The forecast now checks itself against your real "
                     "balance each night; the first results show here in "
                     f"about {weeks} week{'s' if weeks != 1 else ''}.")
-    return {"text": text, "bias_text": bias, "note": note, "horizon": h,
+    return {"text": text, "bias_text": bias, "low_text": low_text,
+            "note": note, "horizon": h,
             "basis": ("own" if score.get("band")
                       else "none")}
 
@@ -1521,8 +1747,10 @@ def cash_band(fc: dict, band: dict | None = None) -> dict | None:
     (forecast_score.band): its lower edge stands in for the heavier month
     ({kind "band"}: "… At the low end of the forecast's past misses it
     would dip to -$165 around 06/08/27.")."""
-    usual, now, low = (fc.get("pace_usual"), fc.get("pace_now"),
-                       fc.get("pace_low"))
+    # every low read without the income the walk only estimates
+    usual, now, low = (firm_walk(fc.get("pace_usual")),
+                       firm_walk(fc.get("pace_now")),
+                       firm_walk(fc.get("pace_low")))
     # `now`: cash after card balances (pace_now) — checking less every
     # dollar owed on cards that day
     if not usual or usual["min"] < 0:
@@ -1710,7 +1938,11 @@ def hero_face(st: dict) -> dict:
     # whole dollars as the money map's Variable spending row rounds the
     # same variance (reporting.whole_dollars), so the two print one figure
     from ..engine.reporting import whole_dollars
-    if over_:
+    one = st.get("one_number")
+    if one is not None:
+        # one number: the sentence is the block's own, on every surface
+        pace_line = one["headline"]
+    elif over_:
         pace_line = (f"${whole_dollars(st['variance']):,} more than "
                      "planned by today")
     elif under_:
@@ -1749,6 +1981,15 @@ def hero_face(st: dict) -> dict:
     month_words = (f"over the month's ${whole_dollars(bud_):,} · {days_}"
                    if rem_ < 0 else
                    f"of the month's ${whole_dollars(bud_):,} left · {days_}")
+    if one is not None:
+        # no bucket is named and no chip is drawn: one pool, one figure
+        simple_chips = []
+        if one["allowed"] is None:
+            month_words = f"spent this month · {days_}"
+        elif rem_ < 0:
+            month_words = f"over this month's ${one['allowed']:,} · {days_}"
+        else:
+            month_words = f"of ${one['allowed']:,} left this month · {days_}"
     # under a spent month the amount still to hand out today is a bucket
     # not yet over; the label says so rather than read as the month's
     left_label = ("Left to spend today, in budgets not yet over"
@@ -1764,7 +2005,9 @@ def hero_face(st: dict) -> dict:
             "pace_line": pace_line,
             "month_words": month_words, "left_label": left_label,
             "simple": {"left_today": simple_left, "chips": simple_chips},
-            "day_spent": day_spent, "day_allow": day_allow}
+            "day_spent": day_spent, "day_allow": day_allow,
+            # the one-number block (None by category), for the widget
+            "one_number": one}
 
 
 def build_context(st: dict, *, email: bool = False) -> dict:
@@ -1852,6 +2095,9 @@ def build_context(st: dict, *, email: bool = False) -> dict:
         "simple": {"left_today": simple_left, "chips": simple_chips},
         "pace_line": pace_line, "sweep_line": sweep_line,
         "month_words": face["month_words"], "left_label": face["left_label"],
+        # the one-number block, or None by category: the mail's hero and
+        # plan card print its sentences
+        "one_number": face["one_number"],
         "bills_weight": bills_weight(st),
         # the plan line's bills leg in words: "bills & envelopes" when the
         # plan has a pool (budget.month_status)
@@ -1893,7 +2139,7 @@ def build_context(st: dict, *, email: bool = False) -> dict:
     pace_note = None
     month_end_ = month_end_left(st, fc) if fc else None
     if fc:
-        negd_ = fc["pace_usual"].get("negative_date")
+        negd_ = firm_walk(fc["pace_usual"]).get("negative_date")
         runs_out_label = "runs out " + fmt_date(negd_) if negd_ else ""
         pace_note = pace_sentence(fc)
     scenarios: list[dict] = []
@@ -1907,7 +2153,7 @@ def build_context(st: dict, *, email: bool = False) -> dict:
             for key, label, walk_key in CASH_SCENARIOS:
                 w = fc[walk_key]
                 bal = dict(w["series"])
-                horizon = timeline_horizon(today_, w)
+                horizon = timeline_horizon(today_, firm_walk(w))
                 est = set(fc.get("estimated") or [])
                 rows = [{"date": d0, "amount": a, "label": p,
                          "balance": bal.get(d0), "kind": "event",
@@ -1930,7 +2176,10 @@ def build_context(st: dict, *, email: bool = False) -> dict:
                                      "estimated": False,
                                      "after_cards": after_bal.get(
                                          month_end_["date"])})
-                neg = w.get("negative_date")
+                # the low the view quotes: the walk without the income it
+                # only estimates (firm_walk); its series is the chart's
+                fw = firm_walk(w)
+                neg = fw.get("negative_date")
                 after = w.get("cards_after_horizon") or 0.0
                 heavy = (fc.get("heavy") or {}).get(key)
                 # the forecast's own misses around this walk, once they
@@ -1939,12 +2188,12 @@ def build_context(st: dict, *, email: bool = False) -> dict:
                                    heavy=heavy["series"] if heavy else None)
                 scenarios.append({
                     "key": key, "label": label, "series": w["series"],
-                    "min": w["min"], "min_date": w["min_date"],
+                    "min": fw["min"], "min_date": fw["min_date"],
                     "negative_date": neg,
-                    "low_words": (pay_today_low_words(w) if key == "now"
-                                  else low_words(w)),
+                    "low_words": (pay_today_low_words(fw) if key == "now"
+                                  else low_words(fw)),
                     # what the walk still holds on the cards at its low
-                    "low_cards_note": low_cards_note(w),
+                    "low_cards_note": low_cards_note(fw),
                     "runs_out_label": ("runs out " + fmt_date(neg)
                                        if neg else ""),
                     # dated autopay payments (an installed phone draws
@@ -2016,7 +2265,8 @@ def build_context(st: dict, *, email: bool = False) -> dict:
             bal_now = dict(fc["pace_now"]["series"])
             paid = sorted(
                 (r["date"].isoformat(), -r["amount"],
-                 f'{merchant_sql.shown_payee(r)} — paid ✓',
+                 f'{budget.payment_payee(r, st.get("bill_payments"))}'
+                 ' — paid ✓',
                  None, None, None)
                 for r in st["buckets"]["fixed"].get("occ_rows", []))
             tl_rows = list(paid) + [
@@ -2040,50 +2290,60 @@ def build_context(st: dict, *, email: bool = False) -> dict:
     # cash: quiet until it matters — three states, computed here
     # because the template can't do date math. OK = no dict (silence).
     # Mirrors the SPA Today page and report.py's plain text.
-    cash = None
-    p0 = fc.get("pace_usual") if fc else None
     headroom = day["headroom"]
     income = st.get("income")
     paycheckish = (income / 2) if income else 1000
-    neg_in = None
-    if p0 and p0.get("negative_date"):
-        neg_in = (dt.date.fromisoformat(p0["negative_date"])
-                  - st["today"]).days
-    # the shortfall quoted beside negative_date must be the balance ON that
-    # day — `min` can be a far deeper trough weeks later, and mixing the two
-    # would pair one day's date with another day's depth
-    first_neg = p0.get("first_neg_amount") if p0 else None
     # decided against the walk itself (forecast.slow_to_rate): card
     # payments, bills and paydays are all in it, and a dip that comes from
     # what is scheduled gets no spending advice
     slow = (fc or {}).get("slow_to") or {}
     slow_to = slow.get("rate")
     scheduled = bool(slow.get("scheduled"))
-    if ((headroom is not None and headroom < 0)
-            or (neg_in is not None and neg_in <= 14)):
-        if headroom is not None and headroom < 0:
-            cash = {"state": "critical", "kind": "today",
-                    "short": -headroom, "slow_to": slow_to,
-                    "scheduled": scheduled,
-                    # the payday the figure stops at: "before the next
-                    # paycheck" with no date reads as a verdict on the
-                    # month; with one it is the timing statement it is
-                    "next_paycheck": st.get("next_paycheck")}
-        else:
-            cash = {"state": "critical", "kind": "date",
+
+    def cash_of(p0: dict | None) -> dict | None:
+        neg_in = None
+        if p0 and p0.get("negative_date"):
+            neg_in = (dt.date.fromisoformat(p0["negative_date"])
+                      - st["today"]).days
+        # the shortfall quoted beside negative_date must be the balance ON
+        # that day — `min` can be a far deeper trough weeks later, and
+        # mixing the two would pair one day's date with another day's depth
+        first_neg = p0.get("first_neg_amount") if p0 else None
+        if ((headroom is not None and headroom < 0)
+                or (neg_in is not None and neg_in <= 14)):
+            if headroom is not None and headroom < 0:
+                return {"state": "critical", "kind": "today",
+                        "short": -headroom, "slow_to": slow_to,
+                        "scheduled": scheduled,
+                        # the payday the figure stops at: "before the next
+                        # paycheck" with no date reads as a verdict on the
+                        # month; with one it is the timing statement it is
+                        "next_paycheck": st.get("next_paycheck")}
+            return {"state": "critical", "kind": "date",
                     "short": -(first_neg if first_neg is not None
                                else p0["min"]),
                     "by": p0.get("negative_date"),
                     "slow_to": slow_to, "scheduled": scheduled}
-    elif ((headroom is not None and headroom < paycheckish)
-          or (p0 and (p0["min"] < 0 or neg_in is not None))):
-        if p0 and (p0["min"] < 0 or neg_in is not None):
-            cash = {"state": "tight", "kind": "forecast",
-                    "low": p0["min"], "low_date": p0["min_date"]}
-        else:
-            cash = {"state": "tight", "kind": "headroom",
+        if ((headroom is not None and headroom < paycheckish)
+                or (p0 and (p0["min"] < 0 or neg_in is not None))):
+            if p0 and (p0["min"] < 0 or neg_in is not None):
+                return {"state": "tight", "kind": "forecast",
+                        "low": p0["min"], "low_date": p0["min_date"]}
+            return {"state": "tight", "kind": "headroom",
                     "headroom": headroom,
                     "next_paycheck": st.get("next_paycheck")}
+        return None
+    # the notice reads the usual walk without the income it only estimates
+    # (firm_walk); when that income is what would quiet it, it says so
+    p0 = firm_walk(fc.get("pace_usual")) if fc else None
+    cash = cash_of(p0)
+    walked = cash_of(fc.get("pace_usual")) if fc else None
+    rank = {None: 0, "tight": 1, "critical": 2}
+    depends = (estimate_words(fc)
+               if cash and cash["kind"] in ("date", "forecast")
+               and (rank[(walked or {}).get("state")] < rank[cash["state"]]
+                    or (walked or {}).get("kind") != cash["kind"])
+               else None)
 
     # the notice every client draws, decided here and nowhere else:
     # `state` critical | tight | None (quiet); `kind` which sentence;
@@ -2095,7 +2355,7 @@ def build_context(st: dict, *, email: bool = False) -> dict:
     cash_notice = {"state": None, "kind": None, "amount": None,
                    "slow_to_per_day": None, "until": None, "ask": None,
                    "runs_out": None, "text": None, "scheduled": False,
-                   "card_debt": None}
+                   "card_debt": None, "depends_on": None}
     if cash:
         kind = cash["kind"]
         cash_notice = {
@@ -2120,8 +2380,13 @@ def build_context(st: dict, *, email: bool = False) -> dict:
             # the card debt a today/headroom figure pays off (the cash
             # card's figure)
             "card_debt": (round(rw["card_debt"], 2)
-                          if kind in ("today", "headroom") else None)}
+                          if kind in ("today", "headroom") else None),
+            # what the forecast counts on that would keep it from this
+            "depends_on": depends[0] if depends else None}
         cash_notice["text"] = cash_sentence(cash_notice)
+        if depends and cash_notice["text"] and not cash_notice["ask"]:
+            cash_notice["text"] = (cash_notice["text"].rstrip(".")
+                                   + f" unless {depends[0]} {depends[1]}.")
     if cash and paycheck_ask(st):
         cash = {"state": "ask", "text": paycheck_ask(st)}
 
@@ -2134,7 +2399,7 @@ def build_context(st: dict, *, email: bool = False) -> dict:
     for r in tl_rows:
         (tl_past if (r[3] is None and r[4] is None and r[0] <= today_iso)
          else tl_future).append(r)
-    low_date = fc["pace_usual"]["min_date"] if fc else None
+    low_date = firm_walk(fc["pace_usual"])["min_date"] if fc else None
     tl_pre, tl_rest, tl_rest_words = email_timeline(
         tl_future, low_date, st["today"])
 
@@ -2151,6 +2416,7 @@ def build_context(st: dict, *, email: bool = False) -> dict:
             "card_timing_note": card_timing_note(fc) if fc else None,
             "transfers_note": transfers_note(st, fc),
             "stopped_paychecks_note": stopped_paychecks_note(fc),
+            "counted_note": counted_note(fc),
             "cash_band": (cash_band(fc, scenarios[0]["band"] if scenarios
                                     else None) if fc else None),
             "forecast_score": (score_sentences(score, st["today"])

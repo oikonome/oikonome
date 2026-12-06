@@ -8,7 +8,7 @@ shop's totals across three rows that never add up on any page.
 The app consolidates the obvious cases automatically — including a name
 the bank prints without its apostrophe ("Juniper's Market" and "JUNIPERS
 MARKET" are one merchant), an initials brand stays whole ("Q&Z Market"
-keeps its ampersand, "J.T. Outfitters" reads "JT Outfitters"),
+keeps its ampersand, "Q.J. Outfitters" reads "QJ Outfitters"),
 accented letters fold to plain ones ("Café Northwind" and "CAFE
 NORTHWIND" are one merchant), a short number that begins a brand name
 is part of the brand ("9 OAKS MARKET" and "9-Oaks Market" are one
@@ -231,6 +231,20 @@ load. Your browser never talks to the provider directly, so a page full
 of logos discloses nothing about you to a third party. Only the
 provider's logo hosts are ever fetched. Switch logos off entirely in
 Settings → Merchants ("Show merchant logos").
+
+## Merchants by person
+
+With two or more people in the household (see [people.md](people.md)),
+the page offers a **person** filter (each person, or Shared). Picked, the
+list keeps only the stores that person spent at over the **last 13
+months** — this month and the twelve before it — and each row adds their
+spending there ("Sam's spending, last 13 months"). It counts spending as
+the Spending tab does: charges only, transfers and card payments left
+out, and a charge's reimbursements netted off it, as they are in the
+list. The
+search, the sort and **Show** still apply, on every page of the list. The
+row totals and a merchant's own panel stay the whole household's, all
+time.
 
 ## What this does not change
 

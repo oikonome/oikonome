@@ -134,13 +134,20 @@ class TheNightlySurvivesAnOutOfRangeBill(unittest.TestCase):
         self.assertGreaterEqual(self._due("ordinary"), TODAY)
         self.assertEqual(self._due("far-future"), dt.date(2266, 3, 1))
 
-    def test_a_roll_that_would_land_out_of_range_is_skipped(self):
-        past = (TODAY - dt.timedelta(days=40)).isoformat()
-        self._plant("century", past, {"frequency": "YEARLY", "interval": 240})
+    def test_a_stored_cycle_past_the_bound_rolls_as_the_longest_allowed(self):
+        # every reader holds a stored rule to the one definition
+        # (engine/recurrence.py), as a restore lands it: YEARLY:240 reads
+        # as the twenty-year cycle, so its roll lands in range
+        past_d = TODAY - dt.timedelta(days=40)
+        self._plant("century", past_d.isoformat(),
+                    {"frequency": "YEARLY", "interval": 240})
         stats = {"due_advanced": 0}
         bills._advance_due_dates(self.conn, TODAY, stats)
-        self.assertEqual(self._due("century").isoformat(), past)
-        self.assertEqual(stats["due_advanced"], 0)
+        due = self._due("century")
+        self.assertEqual((due.year - past_d.year, due.month, due.day),
+                         (20, past_d.month, past_d.day))
+        self.assertFalse(bills.cadence_too_long(
+            "YEARLY", (due.year - past_d.year)))
 
 
 class ARestoreKeepsTheBillWithoutTheDate(unittest.TestCase):

@@ -358,6 +358,18 @@ class StoredDocW2(Shape):
     abbreviated: bool
     ein: str | None
     owner: Literal["primary", "spouse", "unassigned"]
+    owner_chosen: bool = False
+    """a person said whose it is (the upload's answer, an owner change or
+    "Confirm whose"): only then do its wages count in a self-employment
+    estimate. Never true for an unassigned W-2. The clients offer "Confirm
+    whose" on a W-2 under a person that is not; an older server sends
+    none, and no control is drawn"""
+    owner_note: str | None = None
+    """the words beside the picker when the owner is not settled: a guess
+    nobody confirmed (with a business, left out of its tax estimate until
+    then) or nobody named; null once a person confirmed it. Its presence
+    tells a current client the picker is the one place the owner is
+    stated"""
     box1: float | None
 
 
@@ -378,6 +390,9 @@ class StoredDoc(Shape):
     years: list[int]
     years_label: str
     whose_label: str | None
+    """whose the document is. A current client leaves it out of a row
+    whose W-2s carry `owner_note` (each W-2's picker names the owner);
+    an installed one prints it as before"""
     filename: str | None
     stored_at: str
     stored_label: str
@@ -482,6 +497,9 @@ class Onboarding(Shape):
     connections: int
     pending_proposals: int
     budgets_set: bool
+    budget_ask: str | None = None
+    """the step that stands in for "set a budget" while a one-number
+    household has no income to plan on; null otherwise"""
     budgets_saved_by_user: bool
     """the household saved a plan itself (budget.budgets_saved_by_user) —
     unlike budgets_set, never true for the first-run seed the server

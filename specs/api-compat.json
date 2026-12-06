@@ -8,6 +8,22 @@
     {
       "problem_sha256": "791c3d4f1b9aa343afb0160ff2eaaf47bdb479f51061270359fd7c115aa5a15e",
       "reason": "a renamed funding alias no client reads"
+    },
+    {
+      "problem": "GET /api/today/forecast-score/miss reply.parts[].kind: now sends \"bonus\" outside the set the old client knows",
+      "reason": "installed web and phone clients print each part's label and use its kind only as a list key; a part they do not know renders like any other"
+    },
+    {
+      "problem": "GET /api/business/entities/{entity_id}/estimated-tax reply.paycheck_series[].answer: now sends \"joint\" outside the set the old client knows",
+      "reason": "installed web clients print the server's answer list; an older Android phone shows the first three answers (the two people and 'not wages'), which stay true, and every client passes the chosen value back as it is"
+    },
+    {
+      "problem": "GET /api/business/entities/{entity_id}/estimated-tax reply.paycheck_series[].answers[].value: now sends \"joint\" outside the set the old client knows",
+      "reason": "installed web clients print the server's answer list; an older Android phone shows the first three answers (the two people and 'not wages'), which stay true, and every client passes the chosen value back as it is"
+    },
+    {
+      "problem": "POST /api/business/paycheck-series reply.answer: now sends \"joint\" outside the set the old client knows",
+      "reason": "installed web clients print the server's answer list; an older Android phone shows the first three answers (the two people and 'not wages'), which stay true, and every client passes the chosen value back as it is"
     }
   ]
 }

@@ -1,9 +1,9 @@
 -- One ledger row, several categories: a hand split of a single charge.
 --
 -- A warehouse-club charge is groceries AND a lawn chair; a payment to a housemate is
--- rent AND the power bill. Until now a row carried exactly one effective
--- category, and the only finer grain was a receipt's line items, which
--- explain a charge but never re-bucket it. This table holds the parts a
+-- rent AND the power bill. A row carries exactly one effective
+-- category, and a receipt's line items explain a charge but never
+-- re-bucket it. This table holds the parts a
 -- person wrote: category + amount, in line order, summing to the row's
 -- amount to the cent (the server refuses anything else).
 --

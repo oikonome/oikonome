@@ -3,8 +3,8 @@
 client shows by default are the ones up to the selected scenario's low,
 the rest sit behind "all N events", and the email's "+N more after the
 low point" counts the rows after it. A low that comes after the month
-end and the next two weeks used to fall off the end of the list, so the
-events that make it were shown nowhere. Figures are invented."""
+end and the next two weeks must not fall off the end of the list, leaving
+the events that make it shown nowhere. Figures are invented."""
 
 import datetime as dt
 import unittest

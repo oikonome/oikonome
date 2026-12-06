@@ -3,11 +3,11 @@
 The doors that keep a business's books — the entity itself, its members,
 capital movements, fronted costs, Schedule C classes, the compliance
 calendar, the mileage log, 1099 payees, the combined view and the account
-and transaction assignments — used to read a plain dict. Each field's type
-was then its own decision, and the ones nobody made let a wrong type through
-as a coerced value: `"is_manager": "false"` stored a manager, `"amount": true`
-recorded a capital movement of 1.00, `"on": "false"` combined the books.
-They now read through `web.fields.Fields`, which answers a wrong type with
+and transaction assignments — never read a plain dict. There each field's
+type is its own decision, and the ones nobody makes let a wrong type through
+as a coerced value: `"is_manager": "false"` stores a manager, `"amount": true`
+records a capital movement of 1.00, `"on": "false"` combines the books.
+They read through `web.fields.Fields`, which answers a wrong type with
 a 400 naming the field.
 
 Pinned here:

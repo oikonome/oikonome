@@ -39,6 +39,14 @@ log.
 Figures saved before this list existed appear as "Stored earlier, date
 not kept"; a tax return's figures from then are one row per year.
 
+## A photo of a W-2 in a folder
+
+When you import a whole folder (or pick several files), each photo in it
+is listed with a **Read as tax document** button. Press it on the photo
+that is your W-2 and it opens under **Tax & income document**; a photo
+you don't press is skipped — it is not read, uploaded to the reader or
+sent to any AI model.
+
 ## Where to get each document
 
 | Document | Where | What it fills |
@@ -73,7 +81,13 @@ not kept"; a tax return's figures from then are one row per year.
   is, or remove one, and that year's wages are summed again.
   A W-2 marked *whose?* (uploaded from an older app, or before this was
   asked, in a year that already had one) counts for nobody until you
-  pick. Removing a person's last W-2 empties wages that only W-2s had
+  pick. A W-2 an older app filed under a person without asking shows
+  **Confirm whose**, and beside its picker it reads *a guess until
+  confirmed* (*a guess — not counted in the business tax estimate until
+  confirmed* when a business's estimate would use it): its wages count toward that person's wages as
+  always, but a business's self-employment tax estimate counts only a
+  W-2 whose person was said, so press it (or pick the other person) once
+  you have checked. Removing a person's last W-2 empties wages that only W-2s had
   set. Restoring an older export never adds a second copy of a W-2 you
   have replaced since: a copy that only looks like a stored one comes
   back marked *whose?*.

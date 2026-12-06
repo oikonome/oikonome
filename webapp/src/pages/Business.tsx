@@ -15,8 +15,9 @@ function useBusy() {
 import { Link, useSearchParams } from "react-router";
 import BusinessWizard from "../components/BusinessWizard";
 import { bizDefaultTaxYear, bizTaxYears,
-  bizShownBucket, bizNeedsLine, numberFieldsPatch,
-  numberDraft, bizMemberDoorMissing } from "../bizmath";
+  bizShownBucket, bizNeedsLine, bizUnchosen, numberFieldsPatch,
+  numberDraft, bizMemberDoorMissing, bizPairingAnswers, bizPairingQuestion,
+  bizQuestionsNote } from "../bizmath";
 import { EMPTY_LINES, failLine, figureGreyed, householdDay, kindWords, knownOr,
          localYmd,
          UNKNOWN_FIGURE, bizViewWithout }
@@ -39,6 +40,7 @@ import { api, errText, kindIs, mmdd, money, toast, type Account, type BizData,
          catLabel, req } from "../api/client";
 import { patchList, patchQueries, patchQuery, removeFromList }
   from "../api/cache";
+import { byPersonChanged } from "../byPerson";
 import { canEdit, isOwner, isViewer } from "../role";
 import SegmentedControl from "../components/SegmentedControl";
 
@@ -313,12 +315,22 @@ function TaxSetAside({ entity }: { entity: Entity }) {
           {reserve && <div className="sub">{reserve.name}
             {reserve.mask ? ` ····${reserve.mask}` : ""}</div>}
         </div>
+        {/* a $0 estimate: the cash is not "covering" anything, so it is
+            said as what it is, in the neutral colour; the claim that no tax
+            is due is the server's alone (older-server path: stands in for
+            nothing_owed — no claim either way) */}
+        {owed === 0 ? (
+          <div style={{ alignSelf: "center" }}>
+            {money(gap)} set aside
+            {sa.nothing_owed ? ` — ${sa.nothing_owed}` : ""}</div>
+        ) : (
         <div>
           <div className="sub">{gap >= 0 ? "Covered by" : "Short by"}</div>
           <div className="kpi sm" style={{ color: gap >= 0
             ? "var(--green, #4a4)" : "var(--amber, #e6b159)" }}>
             {money(Math.abs(gap))}</div>
         </div>
+        )}
       </div>
       {stale && (
         <div className="note" style={{ marginTop: ".5rem" }}>
@@ -334,8 +346,9 @@ function TaxSetAside({ entity }: { entity: Entity }) {
           : <>“Saved” here is all business cash, so this answers “is the money
               there”, not “is it ring-fenced”. Nominate a tax account under
               Settings to make it the stronger question.</>}
-        {" "}The percentage is computed from your actual profit and SE tax,
-        not a flat rule of thumb. Not tax advice.
+        {/* the percentage is spoken of only where one is printed */}
+        {pct !== null && <>{" "}The percentage is computed from your actual
+          profit and SE tax, not a flat rule of thumb.</>}{" "}Not tax advice.
       </p>
     </div>
   );
@@ -970,6 +983,42 @@ function EntityDetail({ entity, flaggedUnassigned, onChange, tab,
   );
 }
 
+type PairingAsk = {
+  movementId: string; txnId: string; state: "covers" | "repeats";
+  text: string;
+  /** the transfer's record is an earlier answer: "same" removes this row */
+  keepsRecord?: boolean;
+  /** repeats: the transfer's record the question names; another one there
+   *  now refuses the answer */
+  recordedId?: string | null };
+
+/** One question about a movement recorded by hand and an owner transfer
+ *  of the same amount: its words, and (for someone who may edit) the two
+ *  answers. A pair that changed since the page loaded comes back 409 and
+ *  the page reloads to show what it is now. */
+function PairingQuestion({ entityId, ask, readOnly, onDone }:
+  { entityId: string; ask: PairingAsk; readOnly: boolean;
+    onDone: () => void }) {
+  const [busy, run] = useBusy();
+  const [yes, no] = bizPairingAnswers(ask.state, ask.keepsRecord);
+  const answer = (a: "same" | "separate") => run(api.equityPairingAnswer(
+    entityId, ask.movementId, { txn_id: ask.txnId, expect: ask.state,
+                                answer: a,
+                                recorded_id: ask.recordedId ?? null })
+    .catch(toastErr).finally(onDone));
+  return (
+    <span style={{ display: "block", whiteSpace: "normal",
+                   fontSize: ".85rem" }}>
+      {ask.text}
+      {!readOnly && <>{" "}
+        <button disabled={busy} onClick={() => answer("same")}>{yes}</button>
+        {" "}
+        <button disabled={busy} onClick={() => answer("separate")}>{no}</button>
+      </>}
+    </span>
+  );
+}
+
 const EQUITY_KINDS: [string, string][] = [
   ["contribution", "Capital contribution"],
   ["draw", "Owner's draw"],
@@ -992,11 +1041,25 @@ function EquitySection({ entityId, readOnly }:
     qc.invalidateQueries({ queryKey: ["balancesheet", entityId] });
   };
   const [busy, run] = useBusy();
+  // a saved movement that a nearby transfer of the same amount may be is
+  // asked about at once, under the form
+  const [justSaved, setJustSaved] = useState<PairingAsk | null>(null);
   const add = () => run(api.equityRecord(entityId, { kind: f.kind,
     amount: Number(f.amount), date: f.date, form: f.form || undefined,
-    note: f.note || undefined }).then(() => {
+    note: f.note || undefined }).then((m) => {
       setF({ ...f, amount: "", form: "", note: "" }); refresh();
+      const p = m.pairing;
+      setJustSaved(p && m.date ? { movementId: m.id, txnId: p.txn_id,
+        state: p.state, text: bizPairingQuestion({ state: p.state,
+          kind: m.kind, amount: m.amount, handDate: m.date,
+          bankDate: p.date, recordedKind: p.recorded_kind }),
+        keepsRecord: !!p.recorded_confirmed,
+        recordedId: p.recorded_id ?? null } : null);
     }).catch(toastErr));
+  const answered = () => {
+    setJustSaved(null); refresh();
+    qc.invalidateQueries({ queryKey: ["biz-txns", entityId] });
+  };
   // one DELETE per click, and the row leaves the table as the server
   // agrees; a second click while the first is in flight would delete twice
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -1017,12 +1080,13 @@ function EquitySection({ entityId, readOnly }:
     api.bizOwnerTransfer(entityId, txnId).then(() => {
       refresh();
       qc.invalidateQueries({ queryKey: ["biz-txns", entityId] });
-    }).catch(toastErr).finally(() => setRecording(null));
+    }).catch((e) => { toastErr(e); refresh(); })
+      .finally(() => setRecording(null));
   };
   const transfers = q.data?.owner_transfers ?? [];
   return (
     <>
-      <h4 style={{ marginBottom: ".3rem" }}>Owner equity</h4>
+      <h4 id="owner-equity" style={{ marginBottom: ".3rem" }}>Owner equity</h4>
       {cap && (
         <p className="mut" style={{ marginTop: 0, fontSize: ".9rem" }}>
           Capital account:{" "}
@@ -1039,17 +1103,40 @@ function EquitySection({ entityId, readOnly }:
             <> · your capital account ({cap.household_share_pct}% owner):{" "}
               <b className={cap.household_capital < 0 ? "neg" : "pos"}>
                 {money(cap.household_capital)}</b></>}
+          {bizQuestionsNote(cap.questions) &&
+            <>{" "}<a href="#owner-questions">
+              {bizQuestionsNote(cap.questions)}</a></>}
         </p>
       )}
       {(q.data?.movements || []).length > 0 && (
         <table style={{ marginBottom: ".5rem" }}><tbody>
           {(q.data?.movements || []).map(m => (
             <tr key={m.id}>
-              <td className="mut" style={{ whiteSpace: "nowrap" }}>
+              {/* a movement the capital figures leave out is greyed and
+                  says why, in the server's words; its delete stays lit */}
+              <td className="mut" style={{ whiteSpace: "nowrap",
+                opacity: m.not_counted ? 0.55 : undefined }}>
                 {m.date ? mmdd(m.date) : ""}</td>
-              <td>{EQUITY_KINDS.find(([v]) => v === m.kind)?.[1] || m.kind}
-                {m.form ? <span className="mut"> · {m.form}</span> : ""}</td>
-              <td className="num">{money(m.amount)}</td>
+              <td><span style={m.not_counted ? { opacity: 0.55 } : undefined}>
+                {EQUITY_KINDS.find(([v]) => v === m.kind)?.[1] || m.kind}
+                {m.form ? <span className="mut"> · {m.form}</span> : ""}</span>
+                {m.not_counted &&
+                  <div className="mut">{m.not_counted}</div>}
+                {/* a transfer already recorded that this one repeats:
+                    counted once, asked here */}
+                {m.pairing?.state === "repeats" && m.date &&
+                  <PairingQuestion entityId={entityId} readOnly={readOnly}
+                    onDone={answered} ask={{ movementId: m.id,
+                      txnId: m.pairing.txn_id, state: "repeats",
+                    keepsRecord: !!m.pairing.recorded_confirmed,
+                    recordedId: m.pairing.recorded_id ?? null,
+                      text: bizPairingQuestion({ state: "repeats",
+                        kind: m.kind, amount: m.amount, handDate: m.date,
+                        bankDate: m.pairing.date,
+                        recordedKind: m.pairing.recorded_kind }) }} />}</td>
+              <td className="num"
+                style={m.not_counted ? { opacity: 0.55 } : undefined}>
+                {money(m.amount)}</td>
               <td style={{ width: "1%" }}>{!readOnly &&
                 <button title="delete" aria-label="Delete this movement" disabled={deleting === m.id}
                   onClick={() => confirmThen(
@@ -1062,7 +1149,8 @@ function EquitySection({ entityId, readOnly }:
       )}
       {transfers.length > 0 && (
         <>
-          <div className="sub" style={{ margin: ".3rem 0 .2rem" }}>
+          <div id="owner-questions" className="sub"
+               style={{ margin: ".3rem 0 .2rem" }}>
             Money you moved in or out — not business income or expenses</div>
           <table style={{ marginBottom: ".5rem" }}><tbody>
             {transfers.map((t) => (
@@ -1073,8 +1161,25 @@ function EquitySection({ entityId, readOnly }:
                 <td className="num">{money(Math.abs(t.amount))}
                   <span className="mut"> {t.role === "owner_in" ? "in" : "out"}</span></td>
                 <td style={{ whiteSpace: "nowrap" }}>
+                  {/* a movement recorded by hand may be this transfer's
+                      record (the server decides): never offered twice,
+                      asked instead; an older server names no movement */}
                   {t.owner_recorded
                     ? <span className="mut">recorded as a {t.owner_recorded}</span>
+                    : t.owner_covered?.movement_id
+                    ? <PairingQuestion entityId={entityId} readOnly={readOnly}
+                        onDone={answered} ask={{
+                          movementId: t.owner_covered.movement_id,
+                          txnId: t.txn_id, state: "covers",
+                          text: bizPairingQuestion({ state: "covers",
+                            kind: t.owner_covered.kind,
+                            amount: t.owner_covered.amount ?? Math.abs(t.amount),
+                            handDate: t.owner_covered.date,
+                            bankDate: t.date }) }} />
+                    : t.owner_covered
+                    ? <span className="mut">
+                        recorded as the {t.owner_covered.kind} of{" "}
+                        {mmdd(t.owner_covered.date)}</span>
                     : !readOnly && (
                       <button disabled={recording === t.txn_id}
                               onClick={() => recordTransfer(t.txn_id)}>
@@ -1101,6 +1206,9 @@ function EquitySection({ entityId, readOnly }:
             style={{ maxWidth: "9rem" }}
             onChange={(e) => setF({ ...f, form: e.target.value })} />
           <button disabled={busy || !f.amount} onClick={add}>record</button>
+          {justSaved &&
+            <PairingQuestion entityId={entityId} readOnly={readOnly}
+              ask={justSaved} onDone={answered} />}
         </div>
       )}
     </>
@@ -1311,9 +1419,17 @@ function BooksSection({ entityId, readOnly }:
               <td>{t.payee}{t.note && <div className="mut" style={{ fontSize: 11,
                 fontStyle: "italic" }}>📝 {t.note}</div>}</td>
               <td className="num">{money(t.amount)}</td>
-              <td>{readOnly ? bizShownBucket(t) : (
-                <select aria-label={`Bucket for ${t.payee}`} value={bizShownBucket(t)}
+              <td>{readOnly ? bizShownBucket(t)
+                  + (bizUnchosen(t) ? " (not chosen)" : "") : (
+                <select aria-label={`Bucket for ${t.payee}`}
+                  // a row nobody classified counts in its default bucket,
+                  // which it names as not chosen: picking any bucket,
+                  // the default too, classifies it
+                  value={bizUnchosen(t) ? "" : bizShownBucket(t)}
                   onChange={(e) => setBucket(t.id, e.target.value)}>
+                  {bizUnchosen(t) && <option value="" disabled>
+                    {(BUCKETS.find(([v]) => v === bizShownBucket(t))?.[1]
+                      ?? bizShownBucket(t))} (not chosen)</option>}
                   {BUCKETS.map(([v, l]) =>
                     <option key={v} value={v}>{l}</option>)}
                 </select>)}
@@ -1359,6 +1475,153 @@ function BooksSection({ entityId, readOnly }:
   );
 }
 
+// This year's paycheck series and the household's answer on each: the
+// estimate counts a person's pay received so far only from a series said
+// to be their job pay with Social Security withheld
+// (specs/business-books.md, "This year's pay with Social Security
+// withheld"). A series the bank tags as a pension, benefits or a refund
+// shows "No" until answered otherwise. The question and its answers are
+// the server's words. Phone twin: WithheldPay in
+// mobile/src/app/business.tsx.
+//
+// The Income page's by-person view lists a chosen year's series through
+// the same component: `year` rides the answer and `holders` prints who
+// each role's answer means. That view is read again by the by-person
+// refresh every answer ends with, so it asks for no refetch of its own.
+type Series = NonNullable<EstimatedTax["paycheck_series"]>[number];
+type SeriesAnswer = "primary" | "spouse" | "no" | "joint";
+export function WithheldPay({ series, year, holders }: {
+  series: Series[]; year?: number; holders?: boolean;
+}) {
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  // grouped rows the person asked to see in full
+  const [all, setAll] = useState<Record<string, boolean>>({});
+  // what a grouped row's answer covers is exactly what it lists now
+  const shownMembers = (p: Series) =>
+    (p.descriptions ?? []).length === 0 ? undefined
+      : all[p.key] ? p.members_all : p.members;
+  // rows whose waiting checks are listed under the note: "Count them
+  // too" shows them first, and only a press with them on screen covers
+  // them
+  const [waiting, setWaiting] = useState<Record<string, boolean>>({});
+  const save = (p: Series, answer: SeriesAnswer,
+                members = shownMembers(p)) => {
+    setBusy(true);
+    // refetched on a refusal too: a row whose pay folded into another
+    // series since this tab loaded is gone from the list. A grouped row
+    // names the members it lists: a check under a line not shown, or
+    // that joined since, waits
+    api.paycheckSeriesAnswer(p.key, answer, members, year).catch(toastErr)
+      .finally(() => {
+        qc.invalidateQueries({ queryKey: ["esttax"] });
+        // whose pay a series is moves every by-person figure
+        byPersonChanged(qc);
+        setBusy(false);
+      });
+  };
+  return (
+    <>
+      {series.map((p) => (
+        <span key={p.key} style={{ display: "block", fontSize: ".82rem",
+                                   marginTop: ".3rem" }}>
+          {/* the server's question and answers, as sent: a series paid
+              every week is asked whether ALL of it is one person's */}
+          {p.question}
+          <span style={{ display: "block" }}>
+            <b>{p.name || "A payer"}</b>
+            {/* the server's words for which employer a processor's
+                series pays for, so two employers' rows tell apart */}
+            {p.employer ? <> for {p.employer}</> : null}
+            {p.account ? <> into {p.account}</> : null}
+            {p.cadence ? <>, {p.cadence}</> : null}
+            {p.typical != null ? <>, about {money(p.typical)}</> : null}
+          </span>
+          {/* a grouped row lists every description it holds, so the
+              answer is for checks the person can see */}
+          {(p.descriptions ?? []).length > 0
+            ? <>
+                {[...(p.descriptions ?? []),
+                  ...(all[p.key] ? p.descriptions_rest ?? [] : [])
+                ].map((d, i) => (
+                  <span key={i} className="sub"
+                        style={{ display: "block" }}>
+                    {d.text} ({d.count === 1 ? "1 check"
+                                             : `${d.count} checks`})</span>))}
+                {all[p.key]
+                  ? p.descriptions_hidden && (
+                    <span className="sub" style={{ display: "block" }}>
+                      {p.descriptions_hidden}</span>)
+                  : p.descriptions_more && (
+                    <span className="sub" style={{ display: "block" }}>
+                      {p.descriptions_more}{" "}
+                      {(p.descriptions_rest ?? []).length > 0 && (
+                        <button className="btn" disabled={busy}
+                                onClick={() => setAll(
+                                  { ...all, [p.key]: true })}>
+                          show all</button>)}</span>)}
+              </>
+            : p.description && (
+              <span className="sub" style={{ display: "block" }}>
+                {p.description}</span>)}
+          <select aria-label={p.question || `Answer for ${p.name ?? "this pay"}`}
+                  // the covered checks still count, so their answer shows
+                  // and what waits is said beside it; a server without
+                  // those words gets the picker as not answered, so
+                  // choosing the answer again posts it and covers them
+                  value={p.uncovered_note ? p.answer ?? ""
+                         : p.uncovered ? "" : p.answer ?? p.suggested ?? ""}
+                  disabled={busy}
+                  onChange={(e) => save(p,
+                    e.target.value as SeriesAnswer)}
+                  style={{ fontSize: 12 }}>
+            <option value="" disabled>Not answered</option>
+            {(p.answers ?? []).map((a) =>
+              <option key={a.value} value={a.value}>{a.label}</option>)}
+          </select>
+          {/* who a role's answer means today, in the server's words */}
+          {holders && p.holders && p.answer === "primary" && (
+            <span className="sub" style={{ display: "block" }}>
+              Primary earner: {p.holders.primary}</span>)}
+          {holders && p.holders && p.answer === "spouse" && (
+            <span className="sub" style={{ display: "block" }}>
+              Spouse: {p.holders.spouse}</span>)}
+          {holders && p.problem === "two_people" && (
+            <span className="sub" style={{ display: "block" }}>
+              This looks like two people's pay — if it is, answer “two
+              people's pay”.</span>)}
+          {p.uncovered_note && p.answer && (
+            <span style={{ display: "block" }}>
+              {p.uncovered_note}{" "}
+              {/* a server that names the waiting lines: the first press
+                  lists them, the next covers them with what the row
+                  shows (the same answer only adds); one that does not
+                  gets the row's view posted again */}
+              {(p.uncovered_members === undefined
+                || p.uncovered_members.length > 0) && (
+                <button className="btn" disabled={busy}
+                        onClick={() => {
+                          const extra = p.uncovered_members;
+                          if (extra === undefined) save(p, p.answer!);
+                          else if (!waiting[p.key])
+                            setWaiting({ ...waiting, [p.key]: true });
+                          else save(p, p.answer!, [...new Set(
+                            [...(shownMembers(p) ?? []), ...extra])]);
+                        }}>
+                  {p.uncovered_action}</button>)}
+              {waiting[p.key] && (p.uncovered_descriptions ?? []).map(
+                (d, i) => (
+                  <span key={i} className="sub"
+                        style={{ display: "block" }}>
+                    {d.text} ({d.count === 1 ? "1 check"
+                                             : `${d.count} checks`})</span>))}
+            </span>)}
+        </span>
+      ))}
+    </>
+  );
+}
+
 function TaxSection({ entity, readOnly }:
   { entity: Entity; readOnly: boolean }) {
   const qc = useQueryClient();
@@ -1397,6 +1660,9 @@ function TaxSection({ entity, readOnly }:
     }).catch(toastErr));
   };
   const e = est.data;
+  // every tax of the line is $0 so far: said as "no tax", not "$0 → $0"
+  const noTax = !!e && e.se_tax === 0 && !e.income_tax
+    && e.total_estimated === 0;
   return (
     <>
       <h4 style={{ marginBottom: ".3rem" }}>Estimated taxes</h4>
@@ -1415,22 +1681,31 @@ function TaxSection({ entity, readOnly }:
               organizational costs, the §195 start-up costs, or both */}
           {e.startup_deduction > 0 &&
             <> − {money(e.startup_deduction)} {e.startup_label}</>}
-          {" = "}{money(e.taxable_profit)} taxable ·{" "}
-          {/* an S-corp owes no SE tax: a bare $0 line would read as a bug */}
+          {/* a loss is said as one: the sum is not "$0" */}
+          {(e.profit_before_floor ?? 0) < 0 && e.taxable_profit === 0
+            ? <>{" = "}a loss of {money(-(e.profit_before_floor ?? 0))}, so
+                {" "}{money(0)} taxable ·{" "}</>
+            : <>{" = "}{money(e.taxable_profit)} taxable ·{" "}</>}
+          {/* an S-corp owes no SE tax: a bare $0 line would read as a bug,
+              and so would "SE tax $0 → $0" */}
           {e.se_tax_applies === false
             ? <>no self-employment tax</>
+            : noTax ? <>no tax</>
             : <>SE tax <b>{money(e.se_tax)}</b></>}
-          {e.income_tax != null && <> + income tax <b>{money(e.income_tax)}</b></>}
+          {!noTax && e.income_tax != null &&
+            <> + income tax <b>{money(e.income_tax)}</b></>}
           {/* the year in progress: the total is on profit so far, and the
               quarterly figure is a quarter of the projected year, so each
               is labelled for what it is or the sentence will not add up */}
           {e.annualized && e.annualized_total != null
-            ? <>{" → "}<b className="pos">{money(e.total_estimated)}</b> so far
+            ? <>{noTax ? " " : <>{" → "}<b className="pos">
+                  {money(e.total_estimated)}</b> </>}so far
                 this year; {e.basis === "prior_year"
                   ? <>on last year's tax of </> : <>projected </>}
                 <b>{money(e.annualized_total)}</b>{e.basis === "prior_year"
                   ? "" : " for the year"}, <b>{money(e.quarterly)}</b> per
                 quarter.</>
+            : noTax ? <> for the year.</>
             : <>{" → "}<b className="pos">{money(e.total_estimated)}</b>/yr,{" "}
                 <b>{money(e.quarterly)}</b> per quarter.</>}
           {/* a loss is not "$0 taxable" with nothing said: whose return
@@ -1444,6 +1719,14 @@ function TaxSection({ entity, readOnly }:
           {e.ss_wages_note && (
             <span style={{ display: "block", fontSize: ".82rem" }}>
               {e.ss_wages_note}</span>)}
+          {/* the year's wages cut by person, as the server words it */}
+          {e.wages_by_person && (
+            <span className="sub" style={{ display: "block" }}>
+              Wages by person: {e.wages_by_person.text}</span>)}
+          {/* this year's paycheck series and whether each is job pay
+              with Social Security withheld (an older server sends none) */}
+          {!readOnly && (e.paycheck_series ?? []).length > 0 &&
+            <WithheldPay series={e.paycheck_series ?? []} />}
           <span style={{ display: "block", fontSize: ".82rem" }}>
             Estimate — set aside quarterly; confirm with your CPA.
             {/* the two car methods exclude each other; naming the one
@@ -1589,6 +1872,8 @@ function BalanceSheetSection({ entityId }: { entityId: string }) {
         <b>{money(b.total_liabilities)}</b> = Net{" "}
         <b className={b.net >= 0 ? "pos" : "bad"}>{money(b.net)}</b>
         {"  ·  "}Capital account {money(b.capital_account)}
+        {bizQuestionsNote(b.questions) &&
+          <>{" "}<a href="#owner-equity">{bizQuestionsNote(b.questions)}</a></>}
         {b.household_capital != null && b.household_share_pct != null &&
           <>{"  ·  "}your capital account ({b.household_share_pct}% owner){" "}
             {money(b.household_capital)}</>}

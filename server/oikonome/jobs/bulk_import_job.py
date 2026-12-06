@@ -701,8 +701,8 @@ def _run_one(work, tenant_id: str, decision: dict, name: str, data: bytes,
     from ..sync import heartbeat
     from ..web import pages
     from ..web.bulk_import import (_stem, hold_ledger_write_locks,
-                                   import_named, moved_account,
-                                   remember_choice)
+                                   import_named, importer_waits_unbounded,
+                                   moved_account, remember_choice)
     _watch = heartbeat.AUTO_WATCH.set(via == "token")
     _via = heartbeat.PUSH_VIA.set(via)
     sign = str(decision.get("amount_sign") or "bank")
@@ -712,7 +712,9 @@ def _run_one(work, tenant_id: str, decision: dict, name: str, data: bytes,
         if not data:
             return {"ok": False, "error": "file was too large to import"}
         try:
-            with work.transaction():
+            # the worker waits for the household's ledger locks as long as
+            # it takes, including those a PDF or OFX importer takes itself
+            with importer_waits_unbounded(), work.transaction():
                 if not erasure.push_may_write(work, tenant_id):
                     raise _Refused(STOP_NOTES["household_deleted"],
                                    stop="household_deleted")

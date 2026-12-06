@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Literal
 
 from . import Shape
+from .people import WagesByPerson
 
 
 class BizRow(Shape):
@@ -52,6 +53,10 @@ class Capital(Shape):
     capital_balance: float
     household_share_pct: float | None
     household_capital: float | None
+    questions: int = 0
+    """owner transfers waiting for the person to say whether a movement
+    recorded by hand is the same money; the figures already count each
+    such pair once"""
 
 
 class OwnerOption(Shape):
@@ -166,6 +171,35 @@ class MemberInput(Shape):
     is_household: bool | None = None
 
 
+class OwnerPairing(Shape):
+    """A movement recorded by hand, with no transaction linked, and an
+    owner transfer of the same direction and amount dated within a few
+    days: taken to be the same money until the person answers."""
+    state: Literal["covers", "repeats"]
+    """covers: the transfer has no movement recorded, and this one is
+    taken to be its record; repeats: the transfer is already recorded by
+    another movement (`recorded_kind`), which is left out of the figures
+    while this one is counted"""
+    txn_id: str
+    """the transfer"""
+    date: str | None
+    """the transfer's date"""
+    amount: float
+    """the transfer's amount, positive"""
+    recorded_kind: str | None = None
+    """repeats: the kind of the movement already recorded for the
+    transfer"""
+    recorded_id: str | None = None
+    """repeats: that movement's id; the answer sends it back, so a page
+    that saw another record is refused"""
+    recorded_confirmed: bool = False
+    """repeats: that record is the person's own earlier answer. It is
+    kept and counted; "same" removes THIS movement, which is the one left
+    out until answered"""
+    movement_id: str
+    """the movement recorded by hand"""
+
+
 class EquityMovement(Shape):
     id: str
     entity_id: str
@@ -176,6 +210,69 @@ class EquityMovement(Shape):
     txn_id: str | None
     form: str | None
     note: str | None
+    stands_alone: bool = False
+    """the person answered about this movement recorded by hand: with no
+    transaction linked, it is other money than any owner transfer; linked,
+    it is that transfer's record. Either way it is never asked about
+    again"""
+    pairing: OwnerPairing | None = None
+    """the owner transfer this movement is taken to be, as a question for
+    the person, or null"""
+    not_counted: str | None = None
+    """why the capital figures leave this movement out, as a sentence to
+    show under it, or null when they count it: its transfer was withdrawn
+    by the bank, or was withdrawn and has since left the ledger — then
+    it counts only once the person answers that a matching transfer is
+    the same money, and says so. A movement that counts while a pairing
+    question waits carries none"""
+
+
+class PairingAnswer(Shape):
+    """POST …/equity/{movement id}/pairing: whether the movement recorded
+    by hand is the same money as the transfer."""
+    txn_id: str
+    expect: Literal["covers", "repeats"]
+    """the state the person was shown; anything else now answers 409"""
+    answer: Literal["same", "separate"]
+    recorded_id: str | None = None
+    """repeats: the `recorded_id` of the question the person was shown;
+    another record on the transfer now answers 409. A client that sends
+    none is answered against the record there now"""
+
+
+class PairingAnswered(Shape):
+    movement: EquityMovement
+    """the movement recorded by hand, as it now stands"""
+    removed: str | None = None
+    """same, on a repeats pair: the movement now deleted — the one
+    recorded from the transfer, or this one when the transfer's record
+    is an earlier answer (then `movement` is that record)"""
+    recorded: EquityMovement | None = None
+    """separate, on a covers pair: the transfer's own record, written now,
+    or null when another movement recorded by hand is now taken to be it"""
+    pairing: OwnerPairing | None = None
+    """separate, on a covers pair: that other movement's question"""
+
+
+class OwnerCover(Shape):
+    kind: Literal["contribution", "draw", "distribution"]
+    date: str
+    """the movement's date"""
+    amount: float | None = None
+    """the movement's amount"""
+    movement_id: str | None = None
+    """the movement recorded by hand: the transfer's row asks whether it
+    is the same money"""
+
+
+class OwnerRepeat(Shape):
+    movement_id: str
+    """the movement recorded by hand that repeats the transfer"""
+    recorded_id: str
+    """the movement recorded for the transfer"""
+    confirmed: bool = False
+    """the record is the person's own earlier answer: it is kept, and
+    the repeating movement is the one left out until answered"""
 
 
 class OwnerTransfer(Shape):
@@ -187,6 +284,14 @@ class OwnerTransfer(Shape):
     role: Literal["owner_in", "owner_out"]
     owner_recorded: str | None
     """the movement already recorded for it, or null"""
+    owner_covered: OwnerCover | None = None
+    """the movement recorded by hand, with no transaction linked, that is
+    taken to be this transfer's record (same amount, within a few days):
+    the clients ask whether it is the same money and offer nothing to
+    record; null when none is"""
+    owner_repeated: OwnerRepeat | None = None
+    """a recorded transfer that a movement recorded by hand repeats, or
+    null"""
     offer: Literal["contribution", "draw"]
     """what recording it writes"""
 
@@ -284,9 +389,22 @@ class BizTxn(Shape):
     owner_recorded: str | None = None
     """the equity movement recorded for this row, if any (contribution,
     draw, distribution, reimbursement)"""
+    owner_recorded_id: str | None = None
+    """the id of the movement in `owner_recorded`"""
+    owner_covered: OwnerCover | None = None
+    """on an owner transfer: the movement recorded by hand taken to be
+    its record (books.cover_owner_transfers), or null"""
+    owner_repeated: OwnerRepeat | None = None
+    """on a recorded owner transfer: the movement recorded by hand that
+    repeats it, or null"""
     ledger_line: str | None = None
     """what the downloads print in their Schedule C line column"""
     account_id: str | None = None
+    undecided: bool = False
+    """a cost that still needs its Schedule C decision — no class, or
+    operating with no line — exactly the rows the Overview counts as
+    unclassified; a row with no class still counts in `effective_bucket`,
+    and the clients say that bucket was not chosen"""
 
 
 class BizTxns(Shape):
@@ -407,13 +525,158 @@ class TaxSetAside(Shape):
     covered: int
     """Whole dollars: the printed held less the printed still to pay;
     negative is short."""
+    nothing_owed: str | None = None
+    """The card's words after "$X set aside — " when nothing is owed
+    (selfemploy.nothing_owed_words): the estimate is $0, no payment is
+    due and this page estimates every tax the profit could owe. Null
+    otherwise, when a $0 card says only what is set aside."""
+
+
+class SeriesAnswerWord(Shape):
+    value: Literal["primary", "spouse", "no", "joint"]
+    label: str
+
+
+class SeriesDescription(Shape):
+    text: str
+    """a bank description as the row prints it: a card number cut to its
+    last four, the first 80 characters"""
+    count: int
+    """how many of the row's deposits carry it"""
+
+
+class SeriesHolders(Shape):
+    primary: str
+    spouse: str
+
+
+class PaycheckSeries(Shape):
+    """One paycheck series of the year: a payer's deposits into one
+    account under one bank description (paychecks.deposit_key)."""
+    key: str
+    holders: SeriesHolders | None = None
+    """the Income page's by-person list only: who holds each role over
+    this series' own deposits, in the server's words ("Sam", "Alex until
+    06/30/2026, Sam from 07/01/2026", "not set — Shared")"""
+    """what POST /api/business/paycheck-series takes"""
+    question: str = ""
+    """the question the clients print for this series, as sent: a series
+    paid every week is asked whether ALL of it is one person's"""
+    answers: list[SeriesAnswerWord] = []
+    """the answers the clients offer, in order, with their words"""
+    name: str | None
+    """the payer as the income list names it"""
+    employer: str | None = None
+    """when the payer has more than one series of the year (a payroll
+    processor paying two employers): the words of the description this
+    row prints that the payer's other series do not share, a bank line's
+    name and id fields left out, which the clients print after the
+    payer; null when the descriptions cannot tell them apart"""
+    description: str | None
+    """the bank's description of its deposits, a card number cut to its
+    last four: printed under the payer, so two employers paid through one
+    processor are told apart"""
+    account: str | None
+    """the account they land in"""
+    cadence: str | None
+    """"every two weeks", "every month", …; null when no regular cadence"""
+    typical: float | None
+    """the usual check"""
+    answer: Literal["primary", "spouse", "no", "joint"] | None
+    """the household's answer: that person's job pay with Social Security
+    withheld, or not wages with Social Security withheld; null when not
+    asked yet"""
+    suggested: Literal["no"] | None = None
+    """"no" when the bank tags the deposits as a pension, benefits or a
+    refund: the clients preselect it"""
+    problem: Literal["two_people", "irregular"] | None = None
+    """why a series answered as a person's still counts nothing"""
+    uncovered: int = 0
+    """this year's checks of an answered series that no answer covers
+    (they joined it since it was answered): not counted; said beside
+    the answer (`uncovered_note`), or, from a server that sends no
+    note, the clients show the picker as not answered"""
+    uncovered_note: str | None = None
+    """the server's words for `uncovered` beside an answered row ("2 more
+    checks under this pay are not counted yet"), printed as sent; null
+    when nothing waits. The clients then keep the row's answer showing
+    (its covered checks still count)"""
+    uncovered_action: str | None = None
+    """the button beside `uncovered_note` ("Count them too"): the
+    clients first list `uncovered_descriptions` under the note, then it
+    posts the row's answer again for the members the row shows and
+    `uncovered_members`. The same answer posted again only adds
+    members, so a shorter view never takes coverage back"""
+    uncovered_descriptions: list[SeriesDescription] = []
+    """the lines of a grouped row whose checks of the year wait (as far
+    as "show all" lists them), each with how many of the year's checks
+    wait under it: what a client shows before "Count them too" covers
+    them; empty when nothing waits"""
+    uncovered_members: list[str] = []
+    """the member keys of `uncovered_descriptions`, which "Count them
+    too" posts beside the members the row shows"""
+    descriptions: list[SeriesDescription] = []
+    """a grouped row's descriptions, one line per description the
+    normalising tells apart (a trace number does not), the largest first
+    (at most 12), which the clients print in place of `description` so
+    a person sees each check they answer for; empty for a row that did
+    not group"""
+    descriptions_more: str | None = None
+    """the words for the descriptions the list left out ("and 3 more
+    descriptions, 4 checks"); null when none were"""
+    descriptions_rest: list[SeriesDescription] = []
+    """the descriptions past the first 12, which a client lists when the
+    person asks to see all of them (at most 88 more)"""
+    descriptions_hidden: str | None = None
+    """the words for any description past `descriptions_rest`; null when
+    "show all" lists every one"""
+    members: list[str] = []
+    """the member keys the first view shows: those of the lines in
+    `descriptions`. A client that shows that view sends
+    them back with the answer, which then covers only those (a check
+    under a description not listed, or that joined after the list
+    loaded, waits); empty for a row that did not group"""
+    members_all: list[str] = []
+    """the same for the view with `descriptions_rest` listed too: what a
+    client sends once it shows all of them"""
+
+
+class PaycheckSeriesAnswer(Shape):
+    """POST /api/business/paycheck-series: whether one paycheck series is
+    a person's job pay with Social Security withheld."""
+    key: str
+    """the series' key, as `paycheck_series` sends it"""
+    answer: Literal["primary", "spouse", "no", "joint", "none"]
+    """that person's job pay with Social Security withheld; "no": not
+    wages with Social Security withheld; "joint": two people's pay in one
+    deposit; "none" forgets the answer"""
+    year: int | None = None
+    """the year whose list showed the series (the Income page's by-person
+    view shows past years); absent, this year"""
+    members: list[str] | None = None
+    """a grouped row's `members` as the list showed them: the answer
+    covers those still in the row; absent, every member it has now"""
+
+
+class PaycheckSeriesAnswered(Shape):
+    ok: Literal[True]
+    key: str
+    answer: Literal["primary", "spouse", "no", "joint"] | None
 
 
 class EstimatedTax(Shape):
     year: int
+    wages_by_person: WagesByPerson | None = None
+    """the year's wages by person, for a household of two or more people:
+    its W-2 wages, or in the year in progress the pay each role has
+    received so far"""
     startup_label: str = "start-up costs"
     """what `startup_deduction` is made of: "organizational costs",
     "start-up costs" or both"""
+    profit_before_floor: float | None = None
+    """net profit less the deductions the line prints, before the floor at
+    0 that makes `taxable_profit`: negative is a loss, which the clients
+    print as one rather than "= $0" """
     loss_note: str | None = None
     """the sentence under a year that ends in a loss: whose return the
     loss lands on"""
@@ -436,6 +699,17 @@ class EstimatedTax(Shape):
     or that W-2 wages the app cannot tell to be the owner's were not
     counted so the estimate may be high; null when no W-2 wages for the
     year are on file"""
+    ss_wages_source: Literal["w2", "paychecks"] | None = None
+    """where the Social Security wages the estimate starts after came
+    from: the year's confirmed W-2s, or (the year in progress, no W-2
+    yet) the regular checks received so far from series the household
+    said are the owner's job pay with Social Security withheld; null when
+    none are counted"""
+    paycheck_series: list[PaycheckSeries] = []
+    """this year's paycheck series and the household's answer on each,
+    while their pay is what the estimate would count (the year in
+    progress, no confirmed W-2): the clients ask about each one not yet
+    answered, and let an answer be changed"""
     structure: str | None
     covers: Literal["owner", "all_members", "household"]
     household: HouseholdShare | None
@@ -477,6 +751,9 @@ class BalanceSheet(Shape):
     reconcile: list[str] = []
     """why capital and net assets differ, in the sentences every surface
     prints"""
+    questions: int = 0
+    """owner transfers waiting for the person to say whether a movement
+    recorded by hand is the same money (Capital.questions)"""
 
 
 class MileageTrip(Shape):

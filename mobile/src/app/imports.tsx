@@ -5,7 +5,7 @@
 // pipeline; everything else goes through the bulk plan.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as DocumentPicker from "expo-document-picker";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Linking, Modal, Pressable, ScrollView, StyleSheet, Text,
          TextInput, View } from "react-native";
 import PullRefresh from "../components/pull-refresh";
@@ -23,7 +23,7 @@ import { BulkJob, BulkJobStatus, bulkJobHeadline, bulkJobLive, bulkJobPoll,
          planUnplaced, YNAB_SEVERAL, ynabAllAnswered, EMPTY_LINES,
          connectionStateWords }
   from "../lib/pure";
-import { patchQuery, removeFromList } from "../lib/cache";
+import { invalidateAfterRestore, patchQuery, removeFromList } from "../lib/cache";
 import { useSession } from "../lib/session";
 import { useOwner, useSharedLock, useViewer } from "../lib/viewer";
 import { C, mmddyy } from "../lib/theme";
@@ -35,7 +35,12 @@ import { fieldA11y } from "../components/field";
 // A whole-ledger restore runs as a background job on the server — a big
 // archive takes minutes, longer than any request should be held open — so
 // the screen polls it to the end. Same words the web app uses.
-function RestoreProgressLine() {
+// The restore this app last refreshed after, by its start time: the server
+// keeps reporting a finished job, and coming back to this screen must not
+// throw the cache away again for the same one.
+let refreshedRestore: string | null = null;
+
+function RestoreProgressLine({ onDone }: { onDone: () => void }) {
   const { client } = useSession();
   const q = useQuery({
     queryKey: ["restore-progress"],
@@ -45,6 +50,18 @@ function RestoreProgressLine() {
       query.state.data && query.state.data.state !== "running" ? false : 1500,
   });
   const st = q.data;
+  // once per settled job, as the web's card: done or failed part-way, the
+  // household's data is no longer what the screens hold. An older server
+  // sends no start time; then once per visit, as before.
+  const seenHere = useRef(false);
+  useEffect(() => {
+    if (!st || (st.state !== "done" && st.state !== "error")) return;
+    const key = st.started_at ?? null;
+    if (key === null ? seenHere.current : refreshedRestore === key) return;
+    seenHere.current = true;
+    if (key !== null) refreshedRestore = key;
+    onDone();
+  }, [st, onDone]);
   if (!st || st.state === "idle") return null;
   if (st.state === "error")
     return <Text style={{ color: C.bad, fontSize: 12 }}>
@@ -210,13 +227,20 @@ function BulkJobCard({ onSettled }: { onSettled: (j: BulkJob) => void }) {
 // "2023_TaxReturn.pdf"); an XML file is always an income record — the
 // statement importer reads none, and ssa.gov hands earnings out as XML.
 const TAXDOC_RE =
-  /(?:^|[^a-z0-9])(w-?2|1099(?:-?[a-z]+)?|1040|ssa|earnings|transcript|tax[-_ ]?return)(?=[^a-z0-9]|$)/i;
-const isTaxDoc = (f: PickedFile) => TAXDOC_RE.test(f.name)
-  || /\.xml$/i.test(f.name) || /\bxml\b/i.test(f.mime ?? "");
+  /(?:^|[^a-z0-9])(w-?2|1040|ssa|earnings|transcript|tax[-_ ]?return)(?=[^a-z0-9]|$)/i;
+// A photo never goes by its name: a camera file such as "IMG_1040.JPG"
+// is not a tax form. Photos reach the plan and wait for their button.
+const PHOTO_NAME_RE = /\.(jpe?g|png|webp|gif|heic)$/i;
+const isTaxDoc = (f: PickedFile) => !PHOTO_NAME_RE.test(f.name)
+  && (TAXDOC_RE.test(f.name) || /\.xml$/i.test(f.name) || /\bxml\b/i.test(f.mime ?? ""));
 // A single export ZIP goes straight to the restore door, which streams it
 // to disk under the restore cap; the plan's analyze step reads each file
 // into memory under the much smaller statement cap.
 const isArchive = (f: PickedFile) => /\.zip$/i.test(f.name);
+// A photo in the plan (the server's kind "photo"): never imported, and
+// never read on its own. "Read as tax document" on its row hands that one
+// file to the tax card, and only that press does — the web's isPlanPhoto.
+const isPlanPhoto = (f: { kind: string }) => f.kind === "photo";
 // an export ZIP the analyze step could not read in full (the server then
 // names the restore door on its row)
 const isRestoreRow = (f: PlanFile) => f.kind === "Oikonome export ZIP"
@@ -353,6 +377,7 @@ export default function Imports() {
     for (const k of ["import-batches", "today", "transactions", "accounts"])
       qc.invalidateQueries({ queryKey: [k] });
   };
+  const restoreSettled = useCallback(() => invalidateAfterRestore(qc), [qc]);
   // undo is a mutation so a second tap while the rollback runs is
   // ignored rather than firing a second rollback, and the batch leaves
   // the list the moment the server confirms
@@ -561,7 +586,7 @@ export default function Imports() {
               CSV · OFX/QFX · Quicken QIF · a text-layer PDF statement ·
               Mint / YNAB / Monarch / Copilot / Simplifi exports ·
               {mayRestore ? " an Oikonome export ZIP to restore ·" : ""} W-2,
-              1099, 1040 and ssa.gov earnings records.
+              1040 and ssa.gov earnings records.
             </Text>
             {!owner && (
               <Text style={s.mut}>
@@ -679,7 +704,7 @@ export default function Imports() {
               learn it by picking the same archive again and being refused.
               It renders null when idle, so
               there is nothing to gate. Same shape as the web page. */}
-          <RestoreProgressLine />
+          <RestoreProgressLine onDone={restoreSettled} />
 
           <BulkJobCard onSettled={bulkSettled} />
 
@@ -777,11 +802,25 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
   const [err, setErr] = useState<string | null>(null);
   const [signFor, setSignFor] = useState<number | null>(null);
   const [destFor, setDestFor] = useState<number | null>(null);
+  // the photo rows already handed to the tax card, so one press is one read
+  const [photosRead, setPhotosRead] = useState<number[]>([]);
+  // the files the plan on screen was analysed from: its rows index into
+  // these, never into a later drop's files. A row acts on its file only
+  // while the plan is the current drop's (`current`).
+  const [analysed, setAnalysed] = useState<PickedFile[]>([]);
+  const current = analysed === files;
+  const readPhoto = (i: number) => {
+    if (!current || photosRead.includes(i) || !analysed[i]) return;
+    setPhotosRead([...photosRead, i]);
+    onTaxDocs([analysed[i]]);
+  };
   const accounts = useQuery({ queryKey: ["accounts"],
     queryFn: () => client!.accounts(), enabled: !!client });
   const analyze = useMutation({
-    mutationFn: () => client!.bulkAnalyze(files),
-    onSuccess: (p) => {
+    mutationFn: (files: PickedFile[]) => client!.bulkAnalyze(files),
+    onSuccess: (p, files) => {
+      setPhotosRead([]);
+      setAnalysed(files);
       const tax = p.files.filter((f) => f.kind === "tax document"
                                         && files[f.index]);
       if (tax.length) onTaxDocs(tax.map((f) => files[f.index]));
@@ -797,7 +836,8 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
       setPlan(rest.length ? { ...p, files: p.files.map((f) => (
         tax.includes(f) ? { ...f, action: "skip" as const } : f)) } : null);
     },
-    onError: (e) => {
+    onError: (e, files) => {
+      setPhotosRead([]);
       // one archive too large for this door: the refusal names the
       // restore door, which streams it to disk under a far larger cap
       const body = (e as { body?: { restore_door?: string } }).body;
@@ -813,7 +853,7 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
   useEffect(() => {
     if (!files.length) return;
     setErr(null);
-    analyzeRef.current();
+    analyzeRef.current(files);
   }, [files]);
   const patch = (i: number, p: Partial<PlanFile>) =>
     setPlan((pl) => pl && ({ ...pl,
@@ -878,7 +918,8 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
                                  ? C.accent : C.mut, fontSize: 18 }}
                       {...checkbox(f.action === "import", `Import ${f.name}`)}
                       onPress={() => {
-                        if (f.kind === "unsupported" || f.oversized) return;
+                        if (f.kind === "unsupported" || f.oversized
+                            || isPlanPhoto(f)) return;
                         patch(f.index, { action: f.action === "import"
                                            ? "skip" : "import" });
                       }}>
@@ -919,9 +960,23 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
                 {!f.sign_certain ? "  ⚠ unsure — verify" : ""}
               </Text>
               {f.note ? <Text style={s.mut}>{f.note}</Text> : null}
-              {isRestoreRow(f) && onRestore && files[f.index] ? (
+              {isPlanPhoto(f) && current && analysed[f.index] ? (
+                photosRead.includes(f.index) ? (
+                  <Text style={s.mut}>
+                    Opened under Tax & income document below.
+                  </Text>
+                ) : (
+                  <Text accessibilityRole="button"
+                        style={{ color: C.accent, fontSize: 12 }}
+                        onPress={() => readPhoto(f.index)}>
+                    Read as tax document
+                  </Text>
+                )
+              ) : null}
+              {isRestoreRow(f) && onRestore && current
+                && analysed[f.index] ? (
                 <Text style={{ color: C.accent, fontSize: 12 }}
-                      onPress={() => onRestore(files[f.index])}>
+                      onPress={() => onRestore(analysed[f.index])}>
                   restore it on its own
                 </Text>
               ) : null}
@@ -1339,6 +1394,8 @@ function StoredDocuments({ readOnly }: { readOnly: boolean }) {
     qc.invalidateQueries({ queryKey: ["taxdoc-w2s"] });
     qc.invalidateQueries({ queryKey: ["report", "cashflow"] });
     qc.invalidateQueries({ queryKey: ["retirement"] });
+    // a confirmed W-2 counts in a business's self-employment estimate
+    qc.invalidateQueries({ queryKey: ["esttax"] });
   };
   const failed = (title: string) => (e: unknown) => {
     Alert.alert(title, errText(e));
@@ -1447,12 +1504,17 @@ function StoredDocuments({ readOnly }: { readOnly: boolean }) {
                 ) : null}
                 <Text style={{ color: C.mut, fontSize: 11 }}>
                   {d.removed_label ?? d.stored_label}
-                  {d.whose_label ? ` · ${d.whose_label}` : ""}
+                  {/* each W-2's picker names its owner on a server that
+                      sends owner_note; older-server path: stands in for
+                      `owner_note` — the title says whose */}
+                  {d.whose_label && !d.w2s.some((w) => w.owner_note !== undefined)
+                    ? ` · ${d.whose_label}` : ""}
                   {d.filename ? ` · ${d.filename}` : ""}
                 </Text>
                 {d.w2s.map((w) => (
                   <View key={w.id} style={{ flexDirection: "row",
-                                            alignItems: "center", gap: 8 }}>
+                                            alignItems: "center", gap: 8,
+                                            flexWrap: "wrap" }}>
                     <Text style={{ color: C.mut, fontSize: 12 }}>
                       {w.year} W-2 · box 1{" "}
                       {w.box1 == null ? "unread" : money(w.box1, false)}
@@ -1461,6 +1523,27 @@ function StoredDocuments({ readOnly }: { readOnly: boolean }) {
                     <W2PersonPicker value={w.owner} disabled={readOnly || busy}
                       people={w2PeopleOf(list.data?.w2_people)}
                       onPick={(owner) => assign.mutate({ w, owner })} />
+                    {/* an owner that is not settled, in the server's
+                        words: a guess nobody confirmed (left out of the
+                        business tax estimate until then) or nobody named */}
+                    {w.owner_note ? (
+                      <Text style={{ color: C.warn, fontSize: 12 }}>
+                        {w.owner_note}</Text>
+                    ) : null}
+                    {/* nobody has said this W-2 is this person's: its
+                        wages count in no business's tax estimate until
+                        confirmed. An older server sends no owner_chosen */}
+                    {!readOnly && w.owner_chosen === false
+                      && w.owner !== "unassigned" ? (
+                      <Text style={[{ color: C.accent, fontSize: 12, padding: 4 },
+                                    busy && { opacity: 0.4 }]}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Confirm this W-2 is ${
+                              w.owner === "spouse" ? "the spouse" : "the primary earner"}'s`}
+                            onPress={() => !busy && assign.mutate(
+                              { w, owner: w.owner as W2Person })}>
+                        Confirm whose</Text>
+                    ) : null}
                   </View>
                 ))}
                 {!readOnly && (d.removable || d.restorable) && (

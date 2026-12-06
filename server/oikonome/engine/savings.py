@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import math
 
 from .. import localtime
 from .compat import as_date
@@ -44,6 +45,14 @@ def is_plan_savings_goal(g: dict) -> bool:
     goal everywhere, so the server must not read it as some other goal and
     drop the month map's and Today's Savings figures."""
     return str(g.get("name") or "").strip().lower() == "savings"
+
+
+def counts_toward_goal_cap(g) -> bool:
+    """Whether a stored goal row counts against the cap on named goals.
+    The plan's own Savings goal does not: the planner posts it beside a
+    full list of named goals, so the settings door and a restore must
+    both keep it however many named goals there are."""
+    return not (isinstance(g, dict) and is_plan_savings_goal(g))
 
 
 def goal_mode(g: dict) -> str:
@@ -759,6 +768,31 @@ def _net_by_day(conn, cfg: dict, g: dict, since: dt.date,
     return out
 
 
+# The longest span a stored plan is replayed over: a hundred years. The
+# verdict walks the plan's line day by day from its day to today on every
+# read, and the nightly only ever draws a plan from tonight or a few weeks
+# back, so no plan it wrote comes near this; a restored or hand-edited day
+# further back is no plan.
+PLAN_MAX_DAYS = 36525
+
+
+def plan_start(plan, today: dt.date) -> tuple[dt.date, float] | None:
+    """A stored plan's day and what was saved on it, or None when the pace
+    cannot replay it: a day that is not an ISO date or lies more than
+    PLAN_MAX_DAYS before `today`, a saved amount that is not a finite
+    number. The pace reader and the restore cleaner both ask here."""
+    if not isinstance(plan, dict):
+        return None
+    try:
+        plan_day = dt.date.fromisoformat(str(plan.get("day")))
+        start = float(plan.get("saved") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(start) or (today - plan_day).days > PLAN_MAX_DAYS:
+        return None
+    return plan_day, start
+
+
 def _schedule_on_pace(conn, cfg: dict, g: dict, plan: dict | None,
                       today: dt.date) -> bool | None:
     """A dated goal's verdict under its stored plan; None without one."""
@@ -769,11 +803,10 @@ def _schedule_on_pace(conn, cfg: dict, g: dict, plan: dict | None,
         return False                   # true of any plan, and of none
     if not plan:
         return None
-    try:
-        plan_day = dt.date.fromisoformat(str(plan.get("day")))
-        start = float(plan.get("saved") or 0)
-    except (TypeError, ValueError):
+    read = plan_start(plan, today)
+    if read is None:
         return None
+    plan_day, start = read
     if today <= plan_day:
         return None
     # what is saved on the plan day is read from the ledger as it is now, so
@@ -819,6 +852,16 @@ def _plan_tonight(conn, cfg: dict, g: dict, today: dt.date,
     if day < today:
         plan["quiet"] = True
     return plan, day < today
+
+
+def _funded_pct(saved: float, target: float) -> float:
+    """The share of the target saved, in tenths of a percent rounded DOWN
+    and worked in whole cents, so it reads 100 exactly when the money
+    reaches the target and never rounds up into a milestone (or a
+    "funded") the money has not crossed. Both clients and the milestone
+    mail read this one figure."""
+    saved_c, target_c = round(saved * 100), round(target * 100)
+    return min(saved_c * 1000 // target_c, 1000) / 10 if target_c else 0.0
 
 
 def progress(conn, cfg: dict, today: dt.date | None = None,
@@ -910,8 +953,7 @@ def progress(conn, cfg: dict, today: dt.date | None = None,
             "monthly_plan": round(plan, 2),
             "saved": saved, "rate_90d": rate,
             "saved_90d": round(net_90d, 2),
-            "pct": (round(min(100.0, 100 * saved / target), 1)
-                    if target > 0 else None),
+            "pct": _funded_pct(saved, target) if target > 0 else None,
             "eta": eta, "on_pace": on_pace, "contributed_90d": contributed,
             "plan_only": False,
             "needs_account": False,

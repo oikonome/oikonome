@@ -208,6 +208,15 @@
       "metadata": [],
       "name": "side",
       "required": false
+     },
+     {
+      "alias": "person",
+      "annotation": "<class 'str'>",
+      "default": "''",
+      "kind": "Query",
+      "metadata": [],
+      "name": "person",
+      "required": false
      }
     ],
     "request": null,
@@ -518,6 +527,15 @@
       "kind": "Query",
       "metadata": [],
       "name": "side",
+      "required": false
+     },
+     {
+      "alias": "person",
+      "annotation": "<class 'str'>",
+      "default": "''",
+      "kind": "Query",
+      "metadata": [],
+      "name": "person",
       "required": false
      }
     ],
@@ -1269,6 +1287,24 @@
       "kind": "Query",
       "metadata": [],
       "name": "offset",
+      "required": false
+     },
+     {
+      "alias": "picker",
+      "annotation": "<class 'bool'>",
+      "default": "False",
+      "kind": "Query",
+      "metadata": [],
+      "name": "picker",
+      "required": false
+     },
+     {
+      "alias": "person",
+      "annotation": "<class 'str'>",
+      "default": "''",
+      "kind": "Query",
+      "metadata": [],
+      "name": "person",
       "required": false
      }
     ],
@@ -5103,6 +5139,15 @@
       "metadata": [],
       "name": "date",
       "required": false
+     },
+     {
+      "alias": "by",
+      "annotation": "<class 'str'>",
+      "default": "''",
+      "kind": "Query",
+      "metadata": [],
+      "name": "by",
+      "required": false
      }
     ],
     "request": null,
@@ -7120,6 +7165,24 @@
       "kind": "Query",
       "metadata": [],
       "name": "month",
+      "required": false
+     },
+     {
+      "alias": "person",
+      "annotation": "<class 'str'>",
+      "default": "''",
+      "kind": "Query",
+      "metadata": [],
+      "name": "person",
+      "required": false
+     },
+     {
+      "alias": "income",
+      "annotation": "<class 'bool'>",
+      "default": "False",
+      "kind": "Query",
+      "metadata": [],
+      "name": "income",
       "required": false
      }
     ],
@@ -10015,6 +10078,94 @@
    "summary": null,
    "tags": [],
    "unique_id": "debt_plan_save_api_api_debt_plan_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "debt_same_payment_api"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "debt_same_payment_api"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "debt_same_payment_api",
+   "operation_id": null,
+   "path": "/api/debt-plan/same-payment",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "debt_same_payment_api_api_debt_plan_same_payment_post"
   },
   {
    "dependant": {
@@ -16972,6 +17123,113 @@
     "body": [],
     "call": {
      "module": "oikonome.web.api",
+     "qualname": "equity_pairing_answer"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "entity_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "entity_id",
+      "required": true
+     },
+     {
+      "alias": "movement_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "movement_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "equity_pairing_answer"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "equity_pairing_answer",
+   "operation_id": null,
+   "path": "/api/business/entities/{entity_id}/equity/{movement_id}/pairing",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "equity_pairing_answer_api_business_entities__entity_id__equity__movement_id__pairing_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
      "qualname": "business_suggestions"
     },
     "cookie": [],
@@ -17883,6 +18141,94 @@
    "summary": null,
    "tags": [],
    "unique_id": "se_estimated_tax_api_business_entities__entity_id__estimated_tax_get"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "se_paycheck_series"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "se_paycheck_series"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "se_paycheck_series",
+   "operation_id": null,
+   "path": "/api/business/paycheck-series",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "se_paycheck_series_api_business_paycheck_series_post"
   },
   {
    "dependant": {
@@ -19542,6 +19888,2318 @@
    "summary": null,
    "tags": [],
    "unique_id": "notify_test_api_api_notify_test_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_list"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_list"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "GET"
+   ],
+   "name": "people_list",
+   "operation_id": null,
+   "path": "/api/people",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_list_api_people_get"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_add"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_add"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_add",
+   "operation_id": null,
+   "path": "/api/people",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_add_api_people_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_order"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_order"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_order",
+   "operation_id": null,
+   "path": "/api/people/order",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_order_api_people_order_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_roles"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.api",
+       "qualname": "_people_rate"
+      },
+      "cookie": [],
+      "dependencies": [
+       {
+        "background": null,
+        "body": [
+         {
+          "alias": "body",
+          "annotation": "<class 'dict'>",
+          "default": "PydanticUndefined",
+          "kind": "Body",
+          "metadata": [],
+          "name": "body",
+          "required": true
+         }
+        ],
+        "call": {
+         "module": "oikonome.web.fields",
+         "qualname": "json_fields"
+        },
+        "cookie": [],
+        "dependencies": [],
+        "header": [],
+        "name": "body",
+        "path": [],
+        "query": [],
+        "request": null,
+        "response": null,
+        "scope": "None",
+        "use_cache": true
+       }
+      ],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_roles"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_roles",
+   "operation_id": null,
+   "path": "/api/people/roles",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "module": "oikonome.web.api",
+      "qualname": "_people_rate"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_roles_api_people_roles_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "txn_people_set"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        600,
+        "txn_people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "txn_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "txn_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "txn_people_set"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "txn_people_set",
+   "operation_id": null,
+   "path": "/api/transactions/{txn_id:path}/people",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       600,
+       "txn_people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "txn_people_set_api_transactions__txn_id__people_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "txn_people_clear"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        600,
+        "txn_people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "txn_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "txn_id",
+      "required": true
+     }
+    ],
+    "query": [
+     {
+      "alias": "line",
+      "annotation": "<class 'int'>",
+      "default": "0",
+      "kind": "Query",
+      "metadata": [],
+      "name": "line",
+      "required": false
+     }
+    ],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "txn_people_clear"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "DELETE"
+   ],
+   "name": "txn_people_clear",
+   "operation_id": null,
+   "path": "/api/transactions/{txn_id:path}/people",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       600,
+       "txn_people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "txn_people_clear_api_transactions__txn_id__people_delete"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_rules"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_rules"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "GET"
+   ],
+   "name": "people_rules",
+   "operation_id": null,
+   "path": "/api/people/rules",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_rules_api_people_rules_get"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_rule_set"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.api",
+       "qualname": "_people_rate"
+      },
+      "cookie": [],
+      "dependencies": [
+       {
+        "background": null,
+        "body": [
+         {
+          "alias": "body",
+          "annotation": "<class 'dict'>",
+          "default": "PydanticUndefined",
+          "kind": "Body",
+          "metadata": [],
+          "name": "body",
+          "required": true
+         }
+        ],
+        "call": {
+         "module": "oikonome.web.fields",
+         "qualname": "json_fields"
+        },
+        "cookie": [],
+        "dependencies": [],
+        "header": [],
+        "name": "body",
+        "path": [],
+        "query": [],
+        "request": null,
+        "response": null,
+        "scope": "None",
+        "use_cache": true
+       }
+      ],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_rule_set"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_rule_set",
+   "operation_id": null,
+   "path": "/api/people/rules",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "module": "oikonome.web.api",
+      "qualname": "_people_rate"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_rule_set_api_people_rules_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_rule_enabled"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "rule_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "rule_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_rule_enabled"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_rule_enabled",
+   "operation_id": null,
+   "path": "/api/people/rules/{rule_id}/enabled",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_rule_enabled_api_people_rules__rule_id__enabled_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_rule_seen"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "rule_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "rule_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_rule_seen"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_rule_seen",
+   "operation_id": null,
+   "path": "/api/people/rules/{rule_id}/seen",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_rule_seen_api_people_rules__rule_id__seen_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_rule_delete"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "rule_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "rule_id",
+      "required": true
+     }
+    ],
+    "query": [
+     {
+      "alias": "version",
+      "annotation": "<class 'str'>",
+      "default": "''",
+      "kind": "Query",
+      "metadata": [],
+      "name": "version",
+      "required": false
+     }
+    ],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_rule_delete"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "DELETE"
+   ],
+   "name": "people_rule_delete",
+   "operation_id": null,
+   "path": "/api/people/rules/{rule_id}",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_rule_delete_api_people_rules__rule_id__delete"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_accounts"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_accounts"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "GET"
+   ],
+   "name": "people_accounts",
+   "operation_id": null,
+   "path": "/api/people/accounts",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_accounts_api_people_accounts_get"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "account_person_set"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.api",
+       "qualname": "_people_rate"
+      },
+      "cookie": [],
+      "dependencies": [
+       {
+        "background": null,
+        "body": [
+         {
+          "alias": "body",
+          "annotation": "<class 'dict'>",
+          "default": "PydanticUndefined",
+          "kind": "Body",
+          "metadata": [],
+          "name": "body",
+          "required": true
+         }
+        ],
+        "call": {
+         "module": "oikonome.web.fields",
+         "qualname": "json_fields"
+        },
+        "cookie": [],
+        "dependencies": [],
+        "header": [],
+        "name": "body",
+        "path": [],
+        "query": [],
+        "request": null,
+        "response": null,
+        "scope": "None",
+        "use_cache": true
+       }
+      ],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "account_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "account_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "account_person_set"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "account_person_set",
+   "operation_id": null,
+   "path": "/api/accounts/{account_id}/person",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "module": "oikonome.web.api",
+      "qualname": "_people_rate"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "account_person_set_api_accounts__account_id__person_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_card_users"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_card_users"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "GET"
+   ],
+   "name": "people_card_users",
+   "operation_id": null,
+   "path": "/api/people/card-users",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_card_users_api_people_card_users_get"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_card_user_set"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_card_user_set"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_card_user_set",
+   "operation_id": null,
+   "path": "/api/people/card-users",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_card_user_set_api_people_card_users_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_amazon_accounts"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_amazon_accounts"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "GET"
+   ],
+   "name": "people_amazon_accounts",
+   "operation_id": null,
+   "path": "/api/people/amazon-accounts",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_amazon_accounts_api_people_amazon_accounts_get"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_amazon_account_set"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.api",
+       "qualname": "_people_rate"
+      },
+      "cookie": [],
+      "dependencies": [
+       {
+        "background": null,
+        "body": [
+         {
+          "alias": "body",
+          "annotation": "<class 'dict'>",
+          "default": "PydanticUndefined",
+          "kind": "Body",
+          "metadata": [],
+          "name": "body",
+          "required": true
+         }
+        ],
+        "call": {
+         "module": "oikonome.web.fields",
+         "qualname": "json_fields"
+        },
+        "cookie": [],
+        "dependencies": [],
+        "header": [],
+        "name": "body",
+        "path": [],
+        "query": [],
+        "request": null,
+        "response": null,
+        "scope": "None",
+        "use_cache": true
+       }
+      ],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_amazon_account_set"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_amazon_account_set",
+   "operation_id": null,
+   "path": "/api/people/amazon-accounts",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "module": "oikonome.web.api",
+      "qualname": "_people_rate"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_amazon_account_set_api_people_amazon_accounts_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_edit"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "person_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "person_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_edit"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_edit",
+   "operation_id": null,
+   "path": "/api/people/{person_id}",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_edit_api_people__person_id__post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_archive"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "person_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "person_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_archive"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_archive",
+   "operation_id": null,
+   "path": "/api/people/{person_id}/archive",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_archive_api_people__person_id__archive_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_unarchive"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "person_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "person_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_unarchive"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "people_unarchive",
+   "operation_id": null,
+   "path": "/api/people/{person_id}/unarchive",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_unarchive_api_people__person_id__unarchive_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "people_remove"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        120,
+        "people",
+        3600
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "person_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "person_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "people_remove"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "DELETE"
+   ],
+   "name": "people_remove",
+   "operation_id": null,
+   "path": "/api/people/{person_id}",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       120,
+       "people",
+       3600
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "people_remove_api_people__person_id__delete"
   }
  ],
  "included_routers": [
@@ -19638,6 +22296,41 @@
    ],
    "/api/import/bulk/jobs/current",
    "/api/import/bulk/jobs/{job_id}"
+  ],
+  [
+   [
+    "POST"
+   ],
+   "/api/people/order",
+   "/api/people/{person_id}"
+  ],
+  [
+   [
+    "POST"
+   ],
+   "/api/people/roles",
+   "/api/people/{person_id}"
+  ],
+  [
+   [
+    "POST"
+   ],
+   "/api/people/rules",
+   "/api/people/{person_id}"
+  ],
+  [
+   [
+    "POST"
+   ],
+   "/api/people/card-users",
+   "/api/people/{person_id}"
+  ],
+  [
+   [
+    "POST"
+   ],
+   "/api/people/amazon-accounts",
+   "/api/people/{person_id}"
   ]
  ]
 }

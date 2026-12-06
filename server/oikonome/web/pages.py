@@ -213,6 +213,7 @@ def classify(user: dict = Depends(_user()), account_id: str = Form(...),
     try:
         # the legacy form door, same rules as /api/accounts/classify: one
         # transaction, the account row locked, and forecast.pin_refusal
+        # read on the type this save writes
         with budget.config_txn(conn) as cfg:
             row = conn.execute(
                 "SELECT entity_id FROM accounts WHERE id=%s FOR UPDATE",
@@ -223,7 +224,7 @@ def classify(user: dict = Depends(_user()), account_id: str = Form(...),
             # the one rule every pin door answers with
             if primary_checking:
                 from ..engine import forecast as _forecast
-                why = _forecast.pin_refusal(conn, cfg, account_id)
+                why = _forecast.pin_refusal_as(conn, cfg, account_id, typ)
                 if why:
                     return RedirectResponse("/accounts?msg=" + quote(why),
                                             status_code=303)
@@ -1016,9 +1017,11 @@ def set_balance(user: dict = Depends(_user()), account_id: str = Form(...),
                            else None)
                 except ValueError:
                     val = None
-            conn.execute("UPDATE accounts SET balance_current=%s, "
-                         "balance_available=%s, updated_at=now() WHERE id=%s",
-                         (val, val, account_id))
+            # the JSON door's reading: a card's or a loan's is the
+            # amount owed whatever sign was typed
+            from .bulk_import import set_manual_balance
+            with conn.transaction():
+                set_manual_balance(conn, account_id, val)
     finally:
         conn.close()
     return RedirectResponse("/accounts", status_code=303)
@@ -2284,7 +2287,26 @@ def upload_text(data: bytes) -> str:
     if "\x00" in text:
         raise ValueError("this file contains NUL characters, so it isn't "
                          "plain text — export it again as a UTF-8 CSV")
-    return text
+    return cr_records_as_lf(text)
+
+
+def cr_records_as_lf(text: str) -> str:
+    """A file whose records end in a bare CR (an old Mac export, Excel for
+    Mac's "CSV (Macintosh)") with its record ends as LF; any other file as
+    it came.
+
+    Only a file with no LF at all is read this way, and only the CRs
+    outside a quoted field are turned: the bytes inside a field are what an
+    import's row id is computed from, so a CRLF or LF file must reach the
+    importers exactly as an earlier build read it, or re-importing it would
+    land every multi-line row a second time under a new id."""
+    if "\n" in text or "\r" not in text:
+        return text
+    # split on the quote character, the even pieces are outside quotes (a
+    # doubled "" inside a field closes and reopens, landing back inside)
+    parts = text.split('"')
+    parts[::2] = [p.replace("\r", "\n") for p in parts[::2]]
+    return '"'.join(parts)
 
 
 def _stash_csv(conn, account_id: str, amount_sign: str, filename: str,
@@ -2729,8 +2751,8 @@ def import_write(conn, tenant_id=None, *, ledger_locks: bool = True):
             if not erasure.push_may_write(conn, tenant_id):
                 raise HTTPException(409, IMPORT_ERASED_MSG)
             if ledger_locks:
-                from .bulk_import import hold_ledger_write_locks
-                hold_ledger_write_locks(conn)
+                from .bulk_import import hold_ledger_write_locks_for_request
+                hold_ledger_write_locks_for_request(conn)
             yield True
 
 
@@ -2884,10 +2906,11 @@ def _run_mapped_import_unlocked(conn, token: str, cols: dict) -> dict:
         # transaction, so a refusal below takes the new account back too;
         # the ledger locks first, as the upload door takes them
         from .bulk_import import (AccountChoiceNeeded,
-                                  hold_ledger_write_locks, import_named)
+                                  hold_ledger_write_locks_for_request,
+                                  import_named)
         try:
             with conn.transaction():
-                hold_ledger_write_locks(conn)
+                hold_ledger_write_locks_for_request(conn)
                 return import_named(conn, typed, sign, run)[1][0]
         except AccountChoiceNeeded as e:
             # the name now leads to two cards sharing a last four: only

@@ -86,7 +86,7 @@ class OverruledRowKeysOnItsLineTests(unittest.TestCase):
             "WHERE raw_merchant = %s", (raw,)).fetchall()]
 
     def _cells(self, txn_id):
-        """What the row now says its payee is, and what it used to say —
+        """What the row says its payee is, and the name it set aside —
         read the way any other module reads it, by hand."""
         return dict(self.conn.execute(
             "SELECT COALESCE(merchant_name, name) AS payee, merchant_name, "

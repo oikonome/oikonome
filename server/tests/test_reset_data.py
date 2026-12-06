@@ -24,7 +24,7 @@ class ResetDataTests(unittest.TestCase):
             for conn in (a, b):
                 write_config(conn)
                 add_txn(conn, TODAY, 50.0, "KROGER", account="chk")
-                add_bill(conn, "HARBOR RIDGE MORTGAGE", 1150.00,
+                add_bill(conn, "BRINDLEMOOR MORTGAGE", 1150.00,
                          next_due=dt.date(2026, 8, 1))
             counts = reset.reset_tenant_data(self._tid(a))
             self.assertGreater(sum(counts.values()), 0)

@@ -4,8 +4,10 @@ suspension is total, and the console's per-tenant suspend/sync actions
 audit what they did."""
 
 import os
+import sys
 import unittest
 import uuid
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
@@ -233,6 +235,69 @@ class DemoResetTests(unittest.TestCase):
             self.assertGreater(rec["n"], 0)
         finally:
             admin.close()
+
+    def test_a_reset_given_years_regenerates_that_many_and_keeps_them(self):
+        """`--years` is honoured the way `--seed` is: the value given wins
+        over the stored one and becomes the stored one, so the hourly
+        reset (which gives none) replays the shorter household."""
+        from oikonome import cli, demo
+        from oikonome.engine import budget
+
+        def stored():
+            conn = tenancy.tenant_connect(self.first["tenant_id"])
+            try:
+                return budget.load_config(conn).get("demo_years")
+            finally:
+                conn.close()
+
+        self.assertEqual(stored(), 2)
+        r = demo.reset(years=1)
+        self.assertEqual(r["years"], 1)
+        self.assertLess(r["transactions"], self.first["transactions"])
+        self.assertEqual(stored(), 1)
+        again = demo.reset()
+        self.assertEqual(again["years"], 1)
+        self.assertEqual(again["transactions"], r["transactions"])
+        # the command line gives none unless the operator typed one
+        seen = {}
+        with mock.patch.object(demo, "reset", side_effect=lambda **kw: (
+                seen.update(kw), {"ok": True})[1]):
+            with mock.patch("builtins.print"):
+                with mock.patch.object(sys, "argv",
+                                       ["oikonome", "demo-reset"]):
+                    cli.main()
+                self.assertIsNone(seen["years"])
+                with mock.patch.object(
+                        sys, "argv",
+                        ["oikonome", "demo-reset", "--years", "3"]):
+                    cli.main()
+                self.assertEqual(seen["years"], 3)
+
+    def test_reset_rewrites_the_same_two_people_and_their_answers(self):
+        from oikonome import demo
+
+        from .test_demo_household import (assert_demo_people,
+                                          demo_people_answers)
+        tid = self.first["tenant_id"]
+        conn = tenancy.tenant_connect(tid)
+        try:
+            before = demo_people_answers(conn)
+            # a visitor's person, gone after the reset
+            conn.execute("INSERT INTO household_members (name, colour, sort) "
+                         "VALUES ('Visitor', '#123456', 9)")
+        finally:
+            conn.close()
+        demo.reset()
+        conn = tenancy.tenant_connect(tid)
+        try:
+            after = demo_people_answers(conn)
+            total = conn.execute("SELECT count(*) AS n FROM "
+                                 "household_members").fetchone()["n"]
+        finally:
+            conn.close()
+        self.assertEqual(total, 2)
+        assert_demo_people(self, after)
+        self.assertEqual(after, before)
 
     def _login_row(self, admin):
         return admin.execute(

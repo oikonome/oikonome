@@ -106,6 +106,7 @@ export default function Debt() {
   const [opened, setOpened] = useState<Draft | null>(null);
   const noAccounts = useNoAccounts();
   const [err, setErr] = useState<string | null>(null);
+  const [sameErr, setSameErr] = useState<{ id: string; text: string } | null>(null);
   const save = useMutation({
     // The server replaces the whole plan, and the draft is a copy from
     // when this page loaded: another device may have saved since. Read
@@ -137,6 +138,20 @@ export default function Debt() {
     },
     onError: (e) => setErr(errText(e)),
   });
+  // the answer to "Two bills pay this loan — same payment?" lives on the
+  // bills, not in the plan: it is written at once and leaves any unsaved
+  // what-if on the page as it was
+  const sameAnswer = useMutation({
+    mutationFn: (v: { account_id: string; bills: string[]; same: boolean | null }) =>
+      api.debtSamePayment(v),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["debt-plan"] }); setSameErr(null); },
+    // a refusal means the bills changed since this page loaded: show
+    // the server's sentence beside the question and read the plan again
+    onError: (e, v) => {
+      setSameErr({ id: v.account_id, text: errText(e) });
+      qc.invalidateQueries({ queryKey: ["debt-plan"] });
+    },
+  });
 
   // A failed what-if leaves q.data empty (placeholderData only covers the
   // pending fetch), and every control lives under `r`. Keep the last plan
@@ -165,6 +180,8 @@ export default function Debt() {
   // walks at a typical rate or an estimated minimum
   const owed = plan.starting;
   const guessed = live.filter((d) => d.estimated).length;
+  // debts walked at a linked bill's pace rather than their minimum
+  const byBill = live.filter((d) => d.payment_source === "bills");
   const extraStr = extra ?? String(r.extra_monthly);
   const d = draft ?? draftOf(r.debts);
   const unsaved = method !== r.saved.method || r.extra_monthly !== r.saved.extra_monthly
@@ -255,11 +272,17 @@ export default function Debt() {
             {viewer ? "." : " — add the APR and minimum below for an exact date."}
           </div>
         ) : null}
+        {/* typed-in loans that share a name: the server's words */}
+        {r.loan_name_note && (
+          <div className="sub warn" style={{ marginTop: ".4rem" }}>
+            {r.loan_name_note}</div>)}
         <div className="grid cols3" style={{ gap: ".6rem", marginTop: ".8rem" }}>
           <div className="tile">
             <div className="sub">Paying monthly</div>
             <div className="kpi sm">{money(plan.monthly)}</div>
-            <div className="sub">every minimum + {money(plan.extra)} extra</div>
+            {/* the server's words: every minimum, each loan a bill pays
+                faster, and the extra on top of it */}
+            <div className="sub">{r.paying_line}</div>
           </div>
           <div className="tile">
             <div className="sub">Interest to pay{r.estimated ? " (estimated)" : ""}</div>
@@ -267,7 +290,7 @@ export default function Debt() {
             <div className="kpi sm">{money(plan.total_interest)}</div>
             <div className={`sub ${(r.saves_vs_minimums ?? 0) > 0 ? "pos" : ""}`}>
               {r.saves_vs_minimums !== null && r.saves_vs_minimums > 0
-                ? (r.extra_monthly > 0
+                ? (r.extra_monthly > 0 || byBill.length > 0
                   ? `saves ${money(r.saves_vs_minimums)} vs minimums only`
                   : `saves ${money(r.saves_vs_minimums)} by moving each paid-off minimum on`)
                 : base.debt_free
@@ -338,7 +361,7 @@ export default function Debt() {
       <div className="card stickyhead">
         <h2>In payoff order</h2>
         {/* .debt-table + c-*: at phone width each debt restacks into a
-            small grid (index.css) — eight columns with two inputs used to
+            small grid (index.css) — eight columns with two inputs would
             scroll the APR box half out of the card */}
         <table className="debt-table">
           <thead><tr>
@@ -357,7 +380,34 @@ export default function Debt() {
                       keeps a readable column instead of one word a line */}
                   <td className="c-name" style={{ minWidth: "10rem" }}>{x.name}{x.mask ? <span className="mut"> ···{x.mask}</span> : null}
                     <div className="sub">{x.institution ? `${x.institution} · ` : ""}{KIND[x.kind]}
-                      {x.origin === "hand_entered" ? " · entered on Net Worth" : ""}</div></td>
+                      {x.origin === "hand_entered" ? " · entered on Net Worth" : ""}</div>
+                    {x.same_payment ? (() => {
+                      const sp = x.same_payment;
+                      const send = (same: boolean | null) => sameAnswer.mutate(
+                        { account_id: x.id, bills: sp.bills, same });
+                      return (
+                        <div style={{ marginTop: ".35rem", maxWidth: "24rem" }}>
+                          {sp.question ? <div>{sp.question}</div> : null}
+                          <div className="sub">{sp.words}</div>
+                          {viewer ? null : sp.question ? (
+                            <div style={{ display: "flex", gap: ".4rem", flexWrap: "wrap",
+                                          marginTop: ".3rem" }}>
+                              <button type="button" className="btn" disabled={sameAnswer.isPending}
+                                      onClick={() => send(true)}>Same payment</button>
+                              <button type="button" className="btn" disabled={sameAnswer.isPending}
+                                      onClick={() => send(false)}>Separate payments</button>
+                            </div>
+                          ) : (
+                            <button type="button" className="linklike" disabled={sameAnswer.isPending}
+                                    aria-label={`Change the answer for ${x.name}`}
+                                    onClick={() => send(null)}>Change</button>
+                          )}
+                          {sameErr?.id === x.id
+                            ? <div className="sub" role="alert" style={{ color: "var(--bad)" }}>{sameErr.text}</div>
+                            : null}
+                        </div>
+                      );
+                    })() : null}</td>
                   <td className="num c-bal">{money(x.balance)}</td>
                   <td className="num c-apr">
                     {viewer ? x.apr.toFixed(2) : (
@@ -380,6 +430,10 @@ export default function Debt() {
                              style={{ width: "5.5rem" }}
                              onChange={(e) => setRow(x.id, { min_payment: e.target.value })} />)}
                     <div className="sub">{MIN_FROM[x.min_basis]}</div>
+                    {x.payment_source === "bills"
+                      ? <div className="sub">paying {money(x.payment)} {x.payment_from}</div>
+                      : null}
+                    {x.payment_note ? <div className="sub">{x.payment_note}</div> : null}
                     {x.kind === "mortgage" && x.payment_reported != null
                       ? <div className="sub">Reported payment incl. escrow {money(x.payment_reported)}</div>
                       : null}

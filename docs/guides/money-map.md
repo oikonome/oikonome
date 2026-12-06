@@ -41,7 +41,9 @@ Each row is `label · actual / budget · delta`:
   `$X still due` — this month's bills not yet paid and any bill late
   from an earlier month; a month that is over says how it came out
   (`$X not paid`, `$Y under plan`, `over plan by $Y`), and a running
-  month says `over plan by $Y` once it is; its caption names
+  month says `over plan by $Y` once it is; a running Year adds
+  its table's parts between those figures, `$N not paid in earlier
+  months` and `$Y under plan`; its caption names
   what posted (with its awaiting part, and for the running month the
   plan), and **How this
   adds up** under it opens a small table of the parts, each with its

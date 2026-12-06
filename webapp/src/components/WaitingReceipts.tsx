@@ -8,6 +8,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
+import { prepareReceiptFile } from "../receiptFile";
 import { api, errText, mmdd, money, type WaitingReceipts as Waiting,
          type WaitingReceipt } from "../api/client";
 import { patchList, removeFromList } from "../api/cache";
@@ -25,7 +26,11 @@ export function SnapReceiptButton({ label = "📷 Receipt" }:
                                   { label?: string }) {
   const qc = useQueryClient();
   const snap = useMutation({
-    mutationFn: (f: File) => api.receiptSnap(f),
+    // shrunk first where the server would refuse it as it is (a camera's
+    // full-size photo, a HEIC); a file that cannot be made to fit is
+    // explained by the toast below instead of uploaded
+    mutationFn: async (f: File) =>
+      api.receiptSnap(await prepareReceiptFile(f)),
     // the door answers with the whole waiting list — seed it, so the new
     // receipt (and its "reading…" state) is on screen now
     onSuccess: (r) => {

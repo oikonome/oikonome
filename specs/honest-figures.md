@@ -76,9 +76,9 @@ payloads are unchanged.
 
 ## The plan's income is one figure
 
-The Budget page's header counted this month's paychecks while the
-planner counted the figure typed in its box, so the two showed different
-incomes and different excess figures.
+A Budget header that counts this month's paychecks while the planner
+counts the figure typed in its box shows two different incomes and two
+different excess figures.
 
 - `budget.month_status` decides the month's income once and names its
   source in `income_source`: `paychecks` (landed plus still due),
@@ -93,6 +93,32 @@ incomes and different excess figures.
 - There is no household switch to plan on a typed figure over tracked
   paychecks: a setting that changes which number every reader counts
   is a new decision point, and two of them is how the figures drifted.
+
+### The paychecks still due are sized once
+
+A check still due this month is never sized at the series' newest
+deposit as it stands: if that deposit carried a bonus, every reader
+would count the bonus again in the next check. For an invented household
+paid $2,000 every other week whose first check came as $2,900, Today's
+"paychecks still due" and the month-end figure beside it would read
+$2,900 where the cash timeline on the same card walks $2,000, and by
+category the month's income would read $5,800 where $4,900 is coming.
+
+- **The one function**: `budget._month_income_parts` sizes each check
+  still due at `budget.regular_check_amount` — the series' latest
+  deposit less the part `forecast.check_overages` calls a bonus, the
+  planned amount for a series with no deposit. Nothing else sizes a due
+  check: `month_status` (`income`, `income_expected`, the one number's
+  income leg), `budget.expected_income_remaining` (the ledger header and
+  the reports' "still due") and Today's and the email's
+  `income_due_total` and `after_cards_bills_paychecks` all read its
+  `expected`. A check posted pending and not yet in the balance stays
+  at the pending deposit's own amount.
+- **Clients** print the figures as sent; none sizes a check.
+- **Older client, stale tab**: the same keys carry the new figure;
+  nothing to migrate.
+- **Restore**: nothing stored. A closed month is what landed and has no
+  still-due half.
 
 ### A plan with no income still prints its line
 
@@ -162,7 +188,7 @@ income an ordinary month brings, and a typed figure always wins.
   server's figure for the state the planner opened in — `savings_monthly`
   when it was seeded from history, `savings_suggested` when it opened on a
   saved plan — until the person types. Neither client works the figure
-  out, and typing in another box no longer moves it; the excess line
+  out, and typing in another box does not move it; the excess line
   (the planner's one allowed preview) shows what the typed plan leaves.
   A typed figure, or a stored "Savings" goal (a stored $0 included), is
   never replaced: the suggestion is then offered beside the box with
@@ -181,11 +207,11 @@ income an ordinary month brings, and a typed figure always wins.
 
 ### Bills & Income prints the same income
 
-Bills & Income printed an income of its own — a nine-month average of
-what landed, `recurring_load`'s `income_monthly` — and "Left for spending
-& savings" as that average minus the bills, worked out on the page. With
-an invented household: Budget and Today said "$6,000 in → $2,500 bills →
-$2,000 to spend → $1,500 excess" while Bills said "Income $7,400" and
+Bills & Income prints no income of its own — not a nine-month average of
+what landed (`recurring_load`'s `income_monthly`), and no "Left for
+spending & savings" worked out on the page from it. For an invented
+household that would have Budget and Today say "$6,000 in → $2,500 bills
+→ $2,000 to spend → $1,500 excess" while Bills says "Income $7,400" and
 "Left $4,900".
 
 The page shows the plan's income, and "left" is the
@@ -254,7 +280,13 @@ one rule, and a device clock that is not the household's day.
 - **The one function**: `api_bills.due_words(row, today, live=…)`, counted
   from the household's day (`localtime.now_local`), sends on each row of
   `GET /api/bills`: `due_label` (the Due column: "today", "tomorrow", else
-  MM/DD/YY), `due_text` (the countdown: "due today", "due tomorrow",
+  MM/DD/YY; a bill — not a paycheck — due on a weekend or a bank holiday
+  adds the day it posts, "tomorrow · posts 11/30", from
+  `forecast.bill_landing`, the day the cash timeline walks it on — said
+  only of an occurrence the forecast walks, `api_bills.walked_bill_days`
+  over `budget.upcoming_bill_occurrences` within the forecast's horizon
+  (`forecast.HORIZON_DAYS`), so a bill paid this cycle, left out of the
+  budget or due past the horizon names no posting day), `due_text` (the countdown: "due today", "due tomorrow",
   "in 12 days", "1 day late", "3 days late"; income says "today" /
   "tomorrow"), `due_tone` (`late`, `withdrawn` — late with the charge taken
   back by the bank feed — `soon` within three days, else `ok`) and
@@ -287,11 +319,12 @@ one rule, and a device clock that is not the household's day.
 
 ## A closed month shows its own figures
 
-Stepping back to a past month on Bills & Income kept today's headline
-(today's bill load and income), "next 7 days", today's offers and the
-next five weeks' calendar above that month's paid list; Budget history,
-the past-month page and the monthly report printed three different
-"bills" figures for one month with nothing saying which was which.
+Stepping back to a past month on Bills & Income must not keep today's
+headline (today's bill load and income), "next 7 days", today's offers
+and the next five weeks' calendar above that month's paid list; and
+Budget history, the past-month page and the monthly report must not
+print different "bills" figures for one month with nothing saying which
+is which.
 
 A closed month shows its frozen figures everywhere,
 and each bills total says its basis where two could be confused.
@@ -407,7 +440,7 @@ paycheck, and a card's payment labelled by the card's nickname and
   (`plannerAtRest`, web and phone twins: income, out, saved and excess
   each within rounding of `plan_line`), both clients print the plan line's
   whole dollars and shares; once something is typed away from it they
-  print the live figures. The "Everything else" line no longer says the
+  print the live figures. The "Everything else" line never says the
   rest "flows to savings" beside "Excess cash … stays in checking".
 - **Budget history**: the month still running carries `status_text` "so
   far" (it is re-frozen nightly until it closes). The backfill reaches

@@ -14,8 +14,8 @@ import { EmptyState, FailedLine, StaleLine } from "../components/loaded";
 import Sheet from "../components/sheet";
 import TxnRow from "../components/txn-row";
 import { Card, H, KV, Pill, Note } from "../components/ui";
-import { errText, setBillPrefill, setHandedOffTxn, type Bill, type BillsData, type BillsHistoryData,
-         type Proposal } from "../lib/api";
+import { ApiError, errText, setBillPrefill, setHandedOffTxn, type Bill, type BillsData, type BillsHistoryData,
+         PICKER_ROWS, type Proposal } from "../lib/api";
 import { patchDismissedHint, patchList, patchQueries, patchQuery,
          removeFromList } from "../lib/cache";
 import { cadenceFields, cadencePick, onSeveralDays, severalDaysWords,
@@ -115,6 +115,15 @@ export default function BillHistory() {
         (b) => b.payee === payee, { hint_dismissed: r.dismissed });
       patchDismissedHint(qc, String(payee), r.dismissed);
       qc.invalidateQueries({ queryKey: ["bills"], refetchType: "none" });
+    },
+    onError: (e) => {
+      Alert.alert("Couldn't update the flag", errText(e));
+      // no bill holds this name any more (renamed or deleted elsewhere):
+      // reload both lists so the screen stops offering it
+      if (e instanceof ApiError && e.status === 404) {
+        qc.invalidateQueries({ queryKey: ["payee-history", payee] });
+        qc.invalidateQueries({ queryKey: ["bills"] });
+      }
     },
   });
   // a decided proposal leaves both lists now (the server has committed
@@ -442,11 +451,12 @@ function MergeInto({ payee, inUse }: { payee: string; inUse?: boolean }) {
     return () => clearTimeout(id);
   }, [pick]);
   const cands = useQuery({ queryKey: ["merchants", pickQ, "count"],
-                           queryFn: () => client!.merchantCatalog(pickQ, "count"),
+                           queryFn: () => client!.merchantCatalog(pickQ, "count",
+                             { limit: PICKER_ROWS, picker: true }),
                            enabled: !!client && open && pickQ.length > 0,
                            placeholderData: (prev) => prev });
   const options = (cands.data?.merchants ?? [])
-    .filter((m) => m.display !== payee).slice(0, 8);
+    .filter((m) => m.display !== payee).slice(0, PICKER_ROWS - 1);
   // The merge renames what ledger rows display. A bill can carry a name of
   // its own that no row shows, and the rename door has nothing to move for
   // it, so the control only appears for a name the ledger displays. A

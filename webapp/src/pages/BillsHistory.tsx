@@ -6,7 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { api, errText, mmdd, money as money$, type BillsData, type BillsHistoryData,
-         catLabel, promptCategoryName, proposalSuperseded, toast } from "../api/client";
+         catLabel, PICKER_ROWS, promptCategoryName, proposalSuperseded, toast } from "../api/client";
 import { invalidateRollups, patchQueries, patchQuery,
          removeFromList } from "../api/cache";
 import { RANGES, RangePicker, rangeCaption, type Range } from "../components/RangePicker";
@@ -97,6 +97,12 @@ export default function RecurringHistory() {
       patchQuery<BillsHistoryData>(qc, histKey,
                                    { hint_dismissed: r.dismissed });
       qc.invalidateQueries({ queryKey: ["bills"] });
+    },
+    onError: (e, action) => {
+      toast(`${action === "dismiss" ? "Dismiss" : "Restore"} failed: ${errText(e)}`);
+      // no bill holds this name any more (renamed or deleted elsewhere):
+      // reload both lists so the page stops offering it
+      if (e instanceof Error && /^404:/.test(e.message)) refetch();
     },
   });
   const proposal = useMutation({
@@ -358,11 +364,12 @@ function MergeInto({ payee, inUse }: { payee: string; inUse?: boolean }) {
     return () => window.clearTimeout(t);
   }, [pick]);
   const cands = useQuery({ queryKey: ["merchants", pickQ, "count"],
-                           queryFn: () => api.merchantCatalog(pickQ, "count"),
+                           queryFn: () => api.merchantCatalog(pickQ, "count",
+                             { limit: PICKER_ROWS, picker: true }),
                            enabled: open && pickQ.length > 0,
                            placeholderData: (prev) => prev });
   const options = (cands.data?.merchants ?? [])
-    .filter((m) => m.display !== payee).slice(0, 8);
+    .filter((m) => m.display !== payee).slice(0, PICKER_ROWS - 1);
   // The merge renames what ledger rows display. A bill can carry a name of
   // its own that no row shows, and the rename door has nothing to move for
   // it, so the control only appears for a name the ledger displays. A

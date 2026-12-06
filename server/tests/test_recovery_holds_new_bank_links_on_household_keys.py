@@ -5,8 +5,8 @@ Those keys decide which Plaid or MX client receives the bank logins the
 owner types into Link or the MX widget. A hijacker who saved their own
 client there keeps receiving every new bank login after the owner
 recovers, unless the recovery holds the doors that hand logins out. So
-the household's own keys alone arm the record (they used to be a note
-riding on a record armed for something else), and hosted, which never
+the household's own keys alone arm the record (never a note riding on a
+record armed for something else), and hosted, which never
 stores such keys, never arms it."""
 
 import os

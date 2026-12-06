@@ -58,6 +58,9 @@ from ..engine.compat import MAX_AMOUNT, as_date, asset_day, strip_nul
 from ..engine.compat import jsonb as _compat_jsonb
 from ..engine import bills as _bills
 from ..engine import budget as _budget
+from ..engine import recurrence as _recurrence
+from ..engine.savings import counts_toward_goal_cap as _counts_toward_goal_cap
+from ..engine import savings as _savings
 
 log = logging.getLogger(__name__)
 
@@ -692,8 +695,8 @@ _SECRET_SUBSTR = ("secret", "token", "password", "client_id",
 # asks for a step-up; a restore must not be the way round it), or plant a
 # stale pause from the instance it was taken on.
 # The merchant city list is an operator's knob, set in the stored settings
-# where the operator works: the settings door neither shows nor takes it,
-# and the bounds it used to apply went with it, so an archive (hand-edited,
+# where the operator works: the settings door neither shows nor takes it
+# and applies no bounds to it, so an archive (hand-edited,
 # or another household's) must not be the way to set it either — a long
 # list is expanded into variants and run against every merchant name in
 # the nightly pass. The list of cities the pass has seen is its own
@@ -953,6 +956,19 @@ def _secret_key(k) -> bool:
         k != "tokens" and any(s in k for s in _SECRET_SUBSTR))
 
 
+# Settings that are maps keyed BY the household's own words — a savings
+# goal's name, a payee, a payer word, an institution fragment, an account
+# id or mask, a claim age — rather than by field names. Their keys are never
+# read as credential names (a goal called "Crypto tokens" is not a token);
+# their values are scrubbed like any other part of the document. Paths from
+# the document's root.
+_HOUSEHOLD_KEYED = frozenset({
+    ("savings_goal_state",), ("paycheck_payers",), ("paycheck_ss_withheld",),
+    ("occurrence_caps",), ("dismissed_hints",), ("dismissed_health",),
+    ("advisory_fees",), ("investment_basis_override",), ("ss_estimates",),
+    ("debt_plan", "debts")})
+
+
 def _scrub_list(items: list) -> list:
     """Scrub list elements: dicts get the same key scrub as scrub_config
     (llm_backends is the live case — a LIST of dicts each carrying an
@@ -978,6 +994,17 @@ def scrub_config(cfg: dict) -> dict:
     an api_key (llm_backends' shape) can ever ride along under a key the
     substring match misses. Endpoint URLs keep their host and path, with
     any credential inside them masked."""
+    return _scrub_at(cfg, ())
+
+
+def _scrub_at(cfg: dict, path: tuple) -> dict:
+    """scrub_config over the dict found at `path` from the root: the keys of
+    a household-keyed map (_HOUSEHOLD_KEYED) pass by name, and its values
+    are scrubbed as usual."""
+    if path in _HOUSEHOLD_KEYED:
+        return {k: (_scrub_at(v, path + (k,)) if isinstance(v, dict)
+                    else _scrub_list(v) if isinstance(v, list) else v)
+                for k, v in cfg.items()}
     out = {}
     for k, v in cfg.items():
         if _secret_key(k) or k in _POLICY_KEYS:
@@ -995,7 +1022,7 @@ def scrub_config(cfg: dict) -> dict:
             if isinstance(v, list):
                 out[k] = sorted({str(m).lower() for m in v if str(m).strip()})
             continue
-        out[k] = (scrub_config(v) if isinstance(v, dict)
+        out[k] = (_scrub_at(v, path + (k,)) if isinstance(v, dict)
                   else _scrub_list(v) if isinstance(v, list) else v)
     return out
 
@@ -1166,6 +1193,16 @@ def _same_destination(dest: dict, incoming: dict, secret: str) -> bool:
     nothing names where it goes, or when `incoming` names the same place
     `dest` does (or does not name one, leaving the stored one standing)."""
     field = _DESTINATION_OF.get(secret)
+    if field == "smtp_host":
+        # the relay's login and password go to its host over its
+        # connection: the settings save's rule (report.relay_moved), so a
+        # file keeping the host but dropping to a plain connection does
+        # not carry them either
+        if not any(k in incoming for k in
+                   ("smtp_host", "smtp_port", "smtp_starttls")):
+            return True
+        from ..web.report import relay_moved
+        return not relay_moved(dest, incoming)
     if field is None or field not in incoming:
         return True
     return _destination(dest.get(field)) == _destination(incoming.get(field))
@@ -1248,19 +1285,26 @@ def carry_forward_secrets(dest, incoming):
     destination it was saved for (_same_destination): an entry the ZIP
     moved to another URL lands without it.
     """
+    return _carry_at(dest, incoming, ())
+
+
+def _carry_at(dest, incoming, path: tuple):
+    """carry_forward_secrets at `path` from the root: a household-keyed
+    map's keys are data the export kept (_HOUSEHOLD_KEYED), so an entry the
+    archive left out was removed, never scrubbed, and is not put back."""
     if isinstance(dest, dict) and isinstance(incoming, dict):
         out = dict(incoming)
         for k, v in dest.items():
-            if _secret_key(k):
+            if path not in _HOUSEHOLD_KEYED and _secret_key(k):
                 if k not in out and _same_destination(dest, incoming, k):
                     out[k] = v
             elif k in out:
-                out[k] = carry_forward_secrets(v, out[k])
+                out[k] = _carry_at(v, out[k], path + (k,))
         return out
     if isinstance(dest, list) and isinstance(incoming, list):
         prior = {d["id"]: d for d in dest
                  if isinstance(d, dict) and d.get("id") is not None}
-        return [carry_forward_secrets(prior[v["id"]], v)
+        return [_carry_at(prior[v["id"]], v, ())
                 if isinstance(v, dict) and v.get("id") in prior else v
                 for v in incoming]
     return incoming
@@ -1277,7 +1321,7 @@ def carry_forward_secrets(dest, incoming):
 # `bills` is read under a variable (older archives call it recurring.csv,
 # and their bill offers recurring_proposals.csv),
 # so a source test that only scans literal `_rows(z, "…")` calls misses it.
-RESTORED_MEMBERS: frozenset[str] = frozenset(['account_adoptions', 'alerts_log', 'account_links', 'account_sources', 'accounts', 'amazon_matches', 'amazon_orders', 'amazon_summaries', 'bill_proposals', 'bills', 'budget_snapshots', 'business_entity', 'business_flags', 'business_txn_class', 'compliance_obligation', 'costco_matches', 'costco_receipts', 'crypto_holdings', 'entity_membership', 'equity_movement', 'forecast_nights', 'holdings', 'import_batches', 'income_annual', 'income_documents', 'income_upload_values', 'income_uploads', 'items', 'liabilities', 'manual_categories', 'merchant_canonical', 'merchant_categories', 'merchant_merge_proposals', 'merchant_renames', 'merchants', 'mileage_log', 'networth_recorded', 'networth_snapshot', 'receipt_items', 'receipts', 'recipient_invites', 'recurring', 'recurring_proposals', 'reimburse_flags', 'reimbursements', 'tenant_settings', 'transaction_notes', 'transaction_splits', 'transactions', 'vendor_1099', 'activity_log'])
+RESTORED_MEMBERS: frozenset[str] = frozenset(['account_adoptions', 'alerts_log', 'account_links', 'account_sources', 'accounts', 'amazon_matches', 'amazon_orders', 'amazon_summaries', 'bill_proposals', 'bills', 'budget_snapshots', 'business_entity', 'business_flags', 'business_txn_class', 'compliance_obligation', 'costco_matches', 'costco_receipts', 'crypto_holdings', 'entity_membership', 'equity_movement', 'forecast_nights', 'holdings', 'household_members', 'member_roles', 'person_rules', 'card_users', 'import_batches', 'income_annual', 'income_documents', 'income_upload_values', 'income_uploads', 'items', 'liabilities', 'manual_categories', 'merchant_canonical', 'merchant_categories', 'merchant_merge_proposals', 'merchant_renames', 'merchants', 'mileage_log', 'networth_recorded', 'networth_snapshot', 'receipt_items', 'receipts', 'recipient_invites', 'recurring', 'recurring_proposals', 'reimburse_flags', 'reimbursements', 'tenant_settings', 'transaction_notes', 'transaction_splits', 'transactions', 'vendor_1099', 'activity_log'])
 
 
 # A restored activity-log row is held to the size of one the app writes. The
@@ -1810,7 +1854,8 @@ def clean_savings_goals(cfg: dict) -> list[str]:
     words would be read letter by letter and match nearly every transfer.
     A goal the door would refuse (no name, a repeat, an amount that is not
     one, match words that are not a list, a target date that is not a
-    date) is dropped; the list is cut at the door's cap."""
+    date) is dropped; the list is cut at the door's cap, which the plan's
+    own Savings goal does not count against."""
     notes: list[str] = []
     if "savings_goals" not in cfg:
         return notes
@@ -1820,8 +1865,12 @@ def clean_savings_goals(cfg: dict) -> list[str]:
         cfg.pop("savings_goal_state", None)
         notes.append("the savings goals were not a list and were left out")
         return notes
-    kept, seen = [], set()
-    for g in goals_in[:_GOAL_CAP]:
+    kept, seen, counted = [], set(), 0
+    for g in goals_in:
+        if _counts_toward_goal_cap(g):
+            counted += 1
+            if counted > _GOAL_CAP:
+                continue
         name = _named(g, seen)
         if name is None:
             continue
@@ -1903,14 +1952,26 @@ def clean_manual_assets(cfg: dict) -> list[str]:
             acquired = as_of
         # only what the settings door stores: any other key, of any size
         # or value (a NaN aborts the settings write), would ride in unread
-        entry = {"name": name,
-                 "kind": str(a.get("kind") or "other").strip()[:30],
-                 "value": round(value, 2)}
+        kind = str(a.get("kind") or "other").strip()[:30]
+        # a mortgage is owed whatever sign was typed, as the settings
+        # door stores it
+        entry = {"name": name, "kind": kind,
+                 "value": round((-abs(value) or 0.0) if kind == "mortgage" else value,
+                                2)}
         if as_of is not None:
             entry["as_of"] = as_of.isoformat()
         if acquired is not None:
             entry["acquired_on"] = acquired.isoformat()
+        # a typed-in mortgage marked a separate loan from the linked one:
+        # kept only as the settings door stores it (true, on a mortgage)
+        if a.get("separate_loan") is True and entry["kind"] == "mortgage":
+            entry["separate_loan"] = True
         kept.append(entry)
+    # two loans of one name are kept — each is a debt — but the plan
+    # cannot tell them apart until one is renamed
+    from ..engine.debt import shared_loan_names, shared_loan_words
+    for name in shared_loan_names(kept):
+        notes.append(shared_loan_words(name))
     dropped = len(assets_in) - len(kept)
     if dropped:
         notes.append(f"{_plural(dropped, 'hand-entered asset', 'hand-entered assets')}"
@@ -2152,6 +2213,43 @@ def _paycheck_words(v):
     return kept, len(v) - len(kept)
 
 
+def _paycheck_ss_answers(v):
+    """The household's paycheck answers as the paycheck-series door writes
+    them: current keys with their list of {answer, acct, who}, first-keying
+    keys in their own shapes (specs/w2-wages.md, "Before the W-2"); anything
+    else is not asked. At most paychecks.ANSWERS_MAX answers land, the
+    current ones first, then the first keying's, each in the archive's
+    order: the archive carries no dates and the ledger has not landed, so
+    nothing better ranks them, and the rest are asked again."""
+    from ..engine import paychecks
+    if not isinstance(v, dict):
+        return _DROP, 0
+    # a key holding more answers than a key may keeps its first ones only
+    # when they all agree: dropping one of several different answers could
+    # leave another covering pay alone, so then none land. Only an answer
+    # the door writes is counted as itself — anything else (a list, an
+    # object: not hashable) counts as no answer, and ss_stored drops it
+    cap = paychecks.ANSWERS_PER_KEY
+
+    def said(r):
+        a = r.get("answer") if isinstance(r, dict) else None
+        return a if isinstance(a, str) and a in paychecks.SS_ANSWERS else None
+    v = {k: (x[:cap] if isinstance(x, list) and len(x) > cap
+             and len({said(r) for r in x}) == 1 else x)
+         for k, x in v.items()}
+    shaped = paychecks.ss_stored({paychecks.SS_KEY: v})
+    kept, room = {}, paychecks.ANSWERS_MAX
+    for current in (True, False):
+        for k, x in shaped.items():
+            if k.startswith(paychecks.CURRENT) != current:
+                continue
+            n = paychecks.stored_count({k: x})
+            if n <= room:
+                kept[k] = x
+                room -= n
+    return kept, len(v) - len(kept)
+
+
 # The longest text any of the plain string settings below can hold. The
 # settings door caps the body, not each box, so this is a ceiling no real
 # value comes near (a zone name, a model name, a host, an address, an
@@ -2335,6 +2433,12 @@ def _goal_state(v):
                 or e.get("on_pace") not in (True, False, None)
                 or not isinstance(e.get("plan"), (dict, type(None)))):
             continue
+        # a plan the pace cannot replay (a day centuries back is replayed
+        # day by day on every read) is left out, and the nightly draws the
+        # goal a fresh one; the rest of the record stands
+        if e.get("plan") is not None and _savings.plan_start(
+                e["plan"], _dt.date.today()) is None:
+            e = {k: x for k, x in e.items() if k != "plan"}
         kept[name] = e
     return kept, len(v) - len(kept)
 
@@ -2388,6 +2492,7 @@ HELD_BY_OTHER_CLEANERS = {
 _CONFIG_SHAPES = {
     "occurrence_caps": _payee_map(_occurrence_cap),
     "paycheck_payers": _paycheck_words,
+    "paycheck_ss_withheld": _paycheck_ss_answers,
     "disabled_bills": _payee_list,
     "dismissed_hints": _payee_map(_hint_dismissal),
     "dismissed_health": _payee_map(lambda x: x if isinstance(x, dict)
@@ -2417,6 +2522,8 @@ _CONFIG_SHAPES = {
     # the look and the bill finder
     "theme": _text(16, allowed=("auto", "light", "dark")),
     "today_view": _text(16, allowed=("summary", "detail")),
+    # the budget style: the one stored value, anything else is by category
+    "budget_mode": _text(16, allowed=("one_number",)),
     "setup_mode": _text(16, allowed=("auto", "manual")),
     "bill_detection_auto": _flag,
     "merchant_logos": _flag,
@@ -3175,67 +3282,14 @@ def clean_bill_raw(v) -> dict:
                 as_date(raw[key])
             except (TypeError, ValueError, OverflowError):
                 raw.pop(key, None)
-    rec = raw.get("recurrence")
-    if rec is not None and not isinstance(rec, dict):
-        raw.pop("recurrence", None)
-        rec = None
-    if isinstance(rec, dict):
-        rec = dict(rec)
-        # a date that does not read as one (an impossible day, a year
-        # outside the range the writers accept) is dropped here, so no
-        # later reader meets it: the readers treat a missing end as no end,
-        # a missing floor as no floor, and a database cast would not
-        for key in ("endOn", "dueOn"):
-            if key in rec:
-                try:
-                    if not isinstance(rec[key], str):
-                        raise ValueError
-                    as_date(rec[key])
-                except (TypeError, ValueError, OverflowError):
-                    rec.pop(key, None)
-        for key in ("byMonthDay", "byMonth", "bySetPos"):
-            if key in rec:
-                vals = rec[key] if isinstance(rec[key], (list, tuple)) else []
-                ints = []
-                for x in vals:
-                    # a parsed JSON number can be Infinity (int() raises
-                    # OverflowError) or a 400-digit integer (float() does),
-                    # and either must drop the field like any other bad
-                    # value rather than abort the whole restore — so every
-                    # cleaner here also catches OverflowError
-                    try:
-                        ints.append(int(x))
-                    except (TypeError, ValueError, OverflowError):
-                        continue
-                if ints:
-                    rec[key] = ints
-                else:
-                    rec.pop(key, None)
-        if "byDay" in rec:
-            codes = ([c for c in rec["byDay"] if isinstance(c, str)]
-                     if isinstance(rec["byDay"], list) else [])
-            if codes:
-                rec["byDay"] = codes
-            else:
-                rec.pop("byDay", None)
-        if "interval" in rec:
-            try:
-                rec["interval"] = max(1, min(240, int(rec["interval"])))
-            except (TypeError, ValueError, OverflowError):
-                rec.pop("interval", None)
-        if "frequency" in rec and not isinstance(rec["frequency"], str):
-            rec.pop("frequency", None)
-        # 240 is the count cap, not the length cap: a YEARLY:240 bill rolls
-        # its due date centuries out, the nightly skips it for good and it
-        # reads overdue forever. The count is brought down to the longest
-        # cycle the engine accepts for this frequency — the nearest bill
-        # that can still be maintained and edited.
-        if isinstance(rec.get("interval"), int):
-            while (rec["interval"] > 1
-                   and _bills.cadence_too_long(rec.get("frequency"),
-                                               rec["interval"])):
-                rec["interval"] -= 1
-        raw["recurrence"] = rec
+    # the rule is held to the one definition the save door and every
+    # reader use (engine/recurrence.py): each field to what the occurrence
+    # expansion can mean, list lengths included — a restored rule thousands
+    # of entries long made every month's expansion quadratic in them
+    if isinstance(raw.get("recurrence"), dict):
+        raw["recurrence"] = _recurrence.clean(raw["recurrence"])
+    elif raw.get("recurrence") is not None:
+        raw.pop("recurrence")
     if "envelope_months" in raw:
         try:
             raw["envelope_months"] = 12 if int(raw["envelope_months"]) >= 12 else 1
@@ -5389,13 +5443,20 @@ def _settle_settings(conn, ctx, out) -> None:
         _settle_masked_urls(cfg, dest)
         merged = dict(dest)
         for k, v in _finite_only(cfg).items():
-            merged[k] = (carry_forward_secrets(dest[k], v)
+            # merged per top-level key, so each carry starts at that key's
+            # path from the root (a household-keyed map is matched by it)
+            merged[k] = (_carry_at(dest[k], v, (k,))
                          if k in dest else v)
         ctx.left_behind = (_drop_moved_credentials(dest, cfg, merged)
                            + _backend_credentials_left_behind(dest, merged))
         # an archived config without today_view chose the summary face
         # (the settings door stores that choice as no key); the face a
         # new account was seeded with is provisioning, not a choice
+        # ...and one without budget_mode budgeted by category (the door
+        # stores that choice as no key too): the destination's own style
+        # is not the archive's, and the restored household reads as it did
+        if "budget_mode" not in cfg:
+            merged.pop("budget_mode", None)
         if "today_view" not in cfg:
             merged.pop("today_view", None)
             # ...unless the archive is older than the choice itself:

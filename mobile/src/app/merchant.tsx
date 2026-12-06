@@ -13,7 +13,7 @@ import { Alert, Linking, Platform, Pressable, ScrollView, StyleSheet, Text,
 import { Card } from "../components/ui";
 import { FailedLine } from "../components/loaded";
 import MerchantAvatar from "../components/merchant-avatar";
-import { errText, MerchantDetail } from "../lib/api";
+import { errText, MerchantDetail, PICKER_ROWS } from "../lib/api";
 import { useSession } from "../lib/session";
 import { useDemo, useViewer } from "../lib/viewer";
 import { C, mmddyy, money } from "../lib/theme";
@@ -44,10 +44,11 @@ export default function Merchant() {
   // the merge picker searches the catalog itself, so the target is always
   // a merchant that exists — the long tail included
   const cands = useQuery({ queryKey: ["merchants", pickQ, "count"],
-                           queryFn: () => client!.merchantCatalog(pickQ, "count"),
+                           queryFn: () => client!.merchantCatalog(pickQ, "count",
+                             { limit: PICKER_ROWS, picker: true }),
                            enabled: !!client && mode === "merge" && pickQ.length > 0,
                            placeholderData: (prev) => prev });
-  const options = (cands.data?.merchants ?? []).filter((m) => m.display !== name).slice(0, 8);
+  const options = (cands.data?.merchants ?? []).filter((m) => m.display !== name).slice(0, PICKER_ROWS - 1);
 
   const rename = useMutation({
     mutationFn: (to: string) => client!.merchantRename(name, to),

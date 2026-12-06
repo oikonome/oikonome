@@ -58,6 +58,53 @@ computes either figure.
 - An archive written before migration 221 (no `owner` column) lands by the
   same rule, per year, in archive order.
 
+## Confirmed whose: `income_documents.owner_chosen`
+
+A W-2 under a person may be a person's answer or an older app's default
+(above), and the two read the same. `owner_chosen` (migration 240,
+default false) records which: true only where a person said whose the
+W-2 is. Its one reader is `selfemploy.owner_w2_wages`, which nets a
+person's W-2 Social Security wages into a self-employment estimate only
+from marked W-2s (`specs/business-books.md`, "Which wages"); the wage sum
+above reads every W-2 as it always has.
+
+- **Marked by**: an upload row that names `owner` (new or replacing);
+  the owner door, `POST /api/import/taxdoc/w2s/{id}/owner` — which is
+  also **Confirm whose**: the stored list (web and phone) shows a
+  "Confirm whose" control beside the whose-picker of each W-2 under a
+  person with `owner_chosen` false, and it sends the owner the W-2
+  already has. Never true for an `unassigned` W-2 (`taxdocs._chosen`).
+- **Said beside the picker** (`taxdocs.owner_note`): an unmarked W-2
+  under a person reads "a guess — not counted in the business tax
+  estimate until confirmed" only when a confirmed W-2 of that person
+  would be netted in some business's estimate
+  (`selfemploy.owner_wages_netted`: an active business set as theirs
+  whose estimate nets its owner's wages — sole owner, or the member
+  marked as the household with every share given; the same predicate
+  `estimated_tax` applies), and "a guess until confirmed" otherwise.
+- **Kept by** a replace whose row names nobody (the old row's owner and
+  mark both stay), a removal's hold and its put-back (a put-back that
+  lands the W-2 as nobody's drops it).
+- **Cleared by** anything that moves the W-2 to nobody
+  (`reconcile_unmarked`).
+- **Migration 240** marks every W-2 already under the spouse: that word
+  was only ever a person's answer. W-2s under the primary earner start
+  unmarked.
+- Sent as `owner_chosen` on each W-2 of `GET /api/import/taxdoc/stored`
+  (the older `GET /api/import/taxdoc/w2s` list is unchanged). **Older client**: ignores it; its
+  owner changes still mark. **Older server**: sends none, and neither
+  client draws the control. **Stale tab**: the confirm carries `seen`
+  like any owner change (409 when the W-2 changed, 404 when it is gone).
+- **Restore** lands the archived mark only when the W-2 lands under the
+  person the archive named (a lookalike landed as nobody's, or an owner
+  decided by the unsaid-owner rule, is unmarked). An archive older than
+  240 carries none: a W-2 landing under the spouse is marked, as the
+  migration marks it, and every other lands unmarked — its estimate may
+  read high until confirmed, never low.
+- **Rollback** to a build before 240: it never writes the column, so a
+  W-2 it stores is unmarked (the safe side); its owner changes leave a
+  mark as it was.
+
 ## Who a W-2 can belong to
 
 - **The one function**: `taxdocs.w2_people(conn)` names the people a W-2
@@ -170,6 +217,264 @@ too, and removing it from the stored list holds its forms for 30 days.
   migration does. In a year whose row the restore landed, the W-2s land
   as archived and the year is reconciled (below); in a year the household
   already had, they land by the unsaid-owner rule.
+
+## Before the W-2: an answer covers the deposits it was given for
+
+During the year no W-2 exists, and the pay received so far from paycheck
+series the household said are a person's job pay with Social Security
+withheld stands in (`specs/business-books.md`, "This year's pay with
+Social Security withheld"). The answers are stored per key
+(`paycheck_ss_withheld`). A series key is a payer, an account and a
+normalised bank description — the deposit's **own key**. A payer and
+account with more than three one-off descriptions are ONE series under a
+key of their own (the fold, `paychecks.received`), and the fold joins
+EVERY description of that payer and account: the steady pay that was
+answered, its one-off variants, and also another person's pay through
+the same processor into the same account — a second employer's steady
+checks, or one-off checks on the free slots of the first stream (a
+leave, before its first check, after its last), which the cadence rules
+keep as regular. Any rule that lends an answer to pay nobody answered
+can count the other person's pay and read the estimate LOW. So:
+
+**An answer covers deposits, by their own key. A deposit counts only
+when its own key is covered by an answer for that person; a fold never
+lends an answer to a deposit.**
+
+- **A key answered directly** (`{key: answer}`, what every row of a
+  series that did not fold stores) covers the deposits whose own key it
+  is, inside a fold or not. When a new description variant folds the
+  pay, the earlier answer is not dropped: the old checks keep counting,
+  and only the new variant's check waits to be confirmed.
+- **A fold answered on its row** was stored by earlier builds with every
+  member key it had when answered: `{fold key: {"answer": primary |
+  spouse | no, "covers": [member keys]}}` (at most 100; an answer
+  written with `"steady"` by the build before that reads as covering
+  exactly those keys). It covers those keys only, and over a member's
+  own direct answer. Current builds store every answer with the facts
+  it was given for instead ("Before the W-2: an answer records what it
+  was given for", below). A member that
+  joins later is not covered. A plain answer on a fold key covers no
+  deposit (no deposit's own key is a fold key).
+- **The one function**: `paychecks.deposit_answers(answers, covers, key,
+  members)` — each member key with the answer that covers it.
+  `series_answer` is the row's answer: the one answer every covered
+  member carries; members that carry different answers make the row
+  unanswered and nothing in it counts.
+- **What counts** of a row answered as a person's: the checks
+  `_one_series` keeps as regular on the FOLDED deposits — every shape
+  check (two people, no cadence, alternating sizes, the weekly
+  question) runs on the whole fold, and if one trips nothing counts —
+  AND whose own key is covered. The rest is never counted.
+- **Said beside the figure**: deposits of the year in a row answered as
+  the owner's that no answer covers join the existing sentence: "N
+  paychecks this year have not been said to be job pay with Social
+  Security withheld, so they are not counted and the estimate may be
+  high. Answer beside this estimate." The row sends `uncovered` (that
+  count) with the server's words for it: `uncovered_note` ("2 more
+  checks under this pay are not counted yet") and `uncovered_action`
+  ("Count them too"), both null when nothing waits or the row is not
+  answered. Both clients show the picker with the answer the covered
+  checks carry — they still count — and the note with one button. The
+  checks that wait are, by construction, under lines the view did not
+  list (past the first 12) or one-offs that joined since, so the row
+  also sends `uncovered_descriptions` (each waiting line, up to the
+  100 "show all" lists, with how many of the year's checks wait under
+  it) and `uncovered_members` (their member keys). The button first
+  lists those lines under the note, and pressed again posts the same
+  answer for the members the row shows plus `uncovered_members`: the
+  person covers only what they were shown. A line past the 100 can
+  never be listed, so its checks stay waiting. **Older server**: no
+  `uncovered_note`, and the clients show the picker as not answered
+  while `uncovered` is above 0, so choosing the answer again posts it.
+- **A grouped row shows everything it holds.** A fold's row sends
+  `descriptions`: one line per member key — every distinct description
+  the normalising tells apart; a member's own deposits differ at most in
+  digits, months and short words such as a trace number — in the
+  printed form most of its deposits carry (a card number cut to its last
+  four, the first 80 characters) with how many deposits it holds, the
+  largest first, at most 12; `descriptions_more` says how many further
+  descriptions and deposits there are ("and 3 more descriptions, 4
+  checks") when the list was cut, and `descriptions_rest` holds them (up
+  to 100 descriptions in all; `descriptions_hidden` counts any past
+  that). Both clients print the list under the payer in place of the
+  single `description`, with a "show all" that lists the rest, so a
+  person answering "all of it is mine" sees each check they are
+  answering for. **An answer covers only the checks whose descriptions
+  were listed on screen**: `members` holds the member keys of the first
+  12 lines, `members_all` those of every line listed once all are shown
+  (sorted, at most 100 each);
+  a client posts the list of the view it shows, for the picker and for
+  "Count them too" alike, and the checks under descriptions it did not
+  list stay uncovered until they are shown and answered. A row that did
+  not fold sends none of these (empty lists).
+- **The door**, `POST /api/business/paycheck-series {key, answer,
+  members?}`, places `key` against this year's series
+  (`paychecks.series_members`) and writes one series per post:
+  - a current series' key is written there — a fold's as its answer on
+    each member key the tab showed (`members`, the row's list as
+    loaded) that is still a member now: a member that joined after the
+    tab loaded is not covered by that tab's answer and waits, as any
+    uncovered member does. **The same answer posted again adds**: the
+    members already answered keep their answer, so a shorter view — a
+    reload back to the first 12 lines — never takes back checks the
+    household confirmed. A different answer replaces: the members that
+    carried the row's previous answer and that this view did not show
+    are forgotten. A post whose `members` holds no current
+    member is refused, 409 "this pay changed since the list was shown
+    — reload it". **An older client** sends no `members`: the fold's
+    answer covers every member it has now, as before this field. On a
+    key that is not a fold's, `members` is ignored;
+  - a key that is the **sole steady member** (two or more deposits in
+    the window) of a current fold — a tab opened before the one-offs
+    folded it — is written on that key itself, which covers exactly the
+    pay the tab showed; the reply's `key` names the fold and its
+    `answer` is the fold row's;
+  - a key that is any other member of a current fold is refused, 409
+    "this pay now arrives with other pay as one series — reload and
+    answer it there"; both clients then reload the list;
+  - a key in no current series is refused, 409 "this list changed —
+    reload it": an answer is stored with the facts of the deposits the
+    row showed, and a row that is gone has none; a forget of such a key
+    changes nothing and answers 200;
+  - `"none"` forgets the posted key; on a fold's row it forgets the
+    fold's answer and its members' own answers (what the row shows).
+- **Older client**: posts the key it was shown, placed as above.
+  **Older server** (rollback): its reader keeps only plain values, so a
+  fold answer reads as unanswered and is dropped on its next write; the
+  members' own answers read as before — the estimate reads high, never
+  low.
+- **Restore and mirrors** carry the setting as the household's settings
+  are carried; `restore._paycheck_ss_answers` keeps valid keys answered
+  primary, spouse or no, in any of the shapes above (a list of valid
+  keys) and the current one below, at most `SERIES_ANSWERS_MAX` of
+  them. Which deposit has which own key is read from the ledger the
+  instance holds when the estimate is read.
+
+## Before the W-2: an answer records what it was given for
+
+The first keying (keys starting `s`, `paychecks.series_key`) hashed the
+**display** payer, the account id and the description's words, so every
+reconnect, restore or merchant rename orphaned the household's answer and
+the question came back. A key built from inputs that move less is not the
+answer either: an institution and last four, or a display name, are not
+UNIQUE over time — the account they named is removed and another one
+with the same last four is left; the stream an outlet name was given for
+stops and someone else's pay under the same feed name is all that is
+left. A key alone cannot say "the same pay". So an answer records the
+facts it was given for, and covers a deposit only when the tree's own
+records prove the deposit is of that stream.
+
+**The stored shape** (`paycheck_ss_withheld`, keys starting `t`):
+`{key: [{"answer": primary | spouse | no, "acct": <account id>, "who":
+<payer>}, …]}`.
+
+- **The key** (`paychecks.deposit_key`) is the aggregator's own merchant
+  name for the deposit (`merchant_name`, or `merchant_name_set_aside`
+  once the resolver set it aside), folded like `payer_key`, and the
+  description's words (`series_words`, read with word lists frozen inside
+  `paychecks.py`; a change to them is a new keying with a new prefix,
+  never an edit — `tests/test_a_paycheck_key_keeps_its_own_words.py`
+  pins each released one). It holds no account and no display name: it
+  only finds the answers that might apply.
+- **`acct`** is the account id the shown deposits were in.
+- **`who`** is the payer the shown deposits came from: `f:` and the
+  feed's own identity (the identified outlet, else the aggregator's
+  merchant name) when the feed names one, `d:`
+  and the display payer when it names none (a hand-made or file
+  account's bank line).
+- A row's own key and its members' keys are handles for one stream at
+  one moment (key, account and payer together); the door turns a posted
+  handle back into the facts of the deposits it holds now.
+
+**A deposit is covered by an answer stored under its key only when both
+hold** (`paychecks.resolve_ss`):
+
+1. **Account lineage**: its account is `acct`, or the household's record
+   of account moves (`account_adoptions`, which adoption onto a new link,
+   a restore merging onto the live account and a manual re-key all
+   write) leads from `acct` to it, one move after another. A moved id
+   recorded with several different targets (a forked lineage, a cut
+   lineage key naming two cards) is not followed. Sharing an institution
+   and last four is no evidence and is never read.
+2. **Payer lineage**: its payer is `who`, or — for a `d:` payer — the
+   household's merchant rename journal (`merchant_renames`, written by a
+   rename and by a re-clean's split) moved that deposit's own bank line
+   from the answered name to its name now, through renames of which none
+   sent the answered name to two different names. A feed payer (`f:`) is
+   not touched by renames at all, and is proven only by itself: a row
+   whose feed name the resolver set aside shows as its bank line (`d:`),
+   and nothing stored says that row was on screen when the feed-named
+   answer was given — later deposits may arrive already set aside,
+   judged another payer's.
+
+Anything not proven is uncovered: it waits, and the row says so as it
+does for any uncovered check. Answers under one key with different facts
+are different streams and coexist; a deposit two of them cover with
+different answers is uncovered.
+
+**What survives and what is asked again**:
+
+- survives: the household renaming the payer and the automatic merchant
+  clean-up renaming it (feed-named pay); a household rename, and a re-clean's journalled
+  move of the bank line to one name (pay whose feed names no merchant; a
+  journal row with no earlier name means the line showed as itself); a reconnect adopting the
+  account, a restore merging onto the live account, a restore filing
+  rows under an account the household already moved, a manual re-key.
+- asked again: the resolver setting the feed's name aside (the rows
+  wait until answered as they now show); the automatic merchant
+  clean-up renaming pay whose feed names no merchant (no journal row); a re-clean splitting one name into
+  several; an outlet the resolver identifies
+  later, or a feed re-sync that rewrites the merchant name or the words;
+  a restore whose account id is changed only by the comma-free rename;
+  an account that is removed and replaced by another without a recorded
+  move; a restore onto another instance (account ids differ per instance).
+- known limit: an answer follows a recorded account move wherever it
+  leads. If an adoption or a restore merge ever welded two different
+  real accounts into one, the answer would follow onto the other
+  account's pay too; that needs a wrong merge upstream, which the
+  merge's own mask-and-type uniqueness checks exist to prevent.
+
+**First-keying answers** are read at read time only: each deposit's
+first-keying key is computed from today's inputs, the old answer is
+spread by the old rule (a fold's answer only inside that fold, over its
+members' own), and a stream with no current answer takes it only when
+every one of its in-window deposits had that same old answer. A write
+never stores a carried answer for another row; a forget on a row also
+drops the first-keying entries its deposits answered to, so the old
+answer does not come back under it.
+
+**The door** writes only what the post showed: each posted member (or
+the row itself) gets `{answer, acct, who}` from the deposits it holds
+now, replacing the answers that covered those deposits. The same answer
+again adds; a different answer on a grouped row also forgets the members
+that carried the row's previous answer and that this view did not show.
+A forget removes the answers covering the row's deposits. An answer is
+never dropped to make room: a key already holding
+`paychecks.ANSWERS_PER_KEY` (20) answers for other streams refuses a new
+one, 409 "too many answers are kept for this pay — forget one first",
+and nothing changes — dropping an old "no" could leave a "primary" that
+then covers the deposit alone. The bound,
+`SERIES_ANSWERS_MAX` (2000), counts stored answers; only a post that
+would add answers past it is refused. Keys and members are checked for
+shape (`s` or `t` and forty hex digits; anything else is 400).
+
+**Stale tabs, older servers, restore**:
+
+- a tab loaded before this build posts first-keying keys or members, or
+  a handle whose stream has since changed: 409 "this list changed —
+  reload it", nothing stored changes, and both clients reload the list
+  on any refusal;
+- an older client posts back the `key` and `members` it was served and
+  is not otherwise affected;
+- rollback: an older server does not read the list shape, so these
+  answers read as unanswered there (the estimate reads high, never low);
+- restore keeps both shapes and at most `SERIES_ANSWERS_MAX` answers:
+  current-shape answers first, then first-keying ones, each in the
+  archive's order (the archive carries no dates and the cleaner has no
+  ledger to rank them by); the rest are dropped and asked again. An
+  archive key holding more than `ANSWERS_PER_KEY` answers lands its
+  first ones only when all of its answers agree; when they differ, none
+  of them lands.
 
 ## A W-2 stored before it named whose it is (migration 227)
 

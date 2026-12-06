@@ -3,7 +3,7 @@
 // Deeper posture changes live on the Security & household screen.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Constants from "expo-constants";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput,
          View } from "react-native";
 import PullRefresh from "../components/pull-refresh";
@@ -19,15 +19,16 @@ const AccountCard = ext.account?.Card;
 import * as DocumentPicker from "expo-document-picker";
 import { router, useLocalSearchParams, useRouter } from "expo-router";
 
-import { ApiError, Continuity, errText, Me, PickedFile, SettingsView, TokenScope, Webhook,
+import { ApiError, Continuity, errText, Me, People, PeopleAccount, PeopleAmazonAccount, PeopleCardUser, Person, PickedFile, RoleChange, RolePeriod, SettingsView, TokenScope, Webhook,
          WebhookEvent } from "../lib/api";
 import { invalidateAiRoute, patchQuery, removeFromList, saveSettings,
-         SETTINGS_SAVES } from "../lib/cache";
-import { droppedCredentialsNote, EMAIL_KIND_LABEL, EMAIL_KINDS, kindOffNote,
+         SETTINGS_SAVES, useQueuedSettingsSave } from "../lib/cache";
+import { amazonOpenLine, amazonStartWords, amazonWords, cardUserWords, droppedCredentialsNote, EMAIL_KIND_LABEL, EMAIL_KINDS, kindOffNote,
          localDayOf, myDailyLine,
-         prefOn, saveWaits, SettingsMovedError, signOutAction,
+         peopleOpenLine, prefOn, saveWaits, SettingsMovedError, signOutAction,
          themeFollowsHousehold }
   from "../lib/pure";
+import { useSingleFlight } from "../lib/single-flight";
 import { INVEST_STALE_STATUS, investChanges, investFormOf, investSeenOf,
          llmBackendsSeed, storedEnrichCap,
          type BasisRow, type FeeRow, type InvestForm, type InvestSeen }
@@ -39,6 +40,9 @@ import { useOwner, useSharedLock, useViewer } from "../lib/viewer";
 import { C, ThemeMode, getThemeMode, mmddyy, setThemeMode,
          themeRestartPending } from "../lib/theme";
 import { fieldA11y } from "../components/field";
+import { byPersonChanged } from "../lib/people";
+import { HouseholdRules } from "../components/person-rules";
+import DatePicker, { DateField } from "../components/date-picker";
 
 // the web Settings' section headers — same names, same order
 function SectionHead({ children }: { children: React.ReactNode }) {
@@ -149,6 +153,830 @@ function ExportDownloads({ dump }: { dump: boolean }) {
 // household's money on paper for whoever is left to run it. Two fields
 // the owner writes, the PDF through the export ticket + share sheet, and
 // an emailed copy that steps up like the download.
+// The household's two tax roles as dated timelines (web: components/RoleRows.tsx,
+// specs/person-attribution.md "The two tax roles"): one row per role, a line
+// per period, the same words as the web. Each change is checked first (a
+// dry run), then saved with the same version. Every value posted is copied
+// from the role_timeline lines shown or picked as a date. The person
+// picker is chips, never Alert: no one + two people + Cancel is four
+// buttons and Android's Alert keeps three.
+type RoleKey = "primary" | "spouse";
+const ROLE_KEYS: RoleKey[] = ["primary", "spouse"];
+const ROLE_LABEL: Record<RoleKey, string> = { primary: "Primary earner", spouse: "Spouse" };
+
+/** An ISO day as the role lines print it: MM/DD/YYYY. */
+function roleDay(iso: string): string {
+  const [y, m, d] = iso.split("-");
+  return `${m}/${d}/${y}`;
+}
+
+type RoleOpen =
+  | { kind: "pick"; role: RoleKey; from: string | null }
+  | { kind: "move"; role: RoleKey }
+  | { kind: "date"; role: RoleKey; from: string }
+  | { kind: "swap" };
+
+function RoleRows({ data, edit, offline, onSaved }: {
+  data: People; edit: boolean; offline: boolean; onSaved: (r: People) => void }) {
+  const { client } = useSession();
+  const [open, setOpen] = useState<RoleOpen | null>(null);
+  const [member, setMember] = useState("");
+  const [date, setDate] = useState("");
+  const [picking, setPicking] = useState(false);
+  const [swapFrom, setSwapFrom] = useState<"start" | "date">("start");
+  // the change being confirmed, with the dry run's words for the pay it
+  // would move (an older server sends none)
+  const [pending, setPending] = useState<{ body: RoleChange; what: string;
+                                           moves?: string | null } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const names = new Map(data.people.map((p) => [p.id, p.name]));
+  const live = data.people.filter((p) => !p.archived);
+  const archivedIds = new Set(data.people.filter((p) => p.archived).map((p) => p.id));
+  const seen = (role: RoleKey) => data.role_version?.[role] ?? "none";
+  const linesOf = (role: RoleKey): RolePeriod[] => {
+    const got = data.role_timeline?.[role];
+    if (got) return got;
+    const m = data.roles[role] ?? null;
+    return m ? [{ from: "start", member: m, archived: false }] : [];
+  };
+  const who = (ln: RolePeriod, first: boolean) =>
+    ln.member === null ? (first && ln.from === "start" ? "Not set" : "No one")
+      : `${names.get(ln.member) ?? "Someone"}${ln.archived ? " (archived)" : ""}`;
+  const since = (from: string) =>
+    from === "start" ? "from the start" : `from ${roleDay(from)}`;
+  const memberName = (id: string) => (id ? names.get(id) ?? "someone" : "no one");
+
+  const check = useMutation({
+    mutationFn: (v: { body: RoleChange; what: string }) =>
+      client!.peopleRoleChange({ ...v.body, dry_run: true })
+        .then((r) => ({ ...v, moves: r.would_move_text })),
+    onSuccess: (v) => { setErr(null); setPending(v); },
+    onError: (e) => { setPending(null); setErr(errText(e)); } });
+  const save = useMutation({
+    mutationFn: (body: RoleChange) => client!.peopleRoleChange(body),
+    onSuccess: (r) => { setErr(null); setPending(null); setOpen(null); onSaved(r); },
+    onError: (e) => { setPending(null); setErr(errText(e)); } });
+  const busy = check.isPending || save.isPending || offline;
+  const ask = (body: RoleChange, what: string) => check.mutate({ body, what });
+  const close = () => { setOpen(null); setPending(null); };
+  const begin = (o: RoleOpen, m = "") => {
+    setOpen(o); setMember(m); setDate(""); setPending(null); setErr(null);
+  };
+  const link = (label: string, onPress: () => void, off = false) => (
+    <Pressable accessibilityRole="button" accessibilityLabel={label}
+               disabled={busy || off} onPress={onPress}
+               style={(busy || off) && { opacity: 0.4 }}>
+      <Text style={{ color: C.accent, fontSize: 13 }}>{label}</Text>
+    </Pressable>);
+  const chips = (label: string) => (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+      {[{ id: "", name: "— no one —" }, ...live].map((p) => {
+        const on = member === p.id;
+        return (
+          <Pressable accessibilityRole="button" key={p.id || "none"}
+                     accessibilityLabel={`${label}: ${p.name}`}
+                     accessibilityState={{ selected: on }} disabled={busy}
+                     style={[s.chip, on && s.chipOn]} onPress={() => setMember(p.id)}>
+            <Text style={{ color: C.text, fontSize: 12 }}>{p.name}</Text>
+          </Pressable>);
+      })}
+    </View>);
+  const dateField = (label: string) => (
+    <View style={{ marginTop: 6 }}>
+      <DateField value={date} placeholder={label}
+                 onPress={() => setPicking(true)} onClear={() => setDate("")} />
+    </View>);
+  const actions = (onCheck: () => void, ready = true) => (
+    <View style={{ flexDirection: "row", gap: 12, marginTop: 6 }}>
+      {link("Check", onCheck, !ready)}
+      {link("Cancel", close)}
+    </View>);
+  const canSwap = ROLE_KEYS.every((r) => {
+    const t = data.roles[r] ?? null;
+    return t !== null && !archivedIds.has(t);
+  });
+
+  return (
+    <View style={{ marginTop: 12 }}>
+      {ROLE_KEYS.map((role) => {
+        const lines = linesOf(role);
+        return (
+          <View key={role} style={{ marginTop: 10 }}>
+            <Text style={s.hintL2}>{ROLE_LABEL[role]}</Text>
+            {lines.length === 0 && (
+              <View style={{ flexDirection: "row", gap: 12, marginTop: 4 }}>
+                <Text style={{ color: C.text, fontSize: 13 }}>— no one —</Text>
+                {edit && link(`Set the ${ROLE_LABEL[role].toLowerCase()}…`,
+                              () => begin({ kind: "pick", role, from: null }))}
+              </View>)}
+            {lines.map((ln, i) => {
+              const first = i === 0;
+              const next = lines[i + 1];
+              const giveBack = first && ln.from === "start" && ln.member === null
+                && !!next?.member && next.archived;
+              return (
+                <View key={ln.from} style={{ marginTop: 4 }}>
+                  <Text style={{ color: C.text, fontSize: 13 }}>
+                    {who(ln, first)} — {since(ln.from)}</Text>
+                  {edit && (
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12,
+                                   marginTop: 2 }}>
+                      {giveBack
+                        ? link(`Give ${names.get(next!.member!) ?? "them"} every day from the start`,
+                               () => ask({ role, from: "start", member: next!.member,
+                                           seen: seen(role) },
+                                         `${ROLE_LABEL[role]}: ${memberName(next!.member!)} from the start`))
+                        : link("Change…", () => begin({ kind: "pick", role, from: ln.from },
+                                                      ln.member && !ln.archived ? ln.member : ""))}
+                      {ln.from !== "start" && link("Remove this move", () => ask(
+                        { role, from: ln.from, member: lines[i - 1]?.member ?? null,
+                          seen: seen(role) },
+                        `${ROLE_LABEL[role]}: the move on ${roleDay(ln.from)} removed`))}
+                      {ln.from !== "start" && link("Change date…",
+                        () => begin({ kind: "date", role, from: ln.from }))}
+                    </View>)}
+                  {open?.kind === "pick" && open.role === role && open.from === ln.from && (<>
+                    {chips(`${ROLE_LABEL[role]} ${since(ln.from)}`)}
+                    {actions(() => ask(
+                      { role, from: ln.from, member: member || null, seen: seen(role) },
+                      `${ROLE_LABEL[role]}: ${memberName(member)} ${since(ln.from)}`))}
+                  </>)}
+                  {open?.kind === "date" && open.role === role && open.from === ln.from && (<>
+                    {dateField("new date")}
+                    {actions(() => ask(
+                      { role, from: ln.from, to: date, seen: seen(role) },
+                      `${ROLE_LABEL[role]}: the move on ${roleDay(ln.from)} starts on ${date ? roleDay(date) : ""}`),
+                      !!date)}
+                  </>)}
+                </View>);
+            })}
+            {open?.kind === "pick" && open.role === role && open.from === null && (<>
+              {chips(ROLE_LABEL[role])}
+              {actions(() => ask({ role, member: member || null, seen: seen(role) },
+                                 `${ROLE_LABEL[role]}: ${memberName(member)}`))}
+            </>)}
+            {edit && (open?.kind === "move" && open.role === role ? (<>
+              {dateField("from")}
+              {chips(`${ROLE_LABEL[role]} from that date`)}
+              {actions(() => ask(
+                { role, from: date, member: member || null, seen: seen(role) },
+                `${ROLE_LABEL[role]}: ${memberName(member)} from ${date ? roleDay(date) : ""}`),
+                !!date)}
+            </>) : (
+              <View style={{ marginTop: 4 }}>
+                {link("Move from a date…", () => begin({ kind: "move", role }))}
+              </View>))}
+          </View>);
+      })}
+      {edit && canSwap && (open?.kind === "swap" ? (
+        <View style={{ marginTop: 10 }}>
+          <View style={{ flexDirection: "row", gap: 6 }}>
+            {(["start", "date"] as const).map((v) => (
+              <Pressable accessibilityRole="button" key={v}
+                         accessibilityState={{ selected: swapFrom === v }}
+                         style={[s.chip, swapFrom === v && s.chipOn]}
+                         onPress={() => setSwapFrom(v)}>
+                <Text style={{ color: C.text, fontSize: 12 }}>
+                  {v === "start" ? "From the start" : "From a date"}</Text>
+              </Pressable>))}
+          </View>
+          {swapFrom === "date" && dateField("swap from")}
+          {actions(() => ask(
+            { swap_from: swapFrom === "start" ? "start" : date,
+              seen_primary: seen("primary"), seen_spouse: seen("spouse") },
+            swapFrom === "start" ? "Primary and spouse swapped from the start"
+              : `Primary and spouse swapped from ${date ? roleDay(date) : ""}`),
+            swapFrom === "start" || !!date)}
+        </View>
+      ) : (
+        <View style={{ marginTop: 10 }}>
+          {link("Swap primary and spouse…", () => begin({ kind: "swap" }))}
+        </View>))}
+      {pending && (
+        <View style={{ marginTop: 8 }}>
+          <Note style={{ color: C.text, fontSize: 13 }}>
+            {pending.what}.{pending.moves ? ` ${pending.moves}` : ""}</Note>
+          <View style={{ flexDirection: "row", gap: 12, marginTop: 4 }}>
+            {link("Save", () => save.mutate(pending.body))}
+            {link("Cancel", () => setPending(null))}
+          </View>
+        </View>)}
+      {err && <Note bad style={{ color: C.bad, fontSize: 12, marginTop: 6 }}>{err}</Note>}
+      <DatePicker visible={picking} title="Pick a date" value={date}
+                  onPick={(v) => { setDate(v); setPicking(false); }}
+                  onClose={() => setPicking(false)} />
+    </View>);
+}
+
+// The people the household's money is for (web: Settings → Household →
+// People). Not the roster: a login is who may sign in, a person is whom a
+// charge belongs to. Every rule is the server's; the card shows its words.
+// The palette's colours as a person hears them: a screen reader reads a
+// name, never a hex value. A colour the server adds later reads by its
+// place in the palette.
+const COLOUR_NAMES: Record<string, string> = {
+  "#5b8def": "Blue", "#e0794a": "Orange", "#4caf7d": "Green",
+  "#b36bd6": "Purple", "#d6a93a": "Gold", "#3fb6c4": "Teal",
+  "#d65b7a": "Pink", "#7a8a99": "Grey" };
+const colourName = (c: string, n: number) =>
+  COLOUR_NAMES[c.toLowerCase()] ?? `Colour ${n + 1}`;
+
+function PeopleCard() {
+  const offline = useOffline();
+  const { client } = useSession();
+  const qc = useQueryClient();
+  const viewer = useViewer();
+  const key = ["people"];
+  const q = useQuery({
+    queryKey: key, enabled: !!client,
+    queryFn: async (): Promise<People | null> => {
+      try { return await client!.people(); } catch (e) {
+        // older-server path: stands in for GET /api/people — a server
+        // without the people list answers 404, and the card is hidden
+        if (e instanceof ApiError && e.status === 404) return null;
+        throw e;
+      }
+    } });
+  const [err, setErr] = useState<string | null>(null);
+  const [newName, setNewName] = useState("");
+  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  // whose palette is open: a tap on a person's colour opens it under them
+  const [palette, setPalette] = useState<string | null>(null);
+  // the short setup, opened by the add that made the second person (the
+  // server says so) or by the "no person yet" line
+  const [setup, setSetup] = useState(false);
+  // the setup ends when by person stops being shown (archived down to one)
+  useEffect(() => {
+    if (q.data && !q.data.shown) setSetup(false);
+  }, [q.data]);
+  // a reply carrying one person patches that row, one carrying the list
+  // replaces it; the refetch confirms either
+  const patchOne = (p: Person) => {
+    qc.setQueryData<People | null>(key, (o) => o && {
+      ...o, people: o.people.some((x) => x.id === p.id)
+        ? o.people.map((x) => (x.id === p.id ? p : x)) : [...o.people, p] });
+    // whether by person is shown, and who is listed, can move with it:
+    // the live day is read again once the list says which
+    void qc.invalidateQueries({ queryKey: key }).then(() => byPersonChanged(qc));
+  };
+  const patchAll = (r: People) => {
+    qc.setQueryData<People | null>(key, (o) => o && {
+      ...o, people: r.people, roles: r.roles, shown: r.shown,
+      // a second role change before the refetch lands sends this version
+      role_timeline: r.role_timeline, role_version: r.role_version,
+      roles_set: r.roles_set });
+    // whether by person is shown, and who is listed, can move with it:
+    // the live day is read again once the list says which
+    void qc.invalidateQueries({ queryKey: key }).then(() => byPersonChanged(qc));
+  };
+  const onError = (e: unknown) => setErr(errText(e));
+  const add = useMutation({
+    mutationFn: () => client!.personAdd(newName),
+    onSuccess: (r) => {
+      setErr(null); setNewName(""); patchOne(r.person);
+      if (r.setup) setSetup(true);
+    },
+    onError });
+  const save = useMutation({
+    mutationFn: (v: { id: string; name?: string; colour?: string }) =>
+      client!.personEdit(v.id, { name: v.name, colour: v.colour }),
+    onSuccess: (r) => { setErr(null); setRenaming(null); patchOne(r.person); },
+    onError });
+  const order = useMutation({
+    mutationFn: (ids: string[]) => client!.peopleOrder(ids),
+    onSuccess: (r) => { setErr(null); patchAll(r); }, onError });
+  const archive = useMutation({
+    mutationFn: (v: { id: string; archived: boolean }) =>
+      client!.personArchive(v.id, v.archived),
+    // bringing back the second active person opens the setup, as an add
+    onSuccess: (r) => {
+      setErr(null); patchOne(r.person); if (r.setup) setSetup(true);
+    }, onError });
+  const remove = useMutation({
+    mutationFn: (id: string) => client!.personRemove(id),
+    onSuccess: (_r, id) => {
+      setErr(null);
+      qc.setQueryData<People | null>(key, (o) => o && {
+        ...o, people: o.people.filter((p) => p.id !== id) });
+      void qc.invalidateQueries({ queryKey: key })
+        .then(() => byPersonChanged(qc));
+    }, onError });
+  if (q.isPending || q.data === null) return null;
+  if (q.data === undefined)
+    return <Card><FailedLine q={q} what="the household's people" /></Card>;
+  const d = q.data;
+  const edit = !viewer;
+  const live = d.people.filter((p) => !p.archived);
+  const archived = d.people.filter((p) => p.archived);
+  const busy = add.isPending || save.isPending || order.isPending
+    || archive.isPending || remove.isPending || offline;
+  const move = (i: number, by: number) => {
+    const ids = live.map((p) => p.id);
+    const j = i + by;
+    if (j < 0 || j >= ids.length) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    order.mutate(ids);
+  };
+  // `shown` is the text when it is shorter than what a screen reader says
+  const link = (label: string, onPress: () => void, off = false,
+                shown?: string) => (
+    <Pressable accessibilityRole="button" accessibilityLabel={label}
+               disabled={busy || off} onPress={onPress}
+               style={(busy || off) && { opacity: 0.4 }}>
+      <Text style={{ color: C.accent, fontSize: 13 }}>{shown ?? label}</Text>
+    </Pressable>);
+  return (
+    <Card>
+      <H>People</H>
+      <Text style={s.hintL}>Who the household's money is for. Anything not
+        given to a person is Shared.</Text>
+      {live.length === 0 && (
+        <Text style={[s.hintL2, { marginTop: 8 }]}>
+          No one yet — everything is Shared.</Text>)}
+      {live.map((p, i) => (
+        <View key={p.id} style={{ marginTop: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {/* the person's colour: a tap opens the palette under them
+                (the web card's colour input carries the same words) */}
+            <Pressable accessibilityRole="button"
+                       accessibilityLabel={`Colour for ${p.name}`}
+                       accessibilityState={{ expanded: palette === p.id }}
+                       disabled={!edit || busy}
+                       hitSlop={12}
+                       onPress={() => setPalette(palette === p.id ? null : p.id)}
+                       style={{ width: 18, height: 18, borderRadius: 9,
+                                backgroundColor: p.colour,
+                                borderWidth: palette === p.id ? 2 : 0,
+                                borderColor: C.text }} />
+            {renaming?.id === p.id ? (
+              <TextInput {...fieldA11y(`New name for ${p.name}`)} autoFocus
+                         style={[s.input, { flex: 1, marginTop: 0 }]}
+                         maxLength={d.bounds.name_max} value={renaming.name}
+                         onChangeText={(t) => setRenaming({ id: p.id, name: t })}
+                         onSubmitEditing={() => save.mutate(
+                           { id: p.id, name: renaming.name })} />
+            ) : (
+              <Text style={{ color: C.text, flex: 1 }}>{p.name}
+                {d.roles.primary === p.id ? "  · primary earner" : ""}
+                {d.roles.spouse === p.id ? "  · spouse" : ""}</Text>)}
+            {edit && renaming?.id !== p.id && (<>
+              {link(`Move ${p.name} up`, () => move(i, -1), i === 0, "▲")}
+              {link(`Move ${p.name} down`, () => move(i, 1),
+                    i === live.length - 1, "▼")}
+            </>)}
+          </View>
+          {edit && (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12,
+                           marginTop: 6, marginLeft: 20 }}>
+              {renaming?.id === p.id ? (<>
+                {link("Save", () => save.mutate({ id: p.id, name: renaming.name }))}
+                {link("Cancel", () => setRenaming(null))}
+              </>) : (<>
+                {link("Rename", () => setRenaming({ id: p.id, name: p.name }))}
+                {link("Archive", () => archive.mutate({ id: p.id, archived: true }))}
+              </>)}
+            </View>)}
+          {/* the palette the server gives new people, opened from the
+              person's colour: a tap recolours and closes it */}
+          {edit && palette === p.id && renaming?.id !== p.id && (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12,
+                           marginTop: 8, marginLeft: 20 }}>
+              {d.palette.map((c, n) => (
+                <Pressable accessibilityRole="button" key={c}
+                           accessibilityLabel={`${colourName(c, n)} for ${p.name}`}
+                           accessibilityState={{ selected: c === p.colour }}
+                           disabled={busy}
+                           onPress={() => {
+                             setPalette(null);
+                             save.mutate({ id: p.id, colour: c });
+                           }}
+                           style={{ width: 24, height: 24, borderRadius: 12,
+                                    backgroundColor: c,
+                                    borderWidth: c === p.colour ? 2 : 0,
+                                    borderColor: C.text }} />))}
+            </View>)}
+        </View>))}
+      {/* one person shows nothing by person yet; say what turns it on
+          (the same words as the web card) */}
+      {live.length === 1 && !d.shown && (
+        <Text style={[s.hintL2, { marginTop: 8 }]}>Add a second person to see spending, budgets and bills by person.</Text>)}
+      {edit && (
+        <View style={{ flexDirection: "row", gap: 8, marginTop: 12 }}>
+          <TextInput {...fieldA11y("Add a person")} placeholder="Name"
+                     placeholderTextColor={C.mut}
+                     style={[s.input, { flex: 1, marginTop: 0 }]}
+                     maxLength={d.bounds.name_max} value={newName}
+                     onChangeText={setNewName} />
+          <Pressable accessibilityRole="button"
+                     style={[s.btn, (busy || !newName.trim()) && { opacity: 0.5 },
+                             offlineGrey(offline)]}
+                     disabled={busy || !newName.trim()} onPress={() => add.mutate()}>
+            <Text style={s.btnText}>Add a person</Text>
+          </Pressable>
+        </View>)}
+      <RoleRows data={d} edit={edit} offline={offline} onSaved={patchAll} />
+      {d.shown && (
+        <HouseholdAccounts people={d.people} open={d.open?.accounts ?? 0}
+          openCards={d.open?.card_users ?? 0}
+          edit={edit} setup={setup} onSetup={setSetup} />)}
+      {d.shown && <HouseholdAmazon people={d.people} edit={edit} />}
+      {d.shown && <HouseholdRules people={d.people} edit={edit} />}
+      {archived.length > 0 && (
+        <View style={{ marginTop: 12 }}>
+          {link(showArchived ? "Hide archived" : `Archived (${archived.length})`,
+                () => setShowArchived(!showArchived))}
+          {showArchived && archived.map((p) => (
+            <View key={p.id} style={{ flexDirection: "row", alignItems: "center",
+                                      gap: 12, marginTop: 8 }}>
+              <View style={{ width: 12, height: 12, borderRadius: 6,
+                             backgroundColor: p.colour }} />
+              <Text style={{ color: C.mut, flex: 1 }}>{p.name}</Text>
+              {edit && link("Unarchive", () =>
+                archive.mutate({ id: p.id, archived: false }))}
+              {edit && link("Remove", () => Alert.alert(
+                "Remove this person for good?", undefined,
+                [{ text: "Remove", style: "destructive",
+                   onPress: () => remove.mutate(p.id) },
+                 { text: "Cancel", style: "cancel" }]))}
+            </View>))}
+        </View>)}
+      <OfflineNote />
+      {err && <Note bad style={[s.hintL, { marginTop: 8, color: C.warn }]}>{err}</Note>}
+    </Card>);
+}
+
+// The setup's steps, in order; each is a filtered view of a list the
+// Household card always shows, and writes through that list's own door.
+// Same words as the web card.
+const PEOPLE_SETUP_STEPS = [
+  { key: "accounts", title: "Whose is each account?",
+    done: "Every account has its person." },
+  { key: "cards", title: "Who uses each card?",
+    done: "Every card user has its person." },
+] as const;
+
+const cardKey = (u: PeopleCardUser) => `${u.account_id}|${u.token}`;
+
+// Whose each account's charges are: one list of every account the
+// household counts, each in one state (a person, Shared on purpose, or not
+// answered yet), changed through one door at any time. The setup's first
+// step is this list's unanswered rows as they were when it opened: a row
+// answered there stays with its new state, so a wrong pick is picked
+// again at once.
+function HouseholdAccounts({ people, open, openCards, edit, setup, onSetup }: {
+  people: Person[]; open: number; openCards: number; edit: boolean;
+  setup: boolean; onSetup: (on: boolean) => void }) {
+  const offline = useOffline();
+  const { client } = useSession();
+  const qc = useQueryClient();
+  // under ["accounts"]: a hide, an exclusion, a link or a relink that
+  // invalidates the account lists refreshes this one too
+  const key = ["accounts", "people"];
+  const q = useQuery({ queryKey: key, enabled: !!client,
+                       queryFn: () => client!.peopleAccounts() });
+  const [err, setErr] = useState<string | null>(null);
+  const [moved, setMoved] = useState<string | null>(null);
+  const [showList, setShowList] = useState(false);
+  const [rows, setRows] = useState<string[] | null>(null);
+  const [step, setStep] = useState(0);
+  const accounts = q.data?.accounts ?? [];
+  // who uses each card: one list of every card user the bank named, named
+  // or not; the setup's second step is its unnamed rows as they were when
+  // the setup opened, kept on screen as they are answered
+  const ckey = ["accounts", "people", "card-users"];
+  const cq = useQuery({ queryKey: ckey, enabled: !!client,
+                        queryFn: () => client!.peopleCardUsers() });
+  const cards = cq.data?.card_users ?? [];
+  const [cardRows, setCardRows] = useState<string[] | null>(null);
+  const [showCards, setShowCards] = useState(false);
+  const cardOpening = useRef(false);
+  const cardRefetch = cq.refetch;
+  useEffect(() => {
+    if (setup && cardRows === null && !cardOpening.current) {
+      cardOpening.current = true;
+      void cardRefetch().then((res) => {
+        cardOpening.current = false;
+        setCardRows((res.data?.card_users ?? [])
+          .filter((u) => u.state === "unnamed").map(cardKey));
+      });
+    }
+    if (!setup && cardRows !== null) setCardRows(null);
+  }, [setup, cardRows, cardRefetch]);
+  // the rows the step keeps while it is open: those unanswered when it
+  // opened (read once the list is here)
+  // opened from a fresh read, never a cached one; once per opening
+  const opening = useRef(false);
+  const { refetch } = q;
+  useEffect(() => {
+    if (setup && rows === null && !opening.current) {
+      opening.current = true;
+      void refetch().then((res) => {
+        opening.current = false;
+        setRows((res.data?.accounts ?? [])
+          .filter((a) => a.state === "unanswered").map((a) => a.id));
+      });
+    }
+    if (!setup && rows !== null) { setRows(null); setStep(0); }
+  }, [setup, rows, refetch]);
+  const live = people.filter((p) => !p.archived);
+  const nameOf = (id: string | null | undefined) =>
+    people.find((p) => p.id === id)?.name ?? "someone";
+  const pick = useMutation({
+    mutationFn: (v: { id: string; member: string | null; count: boolean }) =>
+      client!.accountPersonSet(v.id, v.member, v.count),
+    onSuccess: (r, v) => {
+      setErr(null);
+      setMoved(v.count && r.would_move
+        ? `${r.would_move} charge${r.would_move === 1 ? "" : "s"} changed person.`
+        : null);
+      qc.setQueryData<typeof q.data>(key, (o) => o && {
+        ...o, accounts: (o.accounts ?? []).map((a) => a.id === v.id
+          ? { ...a, member: r.member ?? null,
+              state: r.member ? "person" : "shared" } : a) });
+      qc.invalidateQueries({ queryKey: key });
+      qc.invalidateQueries({ queryKey: ["people"] });
+      byPersonChanged(qc);
+    },
+    onError: (e) => setErr(errText(e)) });
+  const pickCard = useMutation({
+    mutationFn: (v: { u: PeopleCardUser; member: string | null }) =>
+      client!.cardUserSet(v.u.account_id, v.u.token, v.member),
+    onSuccess: (r, v) => {
+      setErr(null);
+      qc.setQueryData<typeof cq.data>(ckey, (o) => o && {
+        ...o, card_users: (o.card_users ?? []).map((u) =>
+          cardKey(u) === cardKey(v.u)
+            ? { ...u, member: r.member ?? null,
+                state: r.member ? "person" : "shared" } : u) });
+      qc.invalidateQueries({ queryKey: ckey });
+      qc.invalidateQueries({ queryKey: ["people"] });
+      byPersonChanged(qc);
+    },
+    onError: (e) => setErr(errText(e)) });
+  if (q.isPending) return null;
+  if (q.data === undefined)
+    return <FailedLine q={q} what="the household's accounts" />;
+  const busy = pick.isPending || pickCard.isPending || offline;
+  const cardAnswer = (u: PeopleCardUser) =>
+    u.state === "person"
+      ? `${nameOf(u.member)}${people.find((p) => p.id === u.member)?.archived
+          ? " (archived)" : ""}`
+      : u.state === "shared" ? "Shared" : "not named yet";
+  // the charge editor's chips: Shared first, then each live person
+  const cardChips = (u: PeopleCardUser) => (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+      {[{ id: "shared", name: "Shared" }, ...live].map((p) => {
+        const on = p.id === "shared" ? u.state === "shared"
+          : u.state === "person" && u.member === p.id;
+        return (
+          <Pressable accessibilityRole="button" key={p.id}
+                     accessibilityLabel={`${u.label}: ${p.name}`}
+                     accessibilityState={{ selected: on }}
+                     disabled={!edit || busy}
+                     style={[s.chip, on && s.chipOn, offlineGrey(offline)]}
+                     onPress={() => pickCard.mutate({ u,
+                       member: p.id === "shared" ? null : p.id })}>
+            <Text style={{ color: C.text, fontSize: 12 }}>{p.name}</Text>
+          </Pressable>);
+      })}
+    </View>);
+  const keptCards = (cardRows ?? []).map((k) => cards.find((u) => cardKey(u) === k))
+    .filter((u): u is PeopleCardUser => !!u);
+  const knownFrom = cq.data?.known_from;
+  const noCards = "None of your cards has said who used it yet"
+    + (knownFrom ? ` — card users are known from ${mmddyy(knownFrom)}.` : ".");
+  const openLine = peopleOpenLine(open, openCards);
+  const answer = (a: PeopleAccount) =>
+    a.state === "person"
+      ? `${nameOf(a.member)}${people.find((p) => p.id === a.member)?.archived
+          ? " (archived)" : ""}'s`
+      : a.state === "shared" ? "Shared" : "not answered yet";
+  // the charge editor's chips: Shared first, then each live person
+  const chips = (a: PeopleAccount, count: boolean) => (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+      {[{ id: "shared", name: "Shared" }, ...live].map((p) => {
+        const on = p.id === "shared" ? a.state === "shared"
+          : a.state === "person" && a.member === p.id;
+        return (
+          <Pressable accessibilityRole="button" key={p.id}
+                     accessibilityLabel={`${a.name}: ${p.name}`}
+                     accessibilityState={{ selected: on }}
+                     disabled={!edit || busy}
+                     style={[s.chip, on && s.chipOn, offlineGrey(offline)]}
+                     onPress={() => pick.mutate({ id: a.id, count,
+                       member: p.id === "shared" ? null : p.id })}>
+            <Text style={{ color: C.text, fontSize: 12 }}>{p.name}</Text>
+          </Pressable>);
+      })}
+    </View>);
+  const label = (a: PeopleAccount) =>
+    `${a.name}${a.mask ? ` ··${a.mask}` : ""}`;
+  const st = PEOPLE_SETUP_STEPS[step];
+  const kept = (rows ?? []).map((id) => accounts.find((a) => a.id === id))
+    .filter((a): a is PeopleAccount => !!a);
+  const last = step === PEOPLE_SETUP_STEPS.length - 1;
+  const next = () => (last ? onSetup(false) : setStep(step + 1));
+  return (
+    <View style={{ marginTop: 12 }}>
+      {setup && edit ? (
+        <View style={{ borderWidth: 1, borderColor: C.border, borderRadius: 8,
+                       padding: 10, marginBottom: 8 }}>
+          <Text style={s.hintL2}>
+            Step {step + 1} of {PEOPLE_SETUP_STEPS.length}</Text>
+          <Text style={{ color: C.text, fontWeight: "600", marginTop: 6 }}>
+            {st.title}</Text>
+          {st.key === "cards" && cardRows !== null && keptCards.length === 0 && (
+            <Text style={[s.hintL2, { marginTop: 6 }]}>
+              {cards.length === 0 ? noCards : st.done}</Text>)}
+          {st.key === "cards" && keptCards.map((u) => (
+            <View key={cardKey(u)} style={{ marginTop: 10 }}>
+              <Text style={{ color: C.text }}>{cardUserWords(u)}
+                {u.state !== "unnamed" ? `  — Saved — ${cardAnswer(u)}` : ""}</Text>
+              {cardChips(u)}
+            </View>))}
+          {st.key === "accounts" && rows !== null && kept.length === 0 && (
+            <Text style={[s.hintL2, { marginTop: 6 }]}>{st.done}</Text>)}
+          {st.key === "accounts" && kept.map((a) => (
+            <View key={a.id} style={{ marginTop: 10 }}>
+              <Text style={{ color: C.text }}>{label(a)}
+                {a.state !== "unanswered" ? `  — Saved — ${answer(a)}` : ""}</Text>
+              {chips(a, false)}
+            </View>))}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8,
+                         marginTop: 12 }}>
+            <Pressable accessibilityRole="button" style={s.btn} onPress={next}>
+              <Text style={s.btnText}>{last ? "Done" : "Next"}</Text>
+            </Pressable>
+            <Text style={{ color: C.mut, fontSize: 13, padding: 6 }}
+                  accessibilityRole="button" onPress={next}>
+              Skip for now</Text>
+          </View>
+        </View>
+      ) : (edit && openLine !== "" && (
+        <Pressable accessibilityRole="button" onPress={() => onSetup(true)}
+                   style={{ marginBottom: 6 }}>
+          <Text style={{ color: C.text, fontSize: 13 }}>
+            {openLine} —{" "}
+            <Text style={{ color: C.accent }}>answer them</Text></Text>
+        </Pressable>))}
+      <Pressable accessibilityRole="button" onPress={() => { if (!showList) void refetch(); setShowList(!showList); }}>
+        <Text style={{ color: C.accent, fontSize: 13 }}>
+          {showList ? "Hide accounts" : `Accounts (${accounts.length})`}</Text>
+      </Pressable>
+      {showList && accounts.map((a) => (
+        <View key={a.id} style={{ marginTop: 10 }}>
+          <Text style={{ color: C.text }}>{label(a)}
+            {!edit ? `  · ${answer(a)}` : ""}</Text>
+          {edit && chips(a, true)}
+        </View>))}
+      {cards.length > 0 && (
+        <Pressable accessibilityRole="button" style={{ marginTop: 8 }}
+                   onPress={() => { if (!showCards) void cardRefetch(); setShowCards(!showCards); }}>
+          <Text style={{ color: C.accent, fontSize: 13 }}>
+            {showCards ? "Hide card users" : `Card users (${cards.length})`}</Text>
+        </Pressable>)}
+      {showCards && cards.map((u) => (
+        <View key={cardKey(u)} style={{ marginTop: 10 }}>
+          <Text style={{ color: C.text }}>{cardUserWords(u)}
+            {!edit ? `  · ${cardAnswer(u)}` : ""}</Text>
+          {edit && cardChips(u)}
+        </View>))}
+      {moved && <Text style={[s.hintL2, { marginTop: 6 }]}>{moved}</Text>}
+      {err && <Note bad style={[s.hintL, { marginTop: 8, color: C.warn }]}>{err}</Note>}
+    </View>);
+}
+
+// Whose each Amazon account is: every charge matched to one of its
+// orders is that person's, above the card user and the store rules. One
+// list of every account, named or not, the ones not named yet first and
+// prompted. Same words as the web card.
+function HouseholdAmazon({ people, edit }: { people: Person[]; edit: boolean }) {
+  const offline = useOffline();
+  const { client } = useSession();
+  const qc = useQueryClient();
+  const key = ["people", "amazon-accounts"];
+  const q = useQuery({ queryKey: key, enabled: !!client,
+                       queryFn: () => client!.peopleAmazonAccounts() });
+  const [err, setErr] = useState<string | null>(null);
+  const [moved, setMoved] = useState<string | null>(null);
+  const [show, setShow] = useState(false);
+  // the login whose start day is being picked
+  const [dating, setDating] = useState<PeopleAmazonAccount | null>(null);
+  const live = people.filter((p) => !p.archived);
+  const nameOf = (id: string | null | undefined) =>
+    people.find((p) => p.id === id)?.name ?? "someone";
+  const pick = useMutation({
+    mutationFn: (v: { a: PeopleAmazonAccount; member: string | null;
+                      starts: string | null }) =>
+      // the version the row showed (the list may be a days-old cache): an
+      // answer changed since elsewhere is refused, never half overwritten
+      client!.amazonAccountSet(v.a.account, v.member, v.starts, v.a.version),
+    onSuccess: (r, v) => {
+      setErr(null);
+      setMoved(r.would_move
+        ? `${r.would_move} charge${r.would_move === 1 ? "" : "s"} changed person.`
+        : null);
+      qc.setQueryData<typeof q.data>(key, (o) => o && {
+        ...o, amazon_accounts: (o.amazon_accounts ?? []).map((a) =>
+          a.account === v.a.account
+            ? { ...a, member: r.member ?? null, starts: r.starts ?? null,
+                state: r.member ? "person" : "shared",
+                version: r.version ?? a.version } : a) });
+      qc.invalidateQueries({ queryKey: key });
+      byPersonChanged(qc);
+    },
+    onError: (e) => {
+      setErr(errText(e));
+      // changed elsewhere (or busy): reload the list as it is now
+      if (e instanceof ApiError && e.status === 409)
+        qc.invalidateQueries({ queryKey: key });
+    } });
+  const accounts = q.data?.amazon_accounts ?? [];
+  if (accounts.length === 0) return null;
+  const busy = pick.isPending || offline;
+  // the person a save of the day alone sends: the row's answer as it is
+  // (undefined: no single answer to date)
+  const current = (a: PeopleAmazonAccount) =>
+    a.state === "shared" ? null : a.state === "person" && a.member
+      ? a.member : undefined;
+  const unnamed = accounts.filter((a) => a.state === "unnamed" && a.orders > 0)
+    .length;
+  const answer = (a: PeopleAmazonAccount) =>
+    a.state === "person"
+      ? `${nameOf(a.member)}${people.find((p) => p.id === a.member)?.archived
+          ? " (archived)" : ""}`
+      : a.state === "shared" ? "Shared" : "not named yet";
+  // the charge editor's chips: Shared first, then each live person
+  const chips = (a: PeopleAmazonAccount) => (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+      {[{ id: "shared", name: "Shared" }, ...live].map((p) => {
+        const on = p.id === "shared" ? a.state === "shared"
+          : a.state === "person" && a.member === p.id;
+        return (
+          <Pressable accessibilityRole="button" key={p.id}
+                     accessibilityLabel={`Amazon ${a.account}: ${p.name}`}
+                     accessibilityState={{ selected: on }}
+                     disabled={!edit || busy}
+                     style={[s.chip, on && s.chipOn, offlineGrey(offline)]}
+                     onPress={() => pick.mutate({ a,
+                       member: p.id === "shared" ? null : p.id,
+                       starts: a.starts ?? null })}>
+            <Text style={{ color: C.text, fontSize: 12 }}>{p.name}</Text>
+          </Pressable>);
+      })}
+    </View>);
+  return (
+    <View style={{ marginTop: 8 }}>
+      {edit && unnamed > 0 && !show && (
+        <Pressable accessibilityRole="button" onPress={() => setShow(true)}
+                   style={{ marginBottom: 6 }}>
+          <Text style={{ color: C.text, fontSize: 13 }}>
+            {amazonOpenLine(unnamed)} —{" "}
+            <Text style={{ color: C.accent }}>answer them</Text></Text>
+        </Pressable>)}
+      <Pressable accessibilityRole="button"
+                 onPress={() => { if (!show) void q.refetch(); setShow(!show); }}>
+        <Text style={{ color: C.accent, fontSize: 13 }}>
+          {show ? "Hide Amazon accounts" : `Amazon accounts (${accounts.length})`}</Text>
+      </Pressable>
+      {show && accounts.map((a) => (
+        <View key={a.account} style={{ marginTop: 10 }}>
+          <Text style={{ color: C.text }}>{amazonWords(a)}
+            {!edit ? `  · ${amazonStartWords(answer(a), a.starts)}`
+              : a.starts && a.state !== "unnamed"
+                ? `  · ${amazonStartWords(answer(a), a.starts)}` : ""}</Text>
+          {edit && chips(a)}
+          {edit && current(a) !== undefined && (
+            <View style={{ flexDirection: "row", alignItems: "center",
+                           gap: 6, marginTop: 6 }}>
+              <Text style={s.hintL2}>From</Text>
+              <View style={[{ flex: 1 }, offlineGrey(offline)]}
+                    pointerEvents={busy ? "none" : "auto"}>
+                <DateField value={a.starts ?? ""}
+                           placeholder={`Amazon ${a.account} from`}
+                           onPress={() => setDating(a)}
+                           onClear={() => pick.mutate({ a,
+                             member: current(a) ?? null, starts: null })} />
+              </View>
+            </View>)}
+        </View>))}
+      {dating && (
+        <DatePicker key={dating.account} visible
+                    title={`Amazon ${dating.account} from`}
+                    value={dating.starts ?? ""}
+                    onPick={(d) => {
+                      const who = current(dating);
+                      if (who !== undefined)
+                        pick.mutate({ a: dating, member: who,
+                                      starts: d || null });
+                    }}
+                    onClose={() => setDating(null)} />)}
+      {moved && <Text style={[s.hintL2, { marginTop: 6 }]}>{moved}</Text>}
+      {err && <Note bad style={[s.hintL, { marginTop: 8, color: C.warn }]}>{err}</Note>}
+    </View>);
+}
+
 function ContinuityCard() {
   // offline, the saves here are greyed with "You're offline." beside them
   const offline = useOffline();
@@ -411,6 +1239,8 @@ export default function Settings() {
     daily: hit("daily email verdict recipients schedule cadence monthly "
       + "monthly report send email now sms push"),
     family: hit("users family household members invite viewer role"),
+    people: hit("people person shared whose money primary earner spouse "
+      + "children colour archive"),
     billing: !!ext.account && hit(ext.account.keywords),
     support: hit("support access grant operator help data consent"),
     feedback: hit("feedback bug report reports"),
@@ -503,8 +1333,8 @@ export default function Settings() {
         {(devices.data?.devices ?? []).map((d) => (
           <KV key={d.id}
               k={`${d.device_name}${d.current ? " (this device)" : ""}`}
-              v={d.last_seen ? `seen ${mmddyy(d.last_seen)}`
-                             : `added ${mmddyy(d.created_at)}`}
+              v={d.last_seen ? `seen ${mmddyy(localDayOf(d.last_seen))}`
+                             : `added ${mmddyy(localDayOf(d.created_at))}`}
               tone={d.current ? undefined : "mut"} />
         ))}
         <Text style={s.hint}>
@@ -643,12 +1473,13 @@ export default function Settings() {
             <ScriptTokensCard scope="read" />
           </SharedLock>)}
         {owner && hits.readtokens && <EndpointsCard />}
-        {hits.family && (<>
-          <SectionHead>Household</SectionHead>
+        {(hits.family || hits.people) && <SectionHead>Household</SectionHead>}
+        {hits.family && (
           <NavRow label="Members & invites"
                   sub="members, one-time invite links"
-                  href="/security" />
-        </>)}
+                  href="/security" />)}
+        {hits.people && (
+          <SharedLock note={lockGrant}><PeopleCard /></SharedLock>)}
         {/* the web's Settings → Preferences: how the app presents itself
             (theme is this phone's own; the home pages are the household's) */}
         {hits.prefs && (<>
@@ -755,6 +1586,8 @@ function SmtpCard() {
   const [from, setFrom] = useState("");
   const [starttls, setStarttls] = useState(true);
   const [msg, setMsg] = useState<string | null>(null);
+  // a refusal reads as one: the server's words never come back green
+  const [refused, setRefused] = useState(false);
   if (d && !seeded) {
     setHost(String(d.smtp_host ?? ""));
     setPort(String(d.smtp_port ?? 587));
@@ -770,11 +1603,14 @@ function SmtpCard() {
       smtp_user: user.trim(), smtp_from: from.trim(),
       smtp_starttls: starttls,
       ...(pw.trim() ? { smtp_password: pw.trim() } : {}) }),
-    onSuccess: () => {
-      setPw(""); setMsg("Email delivery settings saved.");
+    // the username box takes the saved login's masked form back: a mask
+    // left over once the login is gone stands for nothing
+    onSuccess: (v) => {
+      setPw(""); setUser(String(v.smtp_user ?? ""));
+      setRefused(false); setMsg("Email delivery settings saved.");
       qc.invalidateQueries({ queryKey: ["doctor"] });
     },
-    onError: (e) => setMsg(errText(e)),
+    onError: (e) => { setRefused(true); setMsg(errText(e)); },
   });
   const test = useMutation({
     mutationFn: () => client!.smtpTest(),
@@ -787,9 +1623,9 @@ function SmtpCard() {
         bits.push(`${sk.email} — not sent: ${sk.reason}`);
       for (const f0 of r.failed)
         bits.push(`${f0.email} failed — ${f0.error}`);
-      setMsg(bits.join("\n"));
+      setRefused(false); setMsg(bits.join("\n"));
     },
-    onError: (e) => setMsg(errText(e)),
+    onError: (e) => { setRefused(true); setMsg(errText(e)); },
   });
   const pwSet = !!d?.smtp_password_set;
   const [smtpOpen, setSmtpOpen] = useState(false);
@@ -837,6 +1673,11 @@ function SmtpCard() {
                    placeholderTextColor={C.mut} autoCapitalize="none"
                    value={user} onChangeText={setUser} />
       </View>
+      {/* some relays take their token as the username, so the read
+          carries it masked; left as shown it keeps the stored one */}
+      {d?.smtp_user_set ? (
+        <Text style={s.hintL2}>A username is set — replace it to change.</Text>
+      ) : null}
       <TextInput {...fieldA11y("SMTP password / app password")} style={s.input}
                  placeholder={pwSet
                    ? "•••••••• (one is set — type to replace)"
@@ -862,7 +1703,8 @@ function SmtpCard() {
                 thumbColor={C.text} />
       </View>
       {msg ? (
-        <Note bad={msg.includes("failed")} style={{ color: msg.includes("failed") ? C.bad : C.good,
+        <Note bad={refused || msg.includes("failed")}
+              style={{ color: refused || msg.includes("failed") ? C.bad : C.good,
                        fontSize: 12, marginTop: 4 }}
               onPress={() => setMsg(null)}>{msg}</Note>
       ) : null}
@@ -2043,6 +2885,8 @@ function MyPushCard() {
 function ThemeCard() {
   const { client } = useSession();
   const qc = useQueryClient();
+  // two theme taps a moment apart commit in the order they were made
+  const saveQueued = useQueuedSettingsSave(qc, client);
   const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
     enabled: !!client, staleTime: 5 * 60_000 });
   const [mode, setMode] = useState<ThemeMode>(getThemeMode());
@@ -2066,7 +2910,7 @@ function ThemeCard() {
                                         // launch writes the old one back
                                         patchQuery<SettingsView>(qc,
                                           ["settings"], { theme: m0 });
-                                        saveSettings(qc, client!,
+                                        saveQueued(
                                           { theme: m0 }).catch(() =>
                                           qc.invalidateQueries(
                                             { queryKey: ["settings"] }));
@@ -2226,6 +3070,7 @@ function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
     },
     onError: (e) => setMsg(stepUpMsg(e)),
   });
+  const mintOnce = useSingleFlight(mint);
   const revoke = useMutation({
     mutationFn: (id: string) => client!.tokenRevoke(id),
     onSuccess: (_r, id) => removeFromList(qc, ["tokens"], "tokens",
@@ -2285,8 +3130,8 @@ function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
             <Text style={{ color: C.text, fontSize: 13,
                            fontWeight: "600" }}>{t.name}</Text>
             <Text style={s.hintL2}>
-              created {mmddyy(t.created_at)} · last used{" "}
-              {t.last_used_at ? mmddyy(t.last_used_at) : "never"}
+              created {mmddyy(localDayOf(t.created_at))} · last used{" "}
+              {t.last_used_at ? mmddyy(localDayOf(t.last_used_at)) : "never"}
             </Text>
           </View>
           <Text style={[{ color: C.bad, fontSize: 12, padding: 4 },
@@ -2319,7 +3164,7 @@ function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
                  style={[s.btn, { alignSelf: "flex-start", marginTop: 6 },
                    (!name.trim() || mint.isPending) && { opacity: 0.5 }, offlineGrey(offline)]}
                  disabled={!name.trim() || mint.isPending || offline}
-                 onPress={() => mint.mutate()}>
+                 onPress={() => mintOnce()}>
         <Text style={s.btnText}>
           {mint.isPending ? "creating…" : "Create token"}
         </Text>
@@ -2487,6 +3332,7 @@ function WebhooksCard() {
     },
     onError: (e) => setMsg(stepUpMsg(e)),
   });
+  const createOnce = useSingleFlight(create);
   const hooks = q.data?.webhooks ?? [];
   return (
     <Card>
@@ -2544,7 +3390,7 @@ function WebhooksCard() {
             <Pressable accessibilityRole="button" style={[s.btn, (create.isPending || !url.trim()
                                         || !evs.length) && { opacity: 0.5 }, offlineGrey(offline)]}
                        disabled={create.isPending || !url.trim() || !evs.length || offline}
-                       onPress={() => create.mutate()}>
+                       onPress={() => createOnce()}>
               <Text style={s.btnText}>
                 {create.isPending ? "creating…" : "Create webhook"}</Text>
             </Pressable>
@@ -2630,6 +3476,9 @@ const MOBILE_HOMES: [string, string][] = [
 function HomePageCard() {
   const { client } = useSession();
   const qc = useQueryClient();
+  // two picks a moment apart commit in the order they were made; the
+  // sequencing below keeps a failed older pick from undoing a newer one
+  const saveQueued = useQueuedSettingsSave(qc, client);
   const viewer = useViewer();
   const q = useQuery({ queryKey: ["settings"],
     queryFn: () => client!.settingsFull(), enabled: !!client });
@@ -2647,7 +3496,7 @@ function HomePageCard() {
     const mine = (seq.current[key] = (seq.current[key] ?? 0) + 1);
     latest.current[key] = value;
     patchQuery<SettingsView>(qc, ["settings"], { [key]: value });
-    saveSettings(qc, client!, { [key]: value })
+    saveQueued({ [key]: value })
       .then(() => {
         if (mine !== seq.current[key])       // a newer choice landed after
           patchQuery<SettingsView>(qc, ["settings"],

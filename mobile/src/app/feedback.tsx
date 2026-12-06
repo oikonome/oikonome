@@ -13,6 +13,7 @@ import { FailedLine } from "../components/loaded";
 import { discardPicked, PickedFile } from "../lib/api";
 import { composeBugReport, failLine } from "../lib/pure";
 import { useSession } from "../lib/session";
+import { useSingleFlight } from "../lib/single-flight";
 import { C } from "../lib/theme";
 
 type Kind = "feedback" | "bug";
@@ -37,6 +38,7 @@ export default function Feedback() {
                        setWhere(""); void discardPicked(shot?.uri);
                        setShot(null); },
   });
+  const sendOnce = useSingleFlight(send);
   const pickShot = async () => {
     const res = await ImagePicker.launchImageLibraryAsync(
       { mediaTypes: ["images"], quality: 0.8 });
@@ -139,7 +141,7 @@ export default function Feedback() {
                      (!text.trim() || send.isPending)
                        && { opacity: 0.5 }]}
                    disabled={!text.trim() || send.isPending}
-                   onPress={() => send.mutate()}>
+                   onPress={() => sendOnce()}>
           <Text style={s.btnText}>
             {send.isPending ? "sending…" : "Send"}
           </Text>

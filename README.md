@@ -91,6 +91,7 @@ around a single daily email, so the tool does the checking, not you.
 | Cash Flow report — flow picture, left over by month with a 60-day forecast tail, spending & income breakdowns with income by source (every Spending figure opens the exact charges it counted), and interest & fees paid by year |
 | Debt payoff planner — every card and loan on one schedule (loans you typed in included; cards paid in full each month listed apart), avalanche or snowball, with an extra-payment what-if and the debt-free month |
 | Automatic recurring-bill detection with evidence + approve, adjust or reject — or enter bills yourself with new-bill detection off |
+| Budget by category or by one number (this month's income less its bills less what you save, judged as left or over) — one switch, the category plan kept as you left it |
 | Envelope budgets — monthly **and** lumpy annual pools; a first month paces from the day the ledger begins, with suggestions scaled from the days seen so far |
 | Retirement projection led by a replay of every past market since 1928, with your saving read from the ledger |
 | Savings goals measured from the ledger, each with a target and date read against its own schedule: on pace or off pace, however your deposits arrive |
@@ -107,6 +108,7 @@ around a single daily email, so the tool does the checking, not you.
 | Ledger search with money out / in / net, the average per visit and spending per day for any month, category or date range — and a CSV or .xlsx download of exactly the rows a view shows |
 | Ask-your-ledger assistant — a chat of conversations over read-only summaries, answered by the on-box model; draws charts and tables, keeps every conversation for the household, and saves one as a self-contained HTML report |
 | Business / self-employed tracking — entities, P&L, Schedule C lines, owner's capital (costs paid personally included), owner transfers, mileage, estimated tax, federal and state deadlines |
+| Spending by person — say whose each charge is (by account, card user, Amazon account, store or category rule, or by hand, split by percent if need be) and see each person's part on Spending, Budget, Bills, Merchants and Transactions; income by person too, from whose pay each paycheck is, with W-2 wages by person; the household's own figures never change |
 | Household logins — members and view-only readers with their own second factor and email preferences, and an activity log of who changed what |
 | Continuity packet — one printable PDF of the accounts, debts, bills, income and businesses, for whoever has to run the household without you |
 | Passkeys / TOTP 2FA, per-tenant encryption at rest |

@@ -515,7 +515,7 @@ instances() {
   # `{{.Label "key"}}`, NEVER `{{index .Labels "key"}}`: docker's ps
   # formatter exposes .Labels as a STRING, so index is a hard template
   # error — the whole ps fails and every instance read as "stopped"
-  # (podman's formatter exposes a map, which hides the bug).
+  # (podman's formatter exposes a map, so it fails on docker alone).
   # `{{.State}}` for the same reason: one word ("running") on both
   # engines, instead of parsing the human "Up 3 hours (healthy)" text.
   $ENGINE ps -a --format '{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.service"}}|{{.Ports}}|{{.State}}' 2>/dev/null \

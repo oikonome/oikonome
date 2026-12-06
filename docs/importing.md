@@ -394,7 +394,9 @@ CSV or OFX/QFX from your bank instead"* (see
 
 Income history from **tax documents** (SSA earnings record, IRS
 transcripts, W-2s, 1040 PDFs) has its own card on the Import page — see
-[tax-documents.md](tax-documents.md).
+[tax-documents.md](tax-documents.md). Photos in a folder are listed in
+the plan and skipped; one that is a W-2 is read only when you press
+**Read as tax document** on its row.
 
 ## After importing
 

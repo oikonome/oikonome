@@ -1,9 +1,9 @@
 """The home-screen widget's glance reads the month status and the hero
 built from it (todayview.hero_face, the page's own), and nothing else. It
-used to run the whole Today read — the 60-day forecast walk, the runway,
+never runs the whole Today read — the 60-day forecast walk, the runway,
 goal progress, the anomaly watch and the alert log — for a reply of a few
-figures, costing nearly a full Today on every widget refresh, and writing
-the alert log as it went. The figures are still the page's to the
+figures: that costs nearly a full Today on every widget refresh, and writes
+the alert log as it goes. The figures are the page's to the
 dollar. Figures are invented."""
 
 import datetime as dt

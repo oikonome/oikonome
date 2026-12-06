@@ -113,8 +113,8 @@ class RenameUndoMeetsABillApprovalTests(_Collide):
         # paused once the charges moved back, before the bills follow
         self.collide(
             undo, gate,
-            mock.patch.object(merchant_identity, "reconcile_raws",
-                              gate.wrap(merchant_identity.reconcile_raws)),
+            mock.patch.object(merchant_identity, "reconcile_raws_back",
+                              gate.wrap(merchant_identity.reconcile_raws_back)),
             lambda c: bills.apply_proposal(c, pid, "approve"))
         self.assertEqual(self.conn.execute(
             "SELECT status FROM bill_proposals WHERE id=%s",

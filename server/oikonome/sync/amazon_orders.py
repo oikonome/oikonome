@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 
 from ..engine.compat import MAX_AMOUNT, as_date, jsonb, strip_nul
+from ..engine.people import amazon_label
 
 MAX_ORDERS = 10_000
 
@@ -125,7 +126,7 @@ def import_orders(conn, orders: list[dict]) -> dict:
                          AND ABS(amount - %s) < 0.005 AND date != %s
                          AND ABS(date - %s) <= 10
                          AND NOT (dedup_key = ANY(%s)) LIMIT 2""",
-                    (r.get("account") or "main", order_number,
+                    (amazon_label(r.get("account"), "main"), order_number,
                      int(bool(r.get("is_refund"))), amount,
                      rdate, rdate, pushed_keys)).fetchall()
                 if len(cands) == 1:
@@ -150,7 +151,7 @@ def import_orders(conn, orders: list[dict]) -> dict:
                        payment_method, items_json, inserted_at)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'rules',%s,%s,%s,%s,now())
                    ON CONFLICT (tenant_id, dedup_key) DO NOTHING""",
-                (r["dedup_key"], r.get("account") or "main",
+                (r["dedup_key"], amazon_label(r.get("account"), "main"),
                  rdate, amount,
                  r.get("payee") or "Amazon", r.get("seller") or "",
                  r.get("memo") or "", r.get("category") or "",

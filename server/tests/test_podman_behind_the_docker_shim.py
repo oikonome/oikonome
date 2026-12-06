@@ -1,11 +1,11 @@
 """A `docker` that is really podman is treated as podman.
 
 The podman-docker package installs a `docker` wrapper that answers
-`docker compose` like Docker does, so detection used to call the engine
+`docker compose` like Docker does, so naive detection calls the engine
 Docker. There is no Docker daemon behind it, though, and nothing applies
-the stack's restart policy at boot: `start-at-boot` then said "nothing to
-set up" and wrote no unit, the installer left out its reboot hint, and the
-first host reboot left the instance down.
+the stack's restart policy at boot: `start-at-boot` would say "nothing to
+set up" and write no unit, the installer leave out its reboot hint, and the
+first host reboot leave the instance down.
 
 The real scripts run with `docker`, `podman`, `systemctl` and `loginctl`
 stubbed, so nothing touches a container or a systemd manager.

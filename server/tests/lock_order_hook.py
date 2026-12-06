@@ -24,6 +24,7 @@ never wait and so cannot close a cycle; they are not ranked.
 
 from __future__ import annotations
 
+import re
 import threading
 import traceback
 import unittest
@@ -33,6 +34,7 @@ import psycopg
 from psycopg.pq import TransactionStatus
 
 from oikonome.engine.merchant_identity import _IDENTITY_LOCK_SPACE
+from oikonome.engine.people import _LOCK as _PEOPLE_LOCK
 
 # The documented order (erasure.WRITER_LOCKS' comment), lowest first.
 RANKS = {
@@ -40,6 +42,9 @@ RANKS = {
     1: "the file-storage lock (storage_quota.hold_lock)",
     2: "the reimbursement-pairing lock (reanchor.hold_pairing_lock)",
     3: "the merchant-identity lock (merchant_identity._lock_identity)",
+    # the people of the household and whose each charge is: a restore
+    # takes it when its people land, after identity and before its bills
+    3.5: "the people lock (people._lock / people.lock_for_request)",
     4: "the bill-ceiling lock (bills.lock_active_bills)",
     # a stored tax document's locks (engine/taxdocs.py, _lock_years then
     # lock_document_ids): a restore takes them after the bill-ceiling lock
@@ -81,6 +86,9 @@ def rank_of(query, params) -> int | None:
         if params and not isinstance(params, dict) \
                 and params[0] == _IDENTITY_LOCK_SPACE:
             return 3
+        if params and not isinstance(params, dict) \
+                and params[0] == _PEOPLE_LOCK:
+            return 3.5
         return None
     if "tenant_settings" in low and "for update" in low \
             and "nowait" not in low and "skip locked" not in low:
@@ -89,10 +97,39 @@ def rank_of(query, params) -> int | None:
 
 
 class _Txn:
-    __slots__ = ("held",)
+    __slots__ = ("held", "wrote")
 
     def __init__(self):
         self.held: dict[int, str] = {}       # rank -> where it was taken
+        self.wrote: str | None = None        # first person-bearing row write
+
+
+# The rows a person's door writes under the people lock. A transaction
+# that writes or locks one of them and only THEN asks for the people lock
+# holds a row while it waits for the lock, while a door holding the lock
+# waits for that row: the people lock must come before them
+# (specs/person-attribution.md, "Locks").
+_PERSON_ROWS = ("transactions", "transaction_splits", "accounts",
+                "person_rules", "member_roles", "household_members",
+                "card_users",
+                # rows locked under the people lock by a category or
+                # merchant rename (bills and offers, aliases, 1099 marks)
+                "bills", "bill_proposals", "merchant_canonical",
+                "vendor_1099")
+_ROW_WRITE = re.compile(
+    r"^\s*(?:with\b.*?\)\s*)?(?:update|insert\s+into|delete\s+from)\s+"
+    r"([a-z_]+)", re.S)
+_ROW_LOCK = re.compile(r"\bfrom\s+([a-z_]+)\b.*\bfor\s+(?:update|no key update|"
+                       r"share|key share)\b", re.S)
+
+
+def _row_write(low: str) -> str | None:
+    m = _ROW_WRITE.match(low) or (_ROW_LOCK.search(low)
+                                  if low.lstrip().startswith("select")
+                                  else None)
+    if m and m.group(1) in _PERSON_ROWS:
+        return m.group(1)
+    return None
 
 
 _txns: "weakref.WeakKeyDictionary[psycopg.Connection, _Txn]" = (
@@ -122,10 +159,26 @@ def _observe(cur, query, params) -> None:
     conn = cur.connection
     with _guard:
         txn = _txns.get(conn)
-        if txn is None or conn.info.transaction_status == TransactionStatus.IDLE:
+        idle = conn.info.transaction_status == TransactionStatus.IDLE
+        if txn is None or idle:
             txn = _txns[conn] = _Txn()
-        if rank is None or rank in txn.held:
+        if rank is None:
+            # a statement run outside a transaction (autocommit) ends with
+            # itself and holds nothing after it
+            if not idle and txn.wrote is None and 3.5 not in txn.held:
+                sql = query if isinstance(query, str) else (
+                    query.decode() if isinstance(query, bytes)
+                    else str(query))
+                table = _row_write(sql.lower())
+                if table:
+                    txn.wrote = f"{table} at {_site()}"
             return
+        if rank in txn.held:
+            return
+        if rank == 3.5 and txn.wrote is not None:
+            _violations.append(
+                f"{RANKS[rank]} asked for at {_site()} after this "
+                f"transaction had already written or locked {txn.wrote}")
         above = [r for r in txn.held if r > rank]
         site = _site()
         if above:

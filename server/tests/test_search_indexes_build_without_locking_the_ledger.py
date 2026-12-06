@@ -72,11 +72,31 @@ class MigrationTextTests(unittest.TestCase):
                          migrate.SKIP_UNLESS.search(stmts[2]).group(1).strip())
 
     def test_ordinary_migrations_are_untouched_by_the_marker(self):
-        # only the one file opts in; everything else still goes to the
-        # server whole, inside its transaction
-        marked = [f.name for f in (migrate.HERE / "migrations").glob("*.sql")
-                  if f.read_text().lstrip().startswith(migrate.NO_TRANSACTION)]
-        self.assertEqual([MIG], marked)
+        # only the files building a ledger index concurrently opt in;
+        # everything else still goes to the server whole, inside its
+        # transaction
+        marked = sorted(
+            f.name for f in (migrate.HERE / "migrations").glob("*.sql")
+            if f.read_text().lstrip().startswith(migrate.NO_TRANSACTION))
+        self.assertEqual(
+            [MIG, "243_a_refund_finds_its_purchase_by_one_index.sql"], marked)
+
+    def test_schema_sql_never_builds_an_index_a_migration_builds_concurrently(self):
+        # schema.sql runs on every start, before the migrations: an index
+        # named there is built by it ordinarily, holding the table's lock
+        # for the whole build, and the concurrent migration then finds it
+        # built and does nothing
+        import re
+        schema = (migrate.HERE / "schema.sql").read_text()
+        built = re.compile(r"CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+"
+                           r"EXISTS\s+(\w+)", re.I)
+        names = [n for f in (migrate.HERE / "migrations").glob("*.sql")
+                 if f.read_text().lstrip().startswith(migrate.NO_TRANSACTION)
+                 for n in built.findall(f.read_text())]
+        self.assertIn("transactions_merchant_account_amount", names)
+        for n in names:
+            self.assertIsNone(re.search(rf"\b{n}\b", schema),
+                              f"schema.sql names {n}")
 
 
 class ConcurrentIndexBuildTests(unittest.TestCase):

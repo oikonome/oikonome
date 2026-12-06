@@ -112,6 +112,17 @@ class ARestoredConfigStaysReadable(unittest.TestCase):
         self.assertIn("20 savings goals", notes)
         self._pages_read_it(cfg)
 
+    def test_the_plans_savings_goal_is_not_counted_against_the_cap(self):
+        # the settings door keeps a full list of named goals PLUS the
+        # plan's own Savings goal, which the planner posts last
+        goals = [{"name": f"g{i}", "monthly_plan": 10} for i in range(30)]
+        goals.append({"name": "Savings", "monthly_plan": 200})
+        cfg, notes = self._restore({"savings_goals": goals})
+        names = [g["name"] for g in cfg["savings_goals"]]
+        self.assertEqual(len(names), 31)
+        self.assertIn("Savings", names)
+        self.assertNotIn("savings goal", notes)
+
     def test_an_asset_keeps_only_what_the_settings_door_stores(self):
         # the Settings save keeps name, kind, value, as-of and the day it
         # was acquired (an archive without one: its as-of); a crafted

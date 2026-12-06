@@ -352,8 +352,8 @@ if __name__ == "__main__":
 
 
 class ClientsPrintTheServersWords(unittest.TestCase):
-    """Words and figures both clients used to work out themselves, now
-    printed as the server sends them."""
+    """Words and figures neither client works out itself: each is
+    printed as the server sends it."""
 
     def test_a_bill_rows_countdown_is_the_servers(self):
         web, phone = src(WEB + "Bills.tsx"), src(PHONE + "(tabs)/bills.tsx")
@@ -411,6 +411,12 @@ class TheForecastsTrackRecord(unittest.TestCase):
                           "scen.band_text"):
                 self.assertIn(field, page, field)
 
+    def test_both_print_the_quoted_lows_record_after_the_lean(self):
+        for page in (self.web, self.phone):
+            self.assertIn("{fc.score.low_text}", page)
+            self.assertLess(page.index("{fc.score.bias_text}"),
+                            page.index("{fc.score.low_text}"))
+
     def test_the_band_is_drawn_as_sent_and_stands_in_for_the_heavier_line(
             self):
         for page in (self.web, self.phone):
@@ -444,6 +450,23 @@ class AStoppedPaycheckIsSaid(unittest.TestCase):
         self.assertIn("{{ stopped_paychecks_note }}", src(
             "server/oikonome/web/templates/today_body.html"))
         self.assertIn("ctx['stopped_paychecks_note']",
+                      src("server/oikonome/web/report.py"))
+
+
+class WhatTheWalkCountsIsSaid(unittest.TestCase):
+    """Money the walk moves that no bill names (todayview.counted_note) is
+    the server's sentence on the page, the email and, under "About this
+    forecast", the phone."""
+
+    def test_all_three_print_the_servers_sentence(self):
+        self.assertIn("{fc.counted_note}", src(WEB + "Today.tsx"))
+        phone = src(PHONE + "(tabs)/index.tsx")
+        self.assertIn("{fc.counted_note}", phone)
+        self.assertGreater(phone.index("{fc.counted_note}"),
+                           phone.index("disclosure(aboutOpen"))
+        self.assertIn("{{ counted_note }}", src(
+            "server/oikonome/web/templates/today_body.html"))
+        self.assertIn("ctx['counted_note']",
                       src("server/oikonome/web/report.py"))
 
 

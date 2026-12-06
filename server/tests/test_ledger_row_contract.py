@@ -67,7 +67,9 @@ class ApiShapeTests(unittest.TestCase):
         got = set(row) - (extras or set())
         self.assertEqual(got - want, set(),
                          f"{where}: server sends fields the contract lacks")
-        self.assertEqual(want - got, set(),
+        # whose a charge is rides a row only once the household lists two
+        # active people; below that the row is byte for byte as before
+        self.assertEqual(want - got - {"people"}, set(),
                          f"{where}: contract fields the server never sent")
         for k in REQUIRED:
             self.assertIsNotNone(row.get(k), f"{where}: {k} is required, got null")

@@ -580,6 +580,56 @@ class RestoreTests(_Db):
         # a pre-226 figure is nobody's sum: it stays as archived
         self.assertEqual(self.wages(2021), (50000.0, None))
 
+    def marks(self):
+        return {r["payer"]: (r["owner"], r["owner_chosen"])
+                for r in self.conn.execute(
+                    "SELECT * FROM income_documents").fetchall()}
+
+    def test_whose_a_person_said_a_w2_is_survives_a_restore(self):
+        """Only a confirmed W-2 nets into a self-employment estimate: a
+        restore that dropped the mark would read it high, one that
+        invented it could read it low."""
+        restore.restore_zip(self.conn, _zip({
+            **_CURRENT, "income_documents.csv":
+                "id,year,form,owner,owner_chosen,payer,ein_last4,"
+                "primary_amount,amounts,notes\n"
+                '1,2021,W-2,primary,True,ACME,6789,48000.0,"{}",\n'
+                '2,2021,W-2,primary,False,BIRCH,1111,32000.0,"{}",\n'
+                '3,2021,W-2,spouse,True,CEDAR,2222,21000.0,"{}",\n'
+                # a mark on nobody's W-2 is no answer
+                '4,2021,W-2,unassigned,True,DUNE,3333,9000.0,"{}",\n'}))
+        self.assertEqual(self.marks(), {
+            "ACME": ("primary", True), "BIRCH": ("primary", False),
+            "CEDAR": ("spouse", True), "DUNE": ("unassigned", False)})
+
+    def test_an_archive_older_than_the_mark_lands_as_the_migration_marks(
+            self):
+        restore.restore_zip(self.conn, _zip({
+            **_CURRENT, "income_documents.csv":
+                "id,year,form,owner,payer,ein_last4,primary_amount,amounts,"
+                "notes\n"
+                '1,2021,W-2,primary,ACME,6789,48000.0,"{}",\n'
+                '2,2021,W-2,spouse,CEDAR,2222,21000.0,"{}",\n'}))
+        self.assertEqual(self.marks(), {"ACME": ("primary", False),
+                                        "CEDAR": ("spouse", True)})
+
+    def test_a_restored_w2_moved_to_nobody_loses_its_mark(self):
+        """An archived W-2 that only looks like one already stored lands
+        as nobody's: the archive's mark named a person it no longer
+        has."""
+        self.store(_w2(2021, 48000.0, "ACME", "•••••6789", owner="primary"))
+        restore.restore_zip(self.conn, _zip({
+            **_CURRENT, "income_documents.csv":
+                "id,year,form,owner,owner_chosen,payer,ein_last4,"
+                "primary_amount,amounts,notes\n"
+                '7,2021,W-2,primary,True,ACME INC,6789,48000.0,'
+                '"{""1"": 48000.0, ""3"": 48000.0}",\n'}))
+        landed = [r for r in self.conn.execute(
+            "SELECT owner, owner_chosen FROM income_documents "
+            "WHERE payer = 'ACME INC'").fetchall()]
+        self.assertEqual([(r["owner"], r["owner_chosen"]) for r in landed],
+                         [("unassigned", False)])
+
     def test_a_household_restored_from_its_own_export_is_unchanged(self):
         restore.restore_zip(self.conn, _zip({
             "income_annual.csv":

@@ -19,6 +19,10 @@ export interface Glance {
   days_left?: number;
   pace_line?: string;
   chips?: { text: string; tone: string }[];
+  /** "one_number" when the household budgets against one figure: then
+   *  `pace_line` is the month's sentence and `day_line` the per-day one */
+  budget_mode?: string;
+  day_line?: string | null;
   as_of: string;
 }
 
@@ -97,9 +101,13 @@ export function glanceFace(cache: GlanceCache | null, signedIn: boolean,
   const allow = g.day_allow ?? 0, spent = g.day_spent ?? 0;
   const over = spent > allow + 0.5;
   const fill = over ? 1 : allow > 0 ? Math.min(1, spent / allow) : 0;
-  const sub = over
-    ? `${dollars(spent - allow)} over · ${g.days_left ?? 0} days left`
-    : `${dollars(spent)} of ${dollars(allow)} spent`;
+  // a one-number month's second line is the server's per-day sentence
+  // (none once the month is over its figure); by category it is the day
+  const sub = g.budget_mode === "one_number"
+    ? (g.day_line ?? "")
+    : over
+      ? `${dollars(spent - allow)} over · ${g.days_left ?? 0} days left`
+      : `${dollars(spent)} of ${dollars(allow)} spent`;
   return {
     kind: "verdict",
     stale: now - cache.fetched_at > STALE_AFTER_MS

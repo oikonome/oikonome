@@ -1,10 +1,9 @@
 // The one collapsible section. A native <details> (keyboard and screen
 // reader behaviour for free) drawn one way everywhere: the caret on the
 // LEFT, before the title, so the eye finds "this opens" where it starts
-// reading, and the title sits inside the border with room around it. The
-// pages used to draw it four ways — a full-width button with a caret flush
-// right and the text touching the border, a browser-default marker, a ▸
-// glyph, a bare muted line.
+// reading, and the title sits inside the border with room around it. No
+// page draws its own — a full-width button with a caret flush right, a
+// browser-default marker, a ▸ glyph, a bare muted line.
 //
 // `card` draws it as a page-level card; without it, a bordered box that
 // sits inside a card. `open` + `onToggle` make it controlled (a section

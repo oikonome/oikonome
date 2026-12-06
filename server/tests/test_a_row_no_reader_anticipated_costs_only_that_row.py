@@ -3,9 +3,9 @@ costs only that row, and the restore says which rows it skipped.
 
 Each lander's own checks refuse the cells they expect to meet (a blank
 required cell, text where a number belongs, an unreadable date). A cell
-none of them anticipated used to raise a bare ValueError from Python's own
-parser, which refused the whole archive: one odd cell in a note cost the
-household its whole backup. The row is now skipped, counted under its
+none of them anticipated must not raise a bare ValueError from Python's own
+parser and refuse the whole archive: one odd cell in a note would cost the
+household its whole backup. The row is skipped, counted under its
 table, and named in the summary by its id when that is a uuid (an id
 that says nothing) or by its line in the file, never by what its cells
 hold; what hangs on it is left out as it is for any refused row, and what

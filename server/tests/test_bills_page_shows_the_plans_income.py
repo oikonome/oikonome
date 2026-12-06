@@ -1,8 +1,8 @@
 """Bills & Income states the month in the plan's own terms.
 
-The page used to print an income of its own (a nine-month average of what
-landed) and "Left for spending & savings" as that average minus the bills,
-worked out on the page — a different income and a different "left" from
+The page never prints an income of its own (say, a nine-month average of
+what landed) or a "Left for spending & savings" worked out on the page
+from it — that is a different income and a different "left" from
 the Budget header and Today for the same month. The
 page shows the plan's income (budget.plan_line, the figure Budget and Today
 print) and "left" = the plan's to-spend + excess, sent by the server with

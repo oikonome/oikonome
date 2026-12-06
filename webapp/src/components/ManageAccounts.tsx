@@ -303,6 +303,10 @@ function Editor({ a, isPrimary, isExcluded, live, hidden, onDone }: {
   const [name, setName] = useState(a.name);
   const [kind, setKind] = useState(a.kind);
   const [ownerLbl, setOwnerLbl] = useState(a.owner ?? "");
+  // with two people an account is answered by person (Settings →
+  // Household): the old label box goes (Accounts page, mobile same)
+  const peopleQ = useQuery({ queryKey: ["people"], queryFn: api.people });
+  const byPerson = peopleQ.data?.shown === true;
   const [prim, setPrim] = useState(isPrimary);
   const [excl, setExcl] = useState(isExcluded);
   // What the two switches showed when this editor opened (or last saved).
@@ -351,7 +355,7 @@ function Editor({ a, isPrimary, isExcluded, live, hidden, onDone }: {
           // the anchor rides along only when its switch moved
           () => api.accountClassify(a.id, kind,
                                     primMoved ? prim : undefined)]);
-      if (ownerLbl.trim() !== (a.owner ?? ""))
+      if (!byPerson && ownerLbl.trim() !== (a.owner ?? ""))
         steps.push(["owner", () => api.setAccountOwner(a.id,
                                                        ownerLbl.trim())]);
       if (manual && bal.trim() !== "" &&
@@ -449,7 +453,13 @@ function Editor({ a, isPrimary, isExcluded, live, hidden, onDone }: {
             {!KINDS.some(([v]) => v === a.kind) &&
               <option value={a.kind}>{a.kind}</option>}
           </select>)}
-        {field("Owner",
+        {byPerson
+          ? field("Person",
+              <Link to="/settings/household" className="mut"
+                    title="whose this account's charges are is answered by
+                           person in Settings → Household">
+                Settings → Household</Link>)
+          : field("Owner",
           <input aria-label="Owner" type="text" value={ownerLbl} placeholder="ours"
                  style={{ width: "6rem" }}
                  title="whose money — a reporting filter, never the budget"
@@ -458,16 +468,16 @@ function Editor({ a, isPrimary, isExcluded, live, hidden, onDone }: {
           <input aria-label="Balance" value={bal} size={8} placeholder="0.00"
                  style={{ textAlign: "right" }}
                  onChange={(e) => setBal(e.target.value)} />)}
-        <label className="mut macct-chk"
+        {(a.can_pin || prim) && <label className="mut macct-chk"
                title="anchor the cash forecast on this account">
           <input type="checkbox" checked={prim}
                  onChange={(e) => setPrim(e.target.checked)} /> primary
-        </label>
-        <label className="mut macct-chk"
+        </label>}
+        {(a.can_exclude || excl) && <label className="mut macct-chk"
                title="exclude from budget math — its spending never counts">
           <input type="checkbox" checked={excl}
                  onChange={(e) => setExcl(e.target.checked)} /> excluded
-        </label>
+        </label>}
       </form>
       <div className="macct-acts">
         <button type="button" className="pri"

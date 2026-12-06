@@ -26,6 +26,7 @@ import { conversationGone, followUpGone, groupThreads, type HistoryCursor,
 import { type AssistantTurn, errText } from "../lib/api";
 import { EmptyState, FailedLine } from "../components/loaded";
 import { EMPTY_LINES } from "../lib/pure";
+import { useSingleFlight } from "../lib/single-flight";
 import { useMe, useViewer } from "../lib/viewer";
 import { fieldA11y } from "../components/field";
 
@@ -190,6 +191,7 @@ export default function Assistant() {
     // answer must never vanish because the log is missing it
     // the restart note rides on the answer's card, not the pending one,
     // so it is still there once the answer lands
+    onMutate: (p) => { setPending((x) => [...x, p]); setQ(""); },
     onSuccess: ({ reply, thread, note }, v) => {
       setPending((p) => p.filter((x) => x.key !== v.key));
       const turn = localTurn(`local-${v.key}`, v.q, reply, new Date(), thread, note);
@@ -207,6 +209,7 @@ export default function Assistant() {
       setPending((p) => p.map((x) =>
         x.key === v.key ? { ...x, err: errText(e) } : x)),
   });
+  const askOnce = useSingleFlight(ask);
   const forget = useMutation({
     // a server that predates conversations answers the threads door with
     // a bare 404; there the conversation is one turn under the same id,
@@ -295,12 +298,7 @@ export default function Assistant() {
   // none is (or the open one was never kept); the chips always open one
   const submit = (question: string, thread: string | null = open?.id ?? null) => {
     const v = question.trim();
-    if (!v || ask.isPending) return;
-    const key = Date.now();
-    const p = { key, q: v, thread };
-    setPending((x) => [...x, p]);
-    setQ("");
-    ask.mutate(p);
+    if (v && !ask.isPending) askOnce({ key: Date.now(), q: v, thread });
   };
 
   if (status.data && !status.data.available) {

@@ -1,9 +1,9 @@
 """Each income scenario's monthly figure is the plan's, sent by the server.
 
-The scenario card prints "Active now: $X/mo". Both clients used to work
-that out with their own cadence table; a table that drifted from the one
+The scenario card prints "Active now: $X/mo". Neither client works that
+out with its own cadence table; a table that drifted from the one
 the plan's income uses would state one month on the card and another in
-the plan. The settings read now carries each scenario's `monthly`, from
+the plan. The settings read carries each scenario's `monthly`, from
 `budget.scenario_monthly` — the conversion `active_monthly_income` itself
 uses — and the clients print it.
 """

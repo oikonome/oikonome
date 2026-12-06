@@ -12,10 +12,13 @@ import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput,
 import PullRefresh from "../components/pull-refresh";
 
 import MoneyMap, { sentPlanRows, sentPlanTotal } from "../components/money-map";
+import SegmentedControl from "../components/segmented-control";
 import { FailedLine, StaleLine } from "../components/loaded";
 import { OfflineNote, offlineGrey, useOffline } from "../components/offline";
 import { Card, H, HelpLink, Note } from "../components/ui";
-import { errText, Account, BudgetSettings, CustomBucket, TodayFull } from "../lib/api";
+import { errText, Account, BudgetPerson, BudgetSettings, CustomBucket, TodayFull } from "../lib/api";
+import { PersonDot, PersonPicker, partKey } from "../components/people-editor";
+import { liveDayKey, usePeople } from "../lib/people";
 import { saveSettings, SETTINGS_SAVES } from "../lib/cache";
 import { goalHasWords, goalNeedsAccount, isPlanOnlySavingsGoal,
          isPlanSavingsGoal,
@@ -34,6 +37,7 @@ import { plannerPreview, plannerUnallocAuto }
 import { useSession } from "../lib/session";
 import { useViewer } from "../lib/viewer";
 import { C, money } from "../lib/theme";
+import { parseMoneyDraft } from "../lib/pure";
 import { disclosure } from "../lib/a11y";
 import { fieldA11y } from "../components/field";
 
@@ -72,8 +76,14 @@ export default function Budget() {
   const viewer = useViewer();
   const qc = useQueryClient();
   const router = useRouter();
-  const today = useQuery({ queryKey: ["today"],
-    queryFn: () => client!.todayFull(), enabled: !!client });
+  // the screen's one read of the live day: while the people list (as
+  // cached, never waited for) says by person is shown it asks with
+  // by=person under its own key, which the planner and goals cards here
+  // share — so the screen asks once, and the Today tab never cuts
+  const byPerson = usePeople().data?.shown === true;
+  const today = useQuery({ queryKey: liveDayKey(byPerson),
+    queryFn: () => client!.todayFull(undefined, byPerson), enabled: !!client,
+    placeholderData: (prev) => prev });
   // a write here or on a screen pushed over this one defers its
   // ["today"] refetch to whoever shows it — this screen (and the Savings
   // goals card below, same query) when it is on screen
@@ -135,6 +145,49 @@ export default function Budget() {
     });
   };
 
+  // BUDGET STYLE — one number, or budgets by category (web: Budget.tsx).
+  // The view on screen is the server's answer (the live day's
+  // budget_mode); a refused switch leaves it, with the server's sentence
+  // under the control.
+  const one = d?.one_number ?? null;
+  const oneMode = d?.budget_mode === "one_number";
+  const [styleBusy, setStyleBusy] = useState(false);
+  const [styleErr, setStyleErr] = useState("");
+  const [incomeDraft, setIncomeDraft] = useState<string | null>(null);
+  const styleSaved = async () => {
+    qc.invalidateQueries({ queryKey: ["today"], refetchType: "none" });
+    qc.invalidateQueries({ queryKey: ["lens"] });
+    qc.invalidateQueries({ queryKey: ["onboarding"] });
+    qc.invalidateQueries({ queryKey: ["calendar"], refetchType: "none" });
+    await today.refetch();
+    // every card below seeded its form under the other style
+    setGens((g0) => ({
+      p: dirty.current.p ? g0.p : g0.p + 1, i: dirty.current.i ? g0.i : g0.i + 1,
+      g: dirty.current.g ? g0.g : g0.g + 1, b: dirty.current.b ? g0.b : g0.b + 1 }));
+  };
+  const setStyle = async (mode: "one_number" | "categories") => {
+    if (styleBusy || !d || !client
+        || mode === (oneMode ? "one_number" : "categories")) return;
+    setStyleBusy(true); setStyleErr("");
+    try {
+      await saveSettings(qc, client, { budget_mode: mode });
+      await styleSaved();
+    } catch (e) { setStyleErr(errText(e)); }
+    finally { setStyleBusy(false); }
+  };
+  const saveIncome = async () => {
+    const v = parseMoneyDraft(incomeDraft ?? "");
+    if (v === null || v < 0 || !client) {
+      setStyleErr("Enter a monthly income."); return;
+    }
+    setStyleErr("");
+    try {
+      await saveSettings(qc, client, { budgeted_income_monthly: v });
+      setIncomeDraft(null);
+      await styleSaved();
+    } catch (e) { setStyleErr(errText(e)); }
+  };
+
   const tweakBits: string[] = [];
   if (s0) {
     const nd = (s0.disabled_bills ?? []).length;
@@ -164,7 +217,83 @@ export default function Budget() {
         <FailedLine q={today} what="this month's plan" />)}
       {s0 === undefined && settings.isError && (
         <FailedLine q={settings} what="the budget settings" />)}
-      {d && legs && (
+      {/* a server from before the one-number budget never sends
+          budget_mode and ignores it on a save: no switch is offered there */}
+      {d && d.budget_mode !== undefined && (
+        <Card>
+          <H>Budget style</H>
+          <SegmentedControl label="Budget style" size="sm"
+            value={oneMode ? "one_number" : "categories"}
+            onChange={(v) => { if (!viewer) void setStyle(v); }}
+            options={[
+              { value: "one_number", label: "One number", disabled: viewer },
+              { value: "categories", label: "By category", disabled: viewer },
+            ] as const} />
+          <Text style={[st.mut, { marginTop: 6 }]}>
+            {oneMode
+              ? "income − bills − savings is the one figure to stay under"
+              : "a budget for each category"}
+          </Text>
+          {styleErr ? (<>
+            <Note bad style={{ color: C.bad, fontSize: 12, marginTop: 6 }}>
+              {styleErr}</Note>
+            <Text style={{ color: C.accent, fontSize: 12 }}
+                  accessibilityRole="link"
+                  onPress={() => router.push("/bills" as never)}>
+              Bills &amp; Income ›</Text>
+          </>) : null}
+        </Card>
+      )}
+      {/* ONE NUMBER: the month in the server's words — the same headline
+          and sum Today and the email print */}
+      {d && oneMode && one && (
+        <Card>
+          <Text style={{ color: one.state === "over" ? C.bad : C.text,
+                         fontSize: 18, fontWeight: "700" }}>
+            {one.headline}</Text>
+          {one.day_line ? <Text style={st.mut}>{one.day_line}</Text> : null}
+          {one.note ? <Text style={st.mut}>{one.note}</Text> : null}
+          {one.line ? (
+            <Text style={{ color: C.text, fontSize: 14, lineHeight: 20,
+                           marginTop: 8 }}>{one.line}</Text>) : null}
+          {/* a typed income is this view's one figure to type; paychecks
+              and scenarios are edited where they live */}
+          {!viewer && (one.state === "no_income"
+                       || one.income_source === "typed") ? (
+            <>
+              <Text style={st.lbl}>Monthly income</Text>
+              <View style={st.rowLine}>
+                <TextInput {...fieldA11y("Monthly income")}
+                  style={[st.input, { flex: 1 }]} keyboardType="decimal-pad"
+                  value={incomeDraft ?? (one.legs?.income != null
+                    ? String(one.legs.income) : "")}
+                  onChangeText={setIncomeDraft} />
+                <Pressable accessibilityRole="button"
+                           disabled={incomeDraft === null}
+                           onPress={() => void saveIncome()}>
+                  <Text style={{ color: incomeDraft === null ? C.mut : C.accent,
+                                 fontWeight: "700", padding: 8 }}>Save</Text>
+                </Pressable>
+              </View>
+              <Text style={[st.mut, { marginTop: 4 }]}>
+                or{" "}
+                <Text style={{ color: C.accent }}
+                      onPress={() => router.push("/bills" as never)}>
+                  add your paycheck under Bills &amp; Income ›</Text>
+              </Text>
+            </>
+          ) : (
+            <Text style={[st.mut, { marginTop: 8 }]}>
+              Income comes from your {one.income_source === "scenario"
+                ? "income scenario (below)" : "paychecks"}.{"  "}
+              <Text style={{ color: C.accent }}
+                    onPress={() => router.push("/bills" as never)}>
+                manage bills &amp; income ›</Text>
+            </Text>
+          )}
+        </Card>
+      )}
+      {d && legs && !oneMode && (
         <Card>
           <Text style={{ color: C.text, fontSize: 15, lineHeight: 22 }}>
             {/* the plan's legs in the whole dollars every surface prints
@@ -248,7 +377,8 @@ export default function Budget() {
           <H>
             This month{" "}
             <Text style={[st.mut, { fontWeight: "400" }]}>
-              — the plan below, tracked
+              — {oneMode ? "everything that is not a bill or savings"
+                         : "the plan below, tracked"}
             </Text>
           </H>
           <MoneyMap
@@ -258,16 +388,22 @@ export default function Budget() {
             rows={sentPlanRows(d.plan_rows ?? [])} />
         </Card>
       )}
-      {s0 && (
-        <Planner key={`p${gens.p}`} s0={s0} viewer={viewer}
+      {byPerson && d?.by_person && d.by_person.length > 0 && (
+        <SpentByPerson d={d} parts={d.by_person} />)}
+      {/* the category planner and its bucket rules have nothing to say in
+          a one-number month: the category budgets are kept, unread, for
+          the day the style is switched back */}
+      {s0 && !oneMode && (
+        <Planner key={`p${gens.p}`} s0={s0} viewer={viewer} byPerson={byPerson}
                  saveRef={planSave}
                  onSaved={refresh("p")} onDirty={markDirty("p")} />
       )}
       {!viewer && s0 && (
         <>
+          {!oneMode && (
           <BucketRules key={`b${gens.b}`} s0={s0}
                        onSaved={refresh("b")}
-                       onDirty={markDirty("b")} />
+                       onDirty={markDirty("b")} />)}
           {/* the plan's two levers, stacked and minimized below the
               bucket rules, mirroring the web — hidden, never unmounted,
               so an open draft survives a toggle */}
@@ -279,7 +415,7 @@ export default function Budget() {
           </CollapsiblePane>
           <CollapsiblePane title="Savings goals"
             sub="trip fund, emergency fund; progress comes from real transfers">
-            <SavingsGoals key={`g${gens.g}`} s0={s0}
+            <SavingsGoals key={`g${gens.g}`} s0={s0} byPerson={byPerson}
                           onSaved={refresh("g")}
                           onDirty={markDirty("g")} />
           </CollapsiblePane>
@@ -334,6 +470,54 @@ const HIST_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
 // one deliberate action: backfill, the owner's explicit opt-in to judging
 // pre-snapshot months against the current budget (rows stay labeled
 // "backfilled" forever). Mirrors the web BudgetHistoryCard.
+/** What the month spent, by person: everyone's part of the variable
+ *  spending, or one person's part of each plan row. Spent figures only —
+ *  plans, caps and pools stay the household's (the web's card). */
+function SpentByPerson({ d, parts }: { d: TodayFull; parts: BudgetPerson[] }) {
+  const [pick, setPick] = useState("");
+  const one = parts.find((p) => partKey(p) === pick);
+  const rows = d.plan_rows ?? [];
+  return (
+    <Card>
+      <H>Spent by person</H>
+      <PersonPicker parts={parts} value={one ? pick : ""} onChange={setPick} />
+      {!one ? parts.map((p) => (
+        <View key={partKey(p)} style={pst.row}>
+          <View style={{ flexDirection: "row", alignItems: "center",
+                         flexShrink: 1 }}>
+            <PersonDot colour={p.colour} />
+            <Text style={pst.label}>{p.name}
+              {p.note ? <Text style={st.mut}> — {p.note}</Text> : null}</Text>
+          </View>
+          <Text style={pst.value}>{m$(p.total)}
+            <Text style={st.mut}> of {m$(d.variable_actual)}</Text></Text>
+        </View>)) : (
+        <>
+          <Text style={[st.mut, { marginTop: 8 }]}>
+            {one.name}&apos;s variable spending{" "}
+            <Text style={{ color: C.text, fontWeight: "600" }}>
+              {m$(one.total)}</Text> of {m$(d.variable_actual)}
+            {one.note ? ` — ${one.note}` : ""}</Text>
+          {rows.map((r, i) => ({ r, mine: one.rows[i] }))
+            .filter(({ mine }) => mine != null)
+            .map(({ r, mine }) => (
+              <View key={r.label} style={pst.row}>
+                <Text style={pst.label}>{r.label}</Text>
+                <Text style={pst.value}>{m$(mine ?? 0)}
+                  <Text style={st.mut}> of {m$(r.actual)} spent</Text></Text>
+              </View>))}
+        </>)}
+    </Card>
+  );
+}
+
+const pst = StyleSheet.create({
+  row: { flexDirection: "row", justifyContent: "space-between", gap: 8,
+         marginVertical: 4 },
+  label: { color: C.text, fontSize: 13, flexShrink: 1 },
+  value: { color: C.text, fontSize: 13, fontVariant: ["tabular-nums"] },
+});
+
 function BudgetHistory({ viewer }: { viewer: boolean }) {
   const { client } = useSession();
   const qc = useQueryClient();
@@ -486,7 +670,10 @@ function M({ children }: { children: React.ReactNode }) {
 // ---- the planner: give every dollar a job ----
 type Row = PlannerRow & { id: string };
 
-export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef }: {
+export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
+                          byPerson = false }: {
+  /** the host screen reads the live day with by=person (Budget) */
+  byPerson?: boolean;
   /** the screen's handle on this card's save, for a Save button it draws
    *  outside the card */
   saveRef?: { current: { save: () => void; saving: boolean } | null };
@@ -509,8 +696,8 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef }: {
     queryFn: () => client!.budgetsSuggest(), enabled: !!client });
   // the month the header shows: its income is the plan's income, and the
   // server says where it comes from — the planner never works that out
-  const now = useQuery({ queryKey: ["today"],
-    queryFn: () => client!.todayFull(), enabled: !!client });
+  const now = useQuery({ queryKey: liveDayKey(byPerson),
+    queryFn: () => client!.todayFull(undefined, byPerson), enabled: !!client });
   // the plan's bills leg in the server's words ("Bills & envelopes" with
   // a pool); older-server path: stands in for `plan_bills_label`
   const billsWord = now.data?.plan_bills_label ?? "bills";
@@ -735,6 +922,10 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef }: {
   const savingsSuggested = fromHistory
     ? savingsReply?.suggestions.savings_monthly : now.data?.savings_suggested;
   const savingsAuto = waits ? null : (savingsSuggested ?? null);
+  // the server's words naming the income the suggestion is measured on;
+  // older-server path: stands in for savings_basis / savings_suggested_basis
+  const savingsBasis = (fromHistory ? savingsReply?.suggestions.savings_basis
+    : now.data?.savings_suggested_basis) ?? "Suggested: what an ordinary month leaves.";
   // an untouched box is saved as the suggestion, so Save waits for the
   // reply to what is typed (a failed one is no suggestion, as before)
   const savingsWaits = asksTyped && !savingsTouched && typedNow !== ""
@@ -966,9 +1157,12 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef }: {
         </Text>
       )}
       <Text style={st.mut}>
-        {savingsTouched ? "Your number."
+        {/* the suggestion beside a typed number names its basis too */}
+        {savingsTouched
+          ? (savingsAuto !== null && savingsAuto > 0
+            ? `Your number. ${savingsBasis}` : "Your number.")
           : savingsAuto !== null
-            ? "Suggested: what an ordinary month leaves."
+            ? savingsBasis
             : "No suggestion yet."}
         {" Saved as your “Savings” goal."}
       </Text>
@@ -983,7 +1177,8 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef }: {
       ))}
       {leftover !== null && !waits && (
         <Text style={[st.mut, over < 0 ? { color: C.bad } : null]}>
-          Excess cash {m$(over)}/mo — {over < 0
+          {/* the bar's own figure: the plan line's whole dollars at rest */}
+          Excess cash {m$(overShown)}/mo — {over < 0
             ? "the plan spends more than comes in"
             : "unplanned; stays in checking"}.
         </Text>
@@ -1177,6 +1372,7 @@ function IncomeScenarios({ s0, onSaved, onDirty }: {
             <TextInput {...fieldA11y("Income scenario name")}
                        style={[st.input, { flex: 1, paddingVertical: 6 }]}
                        placeholder="full salary" placeholderTextColor={C.mut}
+                       maxLength={60}
                        value={r.name}
                        onChangeText={(v) => {
                          if (active === r.name) setActive(v);
@@ -1279,9 +1475,11 @@ const GoalAccountPicker = memo(function GoalAccountPicker({
   );
 });
 
-function SavingsGoals({ s0, onSaved, onDirty }: {
+function SavingsGoals({ s0, onSaved, onDirty, byPerson = false }: {
   s0: BudgetSettings; onSaved: () => void;
   onDirty?: (v: boolean) => void;
+  /** the host screen reads the live day with by=person (Budget) */
+  byPerson?: boolean;
 }) {
   const { client } = useSession();
   // offline, the saves here are greyed with "You're offline." beside them
@@ -1290,8 +1488,8 @@ function SavingsGoals({ s0, onSaved, onDirty }: {
   const baseline = useRef((s0.savings_goals ?? []).map((g) => g.name));
   const accounts = useQuery({ queryKey: ["accounts"],
     queryFn: () => client!.accounts(), enabled: !!client });
-  const today = useQuery({ queryKey: ["today"],
-    queryFn: () => client!.todayFull(), enabled: !!client });
+  const today = useQuery({ queryKey: liveDayKey(byPerson),
+    queryFn: () => client!.todayFull(undefined, byPerson), enabled: !!client });
   const goalRow = (g: NonNullable<BudgetSettings["savings_goals"]>[number]): GoalRow => ({
     id: newRowId(), name: g.name, target: String(g.target ?? ""),
     target_date: g.target_date ?? "",
@@ -1403,6 +1601,7 @@ function SavingsGoals({ s0, onSaved, onDirty }: {
             <TextInput {...fieldA11y("Savings goal name")}
                        style={[st.input, { flex: 1, paddingVertical: 6 }]}
                        placeholder="Trip fund" placeholderTextColor={C.mut}
+                       maxLength={60}
                        value={r.name}
                        onChangeText={(v) => patch(i, { name: v })} />
             <Text style={{ color: C.mut, fontSize: 16, padding: 4 }}

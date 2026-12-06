@@ -107,6 +107,22 @@ class BatchOwnsWhatItAdded(unittest.TestCase):
         batches.rollback(self.conn, a)
         self.assertEqual(shown()[b], (1, 1))
 
+    def test_the_history_counts_whose_a_row_was_said_to_be(self):
+        """An undo hard-deletes the row and the answer on it; the confirm
+        counts each as work the import did not create: the people on a
+        charge and its older per-row owner together as one, a bare "use
+        automatic" pin as one."""
+        a = self._import(self._file("A", "B", "C"))
+        self.conn.execute(
+            "UPDATE transactions SET owner_override = 'Robin', "
+            "people_override = '[{\"member\": null, \"pct\": 100}]'::jsonb "
+            "WHERE id = 'ofx:chk:A'")
+        self.conn.execute("UPDATE transactions SET override_source = 'user' "
+                          "WHERE id = 'ofx:chk:B'")
+        shown = {x["id"]: (x["row_count"], x["annotations"])
+                 for x in batches.recent(self.conn)}
+        self.assertEqual(shown[a], (3, 2))
+
     def test_a_row_brought_back_into_the_ledger_is_that_imports(self):
         a = self._import(self._file("A"))
         self.conn.execute("UPDATE transactions SET removed = 1 "

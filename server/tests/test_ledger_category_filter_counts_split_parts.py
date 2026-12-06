@@ -3,9 +3,9 @@
 Once a charge is split, its parts ARE the row for every per-category reader:
 Spending counts each part under its own category and nothing under the
 row's original one. The ledger filter is the door those totals open, so it
-must find the same rows and sum the same money. It used to match the row's
-own category OR any part, and sum the whole charge: a $300 row with primary
-FOOD split GENERAL_MERCHANDISE $100 + HOME $200 was still listed under FOOD
+must find the same rows and sum the same money. It never matches the row's
+own category OR any part and sums the whole charge: a $300 row with primary
+FOOD split GENERAL_MERCHANDISE $100 + HOME $200 would be listed under FOOD
 for $300, and under GENERAL_MERCHANDISE for $300 — the one charge adding up
 to $900 across three filters.
 """

@@ -61,6 +61,16 @@ RESTORED = {
     # is the household's own: only the dismissed rows travel, so a muted
     # alert stays muted on the destination
     "alerts_log",
+    # the people money is for: a person a rule or a hand edit names must
+    # be the same person after a round trip
+    "household_members",
+    # which person each tax role is, from which date: nothing rebuilds it
+    "member_roles",
+    # the rules naming people: a restore without them would hand every
+    # merchant's and category's charges back to Shared
+    "person_rules",
+    # who uses each card: without it every card user is asked again
+    "card_users",
 }
 
 # Intentionally NOT round-tripped, with the reason. If you add a table here,

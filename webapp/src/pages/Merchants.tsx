@@ -18,7 +18,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
-import { api, errText, mmdd, money as money$, catLabel } from "../api/client";
+import { api, errText, mmdd, money as money$, catLabel, PICKER_ROWS } from "../api/client";
 import type { MerchantDetail, MergeProposal, MergeSideFacts } from "../api/client";
 import { removeFromList } from "../api/cache";
 import { canEdit } from "../role";
@@ -70,6 +70,13 @@ const toast = (msg: string) =>
 // merchants the catalog shows before "Show all"
 const MERCHANTS_SHORT = 25;
 
+// the line under the filters while a person narrows the list (the phone
+// prints the same words)
+const PERSON_LINE = (name: string, since: string) =>
+  `The stores ${name === "Shared" ? "the household shared" : name + " spent at"}`
+  + ` since ${mmdd(since)}, each with that part of the spending there.`
+  + " Row totals stay the whole household's, all time.";
+
 export default function Merchants({ embedded = false }:
                                   { embedded?: boolean } = {}) {
   const qc = useQueryClient();
@@ -89,12 +96,22 @@ export default function Merchants({ embedded = false }:
   const mayEdit = canEdit(me);
   // the demo instance 403s every write; disabled-in-place beats a 403
   const demo = !!me.data?.demo;
-  const narrowed = flt !== "all" || order === "spend" || order === "recent";
+  // whose the money is: with two or more people (the people list as
+  // cached, never waited for) a person — or Shared — narrows the list to
+  // the stores they spent at over the last 13 months
+  const peopleQ = useQuery({ queryKey: ["people"], queryFn: api.people });
+  const byPerson = peopleQ.data?.shown === true;
+  const livePeople = (peopleQ.data?.people ?? []).filter((p) => !p.archived);
+  const [personPick, setPerson] = useState("");
+  const person = byPerson ? personPick : "";
+  const narrowed = flt !== "all" || order === "spend" || order === "recent"
+    || !!person;
   const limit = narrowed ? CATALOG_WIDE : CATALOG_LIMIT;
-  const key = ["merchants", q, serverOrder(order), order, flt];
+  const key = ["merchants", q, serverOrder(order), order, flt, person];
   const list = useQuery({ queryKey: key,
                           queryFn: () => api.merchantCatalog(q, serverOrder(order),
-                                                             { sort: order, filter: flt, limit }),
+                                                             { sort: order, filter: flt, limit,
+                                                               person }),
                           // keep the last page on screen while refetching —
                           // a debounce fire shouldn't flash "loading…"
                           placeholderData: (prev) => prev });
@@ -244,7 +261,23 @@ export default function Merchants({ embedded = false }:
           <SegmentedControl label="Show" size="sm" value={flt} onChange={setFlt}
             options={FILTERS.map(([v, label]) => ({
               value: v, label: label[0].toUpperCase() + label.slice(1) }))} />
+          {byPerson && (
+            <select aria-label="Person" value={person}
+                    style={{ maxWidth: "9rem", fontSize: 12 }}
+                    title="the stores a person spent at, last 13 months"
+                    onChange={(e) => setPerson(e.target.value)}>
+              <option value="">all people</option>
+              {livePeople.map((p) => (
+                <option key={p.id} value={p.id}>{p.name}</option>))}
+              <option value="shared">Shared</option>
+            </select>
+          )}
         </div>
+        {person && list.data?.person && (
+          <div className="sub" style={{ marginTop: ".4rem" }}>
+            {PERSON_LINE(list.data.person.name, list.data.person.since)}
+          </div>
+        )}
       </div>
 
       {merges.length > 0 && (
@@ -332,6 +365,11 @@ export default function Merchants({ embedded = false }:
                 {(m.business_rows ?? 0) > 0 &&
                   ` · ${m.business_rows} business row${m.business_rows === 1 ? "" : "s"}`}
               </div>
+              {m.person_spend != null && list.data?.person && (
+                <div className="sb">
+                  {list.data.person.label}: <b>{money(m.person_spend)}</b>
+                </div>
+              )}
             </div>
             <span className="mut" aria-hidden="true">›</span>
           </div>
@@ -557,11 +595,12 @@ function MerchantPanel({ display, row, mayEdit, demo, busy, onClose, onRename }:
     return () => window.clearTimeout(t);
   }, [pick]);
   const cands = useQuery({ queryKey: ["merchants", pickQ, "count"],
-                           queryFn: () => api.merchantCatalog(pickQ, "count"),
+                           queryFn: () => api.merchantCatalog(pickQ, "count",
+                             { limit: PICKER_ROWS, picker: true }),
                            enabled: mode === "merge" && pickQ.length > 0,
                            placeholderData: (prev) => prev });
   const options = (cands.data?.merchants ?? [])
-    .filter((m) => m.display !== display).slice(0, 8);
+    .filter((m) => m.display !== display).slice(0, PICKER_ROWS - 1);
   const m: MerchantDetail | undefined = d.data ?? undefined;
   // Without coordinates the link searches for the PLACE, never the name:
   // OpenStreetMap's search matches a business only under the exact name

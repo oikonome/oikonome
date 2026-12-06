@@ -31,13 +31,15 @@ from . import api_access  # noqa: E402,F401  (script tokens, support access)
 from . import api_imports  # noqa: E402,F401  (imports, tax documents, onboarding, collector pushes)
 from . import api_business  # noqa: E402,F401  (business tagging, entities, tax pack)
 from . import api_notify  # noqa: E402,F401  (notification channels, send-now email)
+from . import api_people  # noqa: E402,F401  (the people money is for)
 
 # The declared route order: one area after another, and inside an area the
 # order its module wrote them in. A route's handler names its module, so
 # this is a stable sort and not a second list to keep in step.
 AREAS = (api_ledger, api_accounts, api_today, api_reimburse, api_bills,
          api_assistant, api_settings, api_retirement, api_continuity,
-         api_receipts, api_access, api_imports, api_business, api_notify)
+         api_receipts, api_access, api_imports, api_business, api_notify,
+         api_people)
 
 
 def _in_declared_order(routes: list) -> list:

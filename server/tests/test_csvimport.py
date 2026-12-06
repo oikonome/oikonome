@@ -9,8 +9,8 @@ from oikonome.sync import csvimport
 from .util import add_txn, make_db, write_config
 
 CSV = """Date,Description,Amount,Category
-2026-07-10,SAFEWAY STORE,-42.50,Groceries
-2026-07-10,SAFEWAY STORE,-42.50,Groceries
+2026-07-10,CORNER GROCER STORE,-42.50,Groceries
+2026-07-10,CORNER GROCER STORE,-42.50,Groceries
 07/11/2026,EMPLOYER PAYROLL,"2,000.00",Income
 "Jul 12, 2026",COFFEE SHOP,(4.25),Dining
 """
@@ -78,31 +78,31 @@ class CsvImportTests(unittest.TestCase):
         n = self.conn.execute(
             "SELECT COUNT(*) AS n FROM transactions WHERE id LIKE 'csv:%'"
         ).fetchone()["n"]
-        self.assertEqual(n, 4)          # two identical Safeway rows kept, once
+        self.assertEqual(n, 4)          # two identical grocer rows kept, once
         # the second import added nothing: all four lines were stored
         self.assertEqual((r2["imported"], r2["matched"]), (0, 4))
 
     def test_cross_source_dedup_is_one_to_one(self):
         """ONE aggregator row at the same amount within ±3 days claims ONE
-        csv row — it must not absorb both same-day Safeway charges (the
+        csv row — it must not absorb both same-day grocer charges (the
         old LIMIT-1-never-consumed rule dropped the second, legitimate
         charge)."""
-        add_txn(self.conn, dt.date(2026, 7, 9), 42.50, "SAFEWAY", account="chk")
+        add_txn(self.conn, dt.date(2026, 7, 9), 42.50, "CORNER GROCER", account="chk")
         r = csvimport.import_csv(self.conn, "chk", CSV, MAPPING)
         self.assertEqual(r["skipped_duplicates"], 1)   # one absorbed…
         self.assertEqual(r["imported"], 3)             # …the other imported
 
     def test_cross_source_dedup_two_existing_claim_two(self):
         """Two aggregator rows → both csv rows are covered."""
-        add_txn(self.conn, dt.date(2026, 7, 9), 42.50, "SAFEWAY", account="chk")
-        add_txn(self.conn, dt.date(2026, 7, 10), 42.50, "SAFEWAY", account="chk")
+        add_txn(self.conn, dt.date(2026, 7, 9), 42.50, "CORNER GROCER", account="chk")
+        add_txn(self.conn, dt.date(2026, 7, 10), 42.50, "CORNER GROCER", account="chk")
         r = csvimport.import_csv(self.conn, "chk", CSV, MAPPING)
         self.assertEqual(r["skipped_duplicates"], 2)
         self.assertEqual(r["imported"], 2)
 
     def test_dedup_name_mismatch_does_not_suppress(self):
         """$42.50 at an unrelated merchant a day earlier must NOT suppress
-        the Safeway charges (the old rule had no name check)."""
+        the grocer charges: the rule checks the name."""
         add_txn(self.conn, dt.date(2026, 7, 9), 42.50, "PETCO STORE",
                 account="chk", merchant="Petco")
         r = csvimport.import_csv(self.conn, "chk", CSV, MAPPING)
@@ -129,7 +129,7 @@ class CsvImportTests(unittest.TestCase):
                 "2026-07-10,CHASE EPAY,-300.00,Credit Card Payment\n"
                 "2026-07-11,ONLINE XFER TO SAVINGS,-500.00,Transfer\n"
                 "2026-07-12,ONLINE XFER BACK,500.00,transfer\n"
-                "2026-07-13,SAFEWAY,-42.50,Groceries\n")
+                "2026-07-13,CORNER GROCER,-42.50,Groceries\n")
         csvimport.import_csv(self.conn, "chk", text, MAPPING)
         rows = {r["name"]: r for r in self.conn.execute(
             "SELECT name, category_primary, category_detailed "
@@ -142,7 +142,7 @@ class CsvImportTests(unittest.TestCase):
                          "TRANSFER_OUT")         # money out
         self.assertEqual(rows["ONLINE XFER BACK"]["category_primary"],
                          "TRANSFER_IN")          # money in, case-insensitive
-        self.assertEqual(rows["SAFEWAY"]["category_primary"], "Groceries")
+        self.assertEqual(rows["CORNER GROCER"]["category_primary"], "Groceries")
 
     def test_account_and_routing_columns_never_land_whole_in_raw(self):
         """transactions.raw is plaintext JSONB that rides /export and the
@@ -154,7 +154,7 @@ class CsvImportTests(unittest.TestCase):
         re-categorization and a source audit read."""
         text = ("Date,Description,Amount,Account Number,Routing Number,"
                 "Account Name,Reference\n"
-                "2026-07-10,SAFEWAY STORE,-42.50,1234567890123456,"
+                "2026-07-10,CORNER GROCER STORE,-42.50,1234567890123456,"
                 "021000021,Everyday Checking,REF-99887766\n")
         csvimport.import_csv(self.conn, "chk", text, MAPPING)
         raw = self.conn.execute(
@@ -166,7 +166,7 @@ class CsvImportTests(unittest.TestCase):
         # number is what the audit trail is FOR — no value-shaped guessing
         self.assertEqual(raw["Account Name"], "Everyday Checking")
         self.assertEqual(raw["Reference"], "REF-99887766")
-        self.assertEqual(raw["Description"], "SAFEWAY STORE")
+        self.assertEqual(raw["Description"], "CORNER GROCER STORE")
 
     def test_identifier_header_spellings(self):
         """The same column under the spellings real exports use."""

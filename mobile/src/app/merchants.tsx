@@ -23,6 +23,14 @@ import { catalogLimit, catLabel, MERCHANT_FILTERS, MERCHANT_ORDERS, signedMoney,
 import type { MerchantFilter, MerchantOrder } from "../lib/pure";
 import MerchantAvatar from "../components/merchant-avatar";
 import { fieldA11y } from "../components/field";
+import { usePeople } from "../lib/people";
+
+// the line under the filters while a person narrows the list (the web
+// prints the same words)
+const personLine = (name: string, since: string) =>
+  `The stores ${name === "Shared" ? "the household shared" : name + " spent at"}`
+  + ` since ${mmddyy(since)}, each with that part of the spending there.`
+  + " Row totals stay the whole household's, all time.";
 
 type CatalogRow = MerchantCatalog["merchants"][number];
 
@@ -56,13 +64,22 @@ export default function Merchants() {
   // every hit
   const [allRows, setAllRows] = useState(false);
 
+  // whose the money is: with two or more people (the people list as
+  // cached, never waited for) a person — or Shared — narrows the list to
+  // the stores they spent at over the last 13 months (the web's select)
+  const peopleQ = usePeople();
+  const byPerson = peopleQ.data?.shown === true;
+  const livePeople = (peopleQ.data?.people ?? []).filter((p) => !p.archived);
+  const [personPick, setPerson] = useState("");
+  const person = byPerson ? personPick : "";
   // the server caps the catalog; the long tail is reachable through search
-  const limit = catalogLimit(order, flt);
-  const key = ["merchants", q, serverOrder(order), order, flt];
+  const limit = person ? 500 : catalogLimit(order, flt);
+  const key = ["merchants", q, serverOrder(order), order, flt, person];
   const query = useQuery({
     queryKey: key,
     queryFn: () => client!.merchantCatalog(q, serverOrder(order),
-                                           { sort: order, filter: flt, limit }),
+                                           { sort: order, filter: flt, limit,
+                                             person }),
     enabled: !!client,
     // keep the last page on screen while refetching — a debounce fire
     // shouldn't flash "Loading…"
@@ -187,6 +204,24 @@ export default function Merchants() {
           </Pressable>
         ))}
       </View>
+      {byPerson && (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {[{ id: "", name: "all people" },
+            ...livePeople.map((p) => ({ id: p.id, name: p.name })),
+            { id: "shared", name: "Shared" }].map((o) => (
+            <Pressable accessibilityRole="button" key={o.id || "all"}
+                       accessibilityState={{ selected: person === o.id }}
+                       style={[s.chip, person === o.id && s.chipOn]}
+                       onPress={() => setPerson(o.id)}>
+              <Text style={{ color: person === o.id ? C.accent : C.mut,
+                             fontSize: 12 }}>{o.name}</Text>
+            </Pressable>))}
+        </View>
+      )}
+      {person && query.data?.person ? (
+        <Text style={s.small}>
+          {personLine(query.data.person.name, query.data.person.since)}</Text>
+      ) : null}
       {!viewer && demo && (
         <Text style={{ color: C.warn, fontSize: 12, textAlign: "center" }}>
           Not available on the demo instance — synthetic data only.
@@ -261,7 +296,8 @@ export default function Merchants() {
       {rows.length > 0 && (
         <Card style={{ paddingVertical: 2 }}>
           {(allRows || q ? rows : rows.slice(0, MERCHANTS_SHORT))
-            .map((m) => <MerchantRow key={m.display} m={m} onOpen={openRow} />)}
+            .map((m) => <MerchantRow key={m.display} m={m} onOpen={openRow}
+                                     personLabel={query.data?.person?.label} />)}
         </Card>
       )}
       {!q && rows.length > MERCHANTS_SHORT && (
@@ -289,8 +325,8 @@ export default function Merchants() {
 
 // one list row — memoized so the 200-row list only re-renders the rows
 // whose props changed, not all of them on every keystroke in the search
-const MerchantRow = memo(function MerchantRow({ m, onOpen }: {
-  m: CatalogRow; onOpen: (display: string) => void;
+const MerchantRow = memo(function MerchantRow({ m, onOpen, personLabel }: {
+  m: CatalogRow; onOpen: (display: string) => void; personLabel?: string;
 }) {
   return (
     <Pressable accessibilityRole="button" style={s.row} onPress={() => onOpen(m.display)}>
@@ -311,6 +347,9 @@ const MerchantRow = memo(function MerchantRow({ m, onOpen }: {
             ? ` · ${m.business_rows} business row${m.business_rows === 1 ? "" : "s"}`
             : ""}
         </Text>
+        {m.person_spend != null && personLabel ? (
+          <Text style={s.small} numberOfLines={1}>
+            {personLabel}: {money(m.person_spend, false)}</Text>) : null}
       </View>
       <Text style={s.small}>›</Text>
     </Pressable>

@@ -12,8 +12,7 @@ amounts throughout). Three promises are checked against it:
   as already present, with no other outcome: a re-restore that "orphans"
   or "repairs" rows it already wrote is a counter lying.
 
-And an archive written before the manifest existed (every archive written
-until now) restores the same way.
+And an archive written without the manifest restores the same way.
 """
 
 import csv
@@ -145,6 +144,15 @@ def fill_every_table(conn) -> None:
       (TODAY, jsonb({"usual": {"at": [410000, 395000, 380000, 371000,
                                       362000], "min": 350000}}),
        jsonb({"daily": 61.5}), jsonb({"events": []})))
+    pid = str(uuid.uuid4())
+    x("""INSERT INTO household_members (id, name, colour, sort)
+         VALUES (%s, 'Invented Person', '#5b8def', 1)""", (pid,))
+    x("""INSERT INTO member_roles (role, member_id) VALUES ('primary', %s)""",
+      (pid,))
+    x("""INSERT INTO card_users (account_id, token, member_id, named_at)
+         VALUES ('chk', %s, %s, now())""", ("u:0a1b2c3d:" + "4" * 32, pid))
+    x("""INSERT INTO person_rules (kind, key, shares)
+         VALUES ('category', 'FOOD AND DRINK', '[{"member": null, "pct": 100}]')""")
     x("""INSERT INTO budget_snapshots (year, month, config, source)
          VALUES (2026, 6, %s, 'close')""", (jsonb({"food_monthly": 900, "other_monthly": 700}),))
     x("INSERT INTO income_annual (year, total_income, joint)"

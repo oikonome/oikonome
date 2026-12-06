@@ -15,6 +15,8 @@ from typing import Literal
 from pydantic import Field
 
 from . import Shape
+from .business import PaycheckSeries
+from .people import ByPersonPart, WagesByPerson
 
 # [label, amount] — a month ("YYYY-MM"), a year, a category or an
 # institution against its figure
@@ -176,6 +178,21 @@ class NetWorthReport(Shape):
     mortgage_entered_text: str | None = None
     """The oldest hand-entered mortgage's `entered_text`, for beside
     `mortgage_payoff`; null when no typed-in mortgage counts."""
+    mortgage_note: str | None = None
+    """While a linked mortgage is counted: each typed-in mortgage it
+    takes the place of, with how to keep one that is a different loan
+    ("Brindlemoor Home Loan is not counted because a linked mortgage
+    takes its place. If it is a different loan, mark it 'a separate
+    loan' under Edit assets."), and each one marked a separate loan, as
+    counted.
+    Null otherwise."""
+    loan_name_note: str | None = None
+    """While two typed-in loans share a name (stored before the settings
+    save refused it, or restored): what is wrong and what to do, the
+    Debt page's line. Null otherwise."""
+    linked_mortgage: bool = False
+    """A linked mortgage is counted: the asset editor offers "a separate
+    loan" on mortgage rows."""
     full_trend_estimated_until: int
     trend_windows: dict[str, TrendWindow]
     rings: NetWorthRings
@@ -329,6 +346,45 @@ class SpendingMover(Shape):
     change: Change
 
 
+class SpendingPerson(ByPersonPart):
+    """One person's part of the Spending tab's window."""
+    categories: list[float]
+    """this person's part of each category, in the order of the window's
+    `categories`"""
+
+
+class IncomePerson(ByPersonPart):
+    """One person's part of a year's income: `total` is their part of the
+    year's figure."""
+    months: list[float]
+    """their part of each month's income, in the order of `months`"""
+
+
+class IncomePrinted(Shape):
+    year: float
+    months: list[float]
+
+
+class CashflowPeople(Shape):
+    """GET /api/reports/cashflow/people?year=: one year's income by
+    person. Below two people only `shown: false`."""
+    shown: bool
+    year: int | None = None
+    months: list[str] | None = None
+    """the year's months that have income, "YYYY-MM", in order"""
+    printed: IncomePrinted | None = None
+    """the household figures the parts were cut from, read in the same
+    request: the page prints these above the parts"""
+    by_person: list[IncomePerson] | None = None
+    pay_series: list[PaycheckSeries] | None = None
+    """the year's paycheck series, each with the question that says whose
+    pay it is; answered through POST /api/business/paycheck-series with
+    this `year`"""
+    role_unset: list[Literal["primary", "spouse"]] | None = None
+    """roles pay is answered for that nobody holds: the page asks who"""
+    built_at: str | None = Field(default=None, alias="_built_at")
+
+
 class SpendingWindow(Shape):
     """GET /api/reports/spending/window?range=."""
     from_: str = Field(alias="from")
@@ -383,6 +439,14 @@ class SpendingWindow(Shape):
     """Each figure opens the rows it summed through GET
     /api/transactions?spend= (specs/spending-drill.md). A server from
     before the drill sends nothing, and a client links no figure."""
+    by_person: list[SpendingPerson] | None = None
+    """With ?by=person while two or more people are listed: each person's
+    part (and Shared's) of the total and of every category, the people
+    first in the household's order and Shared last. Absent otherwise,
+    and on a range longer than a year (`by_person_note`)."""
+    by_person_note: str | None = None
+    """With ?by=person on a range longer than a year: the words saying by
+    person covers up to a year. Absent otherwise."""
     built_at: str = _built_at()
 
 
@@ -546,6 +610,10 @@ class CashflowReport(Shape):
     reported_income: list[tuple[int, float | None, float | None,
                                 float | None, float | None, int | None]]
     """[year, total income, wages, investment income, tax paid, joint]"""
+    reported_wages_by_person: dict[str, WagesByPerson] | None = None
+    """each Reported income year's wages by person, for a household of two
+    or more people with no active business (one with a business reads the
+    line in its tax estimate); absent otherwise"""
     career_income: list[tuple[int, float]]
     income_by_month: list[Point]
     investment_funding: list[Point]

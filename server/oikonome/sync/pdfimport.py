@@ -330,15 +330,17 @@ _BANK_OUT_RE = re.compile(
 # Card-side credits (money in) for UNSIGNED amounts: bare "payment"/
 # "credit" flip real charges at payment-named merchants ("EXAMPLE
 # PAYMENT CORP", "CREDIT CHECK CO"), so a
-# credit needs settlement-shaped wording or a true refund marker.
+# credit needs settlement-shaped wording or a true refund marker. The
+# blanks around the optional dash are one run or two split BY the dash,
+# never two runs side by side, so a long blank run is not split every way.
 _CARD_CREDIT_RE = re.compile(
-    r"payment\s*[-–—]?\s*thank\s*you|thank\s*you.{0,16}payment"
+    r"payment\s*(?:[-–—]\s*)?thank\s*you|thank\s*you.{0,16}payment"
     r"|\b(online|electronic|mobile|internet|phone) payment\b"
     r"|\bpayment received\b|\bautopay\b|\bauto-?pay\b"
     r"|\b(refund|reversal|rebate|cash ?back rewards?)\b"
     r"|\breturn\b(?!\s*(fee|check|item))", re.I)
 _CARD_PAYMENT_RE = re.compile(
-    r"payment\s*[-–—]?\s*thank\s*you|thank\s*you.{0,16}payment"
+    r"payment\s*(?:[-–—]\s*)?thank\s*you|thank\s*you.{0,16}payment"
     r"|\b(online|electronic|mobile|internet|phone) payment\b"
     r"|\bpayment received\b|\bautopay\b|\bauto-?pay\b", re.I)
 _TRANSFER_RE = re.compile(r"\b(transfer|xfer)\b", re.I)
@@ -795,7 +797,11 @@ def _balance_hints(events: list[tuple], kind: str) -> dict[int, str]:
     return {}
 
 
-_HEAD_TAIL = r"\s*(?:\(\s*continued\s*\)|-?\s*continued)?\s*:?\s*$"
+# an optional "(continued)" / "- continued" and ":" after a heading. Each
+# blank run is followed by a mark that cannot be blank, so no two of them
+# meet and a long run of blanks is read once, not split every way
+_HEAD_TAIL = (r"\s*(?:(?:\(\s*continued\s*\)|-\s*continued|continued)\s*)?"
+              r"(?::\s*)?$")
 _BANK_OUT_HEAD_RE = re.compile(
     r"^\s*(?:(?:(?:atm\s*(?:&|and)\s*debit\s+card|electronic|other|card|pos)"
     r"\s+)?withdrawals?(?:\s+and\s+(?:other\s+)?(?:subtractions|debits))?"
@@ -1296,8 +1302,10 @@ def import_pdf(conn, account_id: str, data: bytes, *,
     # already holds them; on an autocommit connection they release at once,
     # as every lock there does. Imported lazily: the sync package carries
     # no load-time dependency on the web layer.
-    from ..web.bulk_import import hold_ledger_write_locks
-    hold_ledger_write_locks(conn)
+    # Waited on as the caller chose: bounded at a person's upload,
+    # unbounded under the folder-import worker.
+    from ..web.bulk_import import hold_importer_ledger_locks
+    hold_importer_ledger_locks(conn)
     deduper = Deduper(conn, account_id, "pdf", [r["date"] for r in rows])
     txns: list[Transaction] = []
     ids = FileImportIds("pdf", account_id)

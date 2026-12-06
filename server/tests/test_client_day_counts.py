@@ -31,10 +31,24 @@ class ClientDayCountsTests(unittest.TestCase):
     def test_a_disabled_reaper_sends_no_number(self):
         # 0 turns the reaper off; a connection removed under an earlier
         # setting must not be described as removed "after 0 days"
-        for v in ("0", "-3", "junk"):
+        for v in ("0", "-3"):
             with mock.patch.dict(os.environ, {"OIKONOME_PLAID_REAP_DAYS": v}):
                 self.assertIsNone(
                     reaper.client_day_counts()["plaid_reap_days"])
+
+    def test_a_value_that_is_not_a_number_keeps_the_default(self):
+        # a typo or a unit suffix falls back to the default like every other
+        # numeric knob: it must not silently switch the reaper off, which
+        # would leave failing connections billing for good
+        for v in ("30d", "30 days", "junk", "2.5"):
+            with mock.patch.dict(os.environ, {"OIKONOME_PLAID_REAP_DAYS": v}):
+                with self.assertLogs("oikonome.envnum", "WARNING") as logs:
+                    self.assertEqual(reaper.reap_days(), 30)
+                self.assertIn("OIKONOME_PLAID_REAP_DAYS", logs.output[0])
+
+    def test_an_empty_value_is_unset(self):
+        with mock.patch.dict(os.environ, {"OIKONOME_PLAID_REAP_DAYS": ""}):
+            self.assertEqual(reaper.reap_days(), 30)
 
     def test_released_hold_is_the_allowance_counts_window(self):
         with mock.patch.object(base, "RELEASED_HOLD_DAYS", 45):

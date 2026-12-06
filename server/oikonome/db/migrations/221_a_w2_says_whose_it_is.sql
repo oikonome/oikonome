@@ -1,9 +1,7 @@
--- A W-2 does not print which member of the household it belongs to, and
--- until now a stored one did not record it either: every W-2 was the
--- primary earner's, the first one stored for a year filled that year's
--- primary_wages, and a second was kept and never counted. From this build
--- the person says whose each W-2 is, and a person's wages for a year are
--- the sum of their W-2s whenever W-2s are what set the figure.
+-- A W-2 does not print which member of the household it belongs to, so
+-- a stored one records it: the person says whose each W-2 is, and a
+-- person's wages for a year are the sum of their W-2s whenever W-2s are
+-- what set the figure.
 --
 -- Three things make that sum safe to take:
 --

@@ -1,10 +1,10 @@
 """Archiving a bill is a decision about its merchant, and the nightly
 detection pass honours it.
 
-Detection used to treat only ACTIVE bills as known, so the morning after a
-subscription was archived the pass found the same monthly charges and
-offered to add it back — the archive read as "never heard of it". An
-archived bill's merchant now silences the search for new bills, the
+Detection that treats only ACTIVE bills as known finds, the morning after
+a subscription is archived, the same monthly charges and offers to add it
+back — the archive reads as "never heard of it". An
+archived bill's merchant silences the search for new bills, the
 income search and the Plaid-stream cross-check alike, a pending offer for
 it is withdrawn when the bill is archived, and restoring the bill is the
 one way the household changes its mind.
@@ -312,8 +312,8 @@ class AnArchivedBillIsNotOfferedAgain(unittest.TestCase):
                          self._adds())
 
     def _archived_elsewhere(self, payee, amount, by, **kw):
-        """The bill as a mirror follower receives it: the archived row and
-        its mark copied in as data — archive_bill never runs here."""
+        """The bill as a restore writes it: the archived row and its mark
+        stored as data — archive_bill never runs here."""
         add_bill(self.conn, payee, amount,
                  next_due=TODAY + dt.timedelta(days=10), **kw)
         self.conn.execute(
@@ -321,10 +321,10 @@ class AnArchivedBillIsNotOfferedAgain(unittest.TestCase):
             "'archived_by', %s::text) WHERE payee=%s", (by, payee))
 
     def test_the_nightly_pass_withdraws_an_offer_archived_elsewhere(self):
-        """An instance that receives a hand-archived bill by copy never runs
-        archive_bill, so the nightly pass itself withdraws a standing offer
-        the archived bill's own rule claims — otherwise it waits forever on
-        a series the household already declined."""
+        """A hand-archived bill stored as data, as a restore writes it, never
+        ran archive_bill, so the nightly pass itself withdraws a standing
+        offer the archived bill's own rule claims — otherwise it waits
+        forever on a series the household already declined."""
         bills.run(self.conn, TODAY)
         self.assertTrue(any("fabrikam" in p.lower() for p in self._adds()))
         self._archived_elsewhere("Fabrikam Streaming", 12.99, "user")
@@ -626,7 +626,7 @@ class AnArchiveLiftedDuringTheNightlyPass(unittest.TestCase):
             add_txn(self.conn, dt.date(y, m, 5), 12.99, "FABRIKAM STREAMING")
         bills.run(self.conn, TODAY)
         self.assertTrue(self._fabrikam_pending())
-        # archived on another instance and copied in: archive_bill never
+        # archived on another instance and restored here: archive_bill never
         # ran here, so the nightly pass is the one that withdraws the offer
         add_bill(self.conn, "Fabrikam Streaming", 12.99,
                  next_due=TODAY + dt.timedelta(days=10))

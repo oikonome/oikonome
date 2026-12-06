@@ -88,21 +88,21 @@ class OfxReimport(unittest.TestCase):
 
     def test_a_new_fitid_after_a_rename_is_still_a_new_charge(self):
         ofximport.import_ofx(self.conn, "chk", _ofx(
-            ("F1", "20260915", "-2.75", "MTA FARE")))
+            ("F1", "20260915", "-2.75", "TRANSIT FARE")))
         item = self.conn.execute(
             "SELECT item_id FROM accounts WHERE id = 'chk'"
         ).fetchone()["item_id"]
         adopt._rewrite_account_id(self.conn, "chk", "plaid-new-chk", item)
         ofximport.import_ofx(self.conn, "plaid-new-chk", _ofx(
-            ("F2", "20260915", "-2.75", "MTA FARE")))
+            ("F2", "20260915", "-2.75", "TRANSIT FARE")))
         self.assertEqual(len(self._rows()), 2)
 
     def test_identical_charges_under_stable_fitids_stay_apart(self):
         ofximport.import_ofx(self.conn, "chk", _ofx(
-            ("F1", "20260915", "-2.75", "MTA FARE")))
+            ("F1", "20260915", "-2.75", "TRANSIT FARE")))
         ofximport.import_ofx(self.conn, "chk", _ofx(
-            ("F2", "20260915", "-2.75", "MTA FARE"),
-            ("F2", "20260915", "-2.75", "MTA FARE")))
+            ("F2", "20260915", "-2.75", "TRANSIT FARE"),
+            ("F2", "20260915", "-2.75", "TRANSIT FARE")))
         self.assertEqual(len(self._rows()), 3)
 
 

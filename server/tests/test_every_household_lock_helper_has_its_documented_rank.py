@@ -13,7 +13,8 @@ import unittest
 from contextlib import contextmanager
 
 from oikonome import erasure
-from oikonome.engine import bills, budget, merchant_identity, storage_quota
+from oikonome.engine import (bills, budget, merchant_identity, people,
+                             storage_quota)
 from oikonome.sync import reanchor
 
 from . import lock_order_hook as hook
@@ -62,11 +63,14 @@ class EveryHelperIsRecognised(unittest.TestCase):
             1: storage_quota.hold_lock,
             2: reanchor.hold_pairing_lock,
             3: merchant_identity._lock_identity,
+            3.5: people._lock,
             4: bills.lock_active_bills,
             5: config,
         }
         for rank, fn in cases.items():
             self.assertEqual(_ranks(fn), {rank}, hook.RANKS[rank])
+        # a person's door takes the same lock, bounded
+        self.assertEqual(_ranks(people.lock_for_request), {3.5})
 
     def test_the_tax_document_locks_are_ranked_years_then_ids(self):
         """A stored tax document's doors take its years' locks, then the

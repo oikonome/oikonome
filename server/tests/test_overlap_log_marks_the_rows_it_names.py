@@ -1,7 +1,7 @@
 """A file row the bank feed set its copy aside for, before the feed noted
 that on the row, is still kept by an undo.
 
-The import-overlap guard used to record the fact only as an activity-log
+The import-overlap guard's older record of the fact is an activity-log
 line naming each set-aside feed row's id and date. The upgrade reads those
 lines back and notes the file rows the guard could have matched, so an
 undo of that import keeps them: the feed will not send those charges again.

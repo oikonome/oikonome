@@ -36,7 +36,7 @@ from oikonome.auth import invites
 from oikonome.auth import reset as reset_mod
 from oikonome.db import tenancy
 
-from .lock_order_util import Gate, deadlocks, deadlocks_since
+from .lock_order_util import THIS_SUITES_BACKENDS, Gate, deadlocks, deadlocks_since
 from .util import _ensure_db, clear_totp_burn
 
 PW = "correct-horse-battery"
@@ -59,9 +59,8 @@ def _some_backend_waits_on_a_lock(timeout: float = 15.0) -> bool:
         while time.monotonic() < end:
             if admin.execute(
                     "SELECT 1 FROM pg_locks l"
-                    "  JOIN pg_stat_activity a ON a.pid = l.pid"
                     " WHERE NOT l.granted"
-                    "   AND a.datname = current_database()").fetchone():
+                    "   AND l.pid IN " + THIS_SUITES_BACKENDS).fetchone():
                 return True
             time.sleep(0.02)
         return False

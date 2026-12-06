@@ -505,8 +505,13 @@ def words(bd: dict) -> str | None:
     — this month's own bills and any bill late from an earlier month);
     on a settled month or year, "$R refunded" when bill refunds came to
     more than the charges, then "$N not paid"; "over plan by $X"
-    whenever `under` is below zero, else, settled, "$U under plan".
-    Nothing when there is nothing to say. How the figures add up to the plan is the
+    whenever `under` is below zero, else, settled, "$U under plan"; a
+    Year still running, whose row prints posted against the whole year's
+    plan, names the table's parts that lie between those figures, each
+    the figure its table row prints: "$N not paid in earlier months",
+    then "$U under plan" or "over plan by $X" — three phrases at most
+    there. Nothing when
+    there is nothing to say. How the figures add up to the plan is the
     table's (`table`), never a sentence."""
     out = []
     if bd["still_due"] > 0:
@@ -515,11 +520,14 @@ def words(bd: dict) -> str | None:
         out.append(f"{_money(bd['refunds'])} refunded")
     if bd["settled"] and bd["not_paid"] > 0:
         out.append(f"{_money(bd['not_paid'])} not paid")
+    running_year = bd["kind"] == "year" and not bd["settled"]
+    if running_year and bd["not_paid"] > 0:
+        out.append(f"{_money(bd['not_paid'])} not paid in earlier months")
     if bd["under"] < 0:
         out.append(f"over plan by {_money(-bd['under'])}")
-    elif bd["settled"] and bd["under"] > 0:
+    elif (bd["settled"] or running_year) and bd["under"] > 0:
         out.append(f"{_money(bd['under'])} under plan")
-    return " · ".join(out[:2]) or None
+    return " · ".join(out[:3] if running_year else out[:2]) or None
 
 
 def _month_year(item: dict, *, day: bool = False) -> str:

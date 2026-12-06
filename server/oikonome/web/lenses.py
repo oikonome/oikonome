@@ -44,7 +44,7 @@ import logging
 
 log = logging.getLogger("oikonome.lenses")
 
-from ..engine import budget, coverage, merchant_sql, reporting
+from ..engine import budget, coverage, reporting
 from ..engine import categories as _categories
 
 # ---- shared helpers ---------------------------------------------------------
@@ -63,13 +63,7 @@ def _snapshot_config(conn, y: int, m: int, memo: dict | None) -> dict | None:
     """budget.snapshot_config for (y, m), read once per lens request: the
     month's state and the exclusion fragment below must see the SAME
     frozen settings, and a year page asks for them month by month."""
-    key = ("lens_snapshot_config", y, m)
-    if memo is not None and key in memo:
-        return memo[key]
-    snap = budget.snapshot_config(conn, y, m)
-    if memo is not None:
-        memo[key] = snap
-    return snap
+    return budget.snapshot_config_once(conn, y, m, memo)
 
 
 def lens_excluded_sql(conn, today: dt.date, *, memo: dict | None = None,
@@ -201,19 +195,14 @@ def month_state(conn, y: int, m: int, today: dt.date, *,
     key = ("lens_month_state", y, m, today)
     if memo is not None and key in memo:
         return memo[key]
-    last = calendar.monthrange(y, m)[1]
     snap = frozen = None
-    if (y, m) == (today.year, today.month):
-        as_of = today
-    elif (y, m) > (today.year, today.month):
-        as_of = dt.date(y, m, 1)
+    if (y, m) < (today.year, today.month):
+        as_of = dt.date(y, m, calendar.monthrange(y, m)[1])
+        st, snap, frozen = budget.closed_month_status(conn, y, m, memo=memo)
     else:
-        as_of = dt.date(y, m, last)
-        snap = _snapshot_config(conn, y, m, memo)
-        frozen = budget.snapshot_bill_rows(conn, y, m)
-    st = budget.month_status(conn, as_of, historical=False, cfg=snap,
-                             bill_rows=frozen, memo=memo,
-                             closed=(y, m) < (today.year, today.month))
+        as_of = (today if (y, m) == (today.year, today.month)
+                 else dt.date(y, m, 1))
+        st = budget.month_status(conn, as_of, historical=False, memo=memo)
     st["as_of"] = as_of
     st["budget_source"] = "snapshot" if snap is not None else "live"
     st["bills_source"] = "snapshot" if frozen is not None else "live"
@@ -414,11 +403,7 @@ def _unbudgeted_state(conn, y: int, m: int, *,
 
 def _ser_txn(r, fixed: bool, bill_payments: dict | None = None) -> dict:
     return {"date": r["date"].isoformat(), "amount": _R(r["amount"]),
-            # a bill's payment under the bill's name, as Bills lists it;
-            # every other row as the ledger names it — the raw descriptor
-            # is only in the opened transaction
-            "payee": ((bill_payments or {}).get(r.get("txn_id"))
-                      or merchant_sql.shown_payee(r)),
+            "payee": budget.payment_payee(r, bill_payments),
             "category": r["category"],
             "account": r.get("account"), "pending": bool(r["pending"]),
             "fixed": fixed}
@@ -629,6 +614,12 @@ def year_bucket_ledger(conn, bucket: str, year: int,
         if (year, m) < (today.year, today.month) and m not in snap_months:
             continue
         st = month_state(conn, year, m, today, memo=memo)
+        # each map row lists the months it sums: the category rows the
+        # months budgeted by category, the one-number row the others
+        if bucket in ("food", "other", "variable") and (
+                (bucket == "variable")
+                != (st.get("one_number") is not None)):
+            continue
         if bucket in ("food", "other"):
             # The year map draws a parent bucket WHOLE — it sends no child
             # rows, so its label is the raw actual, carve-outs included.
@@ -887,7 +878,9 @@ def _lens_map(food: dict, other: dict, fixed: dict, *, y: int,
               m: int | None, pending: float, savings: list[dict],
               excess: float | None, bills: dict | None = None,
               envelopes: dict | None = None,
-              excess_gone: bool = False) -> dict:
+              excess_gone: bool = False,
+              variable: dict | None = None,
+              beside_categories: bool = False) -> dict:
     """A lens reply's money map: its rows as sent and the "Variable
     spending" row over them, built by the rows Today sends
     (todayview.map_rows). The buckets arrive at the lens's paced share.
@@ -899,7 +892,8 @@ def _lens_map(food: dict, other: dict, fixed: dict, *, y: int,
         food, other, fixed,
         ledger=lambda k: todayview.ledger_path(k, y, m),
         pending=pending, savings=savings, excess=excess,
-        excess_gone=excess_gone)
+        excess_gone=excess_gone, variable=variable,
+        beside_categories=beside_categories)
     for r in rows:
         if r["label"] != "Bills" or r["judged"]:
             continue
@@ -1000,9 +994,22 @@ def month_summary(conn, year: int, month: int,
             conn, _cfg, _goal, _first, min(_last, today)))
     lens_goal = _lens_goal(conn, _cfg, _goal, today)
     buckets = {k: bucket(k) for k in ("fixed", "food", "other")}
+    # the one-number plan's single pool, when the month ran under one
+    one_number = None if past else st.get("one_number")
+    if one_number is not None and "variable" in b:
+        buckets["variable"] = bucket("variable")
     plan_surplus = (_R(st["plan_surplus"])
                     if st.get("plan_surplus") is not None and not past
                     else None)
+    # the month's spendable as sent (see "variable_budget" below). A month
+    # from before the budget, read by a household that now budgets by one
+    # number, had no number: it is read without its bills, so "income
+    # less bills" would be a figure nobody could have spent against
+    var_budget_sent = (
+        _R(st["variable_budget_paced"]) if judged
+        else _R(st["variable_actual"])
+        if past and st.get("one_number") is not None
+        else _R(max(st["variable_budget_paced"], st["variable_actual"])))
     from . import todayview as _tv
     # no plan stood behind a month from before the budget: no map rows
     # the month's bills in parts that add up to its plan — one
@@ -1045,12 +1052,14 @@ def month_summary(conn, year: int, month: int,
                  else _R(b["fixed"].get("unpaid_due") or 0)),
         savings=lens_savings_row(lens_goal, saved_month,
                                  projected="avg / mo, last 3 months"),
-        excess=plan_surplus)
+        excess=plan_surplus, variable=buckets.get("variable"))
     out = {
         "y": year, "m": month, "status": status,
         # the hero tick's label: a closed month's pace is its whole budget
         # and a future one has none (specs/money-map.md)
-        "pace_label": "today's pace" if status == "in_progress" else None,
+        # (a one-number month is not judged on pace: no tick to label)
+        "pace_label": ("today's pace" if status == "in_progress"
+                       and one_number is None else None),
         "as_of": as_of.isoformat(), "days_in_month": st["days_in_month"],
         "verdict": st["verdict"] if judged else None,
         "variance": _R(st["variance"]) if judged else 0.0,
@@ -1068,8 +1077,15 @@ def month_summary(conn, year: int, month: int,
         "income_text": (reporting.INCOME_INCOMPLETE
                         if status != "future" and income_actual is None
                         and standing != "no_data" else None),
+        # (one number is judged whole, not by pace: nothing to project)
         "projection": (_projection(st)
-                       if status == "in_progress" and judged else None),
+                       if status == "in_progress" and judged
+                       and one_number is None else None),
+        # how the month was budgeted, and the one-number block when it
+        # ran under one (a closed month: the mode it closed under)
+        "budget_mode": ("one_number" if one_number is not None
+                        else "categories"),
+        "one_number": one_number,
         "variable_actual": _R(st["variable_actual"]),
         # the month's spendable: the budget's paced share, so a first
         # month the ledger began inside of reads "$X of $Y" against the
@@ -1080,9 +1096,7 @@ def month_summary(conn, year: int, month: int,
         # when negative: a null reaches it as $0 and every month with
         # spending reads "over $0 to spend". So the figure stays numeric
         # and never below the spend — there is no budget to be over.
-        "variable_budget": (_R(st["variable_budget_paced"]) if judged
-                            else _R(max(st["variable_budget_paced"],
-                                        st["variable_actual"]))),
+        "variable_budget": var_budget_sent,
         "buckets": buckets,
         # the month's money map, as Today's is sent: the rows in the
         # wizard's order with their words, and the Variable spending row
@@ -1140,7 +1154,7 @@ def month_summary(conn, year: int, month: int,
             # utilities, subscriptions
             "paid": [{"date": r["date"].isoformat(),
                       "amount": _R(r["amount"]),
-                      "payee": merchant_sql.shown_payee(r),
+                      "payee": budget.payment_payee(r, st.get("bill_payments")),
                       "category": r.get("category"),
                       "detailed": r.get("category_detailed")}
                      for r in paid],
@@ -1218,10 +1232,7 @@ def month_summary(conn, year: int, month: int,
         # what the hero and the flow line print: the spendable left (below
         # zero, over) and the month's net (null while income is unknown) —
         # decided here so no client subtracts
-        "remaining": _R((_R(st["variable_budget_paced"]) if judged
-                         else _R(max(st["variable_budget_paced"],
-                                     st["variable_actual"])))
-                        - _R(st["variable_actual"])),
+        "remaining": _R(var_budget_sent - _R(st["variable_actual"])),
         "net": (_R(_R(income_actual) - _R(st["total_actual"]))
                 if income_actual is not None else None),
         "variable_scale": ({"factor": round(st["variable_scale"]["factor"], 4),
@@ -1299,6 +1310,17 @@ def hero_words(d: dict) -> dict:
     # — so the line names the pace: two "over budget" amounts side by side
     # read as one figure printed twice and wrong once
     against = "pace" if status == "in_progress" else "budget"
+    if d.get("budget_mode") == "one_number":
+        # the one number is judged whole: over it, or not — never a pace
+        # and never a tolerance (the tick's figure is the number itself,
+        # where the bar ends, and it carries no "today's pace" label)
+        r = round(var)
+        out["variance_text"] = (
+            {"text": f"{_money(var)} over budget{so_far}", "tone": "neg"}
+            if r >= 1 else
+            {"text": f"{_money(-var)} under budget{so_far}", "tone": "pos"}
+            if r <= -1 else {"text": "on budget", "tone": "pos"})
+        return out
     if var > tol:
         out["variance_text"] = {
             "text": f"{_money(var)} over {against}{so_far}", "tone": "neg"}
@@ -1380,6 +1402,21 @@ def cell_totals(cells: list, *, year: int | None = None,
     return out
 
 
+def _other_categories(cur: dict, prev: dict, cats: list) -> dict | None:
+    """The Year table's row for the categories past its largest twelve,
+    this year's or last year's: each year's real sum of them, rounded on
+    its own like every row. None when the table lists every category of
+    both years (a row of rounding residue is no row)."""
+    rest = {c for c in (*cur, *prev) if c not in cats}
+    if not rest:
+        return None
+    o_cur = _R(sum(cur.get(c) or 0 for c in rest))
+    o_prev = _R(sum(prev.get(c) or 0 for c in rest))
+    return {"label": "Other categories", "count": len(rest),
+            "amount": o_cur, "prev": o_prev,
+            "change": reporting.change(o_cur, o_prev)}
+
+
 def totals_dollars(t: dict, *, every_month: bool) -> dict:
     """The year's totals in the whole dollars the page prints — the one
     rule Cash Flow's Left over by year reads too (reporting.year_dollars)."""
@@ -1454,7 +1491,11 @@ def year_summary(conn, year: int, today: dt.date | None = None,
     # months of plan, not a phantom full-year budget — and a no-snapshot
     # month contributes nothing, since no plan existed for it).
     annual = {k: {"actual": 0.0, "expected": 0.0, "month_budget": 0.0}
-              for k in ("food", "other", "fixed")}
+              for k in ("food", "other", "fixed", "variable")}
+    # how the latest budgeted month was budgeted: the Year map follows it
+    year_mode = {"mode": "categories"}
+    # every budgeted month's everyday spending against its own plan
+    margin = {"actual": 0.0, "expected": 0.0}
     # the Bills row's due-dated figures, summed apart (the pools are the
     # Envelopes row's, envelope_breakdown.year)
     annual_occ = {"occ_actual": 0.0, "occ_expected": 0.0, "occ_budget": 0.0}
@@ -1544,8 +1585,19 @@ def year_summary(conn, year: int, today: dt.date | None = None,
                             "net": (_R(inc - spend)
                                     if inc is not None else None)})
                 continue
-            if track and st.get("plan_surplus") is not None:
-                found["surplus_st"] = st
+            one = st.get("one_number") is not None
+            if one and track:
+                year_mode["seen_one"] = True
+            elif track:
+                year_mode["seen_categories"] = True
+            if track:
+                year_mode["mode"] = "one_number" if one else "categories"
+                # the standing surplus is the latest budgeted month's: a
+                # one-number month has none
+                if one:
+                    found["surplus_st"] = None
+                elif st.get("plan_surplus") is not None:
+                    found["surplus_st"] = st
             if track:
                 # each budgeted month's bills breakdown, folded into the
                 # Year's Bills row (bills_breakdown.year): a closed
@@ -1571,13 +1623,28 @@ def year_summary(conn, year: int, today: dt.date | None = None,
                 else:
                     found.setdefault("bill_months", []).append(
                         dict(mbd, y=year, m=m))
-            for k in (("food", "other", "fixed") if track else ()):
+            # a one-number month has no Food or Everything-else plan: it
+            # adds to the year's `variable` sum alone
+            for k in ((("fixed",) if one else ("food", "other", "fixed"))
+                      if track else ()):
                 b = st["buckets"][k]
                 annual[k]["actual"] += b["actual"]
                 annual[k]["expected"] += b["expected"]
                 # a first month counts the share its cell judged (_paced)
                 annual[k]["month_budget"] += (b["month_budget"] if k == "fixed"
                                               else _paced(st, b["month_budget"]))
+            if track:
+                # every budgeted month's everyday spending against its own
+                # plan, whichever plan it ran under (month_status's
+                # `variable` pair): what the year's margin sums
+                margin["actual"] += st["variable"]["actual"]
+                margin["expected"] += st["variable"]["expected"]
+            if track and one:
+                # the one-number months' pool, the map's own row for them
+                annual["variable"]["actual"] += st["variable"]["actual"]
+                annual["variable"]["expected"] += st["variable"]["expected"]
+                annual["variable"]["month_budget"] += \
+                    st["variable_budget_paced"]
             var_budget = _R(st["variable_budget_paced"])
             # the cash-flow fact beside the verdict, the way the Month lens
             # hero reads it (income from the bank series, spend = the month's
@@ -1589,7 +1656,15 @@ def year_summary(conn, year: int, today: dt.date | None = None,
             spend = _R(st["total_actual"])
             flow = {"income": inc, "spend": spend,
                     "net": _R(inc - spend) if inc is not None else None}
-            if (year, m) == (today.year, today.month):
+            if (year, m) == (today.year, today.month) and one:
+                # one number: the cell says what Today says, the month's
+                # own verdict — no projection of its own
+                out.append({"m": m, "status": "projected",
+                            "verdict": st["verdict"],
+                            "variance": _R(st["variance"]),
+                            "variable_actual": _R(st["variable_actual"]),
+                            "variable_budget": var_budget, **flow})
+            elif (year, m) == (today.year, today.month):
                 proj = _projection(st)
                 out.append({"m": m, "status": "projected",
                             "verdict": proj["verdict"],
@@ -1784,6 +1859,7 @@ def year_summary(conn, year: int, today: dt.date | None = None,
     totals = cell_totals(cells, year=year, closed=year < today.year)
     prev_totals = cell_totals(prev_cells, year=year - 1,
                               closed=year - 1 < today.year)
+    other_categories = _other_categories(cur, prev, cats)
     lens_goal = _lens_goal(conn, _lens_cfg, goal, today)
     buckets_annual = {k: {f: _R(v) for f, v in d.items()}
                       for k, d in annual.items()}
@@ -1818,14 +1894,22 @@ def year_summary(conn, year: int, today: dt.date | None = None,
                      excess=None,
                      bills=(_bb.year(bill_months, past=year < today.year)
                             if bill_months is not None else None),
-                     envelopes=year_pools))
+                     envelopes=year_pools,
+                     # the one-number months' pool: the one judged row
+                     # of a year that ran on one number throughout, its
+                     # own row under the categories in a year that also
+                     # ran months by category — either way the rows add
+                     # up to the months the cells show
+                     variable=(buckets_annual["variable"]
+                               if year_mode.get("seen_one") else None),
+                     beside_categories=bool(
+                         year_mode.get("seen_categories"))))
     # what an ordinary month leaves, never a year total under the words
     # "this month", and nothing said to a year that is over budget to
     # date (the card's own Variable spending: actual against the pace of
     # the months it covers, the figure its "more than planned" reads;
     # specs/budget-snapshots.md, "The Year page's words")
-    ytd_margin = sum(annual[k]["actual"] - annual[k]["expected"]
-                     for k in ("food", "other"))
+    ytd_margin = margin["actual"] - margin["expected"]
     excess_text = (f"An ordinary month leaves about "
                    f"${round(plan_surplus):,}"
                    if budgeted and plan_surplus is not None
@@ -1842,6 +1926,7 @@ def year_summary(conn, year: int, today: dt.date | None = None,
             "prev_through": (prev_through.isoformat()
                              if prev_through is not None else None),
             "categories": categories,
+            "other_categories": other_categories,
             # each category's change from last year in the order of
             # `categories`, and the total spend's (reporting.change: the
             # printed figure minus the printed figure)
@@ -1853,7 +1938,14 @@ def year_summary(conn, year: int, today: dt.date | None = None,
             },
             "saved_ytd": saved_ytd,
             "savings_goal": lens_goal,
-            "buckets_annual": buckets_annual,
+            # the summed one-number pair rides only in a year that had a
+            # one-number month: a year budgeted by category throughout
+            # replies exactly as it always did
+            "buckets_annual": (buckets_annual if year_mode.get("seen_one")
+                               else {k: v for k, v in buckets_annual.items()
+                                     if k != "variable"}),
+            # how the latest budgeted month was budgeted (the map's rows)
+            "budget_mode": year_mode["mode"],
             # the year's money map over those months, as Today's is sent
             **money_map,
             "plan_surplus": plan_surplus,

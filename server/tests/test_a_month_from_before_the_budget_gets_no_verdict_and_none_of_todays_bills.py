@@ -28,7 +28,7 @@ class AMonthFromBeforeTheBudgetTests(unittest.TestCase):
         write_config(self.conn)
         # a bill with a payment already seen: its schedule has no first
         # date to stop at, so projected backward it lands in every month
-        add_bill(self.conn, "Harbor Loan", 900.0,
+        add_bill(self.conn, "Brindlemoor Loan", 900.0,
                  next_due=TODAY.replace(day=20).isoformat(),
                  last_seen=(TODAY.replace(day=20)
                             - dt.timedelta(days=30)).isoformat())

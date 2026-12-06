@@ -27,8 +27,12 @@ const shortMoney = (v: number) => {
   return sign + "$" + Math.round(a).toLocaleString();
 };
 // '2022-03' → '03/22' · '2022-03-14' → '03/14/22' · anything else as-is
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
+                "Sep", "Oct", "Nov", "Dec"];
+// a month point reads "Jun '41": "06/41" is a day's MM/DD on the next chart
 const pretty = (s: string) => {
-  if (s.length === 7 && s[4] === "-") return s.slice(5, 7) + "/" + s.slice(2, 4);
+  if (s.length === 7 && s[4] === "-")
+    return `${MONTHS[Number(s.slice(5, 7)) - 1] ?? s.slice(5, 7)} '${s.slice(2, 4)}`;
   if (s.length >= 10) return s.slice(5, 7) + "/" + s.slice(8, 10) + "/" + s.slice(2, 4);
   return s;
 };
@@ -163,8 +167,13 @@ export default function AreaChart({ points, height = 240,
       xlab.push({ i, text: yr, tick: true });
     }
     // a series that starts late in a year puts that year's label a few
-    // pixels from the next one's: the partial first year gives way
-    while (xlab.length > 1 && X(xlab[1].i) - X(xlab[0].i) < 34) xlab.shift();
+    // pixels from the next one's: the partial first year gives way. Only
+    // a first gap SHORTER than the regular one is that year; evenly spaced
+    // labels too close together are thinned below instead (shifting them
+    // left one label, the last year, on a phone)
+    const gap = (k: number) => X(xlab[k + 1].i) - X(xlab[k].i);
+    while (xlab.length > 1 && gap(0) < 34
+           && (xlab.length < 3 || gap(0) < gap(1) - 0.5)) xlab.shift();
     // and on a narrow drawing every other year, until they fit
     while (xlab.length > 2 && iw / xlab.length < 38)
       xlab.splice(0, xlab.length, ...xlab.filter((_, k) => k % 2 === 0));

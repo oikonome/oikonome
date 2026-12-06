@@ -1,9 +1,9 @@
 """A correction must teach the classifier, not just write one rule.
 
-The categorizer used to be a frozen deployment artifact: the household's
-corrections accumulated as per-merchant rules while the model learned
-nothing, so every NEW lookalike merchant still needed the LLM — or, on an
-instance with no LLM, stayed wherever the aggregator left it. The nightly
+The shipped categorizer is a frozen deployment artifact: left alone, the
+household's corrections accumulate as per-merchant rules while the model
+learns nothing, so every NEW lookalike merchant still needs the LLM — or, on
+an instance with no LLM, stays wherever the aggregator left it. The nightly
 overlay closes that loop. These tests protect its contract: it trains
 from human/LLM answers only (never from its own output — that echo would
 inflate confidence without information), it refuses to train a model too

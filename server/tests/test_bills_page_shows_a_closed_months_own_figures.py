@@ -1,6 +1,6 @@
 """A closed month on Bills & Income shows that month's own figures.
 
-Stepping back to a past month used to keep today's headline (the live
+Stepping back to a past month must not keep today's headline (the live
 schedule's bill load and income average), the next seven days, today's
 offers and the next five weeks' calendar on screen above that month's
 paid list. A closed month shows its frozen figures

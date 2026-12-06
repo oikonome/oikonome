@@ -42,9 +42,22 @@ device. Reloaded the latest; make your change again."*
 
 A connected loan account typed as a **mortgage** moves into the
 property layer alongside your real estate and, once linked, takes the
-place of any manual mortgage entry you had typed in — you do not need
-to delete the manual one. Other loans (auto, student) stay where they
-were and never displace it.
+place of the manual mortgage you had typed in for it — you do not need
+to delete the manual one. While a mortgage is linked, every typed-in
+mortgage is treated as that same loan and left out, and a line under the
+property rows says so for each one. If a typed-in mortgage is a
+different loan — a second property's loan whose lender has no feed —
+open **Edit assets** and tick **This is a separate loan from my linked
+mortgage** on its row (the box shows on mortgage rows while a mortgage
+is linked). A marked loan counts beside the linked one, in the total,
+the chart and the Debt plan, and the line under the rows lists it as
+counted. With no linked mortgage every typed-in mortgage counts and the
+mark changes nothing. Other loans (auto, student) stay where they were
+and never displace a typed-in mortgage.
+
+A mortgage you type in is always counted as owed: type its **Balance
+owed** as you read it on the statement — 215000 and −215000 mean the
+same — and it is subtracted, here and in the Debt plan.
 
 A mortgage balance you typed in stays at the figure you typed: the app
 cannot see your payments' principal. So the row, and the **mortgage
@@ -63,7 +76,10 @@ account is anchored to its exact current value and walked backward:
 investment accounts through their share-level transaction history
 valued at historical prices (so market growth and crashes are
 captured, not just contributions), clamped to the day each account
-first existed. Cash and card balances are **not** walked through their
+first existed. An investment account whose connection sends no
+transactions — a plan that reports only a balance or holdings, or one
+you added by hand — has no history to walk, so it is held across the
+whole chart like cash, never added in only at the last point. Cash and card balances are **not** walked through their
 flows — each is held constant at today's balance across the whole
 history, and only transfers into or out of your investment accounts
 offset it (so money that moved from checking into a brokerage is not

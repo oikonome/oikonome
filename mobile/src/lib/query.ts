@@ -15,6 +15,7 @@ import { bindEpochSignal } from "./api";
 import { bindConnection, resetConnection } from "./connection";
 import { resetLaunch } from "./launch";
 import { householdDay, keptOffline, retryRead, retryReadDelay } from "./pure";
+import { clearForLock, dropRestoredWrites, persistedWrites } from "./saves-across-lock";
 import { AppQueryClient } from "./shown";
 import { DEVICE_ONLY } from "./storage";
 
@@ -158,6 +159,8 @@ export const persistOptions = {
                                 state: { status: string } }) =>
       q.state.status === "success"
       && keptOffline(q.queryKey, offlineDay()),
+    // and no writes: a restored one has nothing to run (saves-across-lock)
+    ...persistedWrites,
   },
 };
 
@@ -189,7 +192,7 @@ export function warmQueryStore(): void {
 }
 
 /** The gate closed: drop every cached query from memory, keep the
- *  encrypted disk copy. */
+ *  encrypted disk copy and the writes still on their way. */
 export function lockQueryCache(): void {
   frozen = true;
   // Deliberately NO abortEpoch() here: the lock is the SAME account and
@@ -198,8 +201,9 @@ export function lockQueryCache(): void {
   // during a slow write is an ordinary event). The epoch abort exists for
   // the cross-ACCOUNT leak, which only a wipe (sign-out/switch) opens; a
   // late same-session response landing in cleared memory here is data the
-  // gate's owner already owns, and the freeze keeps it off disk.
-  queryClient.clear();
+  // gate's owner already owns, and the freeze keeps it off disk. The
+  // same goes for a save queued behind it: it keeps its turn.
+  clearForLock(queryClient);
 }
 
 /** The gate opened: bring the disk copy back into memory. */
@@ -209,6 +213,8 @@ export async function unlockQueryCache(): Promise<void> {
     await persistQueryClientRestore({ queryClient, persister,
       buster: PERSIST_BUSTER, maxAge: GC_TIME });
   } catch { /* an unreadable cache is discarded by the restore itself */ }
+  // a waiting save an older build wrote to disk would hold the queue
+  dropRestoredWrites(queryClient);
 }
 
 /** Forget every cached query, in memory and on disk. Called on sign-out,

@@ -2,8 +2,8 @@
 
 Postmark takes the server API token as both the SMTP username and the
 password, so smtp_user is a credential whatever its name says. It is
-stored under the household's key, decrypted only where mail is sent and
-for the owner's own settings view, never frozen into a month's budget
+stored under the household's key, decrypted only where mail is sent (the
+owner's settings view shows it masked), never frozen into a month's budget
 snapshot, carried by the connections bundle as a secret (re-encrypted
 under the destination's key), and swept into ciphertext where an older
 build stored it in the clear.
@@ -64,13 +64,16 @@ class RelayLoginAtRest(unittest.TestCase):
             smtp = report.resolve_smtp(self.conn)
         self.assertEqual(smtp["sender"], "books@example.test")
 
-    def test_the_owner_reads_the_login_and_a_viewer_learns_one_is_set(self):
+    def test_the_owner_reads_the_login_masked_and_a_viewer_that_one_is_set(self):
         self._relay(crypto.encrypt(self.conn, LOGIN))
         view = settings_exposure.readable(self.conn,
                                           budget.load_config(self.conn))
         self.assertEqual(view["smtp_user"], LOGIN)
-        self.assertEqual(settings_exposure.view_for(
-            "owner", {"smtp_user": view["smtp_user"]})["smtp_user"], LOGIN)
+        owner = settings_exposure.view_for(
+            "owner", {"smtp_user": view["smtp_user"]})
+        self.assertNotIn(LOGIN, str(owner))
+        self.assertTrue(owner["smtp_user_set"])
+        self.assertTrue(settings_exposure.is_masked(owner["smtp_user"]))
         self.assertEqual(settings_exposure.view_for(
             "viewer", {"smtp_user": view["smtp_user"]}),
             {"smtp_user_set": True})

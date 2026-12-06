@@ -626,7 +626,8 @@ def reconcile_unmarked(conn, year: int) -> None:
             LIMIT 1""", (year, row["primary_wages"])).fetchone()
     if keep:
         conn.execute(
-            "UPDATE income_documents SET owner = 'unassigned' "
+            "UPDATE income_documents SET owner = 'unassigned', "
+            "owner_chosen = false "
             "WHERE year = %s AND form = 'W-2' AND owner = 'primary' "
             "AND id <> %s", (year, keep["id"]))
     conn.execute(
@@ -725,6 +726,13 @@ def _shown_owner(owner) -> str:
     return owner if owner in W2_OWNERS else "unassigned"
 
 
+def _chosen(row) -> bool:
+    """A person said whose this W-2 is (`owner_chosen`): never true for a
+    W-2 that is nobody's."""
+    return (row.get("owner_chosen") is True
+            and row.get("owner") in W2_OWNERS)
+
+
 def lock_document_ids(conn, bounded: bool = False) -> None:
     """One writer at a time allocates a household's document ids, to the
     end of the transaction: ids are MAX+1 across every year, so two
@@ -754,20 +762,23 @@ def _new_document_id(conn) -> int:
 
 def _store_w2(conn, year: int, owner: str, replaces: int | None, payer,
               ein, primary_amount, amounts_json: str,
-              upload_id: int | None = None) -> bool:
+              upload_id: int | None = None, chosen: bool = False) -> bool:
     """Store one W-2: a new row, or, with `replaces`, that stored W-2 of
     the same year updated in place (the person said it is the same form;
-    under the other person that is a move). True when it replaced."""
+    under the other person that is a move). `chosen`: a person said whose
+    it is (`owner_chosen`, specs/w2-wages.md, "Confirmed whose"); never for
+    a W-2 that is nobody's. True when it replaced."""
     last4 = _ein_last4(ein)
+    chosen = bool(chosen) and owner in W2_OWNERS
     if replaces is not None:
         hit = conn.execute(
             """UPDATE income_documents
-                  SET owner = %s, payer = %s, ein_last4 = %s,
-                      primary_amount = %s, amounts = %s,
+                  SET owner = %s, owner_chosen = %s, payer = %s,
+                      ein_last4 = %s, primary_amount = %s, amounts = %s,
                       upload_id = COALESCE(%s, upload_id)
                 WHERE id = %s AND year = %s AND form = 'W-2'""",
-            (owner, payer, last4, primary_amount, amounts_json, upload_id,
-             replaces, year)).rowcount
+            (owner, chosen, payer, last4, primary_amount, amounts_json,
+             upload_id, replaces, year)).rowcount
         if not hit:
             raise ValueError("the W-2 this replaces is no longer stored "
                              "for that year — analyze the file again")
@@ -775,11 +786,11 @@ def _store_w2(conn, year: int, owner: str, replaces: int | None, payer,
     for _ in range(50):
         cur = conn.execute(
             """INSERT INTO income_documents
-                   (id, year, form, owner, payer, ein_last4, primary_amount,
-                    amounts, upload_id)
-               VALUES (%s, %s, 'W-2', %s, %s, %s, %s, %s, %s)
+                   (id, year, form, owner, owner_chosen, payer, ein_last4,
+                    primary_amount, amounts, upload_id)
+               VALUES (%s, %s, 'W-2', %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (tenant_id, id) DO NOTHING""",
-            (_new_document_id(conn), year, owner, payer, last4,
+            (_new_document_id(conn), year, owner, chosen, payer, last4,
              primary_amount, amounts_json, upload_id))
         if cur.rowcount:
             return False
@@ -879,7 +890,9 @@ def delete_w2(conn, doc_id: int, seen) -> bool:
 
 def set_w2_owner(conn, doc_id: int, owner: str, seen) -> bool:
     """Say whose a stored W-2 is — the one the list showed (`seen`) — and
-    sum its year again. An identical W-2 under the other person is never
+    sum its year again; it is then marked as a person's answer
+    (`owner_chosen`), which is also how "Confirm whose" confirms the owner
+    it already has. An identical W-2 under the other person is never
     refused: that is two people's forms. False when there is no such W-2."""
     if owner not in W2_OWNERS:
         raise ValueError("`owner` must be primary or spouse")
@@ -893,8 +906,8 @@ def set_w2_owner(conn, doc_id: int, owner: str, seen) -> bool:
         if _w2_year(conn, doc_id, shown) is None:
             return False
         if not conn.execute(
-                "UPDATE income_documents SET owner = %s WHERE id = %s "
-                "AND form = 'W-2' AND year = %s "
+                "UPDATE income_documents SET owner = %s, owner_chosen = true "
+                "WHERE id = %s AND form = 'W-2' AND year = %s "
                 "AND primary_amount IS NOT DISTINCT FROM %s",
                 (owner, doc_id, year, shown[1])).rowcount:
             # gone between the look and the lock
@@ -1023,18 +1036,20 @@ def _commit_w2s(conn, rows, years, filename=None, stored_by=None) -> dict:
     adopt_unexplained(conn, sorted(set(years)))
     upload = record_upload(conn, "w2", filename, stored_by)
     for p in plans:
-        owner = p["owner"]
+        owner, chosen = p["owner"], p["owner"] is not None
         if owner is None and p["replaces"] is not None:
-            # the same form again, nobody named: it stays whose it was
+            # the same form again, nobody named: it stays whose it was,
+            # confirmed or not as it was
             row = conn.execute(
-                "SELECT owner FROM income_documents WHERE id = %s "
-                "AND form = 'W-2'", (p["replaces"],)).fetchone()
+                "SELECT owner, owner_chosen FROM income_documents "
+                "WHERE id = %s AND form = 'W-2'", (p["replaces"],)).fetchone()
             owner = row["owner"] if row else None
+            chosen = bool(row) and _chosen(row)
         if owner is None:
             owner = unsaid_owner(conn, p["year"])
         replaced += _store_w2(conn, p["year"], owner, p["replaces"],
                               p["payer"], p["ein"], p["box1"],
-                              p["amounts"], upload_id=upload)
+                              p["amounts"], upload_id=upload, chosen=chosen)
         docs += 1
     for year in sorted(set(years)):
         resum(conn, year)
@@ -1128,6 +1143,32 @@ _WHOSE_LABEL = {"primary": "Primary earner", "spouse": "Spouse",
                 # in no one's wages until somebody is named
                 "unassigned": "Whose? not yet said — counts toward "
                               "nobody's wages"}
+
+
+
+def owner_note(owner, chosen: bool, *, netted: bool | None) -> str | None:
+    """What a listed W-2's owner is worth to the figures, said beside the
+    picker that names the owner. An owner nobody confirmed (an older app
+    filed it without asking) is a guess; a self-employment estimate
+    leaves the W-2 out until a person confirms it, which is said only
+    when a confirmed W-2 of that owner would be netted in some
+    business's estimate (`netted`, `selfemploy.owner_wages_netted`);
+    with an active business that would not net it, that no business's
+    estimate would count it; with no active business (`netted` None),
+    nothing of an estimate the household does not have. One nobody named
+    counts toward nobody's wages (resum). A confirmed owner needs no
+    words."""
+    if owner not in W2_OWNERS:
+        return "not yet said whose — counts toward nobody's wages"
+    if not chosen:
+        return ("a guess — not counted in the business tax estimate "
+                "until confirmed" if netted
+                else "a guess until confirmed" if netted is None
+                # confirming alone would not count it either: said, as the
+                # Business tax line says it
+                else "a guess until confirmed, and no business's tax "
+                "estimate would count it")
+    return None
 
 
 class UploadChanged(Exception):
@@ -1437,12 +1478,20 @@ def list_stored(conn) -> list[dict]:
     ).fetchall()
     docs_by: dict[int, list] = {}
     for d in conn.execute(
-            """SELECT id, upload_id, year, form, owner, payer, ein_last4,
-                      primary_amount, payer_named_by_person
+            """SELECT id, upload_id, year, form, owner, owner_chosen, payer,
+                      ein_last4, primary_amount, payer_named_by_person
                  FROM income_documents WHERE upload_id IS NOT NULL
                 ORDER BY year DESC, id""").fetchall():
         docs_by.setdefault(d["upload_id"], []).append(d)
     years_by = _years_by(conn)
+    # a business estimate is what an unconfirmed W-2 is left out of,
+    # by that estimate's own rule
+    from .selfemploy import owner_wages_netted
+    # no active business: no estimate for a W-2's note to speak of
+    active = conn.execute("SELECT 1 FROM business_entity "
+                          "WHERE status = 'active' LIMIT 1").fetchone()
+    netted = {p: owner_wages_netted(conn, p) if active else None
+              for p in W2_OWNERS}
     out = []
     for u in uploads:
         removed = u["removed_at"] is not None
@@ -1486,7 +1535,15 @@ def list_stored(conn) -> list[dict]:
                             "ein": (f"•••••{d['ein_last4']}"
                                     if d.get("ein_last4") else None),
                             "owner": _shown_owner(d.get("owner")),
+                            "owner_chosen": _chosen(d),
+                            "owner_note": owner_note(
+                                d.get("owner"), _chosen(d),
+                                netted=netted.get(d.get("owner"),
+                                                  False if active else None)),
                             "box1": d.get("primary_amount")})
+        # an installed client prints this in the title; a current one
+        # leaves it out where its W-2s carry `owner_note`, since each W-2's
+        # picker names the owner
         whose = (_WHOSE_LABEL[owners.pop()] if len(owners) == 1
                  else "Two people" if owners else None)
         # stored before the list existed (dated at the epoch by the
@@ -1592,8 +1649,9 @@ def _remove(conn, upload_id: int, by) -> list[int]:
     caller holds the years' locks. Returns the years."""
     years = _upload_years(conn, upload_id)
     docs = [dict(r) for r in conn.execute(
-        """SELECT id, year, form, owner, payer, ein_last4, primary_amount,
-                  amounts, notes, payer_named_by_person FROM income_documents
+        """SELECT id, year, form, owner, owner_chosen, payer, ein_last4,
+                  primary_amount, amounts, notes, payer_named_by_person
+             FROM income_documents
             WHERE upload_id = %s ORDER BY id""", (upload_id,)).fetchall()]
     conn.execute(
         "UPDATE income_uploads SET removed_at = now(), removed_by = %s::uuid,"
@@ -1838,7 +1896,12 @@ def _held_form(d) -> dict | None:
             "amounts": amounts if isinstance(amounts, dict) else None,
             "notes": text(d.get("notes")),
             # a hold written before the mark existed carries none: unmarked
-            "payer_named_by_person": d.get("payer_named_by_person") is True}
+            "payer_named_by_person": d.get("payer_named_by_person") is True,
+            # whose a person said it is; a hold written before the mark
+            # existed carries none, and lands as migration 240 marks it
+            "owner_chosen": (_chosen(d) if "owner_chosen" in d
+                             else d.get("form") == "W-2"
+                             and d.get("owner") == "spouse")}
 
 
 def restore_upload(conn, upload_id: int, seen) -> list[int] | None:
@@ -1878,11 +1941,13 @@ def restore_upload(conn, upload_id: int, seen) -> list[int] | None:
                 owner = "unassigned"
             conn.execute(
                 """INSERT INTO income_documents
-                       (id, year, form, owner, payer, ein_last4,
-                        primary_amount, amounts, notes, upload_id,
+                       (id, year, form, owner, owner_chosen, payer,
+                        ein_last4, primary_amount, amounts, notes, upload_id,
                         payer_named_by_person)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s)""",
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s)""",
                 (_new_document_id(conn), d["year"], d["form"], owner,
+                 d["owner_chosen"] and owner == d["owner"]
+                 and owner in W2_OWNERS,
                  d["payer"], d["ein_last4"], d["primary_amount"],
                  json.dumps(d["amounts"]) if d["amounts"] is not None
                  else None, d["notes"], upload_id,

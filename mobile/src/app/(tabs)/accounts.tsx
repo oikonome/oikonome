@@ -28,10 +28,12 @@ import { firstSyncPending, groupByLogin, holdingSymbol, addedLine, accountRemove
          listPhase, monogram, parseMoneyDraft, purgeKeptRows,
          classifyChange, accountSwitches, kindWords }
   from "../../lib/pure";
+import { useSingleFlight } from "../../lib/single-flight";
 import { useLogosOn } from "../../components/merchant-avatar";
 import { historyMonthsOf, historyRowNote, windowNarrower }
   from "../../components/wizard-logic";
 import { useSession } from "../../lib/session";
+import { usePeople } from "../../lib/people";
 import { useMe, useOwner, useSharedLock, useViewer } from "../../lib/viewer";
 import { C, mmddyy, money } from "../../lib/theme";
 import { disclosure, useSheetAnimation } from "../../lib/a11y";
@@ -46,6 +48,10 @@ const KINDS: [string, string][] = [
   ["investment/brokerage", "investment"],
   ["loan/", "loan"],
 ];
+
+// the web's owedKind, verbatim: a card's or a loan's balance is the amount
+// owed — the server stores a typed one that way whatever sign was typed
+const owedKind = (kind: string) => /^(credit|loan)(\/|$)/.test(kind);
 
 // the web's connection dot, verbatim semantics: green = synced/ok,
 // amber = "not synced recently" (restored/stale — normal for import-fed
@@ -102,6 +108,9 @@ function AccountRow({ a, onPress, primary, pinnedUnused, excluded, badge,
     a.script && !a.script.ok && a.script.token_revoked_at
       ? `token revoked ${seenDay(a.script.token_revoked_at)}` : "",
   ].filter(Boolean).join(" · ");
+  // once people are shown an account answers by person; its old label
+  // is no longer anyone's word and is not printed
+  const byPerson = usePeople().data?.shown === true;
   return (
     <Pressable accessibilityRole="button" onPress={onPress}
                style={({ pressed }) => [s.row, dim && { opacity: 0.6 },
@@ -114,7 +123,7 @@ function AccountRow({ a, onPress, primary, pinnedUnused, excluded, badge,
         <Text style={s.mut}>
           {/* the type in the web's words ("Checking", "403(b)"), not
               the feed's "depository/checking" pair */}
-          {kindWords(a.kind)}{a.owner ? ` · ${a.owner}` : ""} · {a.txns} txns
+          {kindWords(a.kind)}{a.owner && !byPerson ? ` · ${a.owner}` : ""} · {a.txns} txns
           {badge ? ` · ${badge}` : ""}
           {flags ? <Text style={{ color: C.warn }}>  {flags}</Text> : null}
         </Text>
@@ -453,13 +462,17 @@ export default function Accounts() {
         ? client!.accountExclude(a.id, f.excl) : Promise.resolve();
       writes.push(excl);
       const cls = classifyChange(a.kind, f.kind, f.primary);
-      if (cls) writes.push(excl.then(() =>
-        client!.accountClassify(a.id, cls.kind, cls.primary)));
+      const classed = cls ? excl.then(() =>
+        client!.accountClassify(a.id, cls.kind, cls.primary)) : excl;
+      if (cls) writes.push(classed);
       if (f.owner.trim() !== (a.owner ?? ""))
         writes.push(client!.accountOwner(a.id, f.owner.trim()));
       if (isManual(a) && f.bal.trim() !== ""
           && (parseMoneyDraft(f.bal) ?? NaN) !== a.balance_current)
-        writes.push(client!.accountBalance(a.id, f.bal));
+        // after the kind (the web's order): the server reads a typed
+        // balance for the account's type
+        writes.push(classed.then(() =>
+          client!.accountBalance(a.id, f.bal)));
       await Promise.all(writes);
       return renamed ? (await renamed).name ?? null : null;
     },
@@ -474,8 +487,11 @@ export default function Accounts() {
             ? a.bank_name || a.name : f.name.trim()),
           kind: f.kind,
           owner: f.owner.trim() || null,
+          // a card's or a loan's is stored as owed whatever sign was typed
           ...(balChanged
-              ? { balance_current: (parseMoneyDraft(f.bal) ?? NaN) } : {}),
+              ? { balance_current: owedKind(f.kind)
+                  ? Math.abs(parseMoneyDraft(f.bal) ?? NaN)
+                  : (parseMoneyDraft(f.bal) ?? NaN) } : {}),
         });
       const wasPrimary = a.id === primary;
       const wasExcl = excludedSet.has(a.id);
@@ -645,6 +661,7 @@ export default function Accounts() {
       qc.invalidateQueries({ queryKey: ["accounts"] });
     },
   });
+  const addOnce = useSingleFlight(add);
   // refresh ONLY on the running→done edge — "done" persists, and
   // invalidating during render loops the page's own query forever
   const prevState = useRef<string | undefined>(undefined);
@@ -1725,7 +1742,7 @@ export default function Accounts() {
             {adding && (
               <AddFields pending={add.isPending}
                          error={add.isError ? errText(add.error) : null}
-                         onAdd={(f) => add.mutate(f)}
+                         onAdd={addOnce}
                          onCancel={() => setAdding(false)} />
             )}
           </View>
@@ -1759,6 +1776,10 @@ function EditorFields({ a, primary, excluded, manual, saving, error,
 }) {
   const [eName, setEName] = useState(a.name);
   const [eOwner, setEOwner] = useState(a.owner ?? "");
+  // once the household has two people an account is answered by person
+  // (Settings → Household), and the old label box goes: nothing reads a
+  // label then, and the server refuses one naming no one (web same)
+  const byPerson = usePeople().data?.shown === true;
   const [eKind, setEKind] = useState(a.kind);
   const [ePrimary, setEPrimary] = useState(primary);
   const [eExcl, setEExcl] = useState(excluded);
@@ -1786,10 +1807,14 @@ function EditorFields({ a, primary, excluded, manual, saving, error,
           </Pressable>
         </View>
       )}
-      <TextInput {...fieldA11y("Owner (yours / mine / ours)")} style={s.input}
+      {byPerson
+        ? <Text style={{ color: C.mut, fontSize: 12 }}>
+            person: Settings → Household
+          </Text>
+        : <TextInput {...fieldA11y("Owner (yours / mine / ours)")} style={s.input}
                  placeholder="owner (yours / mine / ours)"
                  placeholderTextColor={C.mut} value={eOwner}
-                 onChangeText={setEOwner} />
+                 onChangeText={setEOwner} />}
       <View style={s.kindRow}>
         {(KINDS.some(([v]) => v === eKind)
           ? KINDS : [...KINDS, [eKind, kindWords(a.kind)]] as
@@ -1837,7 +1862,11 @@ function EditorFields({ a, primary, excluded, manual, saving, error,
       {/* not decimal-pad: it has no minus key on iOS (nor on Android
           without the signed flag), and a manual account can be overdrawn */}
       {manual && (
-        <TextInput {...fieldA11y("Balance ($)")} style={s.input} placeholder="balance ($)"
+        <TextInput {...fieldA11y(owedKind(eKind) ? "Amount owed ($)"
+                                                 : "Balance ($)")}
+                   style={s.input}
+                   placeholder={owedKind(eKind) ? "amount owed ($)"
+                                                : "balance ($)"}
                    placeholderTextColor={C.mut} value={editBal}
                    onChangeText={setEditBal}
                    keyboardType="numbers-and-punctuation" />
@@ -1848,7 +1877,8 @@ function EditorFields({ a, primary, excluded, manual, saving, error,
       <Pressable accessibilityRole="button" style={[s.btn, { alignSelf: "center" },
                          saving && { opacity: 0.5 }]}
                  disabled={saving}
-                 onPress={() => onSave({ name: eName, owner: eOwner,
+                 onPress={() => onSave({ name: eName,
+                   owner: byPerson ? a.owner ?? "" : eOwner,
                    kind: eKind,
                    primary: ePrimary === seed.primary ? null : ePrimary,
                    excl: eExcl === seed.excluded ? null : eExcl,
@@ -1882,8 +1912,11 @@ function AddFields({ pending, error, onAdd, onCancel }: {
           </Pressable>
         ))}
       </View>
-      <TextInput {...fieldA11y("Starting balance ($)")}
-                 style={s.input} placeholder="starting balance ($)"
+      <TextInput {...fieldA11y(owedKind(newKind) ? "Amount owed ($)"
+                                                 : "Starting balance ($)")}
+                 style={s.input}
+                 placeholder={owedKind(newKind) ? "amount owed ($)"
+                                                : "starting balance ($)"}
                  placeholderTextColor={C.mut} value={newBal}
                  onChangeText={setNewBal}
                  keyboardType="numbers-and-punctuation" />

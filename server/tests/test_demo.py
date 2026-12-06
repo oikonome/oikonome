@@ -235,20 +235,19 @@ class DemoGeneratorTests(unittest.TestCase):
 
     def test_the_demo_business_is_the_primary_earners_and_nets_their_w2(self):
         """The demo cannot save a setting, so the business is seeded as the
-        primary earner's: a finished year says why its seeded W-2 is not
-        netted, the running year (no W-2 can exist for it yet) says so, and
-        neither asks the visitor to set anything."""
+        primary earner's, with a confirmed W-2 for each finished year: a
+        finished year nets it, the running year (no W-2 can exist for it
+        yet) says so, and neither asks the visitor to set anything."""
         from oikonome.engine import selfemploy
         e = self.conn.execute(
             "SELECT id, owner FROM business_entity").fetchone()
         self.assertEqual(e["owner"], "primary")
         last = selfemploy.estimated_tax(self.conn, str(e["id"]),
                                         TODAY.year - 1, today=TODAY)
-        # a primary earner's W-2 is never netted: nothing stored tells it
-        # from one an older app filed there without asking
+        # the demo's W-2s are seeded as confirmed: a finished year nets
         self.assertTrue((last["ss_wages_note"] or "").startswith(
-            "This business is set as the primary earner's, but their "
-            f"{TODAY.year - 1} W-2 wages are not counted"),
+            "This business is set as the primary earner's: their "
+            f"{TODAY.year - 1} W-2 Social Security wages of"),
             last["ss_wages_note"])
         now = selfemploy.estimated_tax(self.conn, str(e["id"]), TODAY.year,
                                        today=TODAY)

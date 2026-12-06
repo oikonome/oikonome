@@ -88,6 +88,7 @@ export default function IncomeScenarioCard({ data, onSaved }: {
                          checked={active === r.name}
                          onChange={() => setActive(r.name)} /></td>
                 <td><input aria-label="Scenario name" value={r.name} placeholder="full salary"
+                           maxLength={60}
                            onChange={(e) => {
                              if (active === r.name) setActive(e.target.value);
                              upd(i, { name: e.target.value });

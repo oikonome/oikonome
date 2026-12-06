@@ -272,8 +272,12 @@ export default function Notifications() {
             </View>
             <Text style={{ color: C.mut, fontSize: 12 }}>
               {chans ? `${when} · ${chans}` : "off"}
+              {/* and what keeps the list's addresses off it, in the
+                  server's words, as on the web (absent from an older
+                  server) */}
               {reachQ.data?.[cad].warn ? (
-                <Text style={{ color: C.warn }}> · nobody receiving it</Text>
+                <Text style={{ color: C.warn }}> · nobody receiving it{
+                  reachQ.data[cad].why ? ` — ${reachQ.data[cad].why}` : ""}</Text>
               ) : null}
             </Text>
             {open && (
@@ -796,7 +800,7 @@ function PhoneCard() {
         </Text>
       );
     // a failed read is not "not configured": it says so where the card sits
-    if (notify.isError)
+    if (notify.isLoadingError)
       return <FailedLine q={notify} what="the text and push setup" />;
     return null;
   }

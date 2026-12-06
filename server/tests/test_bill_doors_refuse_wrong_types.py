@@ -339,7 +339,7 @@ def _shape_a_local_named_body():
 class TheRawReadCheckSeesEveryRawRead(unittest.TestCase):
     """The allowlist above is only as good as the check that fills it. A
     handler that renamed its dict, read it through `(body or {})`, or
-    handed it whole to a helper used to pass for converted."""
+    handed it whole to a helper must not pass for converted."""
 
     def test_every_raw_shape_is_seen(self):
         for fn in (_shape_renamed, _shape_handed_to_a_helper,

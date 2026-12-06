@@ -1,9 +1,9 @@
 """Posting the same folder plan twice answers the same job.
 
-The first request used to spend the staged upload before any work, so a
-retry after the edge timed out was told the batch had expired, or that a
-sync was running — the first request's own lock — while the import it
-asked about was landing. Neither was true, and both sent the person to
+The first request must not spend the staged upload before any work: a
+retry after the edge timed out would be told the batch had expired, or
+that a sync was running — the first request's own lock — while the import
+it asked about was landing. Neither is true, and both send the person to
 upload the folder again."""
 
 import unittest

@@ -24,7 +24,8 @@ from .api_common import (_category_name, _category_why, _ck_ym, _conn,
                          _may_edit, _merchant_name_or_400,
                          _new_category_or_400, _owner_only,
                          _recurring_stamper, router, _same_site_download,
-                         _ser, _stamp_recurring, _today, _user)
+                         _ser, _stamp_people, _stamp_recurring, _today,
+                         _user)
 from .fields import Fields, json_fields
 from .schemas import documented, Ok
 from .schemas.ledger import (AccountOwnerSet, Categories, CategoryRename,
@@ -98,8 +99,10 @@ def _decorated(conn, rows, chunk: int):
         for o in out:
             o["category_why"] = _category_why(o)
         _stamp_recurring(conn, out)
+        _stamp_people(conn, out)
         return out
     stamp = _recurring_stamper(conn)
+    people = _people_stamper(conn)
 
     def _gen():
         for part in rows:
@@ -107,8 +110,61 @@ def _decorated(conn, rows, chunk: int):
             for o in out:
                 o["category_why"] = _category_why(o)
             stamp(out)
+            people(out)
             yield out
     return _gen()
+
+
+def _people_stamper(conn):
+    """`_stamp_people` for a ledger read in slices: every slice is decided
+    from one attribution context, so the rules, the accounts' people and
+    the paycheck history are read once for the whole read, not once for
+    each slice."""
+    from ..engine import attribution, people as _people
+    held: dict = {}
+
+    def stamp(out) -> None:
+        if not out or not _people.shown(conn):
+            return
+        if "ctx" not in held:
+            held["ctx"] = attribution.context(conn)
+        got = attribution.row_people(conn, [o["id"] for o in out],
+                                     ctx=held["ctx"])
+        for o in out:
+            o["people"] = got.get(o["id"])
+    return stamp
+
+
+PERSON_FILTER_MONTH_ONLY = ("Filter by person works on one month's list — "
+                            "clear the search to use it.")
+
+
+def _person_filter(conn, person: str, owner: str) -> tuple[str | None, str]:
+    """(person, owner) as the month browse filters by them: `person` is a
+    person's id or "shared"; the old `owner` label answers by the person
+    of that name (a label meaning everyone is Shared), and only a label
+    naming no one keeps the old owner-label reading."""
+    from ..engine import attribution, people as _people
+    # a read: whether by person is shown is asked once, with no people
+    # lock, so a page load never waits on a people write
+    if not _people.shown(conn):
+        if person:
+            raise HTTPException(409, _people.NOT_SHOWN)
+        return None, owner
+    if person:
+        if person != attribution.SHARED:
+            try:
+                _people.parse_id(person)
+            except _people.PeopleError:
+                raise HTTPException(400, "person is a person's id or shared")
+        return person, ""
+    if owner:
+        if _people.fold(owner) in _people.SHARED_WORDS:
+            return attribution.SHARED, ""
+        m = _people.member_for_label(conn, owner)
+        if m:
+            return str(m), ""
+    return None, owner
 
 
 def _per_day(total, start, end, today: dt.date):
@@ -204,10 +260,10 @@ def transactions(user: dict = Depends(_user()), y: int = 0, m: int = 0,
                  reimb: int = 0, owner: str = "", scope: str = "all",
                  channel: str = "", checks: int = 0, bucket: str = "",
                  as_of: str = "", counted: int = 0, spend: str = "",
-                 merchant: str = "", side: str = ""):
+                 merchant: str = "", side: str = "", person: str = ""):
     conn = _conn(user)
     try:
-        return _transactions_payload(conn, y=y, m=m, q=q, acct=acct, cat=cat, date_from=date_from, date_to=date_to, page=page, reimb=reimb, owner=owner, scope=scope, channel=channel, checks=checks, bucket=bucket, as_of=as_of, counted=counted, spend=spend, merchant=merchant, side=side)
+        return _transactions_payload(conn, y=y, m=m, q=q, acct=acct, cat=cat, date_from=date_from, date_to=date_to, page=page, reimb=reimb, owner=owner, scope=scope, channel=channel, checks=checks, bucket=bucket, as_of=as_of, counted=counted, spend=spend, merchant=merchant, side=side, person=person)
     finally:
         conn.close()
 
@@ -400,7 +456,7 @@ def transactions_export(request: Request, user: dict = Depends(_user()),
                         reimb: int = 0, owner: str = "", scope: str = "all",
                         channel: str = "", checks: int = 0, bucket: str = "",
                         as_of: str = "", counted: int = 0, spend: str = "",
-                        merchant: str = "", side: str = ""):
+                        merchant: str = "", side: str = "", person: str = ""):
     """The ledger page as a file: the same filters GET /api/transactions
     takes, the same rows it would list (every page of them), as CSV or a
     one-sheet .xlsx. Amounts are signed the way the page reads them —
@@ -438,6 +494,7 @@ def transactions_export(request: Request, user: dict = Depends(_user()),
             date_to=date_to, page=1, reimb=reimb, owner=owner, scope=scope,
             channel=channel, checks=checks, bucket=bucket, as_of=as_of,
             counted=counted, spend=spend, merchant=merchant, side=side,
+            person=person,
             per_page=TRANSACTIONS_EXPORT_CAP,
             chunk=_EXPORT_CHUNK)
     except BaseException:
@@ -562,7 +619,8 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
                           channel: str = "", checks: int = 0,
                           bucket: str = "", as_of: str = "", counted: int = 0,
                           spend: str = "", merchant: str = "", side: str = "",
-                          per_page: int = 100, chunk: int = 0) -> dict:
+                          per_page: int = 100, chunk: int = 0,
+                          person: str = "") -> dict:
     """The ledger page's answer for one set of filters: month browse, a
     search, a bucket's or a counted category's row set. The page reads it
     through GET /api/transactions a page at a time; the download door
@@ -593,6 +651,14 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
             except ValueError:
                 raise HTTPException(400, f"{_label} must be YYYY-MM-DD")
     yy, mm = y or today.year, m or today.month
+    # whose a row is is decided row by row, so a person filter reads one
+    # month's list: a search, a bucket's, a spend view's or a counted
+    # category's rows given one are refused with words, never answered
+    # unfiltered
+    if person and (bucket or spend or (counted and cat) or q.strip()
+                   or acct or cat or date_from or date_to or channel
+                   or checks):
+        raise HTTPException(400, PERSON_FILTER_MONTH_ONLY)
     # `bucket` opens the rows behind ONE of the month verdict's own
     # numbers — Food, Everything else, or a custom carve-out. The set
     # cannot be expressed as a category filter (Food is a category OR
@@ -662,6 +728,7 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
                 "spend_count": spend["count"], "spend_sum": spend["sum"],
                 "spend_avg": avg, "biz_count": spend["biz_count"],
                 "day_spend": spend.get("by_day") or {},
+                "day_rows": spend.get("day_rows") or {},
                 "per_day": per_day, "per_day_days": per_day_days,
                 "account_hits": account_hits,
                 # what the chip over the list says it is showing, and
@@ -710,6 +777,7 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
                 "spend_count": n, "spend_sum": info["amount"],
                 "spend_avg": avg, "biz_count": sp["biz_count"],
                 "day_spend": info["by_day"],
+                "day_rows": sp.get("day_rows") or {},
                 "per_day": per_day, "per_day_days": per_day_days,
                 "account_hits": account_hits, "counted": True,
                 "drill_label": info["label"],
@@ -752,6 +820,7 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
                 "spend_count": spend["count"], "spend_sum": spend["sum"],
                 "spend_avg": avg, "biz_count": spend["biz_count"],
                 "day_spend": spend.get("by_day") or {},
+                "day_rows": spend.get("day_rows") or {},
                 "per_day": per_day, "per_day_days": per_day_days,
                 "account_hits": account_hits, "counted": True,
                 "ranges": _ranges(conn, today, chunk)}
@@ -805,6 +874,7 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
                 # each listed day's spending over the whole result set,
                 # pages not yet loaded included (the day dividers)
                 "day_spend": spend.get("by_day") or {},
+                "day_rows": spend.get("day_rows") or {},
                 # matched rows that are a business's (not in amount_sum
                 # unless scope=business)
                 "biz_count": spend["biz_count"],
@@ -818,13 +888,15 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
                 # sides and a transfer as money made or spent
                 "flow": _flow_shape(spend.get("flows")),
                 "ranges": _ranges(conn, today, chunk)}
+    person, owner = _person_filter(conn, person, owner)
     rows = data.transactions(conn, y or today.year, m or today.month,
                              reimb_only=bool(reimb), owner=owner or None,
-                             scope=scope)
+                             scope=scope, person=person)
     out = [_ser(r) for r in rows]
     for o in out:
         o["category_why"] = _category_why(o)
     _stamp_recurring(conn, out)
+    _stamp_people(conn, out)
     # The month header states the month's CASH FLOW — income in, spend
     # out, net — by the same definitions the Cash Flow page uses, not a
     # raw sum of the listed rows. Raw sums would count a credit-card
@@ -865,6 +937,14 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
         in_expected = _budget.expected_income_remaining(
             conn, _budget.load_config(conn), today)
     listed = data.listed_spend(conn, out)
+    day_spend = data.day_spend(out)
+    if person and listed["scope"] == "household" and not chunk:
+        # a person's list holds every charge any part of which is theirs:
+        # its line and day dividers count their part, as Spending by
+        # person does, never the whole charge
+        listed["amount"], day_spend = data.person_listed_spend(
+            conn, person, out, yy, mm,
+            whole_month=not reimb and scope != "business")
     return {"mode": "month", "year": y or today.year,
             "month": m or today.month, "rows": out,
             "out_sum": flows["out"], "in_sum": in_sum,
@@ -883,7 +963,10 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
             "listed_scope": listed["scope"],
             # each day's spending over ALL of that day's listed rows, so a
             # day divider "show more" has cut reads the whole day
-            "day_spend": data.day_spend(out),
+            "day_spend": day_spend,
+            # how many rows each listed day holds, so a day divider "show
+            # more" has cut says it shows only part of them
+            "day_rows": data.day_rows(out),
             # zero under the combined toggle: the rows ARE household
             # money then, and the label the client hangs on this says
             # otherwise
@@ -1011,6 +1094,7 @@ def set_split_api(txn_id: str, user: dict = Depends(_user()),
     _may_edit(user)
     from ..engine import splits as _splits
     parts = _split_parts(body)
+    dry = bool(body.flag("dry_run", False))
     conn = _conn(user)
     try:
         try:
@@ -1018,11 +1102,35 @@ def set_split_api(txn_id: str, user: dict = Depends(_user()),
             with conn.transaction():
                 txn_id = data.live_edit_ids(conn, [txn_id]).get(txn_id,
                                                                  txn_id)
-                clean = _splits.set_split(conn, txn_id, parts)
+                if not dry:
+                    # the lines' people are kept or dropped by the save:
+                    # the people lock next, bounded (a restore holding it
+                    # answers busy), before set_split locks the row
+                    from ..engine import people as _people
+                    _people.lock_for_request(conn)
+                clean = _splits.set_split(conn, txn_id, parts, dry_run=dry)
         except LookupError:
             raise HTTPException(404, "transaction not found")
         except _splits.SplitError as e:
             raise HTTPException(400, str(e))
+        if dry:
+            # the save's own keep rule says which lines lose their people;
+            # below two active people nothing by person is said
+            from ..engine import attribution, people as _people
+            gone = (_splits.dropped_people(conn, txn_id, clean)
+                    if _people.shown(conn) else [])
+            names = attribution._names(conn)
+            drops = []
+            for g in gone:
+                parts_ = attribution._as_parts(g["people"]) or ()
+                a = attribution.Answer(attribution._fractions(parts_),
+                                       "user_split" if len(parts_) > 1
+                                       else "user")
+                drops.append({"line": g["line"], "category": g["category"],
+                              "amount": g["amount"],
+                              "words": attribution._answer_json(
+                                  a, names)["words"]})
+            return {"ok": True, "split": clean, "drops": drops}
         _activity.record(conn, user, "split", "set", target=txn_id,
                          label=_activity.txn_label(conn, txn_id),
                          detail={"parts": clean})
@@ -1082,10 +1190,16 @@ def owners_api(user: dict = Depends(_user())):
 def set_account_owner_api(account_id: str, user: dict = Depends(_user()),
                           body: Fields = Depends(json_fields)):
     _may_edit(user)
+    # an account's person: refused on the demo, as the people door is
+    demoguard.deny(user)
     owner = _label_field(body, "owner")
     conn = _conn(user)
     try:
-        n = data.set_account_owner(conn, account_id, owner or None)
+        from ..engine import people as _people
+        try:
+            n = data.set_account_owner(conn, account_id, owner or None)
+        except _people.PeopleError as e:
+            raise HTTPException(e.status, str(e)) from None
         if not n:
             raise HTTPException(404, "account not found")
         return {"ok": True, "owner": owner or None}
@@ -1236,7 +1350,8 @@ def retire_pending(user: dict = Depends(_user()),
 def merchants_catalog(user: dict = Depends(_user()), q: str = "",
                       limit: int = 200, order: str = "count",
                       sort: str | None = None, filter: str = "all",
-                      offset: int = 0):
+                      offset: int = 0, picker: bool = False,
+                      person: str = ""):
     """Merchants as the ledger shows them, with the raw strings underneath.
 
     Distinct from GET /merchants, which is the bill picker's flat list of
@@ -1249,27 +1364,74 @@ def merchants_catalog(user: dict = Depends(_user()), q: str = "",
 
     `order` is "count" (busiest first) or "alpha". The list is capped, and
     under count-order the cap cuts exactly the long-tail merchants most
-    likely to need correction, so the screen needs a way to walk the tail."""
-    from ..engine import merchant_dedup, merchant_merge
+    likely to need correction, so the screen needs a way to walk the tail.
+
+    `picker` is a type-ahead asking for names on each keystroke: the
+    merchants come back as the page would list them, and `recent` and
+    `merges` are left empty — the merge offers are built from whole-ledger
+    aggregates over both sides of every pair, which no picker shows.
+
+    `person` (a person's id or "shared", shown with two or more people)
+    lists only the stores that person spent at over the last 13 months,
+    each with `person_spend`, that person's part of the store's Spending
+    money there (one sign: no deposits), and `person` names the window.
+    The all-time `total` stays the household's."""
+    from ..engine import attribution, merchant_dedup, merchant_merge
+    from ..engine import people as _people
     # Validated here rather than letting the engine's ValueError escape: an
     # unknown sort is a bad request, and unhandled it would have been a 500.
     if order not in ("count", "alpha"):
         raise HTTPException(400, "order must be 'count' or 'alpha'")
     conn = _conn(user)
     try:
+        who = mine = None
+        if person:
+            who, _ = _person_filter(conn, person, "")
+        if who:
+            from .. import localtime
+            from ..engine import budget
+            today = localtime.now_local(budget.load_config(conn)).date()
+            member = (None if who == attribution.SHARED
+                      else _people.parse_id(who))
+            mine = {g: per[member] for g, per in
+                    attribution.store_spend_by_person(conn, today).items()
+                    if per.get(member, 0) > 0}
         try:
             # filter and sort apply before the cap, so a filtered view
             # reaches the long tail the cap would otherwise cut
             rows = merchant_dedup.listing(conn, q, min(500, max(1, limit)),
                                           order=order, sort=sort,
-                                          filter=filter, offset=offset)
+                                          filter=filter, offset=offset,
+                                          only=(None if mine is None
+                                                else list(mine)))
         except ValueError as e:
             raise HTTPException(400, str(e))
+        listed = [merchant_dedup.listing_words(r) for r in rows]
+        named = None
+        if mine is not None:
+            for r in listed:
+                r["person_spend"] = mine.get(r["display"], 0) / 100
+            name = "Shared"
+            if member is not None:
+                hit = conn.execute("SELECT name FROM household_members "
+                                   "WHERE id = %s", (member,)).fetchone()
+                if hit is None:
+                    raise HTTPException(400, "person is a person's id or "
+                                             "shared")
+                name = hit["name"]
+            since, _end = attribution.store_window(today)
+            named = {"member": who, "name": name, "since": since.isoformat(),
+                     "label": (f"{name}'s spending, last 13 months"
+                               if member is not None
+                               else "Shared spending, last 13 months")}
+        if picker:
+            return {"merchants": listed, "recent": [], "merges": [],
+                    **({"person": named} if named else {})}
         recent = conn.execute(
             "SELECT id, raw_merchant, from_canonical, to_canonical, at "
             "FROM merchant_renames ORDER BY at DESC LIMIT 20").fetchall()
-        return {"merchants": [merchant_dedup.listing_words(r)
-                              for r in rows],
+        return {"merchants": listed,
+                **({"person": named} if named else {}),
                 "recent": [{**r, **merchant_dedup.rename_words(r)}
                            for r in recent],
                 # merchants the ledger thinks are one business, for the
@@ -1379,6 +1541,12 @@ def merchant_rename(user: dict = Depends(_user()),
             "SELECT 1 FROM merchants WHERE name=%s AND merged_into IS NULL "
             "LIMIT 1", (to,)).fetchone() is not None
         with conn.transaction():
+            # identity, then the people lock, both bounded (a restore
+            # holding either answers busy): rename takes both again at no
+            # cost
+            from ..engine import merchant_identity, people as _people
+            merchant_identity.lock_identity_for_request(conn)
+            _people.lock_for_request(conn)
             result = merchant_dedup.rename(conn, display, to)
         if not result["raws"]:
             raise HTTPException(404, f"no merchant displaying as {display!r}")
@@ -1417,6 +1585,11 @@ def merchant_undo(user: dict = Depends(_user()),
     conn = _conn(user)
     try:
         with conn.transaction():
+            # identity, then the people lock, both bounded (a restore
+            # holding either answers busy): undo takes both again free
+            from ..engine import merchant_identity, people as _people
+            merchant_identity.lock_identity_for_request(conn)
+            _people.lock_for_request(conn)
             out = merchant_dedup.undo(conn, change_id)
         _activity.record(conn, user, "merchant", "undone",
                          target=str(out.get("restored") or ""),
@@ -1559,7 +1732,12 @@ def set_txn_owner_api(txn_id: str, user: dict = Depends(_user()),
         # on the hidden hold (see _live_txn_for_edit)
         with conn.transaction():
             txn_id = _live_txn_for_edit(conn, txn_id)
-            n = txn_id and data.set_txn_owner(conn, txn_id, owner or None)
+            from ..engine import people as _people
+            try:
+                n = txn_id and data.set_txn_owner(conn, txn_id,
+                                                  owner or None)
+            except _people.PeopleError as e:
+                raise HTTPException(e.status, str(e)) from None
             if not n:
                 raise HTTPException(404, "transaction not found")
         return {"ok": True, "owner": owner or None, "id": txn_id}

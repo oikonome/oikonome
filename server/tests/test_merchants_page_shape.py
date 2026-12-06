@@ -19,6 +19,10 @@ def _src(*rel: str) -> str:
     return _ROOT.joinpath(*rel).read_text()
 
 
+# the merge picker's catalog search, in the light form a type-ahead uses
+PICKER_CALL = (r'CLIENTmerchantCatalog\(pickQ, "count",\s*'
+               r'\{ limit: PICKER_ROWS, picker: true \}\)')
+
 class WebMerchantsShape(unittest.TestCase):
     def setUp(self):
         try:
@@ -37,8 +41,9 @@ class WebMerchantsShape(unittest.TestCase):
     def test_merge_picks_an_existing_merchant_and_rename_is_its_own_action(self):
         self.assertIn("Merge into…", self.src)
         self.assertIn(">Rename<", self.src)
-        # the picker searches the catalog, so the target always exists
-        self.assertIn('api.merchantCatalog(pickQ, "count")', self.src)
+        # the picker searches the catalog, so the target always exists, and
+        # asks it for names only (no merge offers built per keystroke)
+        self.assertRegex(self.src, PICKER_CALL.replace("CLIENT", r"api\."))
         self.assertNotIn("<datalist", self.src)
 
     def test_the_list_has_the_four_orders_and_the_three_filters(self):
@@ -88,7 +93,7 @@ class MobileMerchantsShape(unittest.TestCase):
     def test_the_screen_has_the_two_actions(self):
         self.assertIn("Merge into…", self.screen)
         self.assertIn("Rename", self.screen)
-        self.assertIn('merchantCatalog(pickQ, "count")', self.screen)
+        self.assertRegex(self.screen, PICKER_CALL.replace("CLIENT", r"client!\."))
 
     def test_the_orders_and_filters_are_the_webs(self):
         web = _src("webapp", "src", "pages", "Merchants.tsx")

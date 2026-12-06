@@ -1,12 +1,12 @@
 """A row a restore refuses is counted under the reason it was refused, and
 an archive older than a migration that cut card numbers gets that cut.
 
-The counters used to say what the loop saw, not what the database did: a
-receipt line or a link whose parent was missing was counted "already
-present" (the write hid the parent check in its SQL, so a refusal and a
-duplicate looked alike), and a receipt refused for its type was counted
-nowhere. And an archive written before the cut of card numbers in merchant
-names and activity labels planted them whole again.
+The counters say what the database did, not what the loop saw: a
+receipt line or a link whose parent is missing is not counted "already
+present" (a write that hides the parent check in its SQL makes a refusal
+and a duplicate look alike), and a receipt refused for its type is counted
+somewhere. An archive written before the cut of card numbers in merchant
+names and activity labels is restored with those numbers cut.
 """
 
 import csv

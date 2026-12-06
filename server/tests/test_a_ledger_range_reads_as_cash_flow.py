@@ -1,10 +1,10 @@
 """A Transactions search states money out / in / net by Cash Flow's rules,
 and its range buttons cover Cash Flow's windows.
 
-The search headline used to be the raw sum of every matched row: a card
-payment counted on both sides, a transfer between the household's own
-accounts as money made or spent, so "this month" by date said one thing,
-the month tiles another and Cash Flow a third. The server now states the
+The search headline is never the raw sum of every matched row: that counts
+a card payment on both sides and a transfer between the household's own
+accounts as money made or spent, so "this month" by date would say one
+thing, the month tiles another and Cash Flow a third. The server states the
 matched rows' money out / in / net by reporting.flows — the predicates
 Cash Flow totals — and every range button's dates come from Cash Flow's
 own window (reporting.ledger_ranges): complete months, "This month" to

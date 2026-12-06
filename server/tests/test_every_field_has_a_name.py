@@ -56,7 +56,11 @@ class EveryFieldHasAName(unittest.TestCase):
                 ("components/WizardBills.tsx",
                  ['error: errOn === "amount"', '<p id={errId} className="neg"']),
                 ("pages/NetWorth.tsx",
-                 ['<Field label="Value $" error={!!err && errAt === i} errorId={errId}>',
+                 # one field, labelled "Balance owed $" on a mortgage row
+                 # and "Value $" on the others, pointing at the error
+                 # either way
+                 ['<Field label={r.kind === "mortgage" ? "Balance owed $" : "Value $"}\n'
+                  '                   error={!!err && errAt === i} errorId={errId}>',
                   '<Note tone="bad" id={errId}']),
                 ("pages/Settings.tsx",
                  ['<Field label="Current password" error={errOn("current")} errorId={errId}>',

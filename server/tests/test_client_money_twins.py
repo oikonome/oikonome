@@ -244,8 +244,10 @@ class ClientMoneyTwins(unittest.TestCase):
 
     def test_signed_mobile_money_fields_offer_a_minus_key(self):
         acc = self._src(_MOB / "app" / "(tabs)" / "accounts.tsx")
-        for placeholder in ('placeholder="balance ($)"',
-                            'placeholder="starting balance ($)"'):
+        # the placeholder a bank account's box shows (a card's or a
+        # loan's reads "amount owed", in the same field)
+        for placeholder in (': "balance ($)"}',
+                            ': "starting balance ($)"}'):
             tail = acc[acc.index(placeholder):]
             tail = tail[:tail.index("/>")]
             self.assertNotIn("decimal-pad", tail, placeholder)
@@ -344,19 +346,23 @@ class ClientMoneyTwins(unittest.TestCase):
             # only when the server knows it (a number, never a list)
             _WEB / "components" / "RetireWizard.tsx": 1,
             _MOB / "app" / "retire.tsx": 2,
+            # the one-tap queue (useQueuedSettingsSave): its body is typed
+            # OneTapSetting, single-value keys only, checked below
+            _WEB / "api" / "cache.ts": 1,
+            _MOB / "lib" / "cache.ts": 1,
             # the email form's non-schedule edits (a schedule edit carries
             # its base and takes the based call beside it), the investing
             # form, the mail relay save (it spreads in a typed password
-            # only), and the switch and home-screen saves whose computed
-            # keys are boolean flags or home_web/home_mobile
-            _WEB / "pages" / "Settings.tsx": 5,
+            # only), and the switch saves whose computed keys are boolean
+            # flags (the home-screen picks go through the one-tap queue)
+            _WEB / "pages" / "Settings.tsx": 4,
             # the welcome email step's recipient adds
             _WEB / "pages" / "Welcome.tsx": 1,
             # the investing form's sections; the mail relay save (it
-            # spreads in a typed secret only); the toggle and home-screen
-            # switches, whose computed keys are boolean flags or
-            # home_mobile
-            _MOB / "app" / "settings.tsx": 4,
+            # spreads in a typed secret only); the toggle switches, whose
+            # computed keys are boolean flags (the home-screen picks go
+            # through the one-tap queue)
+            _MOB / "app" / "settings.tsx": 3,
         }
         seen_pass: dict = {}
         for tree, body_at in ((_WEB, 1), (_MOB, 2)):
@@ -370,6 +376,17 @@ class ClientMoneyTwins(unittest.TestCase):
         self.assertEqual(seen_pass, passthrough,
                          "a body passed by name without a basis must be "
                          "accounted for here")
+        # the one-tap queue passes its body by name, so what it may carry
+        # is its type: single-value keys, never a whole list
+        for p in (_WEB / "api" / "cache.ts", _MOB / "lib" / "cache.ts"):
+            src = self._src(p)
+            typ = src[src.index("export type OneTapSetting"):]
+            typ = typ[:typ.index(";")]
+            self.assertFalse([k for k in _WHOLE_LIST_KEYS if k in typ], p)
+            hook = src[src.index("export function useQueuedSettingsSave("):]
+            hook = hook[:hook.index("\n}\n")]
+            self.assertIn("(body: OneTapSetting)", hook, p)
+            self.assertNotIn("Record<string", hook, p)
 
     def test_the_basis_check_sees_every_body_it_cannot_read(self):
         """The scan above is only as good as its reading of a body: one
@@ -506,7 +523,14 @@ class ReimbOwedIsTheServers(unittest.TestCase):
     def test_a_rows_percent_received_is_of_what_is_expected_back(self):
         from oikonome.engine.alerts import reimb_received_pct
         self.assertEqual(reimb_received_pct(100, 60, 30), 50)
-        self.assertEqual(reimb_received_pct(40, None, 15), 38)  # 37.5 → 38
+        # rounded down, in cents: 100 only once what came back reaches
+        # what is expected, so a charge still awaiting money never reads
+        # as repaid
+        self.assertEqual(reimb_received_pct(40, None, 15), 37)  # 37.5 → 37
+        self.assertEqual(reimb_received_pct(700, None, 697.2), 99)
+        self.assertEqual(reimb_received_pct(700, None, 699.99), 99)
+        self.assertEqual(reimb_received_pct(700, None, 700), 100)
+        self.assertEqual(reimb_received_pct(0.3, None, 0.1), 33)
         self.assertEqual(reimb_received_pct(80, 30, 50), 100)
         self.assertEqual(reimb_received_pct(-40, None, 10), 25)
         self.assertEqual(reimb_received_pct(12, None, None), 0)

@@ -3,9 +3,9 @@ the posted charge.
 
 A list can show a pending hold after the sync has posted it under a new
 id and retired the hold. Capitalizing it, marking it reimbursable or
-booking it to a business from that list used to write onto the retired
-hold: the movement counted in the capital account at the hold's amount,
-while the posted charge stayed personal spend, and nothing carried it
+booking it to a business from that list must not write onto the retired
+hold: the movement would count in the capital account at the hold's amount
+while the posted charge stays personal spend, and nothing would carry it
 later — the settlement's carry had already run, and a hold that posts for
 a different amount (a tip, a fuel pre-authorisation) has no same-amount
 twin. The posted charge is found by the hold's id it carries.

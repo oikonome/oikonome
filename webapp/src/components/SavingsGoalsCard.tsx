@@ -12,17 +12,24 @@ import { saveSettings, SETTINGS_SAVES } from "../api/cache";
 import { isPlanOnlySavingsGoal, savedAmount, savedMergeBase } from "../moneymath";
 import { FailedLine } from "./Loaded";
 import Note from "./Note";
+import { liveDayKey } from "../byPerson";
 
-export default function SavingsGoalsCard({ data, onSaved, onDirtyChange }: {
+export default function SavingsGoalsCard({ data, onSaved, onDirtyChange,
+                                          byPerson = false }: {
   data: SettingsData; onSaved: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+  // the host page reads the live day with by=person (Budget)
+  byPerson?: boolean;
 }) {
   interface Row { name: string; target: string; target_date: string;
                   monthly_plan: string; account_id: string; tokens: string;
                   start_balance: string; mode: string; touched?: boolean }
   const qc = useQueryClient();
   const accts = useQuery({ queryKey: ["accounts"], queryFn: api.accounts });
-  const today = useQuery({ queryKey: ["today", "now"], queryFn: () => api.todayFull() });
+  // the Budget page's own read of the live day when it is the host
+  // (byPerson), so the page asks once (byPerson.ts)
+  const today = useQuery({ queryKey: liveDayKey(byPerson),
+                           queryFn: () => api.todayFull(undefined, byPerson) });
   const goalRow = (g: SavingsGoal): Row => ({
     name: g.name, target: String(g.target),
     target_date: g.target_date ?? "",
@@ -160,7 +167,7 @@ export default function SavingsGoalsCard({ data, onSaved, onDirtyChange }: {
                 padding: "12px 14px" }}>
             <div className="field-grid">
               <label>Name
-                <input value={r.name} placeholder="Trip fund"
+                <input value={r.name} placeholder="Trip fund" maxLength={60}
                        onChange={(e) => upd(i, { name: e.target.value })} /></label>
               <label>Target $
                 <input inputMode="decimal" value={r.target}

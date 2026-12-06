@@ -172,8 +172,8 @@ class TestMirrorTargets(unittest.TestCase):
     The docs page tells an operator to add a second instance there and
     promises each one is pushed independently. An example that parses the
     list and never uses it gives that operator no error and no second push
-    — the mirror silently receives nothing, which looks exactly like a
-    mirror that is working."""
+    — the second target silently receives nothing, which looks exactly
+    like one that is working."""
 
     def setUp(self):
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _Door)

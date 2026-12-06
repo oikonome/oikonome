@@ -342,7 +342,7 @@ def _push_mirrors(payload: dict, creds: dict) -> None:
     Each is independent and none of them can change the exit code: a
     target that is down must not make a scheduled run report that the
     primary collection failed. A failure is still SAID OUT LOUD on stderr —
-    a mirror that quietly receives nothing looks exactly like a mirror
+    a target that quietly receives nothing looks exactly like a target
     that is working."""
     for t in _extra_targets(creds):
         try:

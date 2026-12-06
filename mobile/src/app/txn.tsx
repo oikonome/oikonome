@@ -18,6 +18,7 @@ import * as ImagePicker from "expo-image-picker";
 import { Card, H, KV, Note } from "../components/ui";
 import { EmptyState, FailedLine, StaleLine } from "../components/loaded";
 import SlipNote from "../components/slip-note";
+import PeopleEditor from "../components/people-editor";
 import { OfflineNote, offlineGrey, useOffline } from "../components/offline";
 import { ApiError, discardPicked, errText, getHandedOffTxn, Receipt, SplitPart, TodayFull, Txn,
          TxnPage } from "../lib/api";
@@ -25,7 +26,9 @@ import { patchQueries, removeFromList } from "../lib/cache";
 import { catKey, categoryForServer, CLEAR_CATEGORY, catLabel, filterCategories,
          isMovedMoney, rowCategoryLabel,
          isCategoryReset, spendPickerGroups, CATEGORY_MAX, goneTxnIds,
-         pickedImagePart, splitDraftCheck } from "../lib/pure";
+         dayRowsWithoutRow,
+         pickedImagePart, RECEIPT_PHOTO_QUALITY, receiptTooLarge,
+         splitDraftCheck } from "../lib/pure";
 import { useSession } from "../lib/session";
 import { useDemo, useViewer } from "../lib/viewer";
 import { forgetParseStart, parseStalled, rankWaiting, useMatchReceipt,
@@ -93,6 +96,10 @@ export default function TxnDetail() {
   const [splitDraft, setSplitDraft] =
     useState<{ category: string; amount: string }[] | null>(null);
   const [pickFor, setPickFor] = useState<number | null>(null);
+  // the lines whose people a re-split would drop, as the server's dry run
+  // names them; a save with any asks once more
+  const [splitDrops, setSplitDrops] =
+    useState<{ category: string; words: string }[] | null>(null);
 
   const cats = useQuery({
     queryKey: ["categories"],
@@ -181,10 +188,16 @@ export default function TxnDetail() {
     return () => clearInterval(t);
   }, [parsingNow]);
   const upload = useMutation({
-    mutationFn: ({ uri, kind, name, type }: {
+    // a file past the server's cap is refused here, in the cap's words,
+    // rather than sent whole to be refused (onSettled still discards it)
+    mutationFn: async ({ uri, kind, name, type, size }: {
       uri: string; kind: "receipt" | "check";
-      name?: string; type?: string;
-    }) => client!.receiptUpload(txn!.id, uri, kind, name, type),
+      name?: string; type?: string; size?: number;
+    }) => {
+      const big = receiptTooLarge(size);
+      if (big) throw new Error(big);
+      return client!.receiptUpload(txn!.id, uri, kind, name, type);
+    },
     onSuccess: () => { receipts.refetch(); invalidateLedgers(); },
     onError: (e) => setErr(errText(e)),
     // the picker's copy (a check carries the full account number) does
@@ -227,12 +240,13 @@ export default function TxnDetail() {
     }
     // Compatible: iOS hands a library HEIC over as a JPEG, a type the
     // server takes; the photo's own type is sent with it either way
-    const res = await fn({ mediaTypes: ["images"], quality: 0.8,
+    const res = await fn({ mediaTypes: ["images"],
+      quality: RECEIPT_PHOTO_QUALITY,
       preferredAssetRepresentationMode:
         ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible });
     if (!res.canceled && res.assets[0])
       upload.mutate({ ...pickedImagePart(res.assets[0], Platform.OS, kind),
-                      kind });
+                      kind, size: res.assets[0].fileSize });
   };
   // emailed receipts are PDFs — the server and the web client take them
   // (they rasterize for parsing), so the phone needs a door for one too:
@@ -246,7 +260,7 @@ export default function TxnDetail() {
     if (!res.canceled && res.assets[0])
       upload.mutate({ uri: res.assets[0].uri, kind,
                       name: res.assets[0].name || `${kind}.pdf`,
-                      type: "application/pdf" });
+                      type: "application/pdf", size: res.assets[0].size });
   };
   const parse = useMutation({
     mutationFn: (id: string) => client!.receiptParse(id),
@@ -306,6 +320,10 @@ export default function TxnDetail() {
   const dropRow = () => {
     const id = txn!.id;
     goneTxnIds.add(id);
+    // a divider's whole-day count still counts the row until a refetch
+    for (const [key, page] of dayRowsWithoutRow(
+        qc.getQueriesData<TxnPage>({ queryKey: ["transactions"] }), id))
+      qc.setQueryData(key, page);
     const drop = (rows: Txn[]) => rows.filter((r) => r.id !== id);
     patchQueries<TxnPage>(qc, ["transactions"],
       (o) => ({ ...o, rows: drop(o.rows) }));
@@ -424,8 +442,20 @@ export default function TxnDetail() {
     qc.invalidateQueries({ queryKey: ["lens"] });
   };
   const splitSave = useMutation({
-    mutationFn: (parts: SplitPart[]) => client!.txnSplitSet(txn!.id, parts),
-    onSuccess: (r) => splitLanded(r.split),
+    mutationFn: async (v: { parts: SplitPart[]; anyway: boolean }) => {
+      if (!v.anyway) {
+        const pre = await client!.txnSplitPreview(txn!.id, v.parts);
+        // older-server path: stands in for drops — a reply without them
+        // came from a server that ignores dry_run and has saved already
+        if (!("drops" in pre)) return pre;
+        if (pre.drops && pre.drops.length) {
+          setSplitDrops(pre.drops);
+          return null;
+        }
+      }
+      return client!.txnSplitSet(txn!.id, v.parts);
+    },
+    onSuccess: (r) => { if (r) { setSplitDrops(null); splitLanded(r.split); } },
     onError: (e) => Alert.alert("Couldn't save the split", errText(e)),
   });
   const splitClear = useMutation({
@@ -677,6 +707,18 @@ export default function TxnDetail() {
         {txn.note ? <KV k="Note" v={txn.note} /> : null}
       </Card>
 
+      {/* whose the charge is: the server's answer patched onto the cached
+          rows, and only the ledger lists refetch (a person filter may now
+          take the row in or out) — no household figure moves */}
+      <PeopleEditor txn={txn} viewer={viewer} offline={offline}
+        onDone={(people) => {
+          if (people !== undefined) {
+            setTxn((x) => (x ? { ...x, people } : x));
+            patchRow({ people });
+          }
+          qc.invalidateQueries({ queryKey: ["transactions"] });
+        }} />
+
       <Card>
         <View style={s.actRow}>
           <View style={{ flex: 1 }}>
@@ -790,9 +832,14 @@ export default function TxnDetail() {
         </View>
         {splitDraft !== null && (() => {
           const { cents, left, ready } = splitDraftCheck(txn.amount, splitDraft);
+          // the lines the server's dry run says the save would drop
+          const dropping = splitDrops ?? [];
           const sign = txn.amount < 0 ? -1 : 1;
-          const set = (i: number, patch: Partial<{ category: string; amount: string }>) =>
+          // a change to the parts asks the server again
+          const set = (i: number, patch: Partial<{ category: string; amount: string }>) => {
+            setSplitDrops(null);
             setSplitDraft((d) => d ? d.map((p, j) => j === i ? { ...p, ...patch } : p) : d);
+          };
           return (
             <View style={{ marginTop: 10, gap: 8 }}>
               <Text style={s.mut}>
@@ -824,15 +871,15 @@ export default function TxnDetail() {
                   {splitDraft.length > 2 ? (
                     <Text style={{ color: C.mut, fontSize: 16, padding: 4 }}
                           accessibilityLabel={`remove part ${i + 1}`}
-                          onPress={() => setSplitDraft((d) =>
-                            d ? d.filter((_, j) => j !== i) : d)}>✕</Text>
+                          onPress={() => { setSplitDrops(null); setSplitDraft((d) =>
+                            d ? d.filter((_, j) => j !== i) : d); }}>✕</Text>
                   ) : null}
                 </View>
               ))}
               <View style={[s.actRow, { flexWrap: "wrap" }]}>
                 <Text style={{ color: C.accent, fontSize: 13 }}
-                      onPress={() => setSplitDraft((d) =>
-                        d ? [...d, { category: "", amount: "" }] : d)}>
+                      onPress={() => { setSplitDrops(null); setSplitDraft((d) =>
+                        d ? [...d, { category: "", amount: "" }] : d); }}>
                   + part
                 </Text>
                 <Text style={{ color: left === 0 ? C.mut : C.warn, fontSize: 12, flex: 1 }}>
@@ -841,20 +888,31 @@ export default function TxnDetail() {
                     : `${(-left / 100).toFixed(2)} over the charge`}
                 </Text>
                 <Pressable accessibilityRole="button" style={[s.btn, s.btnQuiet]}
-                           onPress={() => setSplitDraft(null)}>
+                           onPress={() => { setSplitDraft(null);
+                                            setSplitDrops(null); }}>
                   <Text style={[s.btnText, { color: C.mut }]}>Cancel</Text>
                 </Pressable>
                 <Pressable accessibilityRole="button"
                            style={[s.btn, !ready && { opacity: 0.4 }, offlineGrey(offline)]}
                            disabled={!ready || splitSave.isPending || offline}
-                           onPress={() => splitSave.mutate(splitDraft.map((p, i) => ({
-                             category: p.category,
-                             amount: sign * (cents[i] ?? 0) / 100 })))}>
+                           onPress={() => splitSave.mutate({
+                             anyway: dropping.length > 0,
+                             parts: splitDraft.map((p, i) => ({
+                               category: p.category,
+                               amount: sign * (cents[i] ?? 0) / 100 })) })}>
                   <Text style={s.btnText}>
-                    {splitSave.isPending ? "Saving…" : "Save split"}
+                    {splitSave.isPending ? "Saving…"
+                      : dropping.length ? "Save anyway"
+                      : "Save split"}
                   </Text>
                 </Pressable>
               </View>
+              {dropping.length > 0 && (
+                <Text style={[s.mut, { color: C.warn }]}>
+                  Saving drops who these lines belong to:{" "}
+                  {dropping.map((d) => `${catLabel(d.category)} (${d.words})`).join("; ")}
+                </Text>
+              )}
             </View>
           );
         })()}

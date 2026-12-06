@@ -186,6 +186,48 @@ class FrontedMovementsTests(unittest.TestCase):
         self.assertEqual(at, "2026-07-02")
 
 
+class AHandRecordStandingAloneTests(unittest.TestCase):
+    """A movement the person said is other money than any owner transfer
+    keeps that word through a restore; an archive from before the word
+    existed lands every movement as never said."""
+
+    def setUp(self):
+        self.conn = make_db()
+        self.addCleanup(self.conn.close)
+        self.ent = str(uuid.uuid4())
+
+    def _restore(self, header, cells):
+        ids = [str(uuid.uuid4()) for _ in cells]
+        restore.restore_zip(self.conn, _zip({
+            "business_entity.csv": ("id,name,structure\n"
+                                    f"{self.ent},Example LLC,"
+                                    "single_member_llc\n"),
+            "equity_movement.csv": (
+                header + "\n" + "".join(
+                    f"{i},{self.ent},contribution,640,2026-03-04{c}\n"
+                    for i, c in zip(ids, cells)))}))
+        got = {r["id"]: r["stands_alone"] for r in self.conn.execute(
+            "SELECT id::text AS id, stands_alone FROM equity_movement")}
+        return [got[i] for i in ids]
+
+    def test_an_archive_from_before_the_word_lands_as_never_said(self):
+        self.assertEqual(self._restore("id,entity_id,kind,amount,date",
+                                       [""]), [False])
+
+    def test_a_movement_said_to_stand_alone_keeps_it(self):
+        self.assertEqual(self._restore(
+            "id,entity_id,kind,amount,date,stands_alone",
+            [",true", ",false"]), [True, False])
+
+    def test_an_answer_about_a_transfer_not_here_lands_unanswered(self):
+        # linked and answered, to a transaction the archive does not carry:
+        # the link is emptied and the answer goes with it; one never linked
+        # keeps its answer
+        self.assertEqual(self._restore(
+            "id,entity_id,kind,amount,date,txn_id,stands_alone",
+            [",tx-not-here,true", ",,true"]), [False, True])
+
+
 class UnknownBusinessTypeTests(unittest.TestCase):
     def setUp(self):
         self.conn = make_db()

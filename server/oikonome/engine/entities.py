@@ -400,7 +400,14 @@ def delete_forever(conn, entity_id: str, confirm_name: str) -> dict | None:
     if (confirm_name or "").strip() != impact["name"]:
         raise ValueError(
             "type the business's exact name to delete it forever")
+    from ..sync.reanchor import hold_pairing_lock_for_request
     with conn.transaction():
+        # The pairing lock before any row, the order every writer that
+        # deletes rows or records keeps: a row deleted while off the
+        # ledger locks its records as it goes, under that lock, and this
+        # delete takes the same records from the business's side. A
+        # person's door: it waits a bounded time, then says busy.
+        hold_pairing_lock_for_request(conn)
         # The delete's SET NULL cascade rewrites every account and
         # transaction booked to the entity. Those rows are locked first, in
         # id order, and the entity row last — the order an assignment takes

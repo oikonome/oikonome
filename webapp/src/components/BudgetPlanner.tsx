@@ -10,6 +10,7 @@ import { historyBasisNote, inputPhase, isPlanSavingsGoal, mergePlannerBuckets,
          SAVE_WAITS_FAILED, SAVE_WAITS_LOADING, UNKNOWN_FIGURE,
          type PlannerRow }
   from "../moneymath";
+import { liveDayKey } from "../byPerson";
 
 // The balance-your-budget planner — the wizard's budgets step AND the
 // standing /balance page share it.
@@ -23,9 +24,11 @@ import { historyBasisNote, inputPhase, isPlanSavingsGoal, mergePlannerBuckets,
 const capital = (w: string) => w.charAt(0).toUpperCase() + w.slice(1);
 
 export default function BudgetPlanner({ onSaved, standalone = false,
-                                         onDirtyChange }: {
+                                         onDirtyChange, byPerson = false }: {
   onSaved?: () => void; standalone?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
+  // the host page reads the live day with by=person (Budget)
+  byPerson?: boolean;
 }) {
   const qc = useQueryClient();
   const s = useQuery({ queryKey: ["settings"], queryFn: api.settings });
@@ -34,8 +37,10 @@ export default function BudgetPlanner({ onSaved, standalone = false,
                          queryFn: api.budgetsSuggest });
   // the month the header shows: its income is the plan's income, and the
   // server says where it comes from — the planner never works that out
-  const now = useQuery({ queryKey: ["today", "now"],
-                         queryFn: () => api.todayFull() });
+  // the Budget page's own read of the live day when it is the host
+  // (byPerson), so the page asks once (byPerson.ts)
+  const now = useQuery({ queryKey: liveDayKey(byPerson),
+                         queryFn: () => api.todayFull(undefined, byPerson) });
   const billsLabel = capital(now.data?.plan_bills_label ?? "bills");
   const tracked = now.data?.income_source === "paychecks"
     || now.data?.income_source === "scenario";
@@ -233,6 +238,10 @@ export default function BudgetPlanner({ onSaved, standalone = false,
   const savingsSuggested = fromHistory
     ? savingsReply?.suggestions.savings_monthly : now.data?.savings_suggested;
   const savingsAuto = waits ? null : (savingsSuggested ?? null);
+  // the server's words naming the income the suggestion is measured on;
+  // older-server path: stands in for savings_basis / savings_suggested_basis
+  const savingsBasis = (fromHistory ? savingsReply?.suggestions.savings_basis
+    : now.data?.savings_suggested_basis) ?? "Suggested: what an ordinary month leaves.";
   // an untouched box is saved as the suggestion, so Save waits for the
   // reply to what is typed (a failed one is no suggestion, as before)
   const savingsWaits = asksTyped && !savingsTouched && typedNow !== ""
@@ -618,9 +627,12 @@ export default function BudgetPlanner({ onSaved, standalone = false,
             )}
           </label></p>
           <p className="mut" style={{ fontSize: 13, marginBottom: 0 }}>
-            {savingsTouched ? "Your number."
+            {/* the suggestion beside a typed number names its basis too */}
+            {savingsTouched
+              ? (savingsAuto !== null && savingsAuto > 0
+                ? `Your number. ${savingsBasis}` : "Your number.")
               : savingsAuto !== null
-                ? "Suggested: what an ordinary month leaves."
+                ? savingsBasis
                 : "No suggestion yet."}
             {" "}Saved as your “Savings” goal.</p>
           {/* every other goal's plan comes off the excess too; they are
@@ -636,9 +648,11 @@ export default function BudgetPlanner({ onSaved, standalone = false,
           {leftover !== null && !waits && (
             <p className="mut" style={{ fontSize: 13, marginBottom: 0,
                   marginTop: ".5rem" }}>
+              {/* the bar's own figure: the plan line's whole dollars at
+                  rest, so the page never prints the excess two ways */}
               Excess cash <b className={over < 0 ? "neg" : undefined}
                 style={over < 0 ? undefined : { color: "var(--ink)" }}>
-                {money(over)}</b>/mo — {over < 0
+                {money(overShown)}</b>/mo — {over < 0
                   ? "the plan spends more than comes in"
                   : "unplanned; stays in checking"}.</p>
           )}

@@ -15,12 +15,13 @@ import Sheet, { FOOTER_SLOP, sheetStyles as b } from "../../components/sheet";
 import { EmptyState, FailedLine, NoAccountsLine, StaleLine, useNoAccounts }
   from "../../components/loaded";
 import TxnRow from "../../components/txn-row";
+import { usePeople } from "../../lib/people";
 import { SnapReceiptButton, WaitingBadge }
   from "../../components/waiting-receipts";
 import { errText, setHandedOffTxn, Txn, TxnPage, TxnQuery }
   from "../../lib/api";
 import { patchQueries } from "../../lib/cache";
-import { catKey, DayHead, RANGE_LABEL, TREND_RANGES, withDayHeads, catLabel,
+import { catKey, DayHead, dayHeadCount, RANGE_LABEL, TREND_RANGES, withDayHeads, catLabel,
          filterCategories, householdDay, routeYm,
          BULK_CHUNK, BULK_MAX, flattenPile, goneTxnIds, mergePilePages,
          EMPTY_LINES, failLine, figureGreyed, listedSpendWord, runChunked,
@@ -140,6 +141,9 @@ export default function Transactions() {
   // which date field's calendar is open
   const [pick, setPick] = useState<"from" | "to" | null>(null);
   const [owner, setOwner] = useState("");
+  // whose the charge is: a person's id or "shared" (month view, like the
+  // owner lens it replaces once the household lists its people)
+  const [person, setPerson] = useState("");
   // whose money the list shows — the web's "household + business /
   // household only / business only". Business rows carry a named pill
   // and never count toward the figures; this only decides listing.
@@ -179,6 +183,19 @@ export default function Transactions() {
   // paging); otherwise the month view
   const searching = !!(search || acct || cat || bucket || spend || dateFrom
                        || dateTo || channel || checksF);
+  // the household's people: once the server says by person is shown (two
+  // or more active people), the person filter takes the old owner lens's
+  // place (null, or a reply without `shown`, from an older server: none)
+  const peopleQ = usePeople(showFilters || !!person);
+  // a person filter rides along only while by person is shown (or not yet
+  // known): the server refuses one otherwise, so a filter left from before
+  // by person went off would hold the whole ledger in error. Once the
+  // server says it is off, the filter is dropped (web same).
+  const personOn = !!person && (peopleQ.data !== undefined
+    ? peopleQ.data?.shown === true : !peopleQ.isError);
+  const peopleOff = peopleQ.data !== undefined && peopleQ.data?.shown !== true;
+  useEffect(() => { if (peopleOff && person) setPerson(""); },
+            [peopleOff, person]);
   const noAccounts = useNoAccounts();
   const params: TxnQuery = {
     ...(spend
@@ -209,6 +226,7 @@ export default function Transactions() {
     // only empty it under a non-zero chip, so none rides along (web same)
     ...(bucket || spend || (counted && cat) ? {} : {
       ...(owner && !searching ? { owner } : {}),
+      ...(personOn && !searching ? { person } : {}),
       ...(scope ? { scope } : {}),
     }),
   };
@@ -240,7 +258,7 @@ export default function Transactions() {
   const pile = useMemo(() => flattenPile(pilePages), [pilePages]);
   const filterKey =
     `${search}|${acct}|${cat}|${bucket}|${monthScope ? `${ym.y}-${ym.m}` : ""
-     }|${reimbF}|${dateFrom}|${dateTo}|${owner}|${scope}|${channel}|${checksF}`;
+     }|${reimbF}|${dateFrom}|${dateTo}|${owner}|${person}|${scope}|${channel}|${checksF}`;
   const pileKey = useRef(filterKey);
   const qcPile = useQueryClient();
   // bumped once a whole-pile refresh has settled, so the merge below runs
@@ -298,9 +316,12 @@ export default function Transactions() {
     queryFn: () => client!.categories(), enabled: !!client && showFilters });
   const ownersQ = useQuery({ queryKey: ["owners"],
     queryFn: () => client!.owners(), enabled: !!client && showFilters });
+  const livePeople = (peopleQ.data?.people ?? []).filter((p) => !p.archived);
+  const byPerson = peopleQ.data?.shown === true;
   const nFilters = (acct ? 1 : 0) + (cat ? 1 : 0) + (bucket ? 1 : 0)
     + (reimbF ? 1 : 0)
     + (dateFrom || dateTo ? 1 : 0) + (owner && !searching ? 1 : 0)
+    + (personOn && !searching ? 1 : 0)
     + (scope ? 1 : 0) + (channel ? 1 : 0) + (checksF ? 1 : 0);
   // long-press starts selection mode; the bulk bar mirrors the web's
   // TxnTable actions (recategorize, biz on/off, reimb flag/unflag)
@@ -417,8 +438,20 @@ export default function Transactions() {
     // params is rebuilt every render; filterKey + page name it
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query.data, searching, filterKey, page, qcPile, pileTick]);
-  const listData = useMemo(() => withDayHeads(rows, daySpendMap),
-                           [rows, daySpendMap]);
+  // and each day's whole row count (day_rows), merged the same way, so a
+  // day the loaded pages cut says how many of its rows are shown
+  const dayRowsMap = useMemo(() => {
+    if (!searching) return query.data?.day_rows;
+    const m: Record<string, number> = {};
+    for (let p = 1; p < page; p++)
+      Object.assign(m, qcPile.getQueryData<TxnPage>(
+        ["transactions", { ...params, page: String(p) }])?.day_rows ?? {});
+    return Object.assign(m, query.data?.day_rows ?? {});
+    // params is rebuilt every render; filterKey + page name it
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query.data, searching, filterKey, page, qcPile, pileTick]);
+  const listData = useMemo(() => withDayHeads(rows, daySpendMap, dayRowsMap),
+                           [rows, daySpendMap, dayRowsMap]);
   const atNow = ym.y === now.getFullYear() && ym.m === now.getMonth() + 1;
   // a destination count, not a filter — same as the web hero's pill-link
   const reimbQ = useQuery({ queryKey: ["reimburse"],
@@ -489,6 +522,10 @@ export default function Transactions() {
         clear: () => { setDateFrom(""); setDateTo(""); } }] : []),
     ...(owner && !searching ? [{ key: "owner", label: owner,
                                   clear: () => setOwner("") }] : []),
+    ...(personOn && !searching ? [{ key: "person",
+        label: person === "shared" ? "Shared"
+          : livePeople.find((p) => p.id === person)?.name ?? "a person",
+        clear: () => setPerson("") }] : []),
     ...(scope ? [{ key: "scope",
         label: scope === "business" ? "business only" : "household only",
         clear: () => setScope("") }] : []),
@@ -567,9 +604,16 @@ export default function Transactions() {
           narrowed && listedSpend != null
             ? ` · ${money(listedSpend)} ${listedWord}` : ""}`;
 
-  const primary = accts.data?.primary_checking_id
-    ? accts.data.accounts.find((a) => a.id === accts.data!.primary_checking_id)
+  // the account the household chose, as the server names it; while Today
+  // asks for a pick the header asks the same and names no account.
+  // older-server path: stands in for `ledger_checking_id` — the forecast's
+  // start account, as it always read
+  const headerId = accts.data?.ledger_checking_id !== undefined
+    ? accts.data.ledger_checking_id : accts.data?.primary_checking_id;
+  const primary = headerId
+    ? accts.data?.accounts.find((a) => a.id === headerId)
     : undefined;
+  const checkingAsk = primary ? null : (accts.data?.ledger_checking_ask ?? null);
   const primaryBal = primary
     ? (primary.balance_available ?? primary.balance_current) : null;
 
@@ -664,11 +708,19 @@ export default function Transactions() {
         ListHeaderComponent={
           <View style={{ gap: 8, paddingBottom: 8 }}>
             {/* the primary checking balance heads the ledger (mirrors the web
-                header): the account the cash forecast starts from — the live
-                pin, else the largest-balance pick — available balance first
+                header): the account the household chose — while Today asks
+                for a pick, the same words instead — available balance first
                 like the runway. Nothing without a checking account; "balance
                 not set" when the row has none yet. Tapping opens Accounts,
                 where the pin is changed */}
+            {checkingAsk ? (
+              <Pressable onPress={() => router.push("/accounts" as never)}
+                         accessibilityRole="link"
+                         style={{ flexDirection: "row", justifyContent: "flex-end",
+                                  paddingHorizontal: 12 }}>
+                <Text style={{ color: C.warn, fontSize: 12 }}>{checkingAsk}</Text>
+              </Pressable>
+            ) : null}
             {primary && (
               <Pressable onPress={() => router.push("/accounts" as never)}
                          accessibilityRole="link"
@@ -922,7 +974,7 @@ export default function Transactions() {
                   and no spend — "$0.00 spent" there would read as a claim
                   about the day rather than about what the total excludes */}
               <Text style={s.dayHeadR}>
-                {item.count} transaction{item.count === 1 ? "" : "s"}
+                {dayHeadCount(item.count, item.of)}
                 {/* whole dollars, as the web's day divider prints it */}
                 {item.spent > 0 ? ` · ${money(item.spent, false)} spent` : ""}
               </Text>
@@ -942,7 +994,7 @@ export default function Transactions() {
           : query.data === undefined ? <Text style={s.mut}>Loading…</Text>
           // a filter that matches nothing says so, with no action (the
           // web's words); "Connect or import" only with no accounts at all
-          : searching || owner || scope || reimbF
+          : searching || owner || personOn || scope || reimbF
             ? <EmptyState title={EMPTY_LINES.filtered} />
           : noAccounts ? <NoAccountsLine />
           : <EmptyState title={EMPTY_LINES.monthNoTransactions} />}
@@ -1161,7 +1213,22 @@ export default function Transactions() {
                 onChange={(v) => { setCat(v); refilter(); }}
                 options={(cats.data?.categories ?? [])
                   .map((c) => ({ value: c, label: catLabel(c) }))} />
-        {(ownersQ.data?.owners ?? []).length > 0 && (
+        {byPerson && (
+          <>
+            <Text style={s.lbl}>Person</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {[{ id: "", name: "all people" }, ...livePeople,
+                { id: "shared", name: "Shared" }].map((p) => (
+                <Pressable accessibilityRole="button" key={p.id || "all"}
+                           style={[s.chip, person === p.id && s.chipOn]}
+                           onPress={() => { setPerson(p.id); refilter(); }}>
+                  <Text style={s.chipText(person === p.id)}>{p.name}</Text>
+                </Pressable>
+              ))}
+            </View>
+          </>
+        )}
+        {!byPerson && (ownersQ.data?.owners ?? []).length > 0 && (
           <>
             <Text style={s.lbl}>Whose money</Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>

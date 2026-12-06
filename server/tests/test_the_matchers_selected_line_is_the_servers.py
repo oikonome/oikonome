@@ -1,9 +1,9 @@
 """The reimbursement matcher's "selected $X of $Y — …" line is the
 server's, worked out by the link rule itself on the ticked rows.
 
-Both clients used to add up the ticked rows' remainders and replay the
-link rule in their own code, so the line beside Pair was a third copy of
-the rule. The server now answers the selection door by running the link
+Neither client adds up the ticked rows' remainders and replays the
+link rule in its own code, which would make the line beside Pair a third
+copy of the rule. The server answers the selection door by running the link
 it would make and undoing it: the selected total, what the charge still
 needs, and what of each side stays as spend or income. Nothing is
 linked by asking. The web prints the line as sent; the phone does too,

@@ -219,8 +219,8 @@ class RenamedFeedTwinRepairTests(unittest.TestCase):
         self.l = _Ledger(self.conn)
 
     def _twin(self, txn_id, name):
-        """Re-file a row under a freshly minted merchant, the way the
-        resolver used to for a renamed feed name."""
+        """Re-file a row under a freshly minted merchant, as a row stored
+        under a renamed feed name can be."""
         mid = self.conn.execute(
             "INSERT INTO merchants (name, name_source, created_at)"
             " VALUES (%s, 'layer1', now() + interval '1 minute') RETURNING id",

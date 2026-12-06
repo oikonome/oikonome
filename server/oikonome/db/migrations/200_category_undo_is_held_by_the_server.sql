@@ -1,9 +1,9 @@
 -- A merchant-wide category write keeps its undo on the server.
 --
--- The undo used to be a snapshot the client held and posted back, so it
--- had to be validated like any other body, with caps on how many rows
--- and how long a name it may carry. A write on a merchant past those caps
--- answered with an undo the undo door then refused. The write now stores
+-- An undo held by the client as a snapshot and posted back has to be
+-- validated like any other body, with caps on how many rows and how long
+-- a name it may carry, and a write on a merchant past those caps would
+-- answer with an undo the undo door then refuses. The write stores
 -- its full snapshot here and hands the client an opaque reference; the
 -- undo loads it back, so the snapshot never travels and needs no cap.
 -- A reference is spent once (`used_at`), and the writes prune what is

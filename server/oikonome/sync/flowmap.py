@@ -48,14 +48,46 @@ import re as _re
 # "CARDMEMBER SERV WEB PYMT", "AMEX EPAYMENT" read as the internal settlement
 # they are (spend-excluded, so the card's own charges aren't double-counted).
 _PAY = r"(?:payment|pymt|pmt|autopay|e-?pay(?:ment)?)"
-_CC_PAYMENT_NAME = _re.compile(
-    r"("
-    r"credit\s*c(?:ar|r)?d.*" + _PAY +           # CREDIT CRD/CARD ... AUTOPAY
-    r"|cardmember"                               # CARDMEMBER SERV ...
-    r"|(?:amex|american express|discover|visa|mastercard).*" + _PAY +  # card-only brands
-    r"|\bcard\b.*" + _PAY +                      # ... CARD PAYMENT
-    r"|" + _PAY + r".*\bcard\b"                  # AUTOPAY ... CARD
-    r")", _re.I)
+# Each reading is "a card word, then later on the same line a payment word"
+# (or the other way round). Written as `card.*payment` alternations it
+# backtracks in time quadratic in the name's length when no closing word
+# follows, so each pair is one pass instead (_then_on_line).
+_PAY_RE = _re.compile(_PAY, _re.I)
+_CARD_WORD_RE = _re.compile(r"\bcard\b", _re.I)
+_CC_PAIRS = (
+    (_re.compile(r"credit\s*c(?:ar|r)?d", _re.I), _PAY_RE),  # CREDIT CRD ... AUTOPAY
+    (_re.compile(r"amex|american express|discover|visa|mastercard", _re.I),
+     _PAY_RE),                                               # card-only brands
+    (_CARD_WORD_RE, _PAY_RE),                                # ... CARD PAYMENT
+    (_PAY_RE, _CARD_WORD_RE),                                # AUTOPAY ... CARD
+)
+_CARDMEMBER_RE = _re.compile(r"cardmember", _re.I)           # CARDMEMBER SERV ...
+
+
+def _then_on_line(first: "_re.Pattern[str]", then: "_re.Pattern[str]",
+                  text: str) -> bool:
+    """Whether a match of `then` starts at or after the end of a match of
+    `first` with no newline between (what `first.*then` means). A match of
+    `first` ending earlier on a line sees all a later one would, so each
+    line's tail is searched for `then` once."""
+    n = len(text)
+    searched_to = -1
+    pos = 0
+    while (m := first.search(text, pos)) is not None:
+        end = m.end()
+        if end > searched_to:
+            nl = text.find("\n", end)
+            stop = n if nl < 0 else nl
+            if then.search(text, end, stop):
+                return True
+            searched_to = stop
+        pos = end if end > m.start() else end + 1
+    return False
+
+
+def _is_cc_payment_name(name: str) -> bool:
+    return bool(_CARDMEMBER_RE.search(name)) or any(
+        _then_on_line(a, b, name) for a, b in _CC_PAIRS)
 
 
 # A purchase made with the household's DEBIT card prints "card" and a
@@ -70,7 +102,7 @@ def looks_like_card_payment(name: str | None) -> bool:
     """True when a bare transaction NAME clearly means a credit-card payment
     (internal transfer), not a merchant purchase. Conservative by design:
     a debit-card purchase line is never one."""
-    return bool(name and _CC_PAYMENT_NAME.search(name)
+    return bool(name and _is_cc_payment_name(name)
                 and not _DEBIT_CARD.search(name))
 
 

@@ -28,6 +28,8 @@ from oikonome.auth import recovery
 from oikonome.auth import reset as reset_mod
 from oikonome.db import tenancy
 
+from .lock_order_util import THIS_SUITES_BACKENDS
+
 from .test_credential_rotation_evicts_persistence import (
     PW, _Base, _fresh_code)
 
@@ -524,7 +526,8 @@ class OneSheetStandsWhenReissuesOverlap(_Factors):
         admin = tenancy.admin_connect()
         try:
             return bool(admin.execute(
-                "SELECT 1 FROM pg_locks WHERE NOT granted").fetchone())
+                "SELECT 1 FROM pg_locks WHERE NOT granted"
+                " AND pid IN " + THIS_SUITES_BACKENDS).fetchone())
         finally:
             admin.close()
 

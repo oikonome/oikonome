@@ -3,7 +3,7 @@
 
 Both are 401. A client that treats the first kind as a lost session signs
 the person out and wipes the screen holding the message they needed (a
-wrong password, a spent one-time code). Clients used to tell the two apart
+wrong password, a spent one-time code). Clients do not tell the two apart
 by wording, which matches anything that happens to contain the same words.
 The marker is `"error": "reauth"` beside the unchanged `detail`.
 """

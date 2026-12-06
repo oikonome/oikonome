@@ -139,3 +139,15 @@ payee's rule can say more.
 Checks. **Restore:** the category is derived, so a restored row that
 still carries the aggregator's transfer label is classified on the next
 categorization pass; the answer is the note, which every archive carries.
+
+## An Amazon order paid in parts says so
+
+The store keeps one order record per payment, each carrying the whole
+order's items, so every charge of an order shipped in parts reads the
+same item summary. The ledger row's `item_summary` (`data._TXN_FIELDS`)
+adds " · one of N charges for this order" when N > 1 of the order's
+purchase records — same Amazon account, same order number — are matched
+to a live charge. A refund record is never counted and never carries the
+words, however many refunds the order has. Clients print
+the string unchanged; the split by category (`store_match.record_parts`)
+is untouched.

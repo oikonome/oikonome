@@ -24,6 +24,7 @@ Nightly job (jobs/worker wiring, one line in nightly sweep):
 from __future__ import annotations
 
 import datetime as dt
+import functools
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -102,6 +103,27 @@ def cashflow(user: dict = Depends(_user())):
     return _report("cashflow", user)
 
 
+@router.get("/cashflow/people", dependencies=_REPORT_LIMIT)
+@documented(response=shapes.CashflowPeople)
+def cashflow_people(year: int | None = None,
+                    user: dict = Depends(_user())):
+    """One year's income by person, with the year's pay series and the
+    household figures the parts were cut from (this year when `year` is
+    left out)."""
+    if year is not None and not 1900 <= year <= 2100:
+        raise HTTPException(400, "year out of range")
+    conn = tenancy.tenant_connect(user["tenant_id"])
+    try:
+        today = _household_today(conn)
+        if year is not None and year > today.year:
+            raise HTTPException(400, "year must be a year that has begun")
+        data = reporting.cashflow_people(conn, today, year or today.year)
+    finally:
+        conn.close()
+    data["_built_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    return data
+
+
 @router.get("/cashflow/flow", dependencies=_REPORT_LIMIT)
 @documented(response=shapes.FlowPeriod)
 def cashflow_flow(range: str = "1y", user: dict = Depends(_user())):
@@ -128,8 +150,15 @@ def _windowed(fn, range_key: str, user: dict) -> dict:
 
 @router.get("/spending/window", dependencies=_REPORT_LIMIT)
 @documented(response=shapes.SpendingWindow)
-def spending_window(range: str = "1y", user: dict = Depends(_user())):
-    data = _windowed(reporting.spending_window, range, user)
+def spending_window(range: str = "1y", by: str = "",
+                    user: dict = Depends(_user())):
+    """`by=person` adds each person's part of the window's figures
+    (`by_person`), read in the same request as the figures it cuts."""
+    if by not in ("", "person"):
+        raise HTTPException(400, "by is person or left out")
+    fn = (functools.partial(reporting.spending_window, by_person=True)
+          if by else reporting.spending_window)
+    data = _windowed(fn, range, user)
     # this server lists each figure's rows (GET /api/transactions?spend=);
     # a phone links the figures only when the window says so
     data["figures_open_rows"] = True

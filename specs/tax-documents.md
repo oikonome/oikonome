@@ -43,6 +43,44 @@ The rules:
   ("Wage and Tax Statement"/box structure) → else 1040-via-LLM when text
   has 1040 markers; images always vision-LLM.
 
+## A photo in a folder
+
+A picked folder (or several picked files) often holds pictures, and one of
+them may be a photographed W-2. The folder plan lists each photo; nothing
+reads one until the person asks for that photo.
+
+- **Decided by** `web/bulk_import.analyze`, alone: a file whose extension
+  is `.jpg`, `.jpeg`, `.png`, `.webp`, `.gif` or `.heic` is a plan row of
+  kind `photo`, action `skip`, with a plain note. The extension is all it
+  looks at — no bytes are opened, no child process starts, no model is
+  asked. Any other unknown type stays `unsupported`. The plan never
+  answers `tax document` for a photo: both apps send a row of that kind
+  to the reader as soon as the plan arrives.
+- **Each app** (`webapp/src/pages/Import.tsx`, `mobile/src/app/imports.tsx`,
+  `PlanReview`) shows **Read as tax document** on a `photo` row and keeps
+  its import box shut. The press hands that one file to the Tax & income
+  document card, which reads it exactly as it reads a file added there
+  directly; the row then says where it went, so one press is one read. A
+  photo nobody pressed is skipped. The app decides nothing about the
+  photo itself: a HEIC file or one over the reader's size limit goes to
+  the reader when pressed and the card shows the reader's own refusal.
+- **A photo never changes what the rest of the plan does.** It is a
+  skipped row like an unsupported file, so an export ZIP picked beside a
+  photo is still shown in the plan with "restore it on its own", and a
+  ZIP or a statement picked alone behaves as it did.
+- **Older app.** It knows no `photo` kind: it draws the row greyed and
+  unticked with the server's note and no button, and sends nothing. Its
+  box can be ticked, and then Import waits for a destination as for any
+  unplaced row; a photo run that way is refused by the importer for that
+  file alone. A new kind was chosen over a flag beside `unsupported`
+  because the plan row's shape is exact (an undeclared field is refused)
+  and `kind` is already free text.
+- **Stale tab.** A tab loaded before this shows the row as the older app
+  does. The pressed rows are kept per plan and cleared when a new plan
+  arrives, so a second drop starts with every photo unread.
+- **Older server.** It answers `unsupported` for a photo, so no button is
+  drawn.
+
 ## Stored documents and what each one wrote
 
 Every committed document is a row of its own, so the Import page can list

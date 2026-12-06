@@ -122,12 +122,12 @@ class TheVetoesMakeTheKnownMistakesImpossible(unittest.TestCase):
              _cand("Burger Stop Lot Fernval", rows=1, descriptors=["BURGER STOP 0001 LOT42"],
                    stems=["burger stop"]),
              _cand("Wildflower", rows=90), _cand("Wildflower Brookhollow", rows=1),
-             _cand("5loaf Bakery", rows=10), _cand("Bakery", rows=1)]
+             _cand("X9loaf Bakery", rows=10), _cand("Bakery", rows=1)]
         c[0]["stems"] = {"burger stop"}
         pairs = _pairs(mm.propose(c, CITIES))
         self.assertIn(("Burger Stop Lot Fernval", "Burger Stop"), pairs)
         self.assertIn(("Wildflower Brookhollow", "Wildflower"), pairs)
-        self.assertIn(("Bakery", "5loaf Bakery"), pairs)
+        self.assertIn(("Bakery", "X9loaf Bakery"), pairs)
         # the fuller name still wins when it carries its share of the rows
         c = [_cand("Bluebird Orc", rows=120), _cand("Bluebird Orchard Market", rows=80)]
         self.assertEqual(_pairs(mm.propose(c, CITIES)),

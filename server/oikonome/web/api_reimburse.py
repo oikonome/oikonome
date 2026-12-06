@@ -27,15 +27,16 @@ def reimburse_pending(user: dict = Depends(_user())):
     conn = _conn(user)
     try:
         from ..engine import alerts
+        # every awaiting row: the clients count the list and match from
+        # it. `left_amount` comes with each row (what the matcher counts
+        # a selection against before the candidates door answers: the
+        # figure that door states)
         rows = [_ser(r) for r in data.pending_reimbursements(conn)]
         today = data.household_today(conn)
         for r in rows:
             r["received_pct"] = alerts.reimb_received_pct(
                 r["amount"], r.get("expected"), r.get("received"))
             r["waited_label"] = data.waited_label(r["date"], today)
-            # what the matcher counts a selection against before the
-            # candidates door answers: the figure that door states
-            r["left_amount"] = data.reimb_left(conn, r)
         # the page's headline: the figure the Today strip and the email
         # state (alerts.reimb_pending), and how long the oldest has waited
         oldest = min((r["date"] for r in rows), default=None)

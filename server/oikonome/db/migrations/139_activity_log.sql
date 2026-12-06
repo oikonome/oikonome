@@ -1,6 +1,6 @@
 -- The household's activity log: who changed what, and when.
 --
--- Two adults keep one set of books, and until now the ledger recorded the
+-- Two adults keep one set of books, and the ledger records the
 -- CHANGE (a category override, a bill's new amount, a note) and nothing
 -- about the person: a member's edit and the owner's read the same. This
 -- table is the record of the hand-authored acts — categories, splits,

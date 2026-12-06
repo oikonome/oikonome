@@ -171,14 +171,16 @@ class SavingsMilestoneDeliveryTests(unittest.TestCase):
         self.conn = make_db()
         self.tid = self.conn.execute(
             "SELECT current_setting('app.tenant_id') AS t").fetchone()["t"]
+        # the goal the stored state is kept for
+        write_config(self.conn, savings_goals=[
+            {"name": "g1", "target": 1000.0, "account_id": "chk"}])
 
     def tearDown(self):
         self.conn.close()
 
     def _night(self, results):
         state = {"g1": {"milestone": 50}}
-        with mock.patch("oikonome.engine.savings.goals", return_value=[1]), \
-             mock.patch("oikonome.engine.savings.check_milestones",
+        with mock.patch("oikonome.engine.savings.check_milestones",
                         return_value=(["Goal reached 50%"], state)), \
              mock.patch("oikonome.web.report.resolve_smtp",
                         return_value=RELAY), \

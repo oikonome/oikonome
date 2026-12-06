@@ -34,7 +34,7 @@
 ARG base_image=docker.io/library/postgres:18-alpine
 FROM ${base_image}@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395 AS base
 ARG base_image
-ARG alpine_refresh=2026-11-21
+ARG alpine_refresh=2026-12-02
 RUN echo "alpine packages as of $alpine_refresh" \
  && case "$base_image" in \
       *:"$PG_MAJOR"-alpine) ;; \

@@ -233,6 +233,16 @@ class LlmQueueAndServicesTests(unittest.TestCase):
         row = self._rows("Services", "worker")[0]
         self.assertFalse(row["ok"], row)
 
+    def test_a_cards_history_marker_does_not_count_as_the_worker_running(self):
+        """The operator's command stamps a card's history marker in
+        job_runs too: with no worker job ever run, the worker row still
+        warns."""
+        from oikonome.engine import alerts
+        from oikonome.sync import card_user_history
+        alerts.heartbeat(self.conn, card_user_history.MARK + "card", "{}")
+        row = self._rows("Services", "worker")[0]
+        self.assertFalse(row["ok"], row)
+
     def test_receipt_queue_row_reflects_states(self):
         from .util import TODAY, add_txn
         from oikonome.engine import receipts

@@ -45,7 +45,7 @@ DOORS = {
         (("category", "scope"), {"category": "FOOD_AND_DRINK",
                                  "scope": "one"}),
     ("PUT", "/api/transactions/{txn_id:path}/split"):
-        (("parts",), {"parts": [{"category": "FOOD_AND_DRINK", "amount": 30},
+        (("parts", "dry_run"), {"parts": [{"category": "FOOD_AND_DRINK", "amount": 30},
                                 {"category": "GENERAL_MERCHANDISE",
                                  "amount": 20}]}),
     ("POST", "/api/accounts/{account_id}/owner"):

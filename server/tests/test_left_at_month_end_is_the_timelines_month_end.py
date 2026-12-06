@@ -1,8 +1,8 @@
 """"Left at month end" is the balance after the month's expected spending:
 the figure the cash timeline ends the month on, one server value both
-read (todayview.month_end_left). The tile used to be checking less card
+read (todayview.month_end_left). The tile is not checking less card
 debt less the bills still due plus the paychecks, which leaves the rest
-of the month's spending out and read green beside a forecast heading
+of the month's spending out and reads green beside a forecast heading
 below zero. Figures are invented."""
 
 import datetime as dt

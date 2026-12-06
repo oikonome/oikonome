@@ -341,6 +341,8 @@ class EveryBilledEndpointAsksOnePredicate(EnvMixin, unittest.TestCase):
         "/item/public_token/exchange", "/item/get", "/item/remove",
         "/item/webhook/update", "/accounts/get", "/transactions/sync",
         "/link/token/create", "/link/token/get", "/institutions/get_by_id",
+        # the history by date range: the Transactions product's own read
+        "/transactions/get",
     }
 
     def _posted_endpoints(self) -> set:

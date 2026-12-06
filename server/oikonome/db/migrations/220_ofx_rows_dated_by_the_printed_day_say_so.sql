@@ -4,8 +4,8 @@
 -- zoned stamp, is taken for a row an earlier build stored on that UTC day,
 -- and is moved onto the printed day instead of doubled.
 --
--- The builds between the printed-day dating change (migrations 210 and 211
--- shipped with it) and the note wrote printed-day rows without it. Daily
+-- A build with migrations 210 and 211 but not this one writes
+-- printed-day rows without the note. Daily
 -- same-amount charges whose stamps cross midnight UTC, numbered per
 -- download, then look exactly like that artifact one FITID over, and the
 -- move would carry one charge's note, category and receipt onto the next.

@@ -11,6 +11,7 @@ anywhere reporting it.
 
 import unittest
 
+from oikonome.db import tenancy
 from oikonome.engine import merchant_dedup
 
 from .util import add_txn, make_db
@@ -34,13 +35,18 @@ class RenameCoversLateArrivals(unittest.TestCase):
         real = merchant_dedup.raw_strings_for
         calls = []
 
+        # the nightly pass is another connection of the household
+        other = tenancy.tenant_connect(conn.execute(
+            "SELECT current_setting('app.tenant_id') AS t").fetchone()["t"])
+        self.addCleanup(other.close)
+
         def racing(c, d):
             got = real(c, d)
             if not calls:
                 calls.append(1)
-                add_txn(conn, "2026-07-02", 12.0, "BIGBOX WHSE #0088",
+                add_txn(other, "2026-07-02", 12.0, "BIGBOX WHSE #0088",
                         merchant="BIGBOX WHSE #0088")
-                conn.execute(
+                other.execute(
                     "INSERT INTO merchant_canonical (raw_merchant, canonical, "
                     "method, as_of) VALUES ('BIGBOX WHSE #0088',%s,'layer1',now())",
                     (d,))

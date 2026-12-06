@@ -50,6 +50,29 @@ def _no_byo_on_hosted() -> None:
                  "provider keys — you don't add your own")
 
 
+# the Today checklist's step, word for word (webapp/src/checklist.ts,
+# mobile wizard-logic checklistSteps): the header says what Today says
+PICK_CHECKING = "Pick your primary checking"
+
+
+def ledger_checking(conn, cfg: dict) -> tuple[str | None, str | None]:
+    """The account the Transactions header names as the household's
+    checking, or the words it prints instead. Today asks the household to
+    pick a primary checking until a pin the forecast honours exists
+    (forecast.pin_is_live), so until then the header names no account —
+    the forecast's fall-through guess can be a balance-less row kept for
+    a closed account's history — and asks the same thing. With a live pin
+    it names the pin, always: the account the household chose, "balance
+    not set" while it has none, even when the walk starts from another
+    account meanwhile. No checking account at all: neither."""
+    from ..engine import forecast
+    if forecast.pin_is_live(conn, cfg):
+        return cfg.get("checking_account_id"), None
+    if forecast.checking_pick(conn, cfg)[0] is None:
+        return None, None
+    return None, PICK_CHECKING
+
+
 def goal_destination(r: dict) -> bool:
     """Whether a savings goal can be pointed at this account: open (a
     balance, not hidden), the serving copy of a linked account, and one
@@ -156,7 +179,11 @@ def accounts(user: dict = Depends(_user())):
         # why a saved pin is not that account, in the page's words — the
         # clients render this rather than re-derive the forecast's rules
         from ..engine import reporting as _reporting
+        header_id, header_ask = ledger_checking(conn, _cfg)
         return {"accounts": rows, "primary_checking_id": primary,
+                # what the ledger's header names (ledger_checking)
+                "ledger_checking_id": header_id,
+                "ledger_checking_ask": header_ask,
                 "primary_pin_unused": forecast.pin_unused_reason(
                     conn, _cfg, primary),
                 # the page's headline and subtotals, server-decided: the
@@ -1059,13 +1086,14 @@ def accounts_classify_api(user: dict = Depends(_user()),
             # stays invisible
             if row is None:
                 raise HTTPException(404, "account not found")
-            # a pin the forecast will not honour (a disconnected bank, a
-            # business account outside the combined view, an excluded or
-            # backup account) is refused, not saved — the one rule every
-            # pin door answers with (forecast.pin_refusal)
+            # a pin the forecast will not honour (anything but a bank
+            # account, a disconnected bank, a business account outside the
+            # combined view, an excluded or backup account) is refused,
+            # not saved — the one rule every pin door answers with
+            # (forecast.pin_refusal), read on the type this save writes
             if pin:
                 from ..engine import forecast as _forecast
-                why = _forecast.pin_refusal(conn, cfg, account_id)
+                why = _forecast.pin_refusal_as(conn, cfg, account_id, typ)
                 if why:
                     raise HTTPException(400, why)
             sync_base.mark_type_user_set(conn, account_id, typ, sub or None)
@@ -1185,11 +1213,11 @@ def accounts_balance_api(user: dict = Depends(_user()),
         if body.json_type("balance") == "null":
             raise HTTPException(400, "balance must be a number")
         val = body.money("balance", default=0.0)
-        # a balance typed in is as fresh as a pull (the form door stamps
-        # it too): the cash forecast grades a night by it
-        conn.execute("UPDATE accounts SET balance_current=%s, "
-                     "balance_available=%s, updated_at=now() WHERE id=%s",
-                     (val, val, aid))
+        # stored by the one reading both balance doors share: a card's
+        # or a loan's is the amount owed whatever sign was typed
+        from .bulk_import import set_manual_balance
+        with conn.transaction():
+            set_manual_balance(conn, aid, val)
         return {"ok": True}
     finally:
         conn.close()

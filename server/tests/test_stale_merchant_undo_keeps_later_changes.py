@@ -2,10 +2,10 @@
 
 The snapshot lives in the client with no expiry. If another member (or the
 other app) sets the same merchant to something else afterwards, a late
-press of the first Undo used to delete every user rule under the merchant,
+press of the first Undo must not delete every user rule under the merchant,
 put back the rules from before the FIRST write, and reset every snapshotted
 row — silently wiping the later change. Rows and rules that no longer hold
-what the undone write set now belong to the later change and stay put."""
+what the undone write set belong to the later change and stay put."""
 
 import unittest
 

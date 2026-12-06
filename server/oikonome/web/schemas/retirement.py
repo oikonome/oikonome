@@ -181,6 +181,20 @@ class RetirementData(Shape):
 
 # ---- debt payoff plan -------------------------------------------------------
 
+class DebtSamePayment(Shape):
+    """Several bills name one loan (specs/debt-plan.md, "Two bills that
+    name one loan"): the question, or the household's answer, in the
+    server's words."""
+    question: str | None
+    """"Two bills pay this loan — same payment?" while unanswered; null
+    once the household has answered"""
+    words: str
+    """which bills, and which of them count"""
+    answer: Literal["same", "separate"] | None
+    bills: list[str]
+    """the bills' uids, sent back with the answer"""
+
+
 class DebtRow(Shape):
     id: str
     name: str
@@ -204,12 +218,28 @@ class DebtRow(Shape):
     due_now: bool
     """a loan or mortgage whose payment this month is still due"""
     origin: Literal["account", "hand_entered"]
-    """hand_entered: a loan typed in on Net Worth (id `manual:<name>`)"""
+    """hand_entered: a loan typed in on Net Worth (id `manual:<name>`;
+    `manual:<name>#<n>`, a display key that takes no override, for loans
+    that share a name)"""
     min_basis: Literal["issuer", "you", "estimate", "ledger"]
     """where the minimum came from; `ledger` is the matching recurring
     payment (min_source reads `estimate` for it)"""
     rate_needed: bool
     """a hand-entered loan whose rate nobody has typed yet: the page asks"""
+    payment: float
+    """what the walk pays each month: the minimum, or what the linked
+    bills' stated loan parts pay where that is more"""
+    payment_source: Literal["minimum", "bills"]
+    payment_from: str | None
+    """the page's words for a bills payment ("from your Example Auto bill,
+    $180 of each payment, every 2 weeks"); null for the minimum"""
+    payment_note: str | None
+    """a linked bill with no stated loan part (not used), or a mortgage's
+    stated part well above its minimum (used, worth a check); null
+    otherwise"""
+    same_payment: DebtSamePayment | None = None
+    """several bills name this loan: the same-payment question or its
+    answer; null when there is nothing to say"""
 
 
 class DebtScheduleDebt(Shape):
@@ -285,6 +315,14 @@ class DebtPlan(Shape):
     plan as no interest"""
     alt_same_path: bool
     """the other method's balance curve is this one's, month for month"""
+    paying_line: str
+    """the words under "Paying monthly": every minimum, each debt a linked
+    bill pays faster, and the extra on top"""
+    loan_name_note: str | None = None
+    """While two typed-in loans share a name: what is wrong and what to
+    do ("Two loans are both named "Brindlemoor Home Loan" — give one a
+    different name …"); each such loan is planned at an estimate with no saved
+    override. Null otherwise."""
 
 
 class DebtOverrideInput(Shape):
@@ -293,6 +331,17 @@ class DebtOverrideInput(Shape):
     apr: float | str | None = None
     min_payment: float | str | None = None
     skip: bool = False
+
+
+class DebtSamePaymentAnswer(Shape):
+    """POST /api/debt-plan/same-payment: whether the bills naming one loan
+    are the same payment (only the largest counts) or separate payments
+    (all count); null takes the answer back."""
+    account_id: str
+    bills: list[str]
+    """the uids the question listed; the answer is refused (409) when the
+    bills paying the loan are no longer these"""
+    same: bool | None
 
 
 class DebtPlanSave(Shape):

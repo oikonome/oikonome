@@ -1,12 +1,12 @@
 -- Which account a source name fills, kept apart from the account's id.
 --
--- A hand-made account's id used to be the slug of its name, so the name
--- carried both what the account is called and which account it is. A
--- door making or finding one re-derived the id from the name: cutting a
--- card number out of the name cut it out of the identity too, two cards
--- sharing their last four became one account, and a taken slug was
--- disambiguated with a "-N" the card-number grammar then had to tell from
--- the number's own last group.
+-- An account id that is the slug of its name makes the name carry both
+-- what the account is called and which account it is. A door making or
+-- finding one would re-derive the id from the name: cutting a card number
+-- out of the name cuts it out of the identity too, two cards sharing
+-- their last four become one account, and a taken slug is disambiguated
+-- with a "-N" the card-number grammar then has to tell from the number's
+-- own last group.
 --
 -- New accounts get an opaque id, minted once (sync/account_sources.py).
 -- This table maps each (door, source) to the account it fills: an

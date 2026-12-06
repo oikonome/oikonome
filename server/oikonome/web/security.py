@@ -580,6 +580,32 @@ def claim_netloc(claim: str) -> str | None:
 ORIGIN_CHECKED_IN_ROUTE = frozenset({"/api/integrations/mcp"})
 
 
+def _route_path_from_scope(scope) -> str:
+    """The path the router matches: the request path with the root_path the
+    app is mounted under taken off, the router's own rule spelled out. Used
+    when the framework's helper is not there. Anything it cannot read
+    comes back as a path no exemption names, so the Origin check applies."""
+    path = scope.get("path")
+    root = scope.get("root_path") or ""
+    if not isinstance(path, str) or not isinstance(root, str):
+        return ""
+    if not root or not path.startswith(root):
+        return path
+    if path == root:
+        return ""
+    # a prefix only at a segment boundary: /moneyx is not under /money
+    return path[len(root):] if path[len(root)] == "/" else path
+
+
+try:
+    # the router's own reduction, a private name a framework upgrade may
+    # drop; without it the copy above answers the same, and a missing
+    # helper must not keep the server from starting
+    from starlette._utils import get_route_path as _route_path
+except ImportError:
+    _route_path = _route_path_from_scope
+
+
 def cross_origin_write(request) -> bool:
     """A write whose Origin (or Referer) claims another host."""
     if request.method not in _WRITE:
@@ -601,7 +627,10 @@ def cross_origin_write(request) -> bool:
 
 class OriginCheckMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
-        if (request.url.path not in ORIGIN_CHECKED_IN_ROUTE
+        # the path the router matches, with any root_path the app is
+        # mounted under taken off exactly as the router takes it off, so
+        # the exemption names the same route behind a prefix as without one
+        if (_route_path(request.scope) not in ORIGIN_CHECKED_IN_ROUTE
                 and cross_origin_write(request)):
             from starlette.responses import JSONResponse
             return JSONResponse({"detail": "cross-origin write blocked"},

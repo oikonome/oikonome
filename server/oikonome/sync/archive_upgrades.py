@@ -491,6 +491,56 @@ UPGRADES: tuple[Upgrade, ...] = (
             "with its archived created_on when that reads as a day, else "
             "with none — not known, as the migration leaves every stored "
             "bill — never with the day of the restore"),
+    Upgrade("240_a_w2_remembers_that_a_person_said_whose_it_is.sql",
+            "inline",
+            "the income pass, on every archive (landers._document): a "
+            "document lands with its archived owner_chosen only when it "
+            "lands under the person the archive named; an archive older "
+            "than this carries none, and a W-2 landing under the spouse is "
+            "marked, as the migration marks it. A removed upload's held "
+            "forms are read the same way when put back (taxdocs._held_form)"),
+    Upgrade("241_a_household_names_the_people_its_money_is_for.sql",
+            "after",
+            "landers._people_from_labels: an archive that carries no "
+            "household_members member gets the migration's conversion over "
+            "what it landed (people.from_owner_labels — each folded owner "
+            "label a person, each account's label its default person); "
+            "member_roles, the table it adds, lands each role's timeline "
+            "whole or not at all (landers._start_member_roles)"),
+    Upgrade("242_each_charge_says_whose_it_is.sql", "after",
+            "landers._people_from_labels: an archive whose transactions "
+            "carry no people_override column gets the migration's "
+            "conversion over what it landed (people.overrides_as_edits — "
+            "each per-charge owner label a hand edit)"),
+    Upgrade("246_old_labels_are_read_by_linked_group.sql", "after",
+            "landers._people_from_labels: the restore's conversion already "
+            "reads the old labels by linked group, as this migration "
+            "re-reads 241's and 242's (people.labels_as_answers, "
+            "people.overrides_as_edits). Known limit: an archive written "
+            "between those migrations and this one already holds answers "
+            "per account, and a restore lands them as written, not re-read "
+            "by linked group — it cannot tell them from answers a person "
+            "gave"),
+    Upgrade("248_a_stopped_record_is_kept_stopped.sql", "inline",
+            "the movements pass, on every archive (landers._movement): a "
+            "record lands stopped as archived only when it was unlinked "
+            "there, never with a link that lands, and stopped from now "
+            "when its link is lost in the restore to a row the archive "
+            "itself held as removed; an archive older than this carries no "
+            "column and its records land not stopped, as they read there. "
+            "The migration also writes, stopped, the owner records the "
+            "install's own activity log holds as released with a deleted "
+            "row; a restore writes none from an archived log: an archive "
+            "lands the records it holds, and a stopped record counts in "
+            "no figure"),
+    Upgrade("249_a_withdrawn_transfers_record_comes_back.sql", "structural",
+            "it writes back, from the install's own activity log, the "
+            "record of an owner transfer that was deleted when the "
+            "bank withdrew the transfer. An older archive does not carry "
+            "that record and a restore writes none from an archived log: "
+            "it lands the records the archive holds, and the record this "
+            "writes counts in no figure (linked to a row off the ledger, "
+            "or stopped)"),
 )
 
 
@@ -634,6 +684,17 @@ SCHEMA_ONLY: dict[str, str] = {
            # business an older build stored said whose it was, and the
            # lander lands an archive without the column as 'unknown'
            "239_a_business_says_whose_it_is.sql",
+           # an index only
+           "243_a_refund_finds_its_purchase_by_one_index.sql",
+           # a new table and a column NULL on every older row: an older
+           # archive has no card users, as an older ledger had none
+           "244_a_card_says_who_used_it.sql",
+           # a column NULL on every older row: an older archive's Amazon
+           # answers hold for every order, as they did here
+           "245_an_amazon_answer_can_start_on_a_day.sql",
+           # a column whose default is every older archive's truth: no
+           # older row was marked as standing alone
+           "247_a_hand_record_can_stand_alone.sql",
        )},
     "060_spam_defense.sql":
         "writes only blocklist_meta (the instance's spam blocklist), which no archive restores",

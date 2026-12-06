@@ -135,14 +135,14 @@ class BusinessWizardBankDoorTests(unittest.TestCase):
         # the link button lives inside that branch, the manual form does not
         self.assertIn('onClick={() => connect.mutate()}', self.web)
         self.assertIn("account owner's", self.web)
-        self.assertIn("onClick={() => addAcct.mutate()}", self.web)
+        self.assertIn("onClick={() => addAcctOnce()}", self.web)
 
     def test_mobile_asks_the_owner_question_for_the_bank_link(self):
         self.assertIn("const owner = useOwner();", self.app)
         self.assertIn("{owner ? (", self.app)
         self.assertIn("onPress={() => connect.mutate()}", self.app)
         self.assertIn("owner&apos;s", self.app)
-        self.assertIn("onPress={() => addAcct.mutate()}", self.app)
+        self.assertIn("onPress={() => addAcctOnce()}", self.app)
 
 
 class BusinessWizardNameGuardTests(unittest.TestCase):

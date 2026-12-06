@@ -70,7 +70,7 @@ def _rows(conn) -> list[dict]:
            FROM account_links l
            JOIN accounts a ON a.id = l.account_id
            LEFT JOIN items i ON i.id = a.item_id
-           ORDER BY l.group_id, l.home_rank""").fetchall()
+           ORDER BY l.group_id, l.home_rank, l.account_id""").fetchall()
     if hasattr(conn, "memo_put"):
         conn.memo_put("link_rows", [dict(r) for r in rows],
                       "account_links", "accounts", "items")
@@ -231,8 +231,13 @@ def create(conn, account_ids: list[str]) -> str:
                      (ids,)).fetchone()["n"]
     if n != len(ids):
         raise ValueError("unknown account in link")
+    from . import people
     try:
         with conn.transaction():
+            # a group's person is decided over its members, and the people
+            # doors read the group under the people lock: a link is made
+            # under it too (bounded — only a person's request links)
+            people.lock_for_request(conn)
             if conn.execute(
                     "SELECT 1 FROM account_links WHERE account_id = ANY(%s) "
                     "LIMIT 1", (ids,)).fetchone():
@@ -249,24 +254,34 @@ def create(conn, account_ids: list[str]) -> str:
 
 
 def unlink(conn, group_id: str) -> int:
-    n = conn.execute(
-        "DELETE FROM account_links WHERE group_id = %s::uuid",
-        (group_id,)).rowcount
+    from . import people
+    with conn.transaction():
+        # undone under the people lock, as a link is made (create)
+        people.lock_for_request(conn)
+        n = conn.execute(
+            "DELETE FROM account_links WHERE group_id = %s::uuid",
+            (group_id,)).rowcount
     set_shadow_scope(conn)
     return n
 
 
 def reorder(conn, group_id: str, account_ids: list[str]) -> None:
-    current = {r["account_id"] for r in conn.execute(
-        "SELECT account_id FROM account_links WHERE group_id = %s::uuid",
-        (group_id,)).fetchall()}
-    if set(account_ids) != current:
-        raise ValueError("order must name exactly the linked accounts")
-    for rank, aid in enumerate(account_ids):
+    """Write the group's whole order at once. The group's rows are held
+    from the member check to the last rank, so two "Make primary" presses
+    at once end as one order or the other — written a rank at a time they
+    interleaved into an order nobody chose, or two members on one rank."""
+    with conn.transaction():
+        current = {r["account_id"] for r in conn.execute(
+            "SELECT account_id FROM account_links WHERE group_id = %s::uuid "
+            "ORDER BY account_id FOR UPDATE", (group_id,)).fetchall()}
+        if set(account_ids) != current or len(account_ids) != len(current):
+            raise ValueError("order must name exactly the linked accounts")
         conn.execute(
-            "UPDATE account_links SET home_rank = %s, failover_alerted = NULL "
-            "WHERE group_id = %s::uuid AND account_id = %s",
-            (rank, group_id, aid))
+            "UPDATE account_links l SET home_rank = o.n - 1, "
+            "failover_alerted = NULL "
+            "FROM unnest(%s::text[]) WITH ORDINALITY AS o(account_id, n) "
+            "WHERE l.group_id = %s::uuid AND l.account_id = o.account_id",
+            (list(account_ids), group_id))
     set_shadow_scope(conn)
 
 
@@ -283,7 +298,8 @@ def failover_pending(conn) -> list[dict]:
     must not alert an all-down group as a failover)."""
     due = []
     for g in groups(conn):
-        favorite = min(g["members"], key=lambda m: m["home_rank"])
+        favorite = min(g["members"],
+                       key=lambda m: (m["home_rank"], m["account_id"]))
         primary = next(m for m in g["members"] if m["primary"])
         real_failover = (not favorite["healthy"] and primary is not favorite
                          and primary["healthy"])

@@ -16,10 +16,12 @@ import MerchantAvatar from "../components/merchant-avatar";
 import NetBars from "../components/net-bars";
 import Sparkline from "../components/sparkline";
 import { EmptyState, FailedLine, StaleLine } from "../components/loaded";
-import { Card, H, HelpLink, KV, Skeleton } from "../components/ui";
+import { Card, H, HelpLink, KV, Note, Skeleton } from "../components/ui";
 import type { CashCostYear, CashCostsReport, CashflowReport, Change, FlowKey,
               IncomeWindow, SourcePaycheck } from "../lib/api";
-import { errText } from "../lib/api";
+import { ApiError, errText } from "../lib/api";
+import { byPersonChanged, usePeople } from "../lib/people";
+import { WithheldPay } from "./business";
 import { useViewer } from "../lib/viewer";
 import { TREND_RANGES, changeLook, fillMonthKeyGaps, graphWindow,
          fillMonthLabelGaps, RANGE_MONTHS, rangeCaption,
@@ -75,6 +77,7 @@ const SAVINGS_YEARS_SHORT = 5;
 
 export default function CashFlow() {
   const { client } = useSession();
+  const qc = useQueryClient();
   const { width } = useWindowDimensions();
   const router = useRouter();
   const [tab, setTab] = useState<"overview" | "income">("overview");
@@ -148,7 +151,14 @@ export default function CashFlow() {
                                       onRefresh={() => Promise.all([
                                         query.refetch(), flowQ.refetch(),
                                         ...(tab === "income"
-                                          ? [iq.refetch(), ccq.refetch()]
+                                          ? [iq.refetch(), ccq.refetch(),
+                                             // the by-person card, whose
+                                             // read lives in its own
+                                             // component
+                                             qc.refetchQueries({
+                                               queryKey: ["report",
+                                                 "cashflow-people"],
+                                               type: "active" })]
                                           : [])])} />}>
       <StaleLine query={query} />
       {query.isPending && <Skeleton />}
@@ -378,6 +388,9 @@ export default function CashFlow() {
       {tab === "income" && (
         <IncomeTab chartW={chartW} range={range} setRange={setRange}
                    iq={iq} />
+      )}
+      {tab === "income" && (
+        <IncomeByPerson years={(d?.savings_by_year ?? []).map((r) => Number(r[0]))} />
       )}
       {tab === "income" && ccq.data && <CashCosts r={ccq.data} />}
       {/* a failed read keeps the card's place: gone, it read as nothing
@@ -647,6 +660,124 @@ function IncomeTab({ chartW, range, setRange, iq }: {
   );
 }
 
+/** Income by person for one year: each month's household figure with each
+ *  person's part under it, the year's paycheck series with the question
+ *  that says whose pay each is, and a role nobody holds. Every figure and
+ *  name is the server's; nothing is divided or added here. Shown while the
+ *  household is read by person. Mirrors the web's Income by person card. */
+function IncomeByPerson({ years }: { years: number[] }) {
+  const { client } = useSession();
+  const qc = useQueryClient();
+  const peopleQ = usePeople();
+  // a viewer reads the table; the answers and the role picks are an
+  // editor's (the server refuses a viewer's)
+  const viewer = useViewer();
+  const byPerson = peopleQ.data?.shown === true;
+  // no pick asks for the server's current year, which the reply names
+  const [pick, setPick] = useState<number | null>(null);
+  const q = useQuery({
+    queryKey: ["report", "cashflow-people", pick ?? "current"],
+    queryFn: async () => {
+      try { return await client!.cashflowPeople(pick ?? undefined); }
+      catch (e) {
+        // older-server path: a server without this view answers 404,
+        // which is no card rather than an error
+        if (e instanceof ApiError && e.status === 404) return null;
+        throw e;
+      }
+    },
+    enabled: !!client && byPerson,
+    placeholderData: (prev) => prev,
+  });
+  const [err, setErr] = useState<string | null>(null);
+  const setRole = useMutation({
+    mutationFn: (v: { role: "primary" | "spouse"; member: string }) =>
+      client!.peopleRoleChange({ role: v.role, member: v.member,
+                                 seen: "none" }),
+    onSuccess: () => {
+      setErr(null);
+      // the people list first: it says whether by person is still shown
+      void qc.invalidateQueries({ queryKey: ["people"] })
+        .then(() => byPersonChanged(qc));
+      void q.refetch();
+    },
+    onError: (e) => setErr(errText(e)),
+  });
+  const v = q.data;
+  if (!byPerson || !v || !v.shown) return null;
+  const year = v.year ?? pick ?? undefined;
+  const live = (peopleQ.data?.people ?? []).filter((p) => !p.archived);
+  const yearList = [...new Set([...years, ...(year ? [year] : [])])]
+    .sort((a, b) => b - a);
+  const parts = v.by_person ?? [];
+  const m2 = (n: number) => money(n, true);
+  const part = (key: string, name: string, n: number) => (
+    <Text key={key} style={s.mut}>{name} {m2(n)}</Text>);
+  return (
+    <Card>
+      <H>Income by person</H>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {yearList.map((y) => (
+          <Pressable accessibilityRole="button" key={y}
+                     accessibilityState={{ selected: y === year }}
+                     style={[s.chip, y === year && s.chipOn]}
+                     onPress={() => setPick(y)}>
+            <Text style={{ color: y === year ? C.accent : C.mut,
+                           fontSize: 12 }}>{y}</Text>
+          </Pressable>))}
+      </View>
+      <View style={q.isPlaceholderData ? { opacity: 0.45 } : undefined}>
+        {(v.months ?? []).map((mo, i) => (
+          <View key={mo} style={{ marginTop: 6 }}>
+            <KV k={pretty(mo)}
+                v={v.printed ? m2(v.printed.months[i]) : ""} />
+            {parts.map((p, j) => p.months[i]
+              ? part(`${j}`, p.name, p.months[i]) : null)}
+          </View>))}
+        <View style={{ marginTop: 6 }}>
+          <View style={s.yearRow}>
+            <Text style={s.big}>Year</Text>
+            <Text style={s.big}>{v.printed ? m2(v.printed.year) : ""}</Text>
+          </View>
+          {parts.map((p, j) => part(`${j}`, p.name, p.total))}
+        </View>
+        {parts.map((p, j) => p.note
+          ? <Text key={j} style={s.mut}>{p.note}</Text> : null)}
+        {(v.pay_series ?? []).length === 0 || !viewer
+          ? <Text style={[s.big, { marginTop: 10, fontSize: 13 }]}>
+              Whose pay is each paycheck?</Text> : null}
+        {(v.pay_series ?? []).length === 0
+          ? <Text style={s.mut}>No paycheck series paid in {year}.</Text>
+          : viewer ? null
+          : <WithheldPay series={v.pay_series ?? []} year={year} holders />}
+        {(v.role_unset ?? []).map((role) => (
+          <View key={role} style={{ marginTop: 8 }}>
+            <Text style={{ color: C.text, fontSize: 13 }}>
+              {role === "spouse"
+                ? "Pay marked the spouse's has nobody set as the spouse — "
+                  + "pick the spouse"
+                : "Pay marked the primary earner's has nobody set as the "
+                  + "primary earner — pick the primary earner"}</Text>
+            {viewer ? null : (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6,
+                           marginTop: 4 }}>
+              {live.map((p) => (
+                <Pressable accessibilityRole="button" key={p.id}
+                           style={s.chip} disabled={setRole.isPending}
+                           onPress={() => setRole.mutate(
+                             { role, member: p.id })}>
+                  <Text style={{ color: C.text, fontSize: 12 }}>
+                    {p.name}</Text>
+                </Pressable>))}
+            </View>)}
+          </View>))}
+        {err ? <Note bad style={[s.mut, { color: C.bad, marginTop: 6 }]}>
+          {err}</Note> : null}
+      </View>
+    </Card>
+  );
+}
+
 const mmdd = (iso: string) => `${iso.slice(5, 7)}/${iso.slice(8, 10)}`;
 // '2026-11-03' → 'Nov 2026' (the web's monYear)
 const monYear = (iso: string) =>
@@ -805,6 +936,13 @@ function IncomeRecords({ d, chartW }: { d: CashflowReport; chartW: number }) {
                   <Text style={s.tNum}>{tax ? m$(tax) : "·"}</Text>
                 </View>
               ))}
+              {/* each year's wages by person, in the server's words; an
+                  older server sends none and nothing prints */}
+              {Object.entries(d.reported_wages_by_person ?? {})
+                .sort(([a], [b]) => Number(b) - Number(a))
+                .map(([y, e]) => (
+                  <Text key={y} style={s.mut}>
+                    Wages by person {y}: {e.text}</Text>))}
             </Card>
           )}
           {/* after the tax returns and standing when empty, as the web's */}
@@ -825,6 +963,12 @@ const s = StyleSheet.create({
   center: { color: C.mut, textAlign: "center", padding: 20 },
   mut: { color: C.mut, fontSize: 12, lineHeight: 17 },
   big: { color: C.text, fontSize: 15, fontWeight: "700" },
+  yearRow: { flexDirection: "row", justifyContent: "space-between",
+             gap: 8 },
+  // the year picker and the people offered for a role nobody holds
+  chip: { backgroundColor: C.bg, borderColor: C.border, borderWidth: 1,
+          borderRadius: 14, paddingHorizontal: 10, paddingVertical: 6 },
+  chipOn: { borderColor: C.accent, backgroundColor: C.hover },
   tRow: { flexDirection: "row", alignItems: "center", gap: 4,
           borderTopColor: C.border,
           borderTopWidth: StyleSheet.hairlineWidth,

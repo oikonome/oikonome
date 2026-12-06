@@ -215,7 +215,10 @@ def _live_accounts(conn, owner: str | None = None):
     Linked shadow accounts are excluded — the same real-world
     money must not be counted once per source. An owner filter restricts
     the result to that owner's accounts (a reporting lens, not a money
-    change)."""
+    change): once people are shown, the accounts answered as the person
+    the owner names (or Shared on purpose, for a word meaning everyone);
+    below two people, or for a label naming no one, the accounts carrying
+    that owner label."""
     from . import links
     shadows = links.shadow_ids(conn)
     q = """SELECT a.id, COALESCE(a.display_name, a.name) AS name,
@@ -231,10 +234,14 @@ def _live_accounts(conn, owner: str | None = None):
              AND (""" + budget.COMBINE_OR + """a.entity_id IS NULL)  -- business accounts out of personal net worth (unless combined)
              AND NOT (a.id = ANY(%s))"""
     args: list = [shadows]
-    if owner:
-        q += " AND a.owner = %s"
-        args.append(owner)
-    return conn.execute(q, args).fetchall()
+    if not owner:
+        return conn.execute(q, args).fetchall()
+    from ..web import data
+    rows = conn.execute(q, args).fetchall()
+    theirs = data.accounts_of_owner(conn, owner, [r["id"] for r in rows])
+    if theirs is not None:
+        return [r for r in rows if r["id"] in theirs]
+    return conn.execute(q + " AND a.owner = %s", [*args, owner]).fetchall()
 
 
 # A typed-in loan balance asks for an update once this many calendar
@@ -260,12 +267,83 @@ def _entered(as_of, today: dt.date) -> tuple[str | None, bool, dt.date | None]:
     return (f"{words} — update" if due else words), due, day
 
 
+def _manual_value(m) -> float:
+    """A typed-in row's value as net worth counts it: a mortgage is owed
+    whatever sign was typed (−|value|), any other row is as typed. Raises
+    ValueError / TypeError on a value that is not a number."""
+    value = float(m.get("value") or 0)
+    return (-abs(value) or 0.0) if m.get("kind") == "mortgage" else value
+
+
+def _typed_mortgage(m) -> bool:
+    return isinstance(m, dict) and m.get("kind") == "mortgage"
+
+
+def _has_linked_mortgage(loans) -> bool:
+    return any((ln["subtype"] or "") == "mortgage" for ln in loans)
+
+
+def replaced_mortgages(manual, loans) -> set[int]:
+    """The indexes into `manual` of the typed-in mortgages a linked one
+    takes the place of — the one rule net worth, its trend and the payoff
+    plan all ask, so they cannot disagree about a loan
+    (specs/counted-figures.md, "A typed-in mortgage the household marks a
+    separate loan counts beside a linked one").
+
+    With a linked mortgage among `loans` (any balance, a paid-off one
+    included), every typed-in mortgage is replaced unless the household
+    marked it `separate_loan`; with none, every typed-in mortgage counts.
+    Nothing is inferred from balances: a typed balance is fixed while the
+    lender's moves, so a guess would flip on an ordinary payment."""
+    if not isinstance(manual, list) or not _has_linked_mortgage(loans):
+        return set()
+    return {i for i, m in enumerate(manual)
+            if _typed_mortgage(m) and m.get("separate_loan") is not True}
+
+
+def _loan_name_note(conn) -> str | None:
+    from .debt import loan_name_note
+    try:
+        return loan_name_note(budget.load_config(conn))
+    except Exception:          # noqa: BLE001
+        return None
+
+
+def _mortgage_note(conn, live_loans) -> str | None:
+    """The line under the property rows when a linked mortgage is counted:
+    each typed-in mortgage it replaces, and how to keep one that is a
+    different loan; each one marked a separate loan, as counted. None when
+    no linked mortgage is counted or nothing is typed in."""
+    if not _has_linked_mortgage(live_loans):
+        return None
+    try:
+        manual = budget.load_config(conn).get("manual_assets", [])
+    except Exception:          # noqa: BLE001
+        manual = []
+    if not isinstance(manual, list):
+        return None
+    replaced = replaced_mortgages(manual, live_loans)
+    out = []
+    for i, m in enumerate(manual):
+        if not _typed_mortgage(m):
+            continue
+        name = str(m.get("name") or "?")
+        if i in replaced:
+            out.append(f"{name} is not counted because a linked mortgage "
+                       "takes its place. If it is a different loan, mark it "
+                       "'a separate loan' under Edit assets.")
+        else:
+            out.append(f"{name} is counted: it is marked a separate loan "
+                       "from the linked mortgage.")
+    return " ".join(out) or None
+
+
 def _property_items(conn, live_loans, today: dt.date | None = None) -> list[dict]:
     """The property layer: real estate + vehicles − mortgage, as rows.
 
-    Values from tenant config `manual_assets` (user-editable). A live
-    aggregator loan account replaces the manual mortgage entry automatically
-    once linked. Shared by the report and the nightly snapshot, so the
+    Values from tenant config `manual_assets` (user-editable). A linked
+    mortgage replaces every typed-in mortgage not marked a separate loan
+    (replaced_mortgages). Shared by the report and the nightly snapshot, so the
     property net a snapshot records is the one the page showed that day.
 
     A hand-entered mortgage says how old its balance is (`entered_text`,
@@ -276,25 +354,19 @@ def _property_items(conn, live_loans, today: dt.date | None = None) -> list[dict
         manual = budget.load_config(conn).get("manual_assets", [])
     except Exception:
         manual = []
-    # A live MORTGAGE supersedes a manual mortgage entry — an auto or student
-    # loan does not. Testing `live_loans` as a whole would let any loan of any
-    # subtype delete the manual mortgage from net worth and then relabel that
-    # unrelated loan "mortgage": a $300k home loan vanishing because a $20k
-    # car loan arrived, overstating net worth by the mortgage and lying about
-    # what the remaining row is.
-    live_mortgages = [r for r in live_loans if (r["subtype"] or "") == "mortgage"]
+    # only a linked MORTGAGE replaces a typed-in one (an auto loan never
+    # does), and never one the household marked a separate loan
+    replaced = replaced_mortgages(manual, live_loans)
     prop_items = []
-    for m in manual:
-        if not isinstance(m, dict):
+    for i, m in enumerate(manual if isinstance(manual, list) else []):
+        if not isinstance(m, dict) or i in replaced:
             continue
-        if m.get("kind") == "mortgage" and live_mortgages:
-            continue                              # live balance supersedes
         # The Settings-save path runs every asset value through _num(), but a
         # restored/hand-edited config can carry a non-numeric value straight
         # into the tenant — a bad row must be skipped, not 500 the net-worth
         # dashboard (one of the hottest endpoints) and the AI assistant.
         try:
-            value = round(float(m.get("value") or 0), 2)
+            value = round(_manual_value(m), 2)
         except (ValueError, TypeError):
             continue
         words, due, day = (_entered(m.get("as_of"), today)
@@ -676,9 +748,9 @@ def compute_networth(conn, owner: str | None = None,
     total = round(total, 2)
 
     # ---- property layer: real estate + vehicles − mortgage ----------------
-    # Values from tenant config `manual_assets` (user-editable). A live
-    # aggregator loan account replaces the manual mortgage entry automatically
-    # once linked.
+    # Values from tenant config `manual_assets` (user-editable). A linked
+    # mortgage replaces every typed-in one not marked a separate loan
+    # (replaced_mortgages).
     # property + the historical trend are HOUSEHOLD-level and not
     # owner-tagged, so an owner lens shows only that owner's live accounts.
     # each list, as shown, adds up to the total above it
@@ -700,7 +772,8 @@ def compute_networth(conn, owner: str | None = None,
             "by_asset_class": class_rows,
             **_networth_figures([], [], 0, class_rows, inst_rows, []),
             "month_change_text": None, "month_withdrawn_text": None,
-            "mortgage_entered_text": None,
+            "mortgage_entered_text": None, "mortgage_note": None,
+            "linked_mortgage": False, "loan_name_note": None,
             "trend": [], "full_trend": [], "coinbase_pl": [],
             "retirement_combined": {},
             "trend_estimated_until": 0, "snapshot_trend": [],
@@ -770,6 +843,15 @@ def compute_networth(conn, owner: str | None = None,
             _unarrived_withdrawals(conn, today or _household_today(conn))
             if figures["month_change"] is not None else None),
         "mortgage_entered_text": entered_text,
+        # which typed-in mortgages a linked one replaces, and which the
+        # household marked a separate loan (specs/counted-figures.md, "A
+        # typed-in mortgage the household marks a separate loan counts
+        # beside a linked one"); the editor offers the mark only while a
+        # linked mortgage is counted
+        "mortgage_note": _mortgage_note(conn, live_loans),
+        "linked_mortgage": _has_linked_mortgage(live_loans),
+        # typed-in loans that share a name (the debt plan's line, as sent)
+        "loan_name_note": _loan_name_note(conn),
         "trend": series,
         # `trend` is financial accounts only (current_total's base);
         # `full_trend` adds the property layer month by month and ends at
@@ -1451,7 +1533,17 @@ def _reconstruct_trend(conn, today_total, today: dt.date | None = None):
     starts = [inception[a] for a in inv_ids if a in inception]
     if not starts:
         return [[today_d.strftime("%Y-%m"), today_total]]
-    start = min(starts)[:7]
+    # an account with no ledger rows (a typed-in plan balance, a feed
+    # that sends holdings or a balance only) has no history to walk: it
+    # is held from the series' first month, its shares at each month's
+    # price and its residual constant, as the cash baseline is. Left out,
+    # it counted nothing until the pinned last point and then jumped in
+    # by its whole balance (specs/counted-figures.md, "An account with no
+    # ledger rows is in every month of the trend").
+    first = min(starts)
+    for aid in inv_ids:
+        inception.setdefault(aid, first)
+    start = first[:7]
     sy, sm = int(start[:4]), int(start[5:7])
     ey, em = today_d.year, today_d.month
     months = []
@@ -1992,21 +2084,19 @@ def _manual_entry_months(conn, live_loans, cur: str) -> list[tuple]:
     """(month it enters the trend, value, the item) for each hand-entered
     property item the layer counts — the ONE reading of an item's date:
     its `acquired_on` month, else its `as_of`, else the month in progress.
-    A manual mortgage a linked one supersedes is not counted and is not
-    here."""
+    A typed-in mortgage a linked one replaces (replaced_mortgages) is not
+    counted and is not here."""
     try:
         manual = budget.load_config(conn).get("manual_assets", [])
     except Exception:          # noqa: BLE001
         manual = []
-    live_mortgage = any((r["subtype"] or "") == "mortgage" for r in live_loans)
+    replaced = replaced_mortgages(manual, live_loans)
     out = []
-    for m in manual if isinstance(manual, list) else []:
-        if not isinstance(m, dict):
-            continue
-        if m.get("kind") == "mortgage" and live_mortgage:
+    for i, m in enumerate(manual if isinstance(manual, list) else []):
+        if not isinstance(m, dict) or i in replaced:
             continue
         try:
-            value = float(m.get("value") or 0)
+            value = _manual_value(m)
         except (TypeError, ValueError):
             continue
         since = cur
@@ -3509,6 +3599,42 @@ def income_payer_rows(conn):
         (_bank_account_ids(conn), *ex_p)).fetchall()
 
 
+def payer_flows_between(conn, a: dt.date, b: dt.date):
+    """The deposits and the payments of the household's bank accounts dated
+    `a` to `b` (both included), each with its payer — the display
+    merchant — its account, whether it is pending and (deposits only) the
+    feed's own names for it (`feed_name`, `feed_set_aside`, `feed_outlet`)
+    and its identity key (`raw_key`), for paychecks.received:
+    `income` is income_payer_rows' rows in that window (refunds and the
+    household's own transfers are not income), `paid` every row that sent
+    money out over the same accounts, so money paid back to a payer is set
+    against its pay."""
+    from . import merchant_sql
+    excl, ex_p = excluded_accounts_sql(conn)
+    banks = _bank_account_ids(conn)
+    income = conn.execute(
+        f"""SELECT t.id, {DISPLAY_MERCHANT} payee, t.name, t.date,
+                   t.account_id, t.pending,
+                   t.merchant_name AS feed_name,
+                   t.merchant_name_set_aside AS feed_set_aside,
+                   t.merchant_outlet AS feed_outlet,
+                   {merchant_sql.RAW_KEY} AS raw_key,
+                   COALESCE(t.category_detailed,'') AS d,
+                   {INCOME_NET} AS amt
+             FROM transactions t {MC_JOIN}
+            WHERE {_INCOME_WHERE} {excl}
+              AND t.date >= %s AND t.date <= %s""",
+        (banks, *ex_p, a, b)).fetchall()
+    paid = conn.execute(
+        f"""SELECT {DISPLAY_MERCHANT} payee, t.amount AS amt, t.date,
+                   t.account_id, t.pending
+             FROM transactions t {MC_JOIN}
+            WHERE t.removed = 0 AND t.amount > 0 AND t.account_id = ANY(%s)
+                  {excl} AND t.date >= %s AND t.date <= %s""",
+        (banks, *ex_p, a, b)).fetchall()
+    return income, paid
+
+
 def _mkey(name: str) -> str:
     # the income-by-source fold is the paycheck payer key, so a source row's
     # key is the key its verdict is filed under
@@ -3738,7 +3864,8 @@ def _window_basis(range_key: str, live: bool, months: int, start: dt.date,
     return per_month_basis(months, _span_months(start, last_day), over)
 
 
-def spending_window(conn, today: dt.date, range_key: str) -> dict:
+def spending_window(conn, today: dt.date, range_key: str, *,
+                    by_person: bool = False) -> dict:
     """The Spending tab's windowed view: total, monthly pace, categories and
     merchants ranked over one site-wide timeframe, each with its total over
     the PREVIOUS equal window so the page can lead with what changed. Pure
@@ -3850,7 +3977,46 @@ def spending_window(conn, today: dt.date, range_key: str) -> dict:
         # window
         "movers": (_movers(total, categories, dropped)
                    if prev_total is not None else []),
+        # with `by_person` and two or more people: each person's (and
+        # Shared's) part of every printed category and of the total
+        # (up to a year: a longer range answers BY_PERSON_RANGE_NOTE)
+        **(({"by_person": _spending_people(conn, cur_where, cur_p, cats,
+                                           [c for c, _v in ranked],
+                                           len(gone))}
+             if range_key in BY_PERSON_RANGES
+             else {"by_person_note": BY_PERSON_RANGE_NOTE})
+           if by_person and _shown(conn) else {}),
     }
+
+
+# The Spending ranges cut by person. Each counted row of the window is
+# decided in memory, and past a year that costs more than a page load may
+# (specs/person-attribution.md, "Cost").
+BY_PERSON_RANGES = ("cur", "1m", "3m", "6m", "1y")
+BY_PERSON_RANGE_NOTE = "By person covers up to a year — pick 1Y or shorter."
+
+
+def _shown(conn) -> bool:
+    from . import people
+    return people.shown(conn)
+
+
+def _spending_people(conn, where: str, params: tuple, cats: dict,
+                     ranked: list, gone: int) -> list[dict]:
+    """The Spending tab's printed categories cut by person over the tab's
+    own rows (attribution.by_person_cut), in the order of `categories`
+    (the ones spent on only before at 0); each person's total is the sum
+    of their categories, so the people and Shared add up to `total`."""
+    from . import attribution
+    cut = attribution.by_person_cut(
+        conn, where, params,
+        printed={c: round(v, 2) for c, v in cats.items()}, group=PART_CAT)
+    out = []
+    for p in attribution.listing(conn, cut, ranked):
+        cents = p.pop("cents")
+        out.append({**p, "total": sum(cents) / 100,
+                    "categories": [c / 100 for c in cents] + [0.0] * gone})
+    return out
 
 
 _MONTH_WORD = re.compile(
@@ -5075,12 +5241,90 @@ def compute_cashflow(conn, today: dt.date | None = None) -> dict:
         "cash_graph": _graph_timeframes(
             conn, today, _cash_graph(conn, income_m, spend_m, today=today)),
         "reported_income": reported,
+        **_reported_wages_people(conn, reported, today),
         "career_income": career,
         "income_by_month": [[p, income_m[p]] for p in sorted(income_m)],
         "investment_funding": funding,
         "brokerage_funding_mtd": ce.get("funding_mtd_total", 0),
         "brokerage_funding_ytd": ce.get("funding_ytd_total", 0),
     }
+
+
+def _reported_wages_people(conn, reported: list, today: dt.date) -> dict:
+    """`reported_wages_by_person` for the Reported income years that have
+    wages — only for a household read by person that has no active
+    business (one with a business reads the line in its tax estimate)."""
+    from . import entities, people
+    if not people.shown(conn) or entities.list_entities(
+            conn, include_archived=False):
+        return {}
+    got = people.wages_by_person_years(
+        conn, [int(row[0]) for row in reported if row[2]], today)
+    return {"reported_wages_by_person": {
+        str(row[0]): got[int(row[0])] for row in reported
+        if row[2] and int(row[0]) in got}}
+
+
+# A deposit's counted income by split line: the whole of an unsplit
+# deposit, else each line's share of it by the line's amount.
+INCOME_PART = (f"({INCOME_NET}) * CASE WHEN sp.line IS NULL THEN 1 "
+               "ELSE sp.amount / NULLIF(t.amount, 0) END")
+
+
+def cashflow_people(conn, today: dt.date, year: int) -> dict:
+    """One year's income by person (specs/person-attribution.md, "Income
+    by person"): the household income Cash Flow prints for the year and
+    for each of its months (`_income_year_month`, the same read), each cut
+    between the people and Shared so the parts add up to the printed
+    figure to the cent; the year's paycheck series with the question that
+    says whose pay each is (`paychecks.received`'s list, with each role's
+    holder over the series' own dates); and the roles pay was answered
+    for that nobody holds. {shown: false} below two people."""
+    from . import attribution, people
+    from . import paychecks as _pc
+    if not people.shown(conn):
+        return {"shown": False}
+    a, b = dt.date(year, 1, 1), dt.date(year + 1, 1, 1)
+    excl, ex_p = excluded_accounts_sql(conn)
+    years, months = _income_year_month(conn, since=a, until=b)
+    where = f"{_INCOME_WHERE} {excl} AND t.date >= %s AND t.date < %s"
+    params = (_bank_account_ids(conn), *ex_p, a, b)
+    ctx = attribution.context(conn)
+    keys = sorted(months)
+    # cut once, month by month; a person's year is the sum of their
+    # months, so no row can differ from its months by a cent and every
+    # row is its own person's whichever months name them
+    by_month = attribution.by_person_cut(
+        conn, where, params, amount_sql=INCOME_PART,
+        printed={k: months[k] for k in keys},
+        group="to_char(t.date,'YYYY-MM')", ctx=ctx)
+    parts = []
+    for p in attribution.listing(conn, by_month, keys):
+        cents = p.pop("cents")
+        parts.append({**p, "total": sum(cents) / 100,
+                      "months": [c / 100 for c in cents]})
+    listed = _pc.received(conn, "primary", year, today,
+                          people_words=True, memo=ctx.memo)["listed"]
+    lines = people.timelines(conn)
+    series = _pc._year_series(conn, year, today, memo=ctx.memo)
+    dates = ({k: [d for _m, rows in sr["ids"].items() for _t, d in rows
+                  if a <= d < b] for k, sr in series[0].items()}
+             if series else {})
+    for row in listed:
+        row["holders"] = {
+            r: people.holder_words(conn, lines[r], dates.get(row["key"], ()))
+            for r in people.ROLES}
+    answered = {row["answer"] for row in listed}
+    return {"shown": True, "year": year,
+            "months": keys,
+            "printed": {"year": years.get(str(year), 0.0),
+                        "months": [months[k] for k in keys]},
+            "by_person": parts,
+            "pay_series": listed,
+            # pay answered a role's while that role has never had a
+            # holder: one prompt per role, gone once somebody holds it
+            "role_unset": [r for r in people.ROLES
+                           if r in answered and not lines[r]]}
 
 
 # A year's wages as Reported income shows them: the return's household

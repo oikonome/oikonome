@@ -71,7 +71,7 @@ invented.
   to every pie block as `shown`, recomputing it even when a client sent one
   back (the report door re-validates what it is sent). The history read in
   `assistant.py` passes each stored pie block through the same function, so
-  an answer saved before this change carries `shown` too. `charts.donut`
+  an answer saved without `shown` carries it too. `charts.donut`
   takes the figures instead of computing its own.
 - **Clients read**: `shown.total` in the centre, `shown.rows[i].dollars`
   and `.share` in the legend. With no `shown` (older server) the legend
@@ -410,8 +410,11 @@ Each move is the same on web and phone.
    over the whole result set for a search, a bucket or a counted
    category, the page's days only). A day divider prints it on both
    clients, so a day of 12 rows worth $340 cut after 8 by "show more" or
-   a page boundary reads $340; the divider's count stays the rows listed,
-   and neither client keeps a `rowSpend` / `daySpend`. **Percent
+   a page boundary reads $340; beside it the reply sends `day_rows` (ISO
+   date → that day's rows in the whole result, from the same query and
+   filters), and a divider showing fewer says "8 of 12 transactions
+   shown" on both clients (no `day_rows`, from an older server: the rows
+   listed), and neither client keeps a `rowSpend` / `daySpend`. **Percent
    received**: the phone prints the server's `received_pct`, the web's
    rule — $10 back on a −$40 flagged deposit reads 25% on both (the
    phone's "of $B" figure is unchanged). **A month narrowed to business
@@ -466,8 +469,8 @@ An invented March, in progress, with a Dining carve-out under Food:
 
 and under the rows "Also this month: $220 excess stays in checking".
 
-Both clients printed exactly this. What differed was what each client's
-`planRows` built, not what reached the screen:
+Both clients print exactly this, whatever each client's `planRows`
+builds:
 
 - **Bills caption.** The web builds "posted $1,250 · awaiting $300 · not
   counted in the verdict"; its map never prints a Bills caption
@@ -552,7 +555,7 @@ On the **phone**:
 
 - The Month and Year maps: nothing.
 - Today and the Budget screen, whose rows already come from the server:
-  the Bills row no longer prints "posted $1,250 · awaiting $300 · not
+  the Bills row does not print "posted $1,250 · awaiting $300 · not
   counted in the verdict" under its bar (the awaiting and still-due
   figures stay on the right). The Bills row is one breakdown
   (specs/today-figures.md): both clients print its short caption, "posted
@@ -562,8 +565,8 @@ On the **phone**:
   as on the web.
 
 The row figures are the server's rounded to the cent and the Variable
-spending row is the sum of the rounded rows, as Today's are; the clients
-summed the same cent figures, so the printed whole dollars are the same.
+spending row is the sum of the rounded rows, as Today's are, so the
+printed whole dollars are the same on both clients.
 
 ## A year prints its income and spend once
 
@@ -625,11 +628,11 @@ the same number, now from the server.
 ## Interest & fees paid: each year adds up as printed
 
 The "Interest & fees paid" card (Cash Flow → Income, web `CashFlow.tsx`
-`CashCosts`, phone `app/cashflow.tsx` `CashCosts`) rounded every cell of a
-year on its own, so a year could print fees of $20 less $22 refunded and a
-net of −$1, and the sentence above the table repeated it. The largest
-charge was dated month/day in a table whose rows are years, beside a chart
-whose axis reads month/year.
+`CashCosts`, phone `app/cashflow.tsx` `CashCosts`) does not round every
+cell of a year on its own: a year could then print fees of $20 less $22
+refunded and a net of −$1, and the sentence above the table would repeat
+it. The largest charge is not dated month/day in a table whose rows are
+years, beside a chart whose axis reads month/year.
 
 - **Function**: `reporting.compute_cash_costs` (the only builder of the
   card). Each year of `by_year` — and `ytd`, which is one of them — adds
@@ -656,10 +659,10 @@ whose axis reads month/year.
 
 ## One income figure on Overview and Income
 
-The Overview picture printed each income kind in the dollars that add up
-to "came in" (`_flow_shown`), and the Income tab's legend printed the same
-kind rounded on its own, so one page showed paychecks a dollar apart on
-two of its tabs.
+The Overview picture prints each income kind in the dollars that add up
+to "came in" (`_flow_shown`). An Income tab legend that rounds the same
+kind on its own would show paychecks a dollar apart on two tabs of one
+page.
 
 - **Function**: `reporting.income_kinds_shown(kinds, total)`: paychecks,
   interest and other in whole dollars adding up to the total as printed
@@ -676,14 +679,12 @@ two of its tabs.
 
 ## A percent or a row that says nothing is left out
 
-Two things on the Spending and Income tabs printed figures a reader can do
-nothing with. "What changed" printed a change's percent as sent, so a
-category that went from a few dollars to a few thousand read "+4100%",
-while every other change on the page went through the clients'
-`changeLook`, which leaves a percent past ±1000% out; and a change of a
-few dollars on a large figure read "+$6 (+0%)". "Income by source" and
-"Top merchants" listed payers whose window total prints as $0 (a few
-cents of interest, a charge of a few cents), each a full row of
+Two kinds of figure on the Spending and Income tabs are ones a reader can
+do nothing with. A change's percent printed as sent reads "+4100%" for a
+category that went from a few dollars to a few thousand, and "+$6 (+0%)"
+for a change of a few dollars on a large figure. And a payer whose window
+total prints as $0 (a few cents of interest, a charge of a few cents),
+listed in "Income by source" or "Top merchants", is a full row of
 "$0 · 0% · 1× · unchanged".
 
 - **Function**: `reporting.change` decides the percent once, for every
@@ -731,7 +732,12 @@ deposit counts its own `left_amount`.
 - **The one function**: `data.reimb_left(conn, row)` (over `_charge_room`
   for a charge, `_deposit_left` for a deposit, never below 0), sent on each
   row of `GET /api/reimburse/pending` as `left_amount` — the same figure
-  the candidates door states as `anchor.left_amount`.
+  the candidates door states as `anchor.left_amount`. The list states it
+  for all its rows in its own query (`data._LEFT_AMOUNT`, built from the
+  two expressions those helpers read), not with a query per row.
+- **A long list**: the door sends every awaiting row, however many; the
+  clients count the list and match from it, and `owed` is across the same
+  rows.
 - **The contract chosen**: the server sends each row's room and the
   clients sum only figures it sent (the candidates' `left_amount`). A
   server answer per selection would add a request per tick and race the

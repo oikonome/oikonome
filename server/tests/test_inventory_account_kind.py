@@ -22,7 +22,7 @@ Two halves of the guard, because either alone is escapable:
 2. The CLIENT usage — no bare-equality comparison anywhere in the SPA. The
    one blessed way to ask is `kindIs(a, "depository")` in `api/client.ts`.
 
-This is a lint, not a behaviour test, and it is deliberate: the bug is
+This is a lint, not a behaviour test, and it is deliberate: the mistake is
 invisible at runtime (an empty list renders as $0, not as an error), so
 there is nothing to assert on. The only reliable moment to catch it is the
 moment someone writes the comparison.

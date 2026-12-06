@@ -3,9 +3,9 @@
 A paycheck belongs to the month it pays (its occurrence's due month),
 whatever day the deposit lands: one due on the 1st and deposited on the
 last day of the month before is the new month's income. The closed
-month's calendar used to keep only deposits dated inside the month, so
-that paycheck was on no month's calendar while the month's Income tile
-counted it. The calendar must place it in the month that owns it — on
+month's calendar must not keep only deposits dated inside the month, or
+that paycheck is on no month's calendar while the month's Income tile
+counts it. The calendar must place it in the month that owns it — on
 the month's own grid, labelled with the day it landed — and the month
 before must not show it a second time.
 """

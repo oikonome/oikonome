@@ -508,6 +508,21 @@ class Client:
             body["options"] = {"include_optional_metadata": True}
         return self.post("/institutions/get_by_id", body)
 
+    def get_transactions(self, access_token: str, start, end, *,
+                         account_ids: list[str] | None = None,
+                         count: int = 500, offset: int = 0) -> dict:
+        """A page of the Item's history between two days, as Plaid holds
+        it: a read out of Plaid's own copy, included in the Transactions
+        subscription. It moves no sync cursor and forces no pull from the
+        bank (see the cost rule above)."""
+        options: dict = {"count": count, "offset": offset}
+        if account_ids:
+            options["account_ids"] = account_ids
+        return self.post("/transactions/get", {
+            "access_token": access_token,
+            "start_date": start.isoformat(), "end_date": end.isoformat(),
+            "options": options})
+
     def get_liabilities(self, access_token: str) -> dict:
         return self.post("/liabilities/get", {"access_token": access_token})
 
@@ -802,7 +817,31 @@ def _norm_accounts(payload: dict) -> list[Account]:
     return out
 
 
-def _norm_txn(t: dict) -> Transaction:
+def card_user_token(card_key: tuple[bytes, str], name) -> str | None:
+    """The token of the cardholder `name` names under the household's
+    secret (`card_key`: the secret and its key mark): "u:<mark>:<hmac>".
+    The name folded for case and spaces is a local value only — it is
+    never kept, logged or returned. None for no name."""
+    import hashlib
+    import hmac as _hmac
+
+    from ..engine.people import fold
+    if not isinstance(name, str):
+        return None
+    folded = fold(name)
+    if not folded:
+        return None
+    secret, mark = card_key
+    return f"u:{mark}:" + _hmac.new(
+        secret, ("card_user|" + folded).encode("utf-8"),
+        hashlib.sha256).hexdigest()[:32]
+
+
+def _norm_txn(t: dict, card_key: tuple[bytes, str] | None = None
+              ) -> Transaction:
+    """One Plaid transaction as a row. With `card_key` (the household's
+    secret and its mark), the cardholder Plaid names on it is kept as a
+    token; without, the row has no card user."""
     pfc = t.get("personal_finance_category") or {}
     primary = pfc.get("primary")
     detailed = pfc.get("detailed")
@@ -820,7 +859,9 @@ def _norm_txn(t: dict) -> Transaction:
         category_plaid=primary,
         category_plaid_detailed=detailed,
         category_plaid_confidence=conf,
-        raw=scrub_raw(t))
+        raw=scrub_raw(t),
+        card_user=(card_user_token(card_key, t.get("account_owner"))
+                   if card_key else None))
 
 
 # ---- item lifecycle --------------------------------------------------------
@@ -2286,6 +2327,12 @@ def sync(conn, item_id: str, transport=None) -> dict:
 
         cursor = conn.execute("SELECT tx_cursor FROM items WHERE id=%s",
                               (item_id,)).fetchone()["tx_cursor"]
+        # the household's secret, read once: each charge's cardholder is
+        # kept as a token under it (card_user_token)
+        from .account_sources import key_mark
+        from .base import txn_id_secret
+        secret = txn_id_secret(conn, create=True)
+        card_key = (secret, key_mark(secret))
         added = modified = removed_n = 0
         skipped_adopted = 0
         next_cursor = cursor
@@ -2325,8 +2372,10 @@ def sync(conn, item_id: str, transport=None) -> dict:
             # backfilling and detection-quality features should wait.
             update_status = (page.get("transactions_update_status")
                              or update_status)
-            page_txns = [_norm_txn(t) for t in page.get("added") or []]
-            page_txns += [_norm_txn(t) for t in page.get("modified") or []]
+            page_txns = [_norm_txn(t, card_key)
+                         for t in page.get("added") or []]
+            page_txns += [_norm_txn(t, card_key)
+                          for t in page.get("modified") or []]
             page_removed = [r["transaction_id"]
                             for r in page.get("removed") or []]
             added += len(page.get("added") or [])

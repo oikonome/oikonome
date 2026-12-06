@@ -1,14 +1,14 @@
 -- Two records that let the server finish Plaid work no client is waiting on.
 --
 -- plaid_link_sessions: every Hosted Link session a household opens. The
--- public-token exchange used to happen only inside the browser's or the
--- phone's status poll, and the session lived only in the web process's
--- memory. A tab closed while the person was still in the bank's window, a
--- phone that dropped the app during an OAuth hop, a deploy restarting the
--- web process, or a client giving up before the Hosted Link URL expired
--- all left a bank the person had authorised at Plaid with nothing here to
--- exchange its token, so the Item existed (and billed) with no access token
--- anyone could use to remove it. With the session on record, the Plaid LINK
+-- public-token exchange cannot depend on the browser's or the phone's
+-- status poll, or on a session held in the web process's memory: a tab
+-- closed while the person is still in the bank's window, a phone that
+-- drops the app during an OAuth hop, a restart of the web process, or a
+-- client giving up before the Hosted Link URL expires would leave a bank
+-- the person authorised at Plaid with nothing here to exchange its token,
+-- so the Item would exist (and bill) with no access token anyone could
+-- use to remove it. With the session on record, the Plaid LINK
 -- webhook and a worker sweep finish it server-side, and a client that comes
 -- back picks up its open sessions.
 --

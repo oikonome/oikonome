@@ -1,6 +1,6 @@
 """A cadence that is switched on is not a cadence that arrives. When the only
 address is muted and push is ticked with no browser or phone registered,
-nothing goes anywhere, yet every surface used to say "daily 9am". The settings
+nothing goes anywhere, and no surface may say "daily 9am". The settings
 read must carry the senders' own answer — who receives each cadence — with
 the list line the clients print, and System health must warn in the same
 words."""
@@ -44,7 +44,8 @@ class NobodyReceivingTests(unittest.TestCase):
         conn = tenancy.tenant_connect(self.tid)
         try:
             cfg = budget.load_config(conn)
-            for k in ("email_muted", "email_recipients", "email_schedule"):
+            for k in ("email_muted", "email_recipients", "email_schedule",
+                      "notify_phone"):
                 cfg.pop(k, None)
             cfg.update(kw)
             budget.save_config(conn, cfg)
@@ -84,6 +85,64 @@ class NobodyReceivingTests(unittest.TestCase):
         d = self._reach()["daily"]
         self.assertTrue(d["receiving"])
         self.assertEqual(d["text"], "daily 7am · +1 recipient")
+
+    def test_nobody_receiving_it_says_why_in_words(self):
+        # a muted owner and a partner who has not answered the invite:
+        # both addresses are on the list, and neither is mailed
+        partner = f"partner-{uuid.uuid4().hex[:6]}@example.dev"
+        self._cfg(email_muted=[self.email], email_recipients=[partner],
+                  email_schedule={"daily": {"on": True, "hour": 7}})
+        d = self._reach()["daily"]
+        self.assertTrue(d["warn"])
+        self.assertEqual(d["why"], "your address is muted, "
+                                   "an address is not invited yet")
+        # the reason travels beside the line, never inside it
+        self.assertEqual(d["text"], "daily 7am · nobody receiving it")
+        # a cadence that reaches someone has no reason to give
+        self._cfg(email_schedule={"daily": {"on": True, "hour": 7}})
+        self.assertIsNone(self._reach()["daily"].get("why"))
+
+    def test_why_speaks_only_of_the_channels_the_cadence_uses(self):
+        # push alone, nothing registered: a muted address is not why
+        self._cfg(email_muted=[self.email],
+                  email_schedule={"daily": {"on": False, "push": True,
+                                            "hour": 7}})
+        d = self._reach()["daily"]
+        self.assertTrue(d["warn"])
+        self.assertEqual(d["why"], "no browser or phone takes its push")
+        # email and push both on: each channel's reason
+        self._cfg(email_muted=[self.email],
+                  email_schedule={"daily": {"on": True, "push": True,
+                                            "hour": 7}})
+        self.assertEqual(self._reach()["daily"]["why"],
+                         "your address is muted, "
+                         "no browser or phone takes its push")
+
+    def test_texts_alone_that_reach_nobody_say_why(self):
+        twilio = {"OIKONOME_TWILIO_ACCOUNT_SID": "AC-example",
+                  "OIKONOME_TWILIO_AUTH_TOKEN": "example",
+                  "OIKONOME_TWILIO_FROM": "+15550100000"}
+        sms_only = {"daily": {"on": False, "sms": True, "hour": 7}}
+        with mock.patch.dict(os.environ, twilio):
+            self._cfg(email_schedule=sms_only)
+            d = self._reach()["daily"]
+            self.assertTrue(d["warn"])
+            self.assertEqual(d["why"], reach.NO_SMS_NUMBER)
+            self._cfg(email_schedule=sms_only, notify_phone={
+                "number": "+15550104242", "verified": False})
+            self.assertEqual(self._reach()["daily"]["why"],
+                             "the phone number is not verified")
+        self._cfg(email_schedule=sms_only, notify_phone={
+            "number": "+15550104242", "verified": True})
+        self.assertEqual(self._reach()["daily"]["why"], reach.NO_SMS_SETUP)
+
+    def test_the_save_reply_says_why_too(self):
+        self._cfg(email_muted=[self.email])
+        r = self.client.post("/api/settings", json={
+            "email_schedule": {"daily": {"on": True, "hour": 9}}})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["email_reach"]["daily"]["why"],
+                         "your address is muted")
 
     def test_a_daily_switched_off_says_off_and_does_not_warn(self):
         self._cfg(email_schedule={"daily": {"on": False, "hour": 7}})

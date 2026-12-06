@@ -9,7 +9,8 @@ and what does the order cost?**
 The model is the ordinary planner arithmetic, made explicit:
 
   * Every open debt accrues one month of simple interest on its balance
-    (APR / 12), then receives its minimum payment.
+    (APR / 12), then receives its payment: the minimum, or more where a
+    bill linked to the loan pays more (plan_payment).
   * One monthly POOL is on top: the household's chosen extra, plus the
     minimum of every debt already retired (the "rolling" payment that
     makes the plan accelerate). The pool goes to ONE target at a time —
@@ -789,42 +790,560 @@ def ledger_payment(conn, name: str, today: dt.date) -> float | None:
     return round(latest, 2)
 
 
+def _loan_row(m) -> tuple[str, str, float] | None:
+    """(name, kind, value) of a typed-in row the plan reads as a loan —
+    kind mortgage, or any negative value — or None."""
+    if not isinstance(m, dict):
+        return None
+    name = str(m.get("name") or "").strip()[:60]
+    value = _num(m.get("value"))
+    kind = str(m.get("kind") or "")
+    if not name or value is None or (kind != "mortgage" and value >= 0):
+        return None
+    return name, kind, value
+
+
+def loan_name_key(name: str) -> str:
+    """How two typed-in loans' names are told apart: case and spacing
+    do not count."""
+    return " ".join(str(name or "").split()).lower()
+
+
+def shared_loan_names(manual) -> list[str]:
+    """The names (as first typed) that two or more typed-in loan rows
+    share, in list order. The settings door refuses such a list; one
+    stored before that, or restored, is read safely (_manual_loans)."""
+    first: dict[str, str] = {}
+    count: dict[str, int] = {}
+    for m in manual if isinstance(manual, list) else []:
+        row = _loan_row(m)
+        if row is None:
+            continue
+        k = loan_name_key(row[0])
+        first.setdefault(k, row[0])
+        count[k] = count.get(k, 0) + 1
+    return [first[k] for k in first if count[k] > 1]
+
+
+def shared_loan_words(name: str) -> str:
+    """The one sentence for two typed-in loans of the same name: the
+    settings door's refusal, the override door's and the pages' note."""
+    return (f'Two loans are both named "{name}" — give one a different '
+            "name so the debt plan can tell them apart.")
+
+
+def loan_name_note(cfg: dict) -> str | None:
+    """The pages' line while stored typed-in loans share a name: what is
+    wrong, what the plan does meanwhile, what to do; None otherwise."""
+    names = shared_loan_names(cfg.get("manual_assets"))
+    if not names:
+        return None
+    return " ".join(shared_loan_words(n) for n in names) + (
+        " Until then each is planned at an estimated payment, and no rate, "
+        "minimum or skip saved in the plan applies to it.")
+
+
 def _manual_loans(conn, cfg: dict) -> list[dict]:
     """The loans typed in on Net Worth: kind mortgage, or any negative
-    value, minus a mortgage a linked mortgage account replaces (the rule
-    net worth applies to it)."""
+    value, minus each typed-in mortgage a linked mortgage replaces
+    (reporting.replaced_mortgages, the rule net worth applies).
+
+    A loan's id is `manual:<name>`, the key its overrides are saved
+    under. Rows stored before the settings door refused two loans of one
+    name (or restored) all join the plan, flagged `shared`: their ids
+    `manual:<name>#<n>` (n over every typed loan row of the name, so a
+    linked mortgage replacing one never renumbers the rest, and past any
+    id another row holds) are display keys only — no stored override and
+    no ledger payment applies to them (specs/debt-plan.md)."""
     manual = cfg.get("manual_assets")
     if not isinstance(manual, list):
         return []
-    # the accounts net worth counts, so a mortgage the Net Worth page
+    # over the accounts net worth counts, so a mortgage the Net Worth page
     # keeps is the one the plan keeps: a business, linked-twin or
     # balance-less mortgage replaces nothing on either page
-    from .reporting import _live_accounts
-    live_mortgage = any(r["type"] == "loan"
-                        and (r["subtype"] or "") == "mortgage"
-                        for r in _live_accounts(conn))
-    out, seen = [], set()
-    for m in manual[:30]:
-        if not isinstance(m, dict):
+    from .reporting import _live_accounts, replaced_mortgages
+    replaced = replaced_mortgages(
+        manual, [r for r in _live_accounts(conn) if r["type"] == "loan"])
+    shared = {loan_name_key(n) for n in shared_loan_names(manual[:30])}
+    rows = [(i, _loan_row(m)) for i, m in enumerate(manual[:30])]
+    taken = {f"manual:{r[0].lower()}" for _i, r in rows
+             if r is not None and loan_name_key(r[0]) not in shared}
+    out, seen, nth = [], set(), {}
+    for i, row in rows:
+        if row is None:
             continue
-        name = str(m.get("name") or "").strip()[:60]
-        value = _num(m.get("value"))
-        kind = str(m.get("kind") or "")
-        if not name or value is None:
-            continue
-        if kind != "mortgage" and value >= 0:
-            continue
-        if kind == "mortgage" and live_mortgage:
-            continue
+        name, kind, value = row
+        key = loan_name_key(name)
+        is_shared = key in shared
+        if is_shared:
+            n = nth.get(key, 0) + 1
+            while f"manual:{key}#{n}" in taken:
+                n += 1
+            nth[key] = n
+            aid = f"manual:{key}#{n}"
+            taken.add(aid)
+        else:
+            aid = f"manual:{name.lower()}"
         bal = round(abs(value), 2)
-        aid = f"manual:{name.lower()}"
-        if bal <= 0.5 or aid in seen:
+        if i in replaced or bal <= 0.5 or aid in seen:
             continue
         seen.add(aid)
-        out.append({"id": aid, "name": name,
-                    "kind": "mortgage" if kind == "mortgage" else "loan",
-                    "balance": bal})
+        loan = {"id": aid, "name": name,
+                "kind": "mortgage" if kind == "mortgage" else "loan",
+                "balance": bal}
+        if is_shared:
+            loan["shared"] = True
+        out.append(loan)
     return out
+
+
+def drop_shared_name_overrides(cfg: dict, before) -> list[str]:
+    """When a save leaves unique a loan name two typed-in loans shared in
+    `before` (the stored list), drop the overrides stored under that name
+    and return a sentence for each name that had one. The bare
+    `manual:<name>` key was typed for one loan while it stood alone; while
+    the name was shared it applied to neither, and once it is unique again
+    it would pass to whichever loan kept the name — perhaps not the one it
+    was typed for. The settings door refuses a list that still shares a
+    name, so every name shared before a save that lands is resolved."""
+    names = {loan_name_key(n): n
+             for n in shared_loan_names((before or [])[:30])}
+    raw = cfg.get(PLAN_KEY)
+    debts = raw.get("debts") if isinstance(raw, dict) else None
+    if not names or not isinstance(debts, dict):
+        return []
+    hit: dict[str, str] = {}
+    for aid in list(debts):
+        if not str(aid).startswith("manual:"):
+            continue
+        key = loan_name_key(str(aid)[len("manual:"):])
+        if key in names:
+            del debts[aid]
+            hit[key] = names[key]
+    return [f'What you saved for "{n}" was cleared because two loans '
+            "shared that name — it could have been either loan's. "
+            "Type it again on the debt plan." for n in hit.values()]
+
+
+def shared_loan_ids(conn, cfg: dict) -> dict[str, str]:
+    """{display id: name} of typed-in loans that share a name: the
+    override door keeps nothing under them."""
+    first = {loan_name_key(n): n for n in
+             shared_loan_names((cfg.get("manual_assets") or [])[:30])}
+    return {m["id"]: first.get(loan_name_key(m["name"]), m["name"])
+            for m in _manual_loans(conn, cfg) if m.get("shared")}
+
+
+# loan subtypes that carry no escrow: the bill editor may offer the bill's
+# whole amount as the loan part for these (a suggestion the person saves),
+# never for a mortgage, a home-equity loan or a loan of unknown kind
+NO_ESCROW_SUBTYPES = ("auto", "student", "personal", "consumer", "business",
+                      "commercial", "line of credit")
+# a mortgage's stated loan part above this multiple of its minimum is
+# still used, and the page asks whether it leaves escrow out
+ESCROW_CHECK_RATIO = 1.15
+
+
+def linked_bills(conn, cfg: dict, today: dt.date) -> dict[str, list[dict]]:
+    """The bills that pay each loan, by loan account id: {payee, uid,
+    same, part, per_month, cadence} (specs/debt-plan.md, "A bill that
+    pays a loan faster is believed"). The budget's own bill set — active, money out,
+    not paused, per-month caps applied — less any bill not paying now and
+    for good: one with any end date, one whose first occurrence is still
+    ahead. Only a link to one of bills.loan_choices counts: an unknown,
+    closed or out-of-view account reads as no link. `part` is the
+    household's stated loan part per payment (None: not said);
+    `per_month` the budget's occurrences a month (evened_monthly_load over
+    the bill, fees left out, divided by its amount)."""
+    from . import bills, budget
+    from .activity import _cadence_words
+    from .compat import as_dict
+    rows = conn.execute(
+        "SELECT payee, uid, raw FROM bills WHERE active = 1 AND raw ? %s",
+        (bills.LOAN_LINK_KEY,)).fetchall()
+    links = {}
+    for r in rows:
+        raw = as_dict(r["raw"])
+        aid = bills.loan_link_of(raw)
+        if aid:
+            links[r["payee"]] = (aid, bills.loan_part_of(raw),
+                                 str(r["uid"]), bills.loan_same_of(raw))
+    if not links:
+        return {}
+    open_loans = {c["id"] for c in bills.loan_choices(conn, cfg)}
+    out: dict[str, list[dict]] = {}
+    for b in budget._recurring_bills(conn, caps=cfg.get("occurrence_caps"),
+                                     disabled=cfg.get("disabled_bills")):
+        aid, part, uid, same = links.get(b["payee"],
+                                         (None, None, None, None))
+        rec = b.get("recurrence") or {}
+        freq = str(rec.get("frequency") or "").upper()
+        starts = [d for d in (b.get("floor"), b.get("since"))
+                  if isinstance(d, dt.date)]
+        amount = float(b.get("amount") or 0)
+        if (aid not in open_loans or b.get("bill_type") == "envelope"
+                or freq in ("", "ONE_TIME", "ENVELOPE") or not amount > 0
+                # a payment that stops on a date, or has not begun, is not
+                # one the walk can carry for years from today
+                or rec.get("endOn")
+                or any(d > today for d in starts)):
+            continue
+        per_month = (budget.evened_monthly_load([{**b, "fee_total": 0}], today)
+                     / amount)
+        if not per_month > 0 or not math.isfinite(per_month):
+            continue
+        out.setdefault(aid, []).append({
+            "payee": b["payee"], "uid": uid,
+            # the household's same-payment answer on this bill and the
+            # bills it was given for (counted_bills reads both)
+            "same": None if same is None else same[0],
+            "same_for": None if same is None else same[1],
+            # a part above the bill's current amount (lowered since) is the
+            # amount: never more than the bill pays
+            "part": None if part is None else min(part, amount),
+            "per_month": per_month,
+            "cadence": _cadence_words(freq, rec.get("interval"),
+                                      rec.get("byMonthDay"))})
+    for v in out.values():
+        v.sort(key=lambda x: x["payee"])
+    return out
+
+
+# a servicer's reported payment older than this is not read for escrow:
+# the item stopped syncing, and escrow is re-figured every year
+PREFILL_REPORT_MAX_AGE_DAYS = 45
+# reported payment less principal and interest at or under this is
+# rounding, not escrow
+PREFILL_ESCROW_MIN = 1.0
+# the contract payment and today's balance over the payments left must
+# agree within this share for either to be trusted
+PREFILL_CONTRACT_TOLERANCE = 0.01
+
+
+def _contract_payment(raw: dict | None, apr: float) -> float | None:
+    """A mortgage's contract principal and interest: the original principal
+    amortized over the original term at `apr`, or None unless the servicer
+    sent both — the term as `loan_term`, or as the months from the
+    origination date to the maturity date. Never a guessed 30 years: a
+    15-year loan read as 30 halves its payment."""
+    if not isinstance(raw, dict) or not apr > 0:
+        return None
+    orig = _num(raw.get("origination_principal_amount"))
+    if orig is None or not orig > 0:
+        return None
+    m = _TERM_RE.search(str(raw.get("loan_term") or ""))
+    if m is not None:
+        n = int(round(float(m.group(1))
+                      * (12 if m.group(2).lower() == "y" else 1)))
+    else:
+        start = _iso_date(raw.get("origination_date"))
+        end = _iso_date(raw.get("maturity_date"))
+        if start is None or end is None:
+            return None
+        n = (end.year - start.year) * 12 + end.month - start.month
+    if not 12 <= n <= MAX_MONTHS:
+        return None
+    return _up_to_cent(amortized_payment(orig, apr, n))
+
+
+def loan_part_prefill(conn, cfg: dict, loan: dict, bill_amount: float, *,
+                      payee: str | None = None, bill_raw=None,
+                      today: dt.date | None = None) -> float | None:
+    """What the bill editor may put in the loan-part box before the person
+    types (a suggestion, stored only once they touch the field): the
+    bill's amount, for a loan whose kind carries no escrow, that is the
+    household's only open loan of its kind, and whose minimum — the
+    servicer's reported one or the household's typed one — is at most the
+    bill's amount. A mortgage is offered the bill less the escrow its
+    servicer's reported payment shows (mortgage_part_prefill), only when
+    the caller names the bill (`payee`, `bill_raw`). None (start empty)
+    for a home-equity loan or a loan of unknown kind, beside another loan
+    of the same kind, and when no minimum is known."""
+    from .compat import as_dict
+    sub = (loan.get("subtype") or "").lower()
+    if sub == "mortgage":
+        if payee is None or bill_raw is None:
+            return None
+        return mortgage_part_prefill(conn, cfg, loan, bill_amount, payee,
+                                     as_dict(bill_raw),
+                                     today or dt.date.today())
+    if sub not in NO_ESCROW_SUBTYPES:
+        return None
+    # one servicer bill often pays several loans of a kind (two student
+    # loans): the whole bill is then no loan's part
+    from . import bills
+    if any(c["id"] != loan["id"] and (c.get("subtype") or "").lower() == sub
+           for c in bills.loan_choices(conn, cfg)):
+        return None
+    lia = conn.execute("SELECT raw FROM liabilities WHERE account_id = %s",
+                       (loan["id"],)).fetchone()
+    minimum = issuer_minimum(as_dict(lia["raw"]) if lia else None)
+    typed = ((plan_settings(cfg).get("debts") or {}).get(loan["id"])
+             or {}).get("min_payment")
+    if typed is not None:
+        minimum = float(typed)
+    if minimum is None or not 0 < minimum <= bill_amount + 0.005:
+        return None
+    return round(float(bill_amount), 2)
+
+
+def mortgage_part_prefill(conn, cfg: dict, loan: dict, bill_amount: float,
+                          payee: str, bill_raw: dict, today: dt.date
+                          ) -> float | None:
+    """A mortgage bill's suggested loan part: the bill less the escrow the
+    servicer's reported monthly payment shows over principal and interest
+    — the contract payment (_contract_payment), e.g. a reported 2,000
+    against 1,500 of principal and interest is 500 of escrow, so a 2,200
+    bill offers 1,700. Only a
+    suggestion: nothing is stored or walked until the household saves it
+    (specs/debt-plan.md, "Prefill"). None unless every fact is there: a
+    payment reported within PREFILL_REPORT_MAX_AGE_DAYS and not typed over
+    by the household, a rate (the issuer's or the household's — with the
+    typical one, principal and interest is a guess), the original
+    principal and term and payments still left, today's balance and the
+    contract payment agreeing within PREFILL_CONTRACT_TOLERANCE, escrow
+    above
+    PREFILL_ESCROW_MIN, a bill paid once a month (the reported payment is
+    monthly) of at least the reported payment, no other open mortgage (one
+    bill may pay both) and no other bill already paying this loan."""
+    from . import bills, budget
+    rec = bill_raw.get("recurrence")
+    rec = rec if isinstance(rec, dict) else {}
+    if (bill_raw.get("bill_type") == "envelope"
+            or str(rec.get("frequency") or "").upper() != "MONTHLY"
+            or (rec.get("interval") or 1) != 1
+            or budget.monthly_rule_days(rec)):
+        return None
+    if any(c["id"] != loan["id"]
+           and (c.get("subtype") or "").lower() == "mortgage"
+           for c in bills.loan_choices(conn, cfg)):
+        return None
+    for r in conn.execute(
+            "SELECT payee, raw FROM bills WHERE active = 1 AND raw ? %s "
+            "AND payee <> %s", (bills.LOAN_LINK_KEY, payee)).fetchall():
+        if bills.loan_link_of(r["raw"]) == loan["id"]:
+            return None
+    ov = (plan_settings(cfg).get("debts") or {}).get(loan["id"]) or {}
+    if ov.get("min_payment") is not None:
+        return None
+    row = conn.execute(
+        """SELECT l.raw, l.as_of, COALESCE(a.balance_current, 0) AS bal
+           FROM liabilities l JOIN accounts a ON a.id = l.account_id
+           WHERE l.account_id = %s""", (loan["id"],)).fetchone()
+    if row is None or row["as_of"] is None:
+        return None
+    as_of = row["as_of"]
+    as_of = as_of.date() if isinstance(as_of, dt.datetime) else as_of
+    if (today - as_of).days > PREFILL_REPORT_MAX_AGE_DAYS:
+        return None
+    raw = row["raw"] if isinstance(row["raw"], dict) else None
+    bal = round(float(row["bal"]), 2)
+    if raw is None or not bal > 0.5:
+        return None
+    got = _resolve("mortgage", "mortgage", bal, raw, ov, today)
+    reported = got["payment_reported"]
+    apr = got["apr"]
+    if got["apr_source"] == "typical" or not apr > 0 or reported is None:
+        return None
+    # principal and interest is known only when the note and today's
+    # balance agree: the original principal over the original term, and
+    # today's balance over the payments left. Apart, the loan is paid
+    # ahead, recast, behind, or its rate moved — and which figure the
+    # servicer collects cannot be told
+    left = remaining_term_months(raw, today)
+    contract = _contract_payment(raw, apr)
+    if left is None or contract is None:
+        return None
+    by_balance = _up_to_cent(amortized_payment(bal, apr, left))
+    if abs(by_balance - contract) > contract * PREFILL_CONTRACT_TOLERANCE:
+        return None
+    escrow = reported - contract
+    if escrow <= PREFILL_ESCROW_MIN or bill_amount + 0.005 < reported:
+        return None
+    return round(float(bill_amount) - escrow, 2)
+
+
+def _names(names: list[str]) -> str:
+    return (f"your {names[0]} bill" if len(names) == 1
+            else "your " + ", ".join(names[:-1]) + " and " + names[-1]
+            + " bills")
+
+
+# several unanswered bills whose monthly figures together come to at most
+# this multiple of the loan's known payment, none reaching it alone, are
+# one payment made in parts: all count
+SPLIT_TOGETHER_RATIO = 1.15
+SAME_PAYMENT_CHANGED = ("the bills paying this loan have changed — reload "
+                        "and answer again")
+_COUNT_WORDS = {2: "Two", 3: "Three", 4: "Four", 5: "Five"}
+
+
+def counted_bills(loan: dict, paying: list[dict]) -> dict:
+    """Of the bills that name this loan, the ones the plan adds up — the
+    ONE place that is decided (specs/debt-plan.md, "Two bills that name
+    one loan"; pure): {counted, over, same_payment}.
+
+    `counted` are the bills plan_payment sums, `over` every bill the
+    decision was made over (those with a stated loan part), and
+    `same_payment` the page's question or the household's answer in
+    words, None when there is nothing to say. One bill counts. Several
+    count as the household answered — all of them ("separate payments")
+    or only the one with the largest monthly figure ("same payment"),
+    read from the bills as they are now, so a changed amount moves which
+    one counts. An answer given for another set of bills is no answer.
+    Unanswered, all count only when the loan's payment is
+    known, none reaches it alone and together they are at most
+    SPLIT_TOGETHER_RATIO of it (a payment made in halves); otherwise the
+    largest alone — and the question is put only when the two answers
+    would walk different payments."""
+    over = [b for b in paying if b["part"] is not None]
+    if len(over) < 2:
+        return {"counted": over, "over": over, "same_payment": None}
+
+    def monthly(b):
+        return b["part"] * b["per_month"]
+    # the first of equals by name: `paying` is sorted by payee
+    largest = max(over, key=monthly)
+    total = sum(monthly(b) for b in over)
+    minimum = float(loan["min_payment"])
+    # an answer stands only for the set it was given for: every bill
+    # carries the same one, given for exactly these bills. A bill linked,
+    # archived or re-pointed since makes it another set, asked again
+    ids = tuple(sorted(b["uid"] for b in over))
+    marks = {b.get("same") if b.get("same_for") == ids else None
+             for b in over}
+    answer = ("separate" if marks == {False}
+              else "same" if marks == {True} else None)
+    known = (loan.get("min_basis") or loan.get("min_source")) != "estimate"
+    together = (known and monthly(largest) < minimum - 0.005
+                and total <= minimum * SPLIT_TOGETHER_RATIO + 0.005)
+    every = answer == "separate" or (answer is None and together)
+    names = _names([b["payee"] for b in over])
+    n = len(over)
+    count = _COUNT_WORDS.get(n, str(n))
+    alls = "both" if n == 2 else "all"
+    larger = "larger" if n == 2 else "largest"
+    mix = ("" if n == 2 else " If only some of them are the same payment, "
+           "open the extra bill and set \"This bill pays down\" to none.")
+    said = None
+    if answer == "same":
+        said = {"question": None, "words":
+                f"You said {names} are the same payment: only the {larger}, "
+                f"{largest['payee']}, counts.{mix}"}
+    elif answer == "separate":
+        said = {"question": None, "words":
+                f"You said {names} are separate payments: {alls} count."
+                f"{mix}"}
+    elif abs(max(minimum, total) - max(minimum, monthly(largest))) > 0.005:
+        said = {"question":
+                f"{count} bills pay this loan — same payment?",
+                "words": f"{names[0].upper()}{names[1:]} {alls} name this "
+                + ("loan. Together they come to about the loan's payment, "
+                   f"so {alls} count." if every else
+                   f"loan. Only the {larger}, {largest['payee']}, counts "
+                   "until you say they are separate payments.") + mix}
+    if said is not None:
+        said = {**said, "answer": answer,
+                "bills": sorted(b["uid"] for b in over)}
+    return {"counted": over if every else [largest], "over": over,
+            "same_payment": said}
+
+
+def answer_same_payment(conn, cfg: dict, today: dt.date, account_id: str,
+                        uids: list[str], same: bool | None) -> None:
+    """Store the household's answer — the same payment (True), separate
+    payments (False), or taken back (None) — on the bills counted_bills is
+    deciding over for this loan now. Raises ValueError when those are not
+    the bills the caller listed (a stale page) or there are not several.
+
+    The listed bills are held (FOR UPDATE) before they are read, so a
+    save re-pointing one of them either lands first — the set is then
+    another and the answer is refused — or waits for the answer; and the
+    write itself skips a bill that no longer names this loan."""
+    from . import bills
+    with conn.transaction():
+        conn.execute("SELECT 1 FROM bills WHERE uid::text = ANY(%s) "
+                     "ORDER BY id FOR UPDATE", (sorted(set(uids)),))
+        over = counted_bills(
+            {"min_payment": 0.0},
+            linked_bills(conn, cfg, today).get(account_id) or [])["over"]
+        now = sorted(b["uid"] for b in over)
+        if len(now) < 2 or now != sorted(set(uids)):
+            raise ValueError(SAME_PAYMENT_CHANGED)
+        if bills.set_loan_same(conn, account_id, now, same) != len(now):
+            raise ValueError(SAME_PAYMENT_CHANGED)
+
+
+def plan_payment(conn, loan: dict, *,
+                 linked: dict[str, list[dict]] | None = None,
+                 cfg: dict | None = None,
+                 today: dt.date | None = None) -> dict:
+    """What the plan pays on this debt each month — the ONE place that is
+    decided (specs/debt-plan.md, "A bill that pays a loan faster is
+    believed"): {payment, payment_source, payment_from, payment_note,
+    same_payment}.
+
+    One rule for every kind of loan: the larger of the minimum and what
+    the linked bills pay the loan itself — each bill's stated loan part
+    times its budgeted payments a month. The part is the household's
+    statement; nothing here infers it (no field in the data separates
+    principal from escrow), so a link without one is not used and the
+    note asks for it. A mortgage's part well above its minimum is used and
+    the note asks whether it leaves escrow out. `linked` is linked_bills'
+    answer, passed when the caller resolves many debts. Of several bills
+    naming the loan, the ones counted_bills keeps are summed."""
+    minimum = float(loan["min_payment"])
+    if linked is None:
+        from . import budget
+        cfg = cfg if cfg is not None else budget.load_config(conn)
+        linked = linked_bills(conn, cfg, today or dt.date.today())
+    paying = linked.get(loan["id"]) or []
+    kept = counted_bills(loan, paying)
+    stated = kept["counted"]
+    same = {"payment": round(minimum, 2), "payment_source": "minimum",
+            "payment_from": None, "payment_note": None,
+            "same_payment": kept["same_payment"]}
+    unsaid = [b["payee"] for b in paying if b["part"] is None]
+    notes = []
+    if unsaid:
+        notes.append(f"say how much of {_names(unsaid)} goes to the loan "
+                     "itself and the payoff will follow it")
+    monthly = sum(b["part"] * b["per_month"] for b in stated)
+    if monthly - minimum <= 0.005:
+        return {**same, "payment_note": "; ".join(notes) or None}
+    if (loan.get("kind") == "mortgage"
+            and monthly > minimum * ESCROW_CHECK_RATIO):
+        notes.append("this is well above the minimum — check that it "
+                     "leaves out escrow")
+    if len(stated) == 1:
+        b = stated[0]
+        part = (f"${b['part']:,.0f}" if abs(b["part"] - round(b["part"])) < 0.005
+                else f"${b['part']:,.2f}")
+        words = (f"from your {b['payee']} bill, {part} of each payment, "
+                 f"{b['cadence']}")
+    else:
+        words = "from " + _names([b["payee"] for b in stated])
+    return {"payment": round(monthly, 2), "payment_source": "bills",
+            "payment_from": words, "payment_note": "; ".join(notes) or None,
+            "same_payment": kept["same_payment"]}
+
+
+def paying_line(debts: list[dict], extra: float) -> str:
+    """The words under the plan's "Paying monthly" figure: every minimum
+    and the extra, naming each debt a linked bill pays faster — and the
+    household's own extra on top of it, said in the same line, since it
+    stacks on the bill's surplus (specs/debt-plan.md)."""
+    def money(v: float) -> str:
+        # whole dollars, rounded as every page rounds a figure
+        n = round(float(v))
+        return f"{'-' if n < 0 else ''}${abs(n):,}"
+    by_bill = [d for d in debts if not d.get("skip")
+               and d.get("payment_source") == "bills"]
+    if not by_bill:
+        return f"every minimum + {money(extra)} extra"
+    paced = "; ".join(f"{d['name']} {d['payment_from']}" for d in by_bill)
+    tail = f", plus your {money(extra)} extra" if extra > 0.005 else ""
+    return f"every minimum, and {paced}{tail}"
 
 
 def load_plan_debts(conn, cfg: dict, plan: dict | None = None, *,
@@ -858,8 +1377,11 @@ def load_plan_debts(conn, cfg: dict, plan: dict | None = None, *,
                 continue
         debts.append(d)
     for m in _manual_loans(conn, cfg):
-        ov = overrides.get(m["id"]) or {}
-        paid = ledger_payment(conn, m["name"], today)
+        # a loan sharing its name with another takes no stored override
+        # and no ledger payment: both would be the other loan's too
+        shared = m.get("shared", False)
+        ov = {} if shared else (overrides.get(m["id"]) or {})
+        paid = None if shared else ledger_payment(conn, m["name"], today)
         # the ledger's payment stands where an issuer's would: the
         # household's typed figure beats it, an estimate stands in for it
         raw = {"minimum_payment_amount": paid} if paid is not None else None
@@ -887,6 +1409,9 @@ def load_plan_debts(conn, cfg: dict, plan: dict | None = None, *,
             "rate_needed": got["apr_source"] == "typical",
             "min_basis": basis,
         })
+    linked = linked_bills(conn, cfg, today)
+    for d in debts:
+        d.update(plan_payment(conn, d, linked=linked))
     return debts, cleared
 
 
@@ -925,7 +1450,10 @@ def simulate(debts: list[dict], *, method: str = "avalanche",
     not redirected — the comparison the page draws against."""
     if method not in METHODS:
         raise ValueError("method must be avalanche or snowball")
-    live = [dict(d) for d in debts if not d.get("skip") and d["balance"] > 0.005]
+    # each debt is paid its plan_payment; a debt built without one (a
+    # caller that resolved only the minimum) pays its minimum
+    live = [{**d, "payment": d.get("payment", d["min_payment"])}
+            for d in debts if not d.get("skip") and d["balance"] > 0.005]
     ordered = order_for(live, method)
     bal = {d["id"]: float(d["balance"]) for d in ordered}
     paid_off: dict[str, str | None] = {d["id"]: None for d in ordered}
@@ -951,7 +1479,7 @@ def simulate(debts: list[dict], *, method: str = "avalanche",
             b += i
             interest_by[d["id"]] += i
             total_interest += i
-            pay = min(d["min_payment"], b)
+            pay = min(d["payment"], b)
             b -= pay
             paid_by[d["id"]] += pay
             total_paid += pay
@@ -959,7 +1487,7 @@ def simulate(debts: list[dict], *, method: str = "avalanche",
             if b <= 0.005:
                 paid_off[d["id"]] = start.isoformat()
                 bal[d["id"]] = 0.0
-                freed += d["min_payment"]
+                freed += d["payment"]
         if sum(bal.values()) <= 0.005:
             debt_free = start
     while debt_free is None and months < max_months:
@@ -975,13 +1503,13 @@ def simulate(debts: list[dict], *, method: str = "avalanche",
             b += i
             interest_by[d["id"]] += i
             total_interest += i
-            pay = min(d["min_payment"], b)
+            pay = min(d["payment"], b)
             b -= pay
             paid_by[d["id"]] += pay
             total_paid += pay
             # a minimum larger than what was left joins this month's pool
             if rollover:
-                pool += d["min_payment"] - pay
+                pool += d["payment"] - pay
             bal[d["id"]] = b
         # the pool to the target, spilling to the next when one clears
         for d in ordered:
@@ -1001,7 +1529,7 @@ def simulate(debts: list[dict], *, method: str = "avalanche",
             if bal[d["id"]] <= 0.005 and paid_off[d["id"]] is None:
                 paid_off[d["id"]] = day.isoformat()
                 bal[d["id"]] = 0.0
-                freed += d["min_payment"]
+                freed += d["payment"]
         total = sum(bal.values())
         peak = max(peak, total)
         series.append((day.isoformat(), round(total, 2)))
@@ -1014,7 +1542,7 @@ def simulate(debts: list[dict], *, method: str = "avalanche",
                     "interest": round(interest_by[d["id"]], 2),
                     "paid": round(paid_by[d["id"]], 2),
                     "remaining": round(bal[d["id"]], 2)})
-    monthly = sum(d["min_payment"] for d in ordered) + (float(extra) if rollover else 0.0)
+    monthly = sum(d["payment"] for d in ordered) + (float(extra) if rollover else 0.0)
     return {
         "method": method,
         "extra": round(float(extra), 2) if rollover else 0.0,
@@ -1050,8 +1578,10 @@ def build(conn, today: dt.date, *, method: str | None = None,
     other = "snowball" if method == "avalanche" else "avalanche"
     chosen = simulate(debts, method=method, extra=extra, start=today)
     alt = simulate(debts, method=other, extra=extra, start=today)
-    base = simulate(debts, method=method, extra=0.0, start=today,
-                    rollover=False)
+    # the minimums-only baseline is what its label says: every debt at its
+    # minimum, a linked bill's pace included in what the plan saves
+    base = simulate([{**d, "payment": d["min_payment"]} for d in debts],
+                    method=method, extra=0.0, start=today, rollover=False)
     return {
         "today": today.isoformat(),
         "method": method,
@@ -1071,6 +1601,10 @@ def build(conn, today: dt.date, *, method: str | None = None,
         # cards cleared every statement: out of the plan, listed under it
         "paid_in_full": cleared,
         "alt_same_path": alt["series"] == chosen["series"],
+        "paying_line": paying_line(debts, extra),
+        # typed-in loans that share a name: planned, but at an estimate
+        # and with no saved override, until one is renamed
+        "loan_name_note": loan_name_note(cfg),
         # the two differences the page quotes, None where one side is a
         # fifty-year cut-off rather than a cost
         "saves_vs_minimums": (

@@ -429,6 +429,54 @@ examples of the same contract.
     **Older server**: neither field, and neither line. **Restore**: the
     nightly recordings and the rows come back with the archive; both
     lines are derived on each read.
+- **An account with no ledger rows is in every month of the trend.**
+  An investment account the household holds whose feed sends a balance
+  or holdings but no transactions (a typed-in 401k, a holdings-only plan
+  feed) counted $0 in every past month and its whole balance in the
+  last, so the chart jumped by it and the month's change and every
+  Over-time window read it as gained.
+  - **Function**: `reporting._reconstruct_trend`. An investment account
+    with no ledger rows takes the series' first month as its inception:
+    its holdings are today's shares at each month's price (constant when
+    the ledger has no other price for them) and its residual is carried
+    as a constant — the reading the cash baseline already has, since its
+    history is as unrecoverable. Its first link date is not used: linking
+    is when the app first saw the money, not when it arrived, and a step
+    there would be a gain no window note explains. Recorded month-ends
+    and the nightly snapshot still pin the months they cover. An account
+    with rows is read exactly as before.
+- **A typed-in mortgage is owed whatever sign was typed.** A balance is
+  naturally typed positive, and a typed-in mortgage of 250,000 stored as
+  +250,000 added to net worth while the debt plan read it as owed.
+  - **Function**: `reporting._manual_value(m)` — the one reading of a
+    typed-in row's value: a row of kind `mortgage` is −|value|, every
+    other row its value as typed. `_property_items` (the page, the
+    nightly recording, `mortgage_payoff`) and `_manual_entry_months`
+    (the trend and history) read it; `debt._manual_loans` reads |value|,
+    the same debt. Both doors that store the row — the settings save
+    and `restore.clean_manual_assets` (restore, export)
+    — store a mortgage as −|value|, and the readers read −|value| too,
+    so a row stored positive is right without a
+    migration.
+  - **Clients**: the editors label a mortgage row's box "Balance owed $",
+    so the sign typed does not matter. **Older phone / stale tab**: its
+    save is normalised by the door. **Restore**: normalised by the
+    cleaner.
+- **A hand-made card's or loan's typed balance is owed whatever sign was
+  typed.** A card's or a loan's stored balance is the amount owed and
+  every total takes it off, so "-1200" stored as typed added the debt on.
+  - **Function**: `bulk_import.typed_balance(type, typed)` — the one
+    reading of a typed account balance: |typed| for a `credit` or `loan`
+    account, as typed for any other (a bank account can be overdrawn).
+    `create_manual_account` (both add doors) and `set_manual_balance`
+    (both balance doors) store by it. Readers are unchanged: a negative
+    stored balance on a card still reads as a credit in the person's
+    favour, as a connected card's does, so a hand-made card can no
+    longer be typed into credit, and one stored negative before this
+    rule stays as it is until its balance is typed again.
+  - **Clients**: the add and edit boxes read "amount owed" when the kind
+    is a card or a loan. **Older phone / stale tab**: its save is
+    normalised by the door. **Restore**: rows are restored as stored.
 - **A typed-in loan balance says how old it is.** A mortgage entered by
   hand is subtracted at the figure typed, on a page that says its figures
   are as of now; months of payments later nothing said the balance was
@@ -454,6 +502,60 @@ examples of the same contract.
     months. **Older phone / stale tab**: the balance alone, as before.
     **Older server**: neither field. **Restore**: `as_of` comes back
     with the settings.
+- **A typed-in mortgage the household marks a separate loan counts
+  beside a linked one.** A household may type a mortgage in while its
+  lender has no feed and later link it — one loan, counted once — or
+  link the home loan and type in a second property's loan — two loans,
+  both counted. Only the household knows which, so it says so; nothing
+  is inferred from balances (a typed balance is fixed while the lender's
+  moves, so any balance rule flips a whole loan in or out on an ordinary
+  payment, and pairs a paid-off or nearly paid-off loan wrongly).
+  - **Function**: `reporting.replaced_mortgages(manual, loans)` — the
+    one decision, the indexes of the typed-in rows a linked mortgage
+    replaces. Every reader calls it and drops exactly those rows:
+    `_property_items` (the page and the nightly recording),
+    `_manual_entry_months` (the trend and history months) and
+    `debt._manual_loans` (the payoff plan). None re-spells the rule.
+  - **Rule**: when the household has at least one linked mortgage (a
+    loan account of subtype `mortgage` among the accounts net worth
+    counts, at any balance, $0 included), every typed-in row of kind
+    `mortgage` is replaced unless it carries `separate_loan: true`; with
+    no linked mortgage every typed-in mortgage counts and the mark is
+    ignored. A household that marks nothing reads exactly what it reads
+    without the mark: no figure and no history month moves.
+  - **Stored**: `separate_loan` lives on the row in `manual_assets`
+    (settings), true or absent — no account id, so it means the same on
+    every instance and a restore carries it as is. The web and phone editors send it, true or false, on every
+    mortgage row, and the save stores it as sent; it refuses a value
+    that is not true or false and keeps it only on a mortgage row. A
+    mortgage row arriving without the key (a client that predates it)
+    keeps a stored mark only when its name tells it apart — exactly one
+    stored mortgage row and one sent row of that name; otherwise it is
+    saved unmarked (not counted beside a linked mortgage, and the note
+    says how to mark it). A mark is never copied onto a row that did
+    not have it. The restore and export
+    cleaner (`restore.clean_manual_assets`) keeps it only as the save
+    stores it.
+  - **Clients**: `compute_networth` sends `linked_mortgage` (a linked
+    mortgage is counted) and `mortgage_note`, printed as sent under the
+    property rows on the web and the phone: each typed-in mortgage a
+    linked one replaces ("<name> is not counted because a linked
+    mortgage takes its place. If it is a different loan, mark it 'a
+    separate loan' under Edit assets.") and each marked one ("<name> is
+    counted: it is marked a separate loan from the linked mortgage.");
+    null with no linked mortgage. While `linked_mortgage` is true the
+    asset editor shows, on mortgage rows only, the checkbox "This is a
+    separate loan from my linked mortgage" — the same words on both
+    clients. **Older phone / stale tab**: no checkbox and no note; its
+    saves leave the mark as stored where the row's name is unique. **Older server**: neither field, no
+    checkbox; a mark sent to it is dropped. **Restore**: the mark comes
+    back with the settings; everything else is derived on each read.
+  - **History**: each month's property figure is the one the nightly
+    recording kept for it, when there is one, so a month recorded before
+    the link existed keeps the typed loan it counted then; tonight's
+    recording writes tonight's row only. A month with no recording is
+    rebuilt with today's rule (the linked loan walked back through its
+    rows stands in for a replaced typed one).
 - **The Accounts page's total is the Net Worth "Financial accounts"
   figure** (`reporting` net-worth builder), under the same label; loans
   are listed under it as owed, not subtracted from it; business accounts
@@ -473,6 +575,33 @@ examples of the same contract.
   its flag is true or the switch is already on, and decide nothing from
   the type. **Older server** (no flags): both switches are offered, never
   hidden. **Older phone**: offers both on every account, as before.
+- **A primary-checking pin anchors the cash forecast only on a bank
+  account.** One function decides whether a saved pin is the forecast's
+  start, `forecast.pinned_account_live`, and it requires the pinned
+  account's type to be `PIN_OFFERED_TYPE` (checking or savings), beside
+  its other rules (not hidden, excluded, a linked backup, a business
+  account outside the combined view, or a disconnected bank). A card's
+  available credit, what a card or loan owes, and an investment's value
+  are not cash, so a pin on any of them anchors nothing and
+  `forecast.checking_pick` falls through to its own pick.
+  - **Pinning**: every pin door answers with `forecast.pin_refusal`; a
+    door that saves the type in the same request reads the rule on the
+    type being saved (`forecast.pin_refusal_as`), so a pin on a card is
+    refused with its sentence and nothing is saved, and a card made a
+    checking account may be pinned in that save.
+  - **A type changed afterwards**: the editor leaves the switch out of a
+    save that did not move it, so the pin stays in the settings. It
+    anchors nothing; the accounts reply names the account the forecast
+    does start from (`primary_checking_id`) and says why the pin is
+    passed over (`primary_pin_unused`: "not a bank account"). Made a
+    bank account again, the same pin anchors again.
+  - **Clients** print `primary_pin_unused` as sent and decide nothing
+    from the type. **Older client**: one that offers the switch on every
+    account gets the refusal when it pins a card. **Stale tab**: a save
+    carrying the pin with a non-bank type is refused whole, the type
+    change included. **Restore**: an archive's pin is kept as written
+    and read by the same function, so one naming a card anchors nothing
+    until the household pins a bank account.
 - **Lists add up in the dollars they show.** The Accounts sections, their
   institution subtotals and account rows, and Net Worth's by-asset-class
   and by-institution rows are shown in whole dollars, and as shown they

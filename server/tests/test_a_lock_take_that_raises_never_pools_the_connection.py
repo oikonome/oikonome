@@ -24,6 +24,7 @@ import psycopg
 from oikonome.db import tenancy
 
 from .util import make_db
+from .lock_order_util import THIS_SUITES_BACKENDS
 
 _TAKE = re.compile(r"pg_(try_)?advisory_lock(_shared)?\(")
 
@@ -233,7 +234,8 @@ class TenantSyncLockHoldsAndReleases(unittest.TestCase):
         key = f"oikonome:sync:{tid}"
         held = ("SELECT count(*) AS n FROM pg_locks l WHERE "
                 "l.locktype='advisory' AND l.granted AND l.objid = "
-                "(hashtext(%s)::bigint & 4294967295)::oid")
+                "(hashtext(%s)::bigint & 4294967295)::oid"
+                " AND l.pid IN " + THIS_SUITES_BACKENDS)
         conn = tenancy.tenant_connect(tid)
         other = tenancy.tenant_connect(tid)
         try:

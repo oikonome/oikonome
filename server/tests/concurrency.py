@@ -65,7 +65,7 @@ from oikonome.db import tenancy
 from oikonome.sync import reanchor
 
 from . import lock_order_hook, props
-from .lock_order_util import (deadlocks, deadlocks_since,
+from .lock_order_util import (THIS_SUITES_BACKENDS, deadlocks, deadlocks_since,
                               stuck_backends)
 from .util import _ensure_db, join_product_threads, make_db, write_config
 
@@ -352,9 +352,8 @@ def _dump_threads(why: str) -> None:
 
 def _lock_waiters(observer) -> set[int]:
     return {r["pid"] for r in observer.execute(
-        """SELECT DISTINCT l.pid FROM pg_locks l
-             JOIN pg_stat_activity a ON a.pid = l.pid
-            WHERE NOT l.granted AND a.datname = current_database()"""
+        "SELECT DISTINCT l.pid FROM pg_locks l"
+        " WHERE NOT l.granted AND l.pid IN " + THIS_SUITES_BACKENDS
     ).fetchall()}
 
 

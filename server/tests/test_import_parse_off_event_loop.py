@@ -2,7 +2,7 @@
 thread. Parsing a 50 MB OFX/ZIP or OCRing a tax document takes seconds to
 minutes; done on the event loop it freezes every other request the process
 is serving. Each fake parser below asserts it is NOT called from a thread
-with a running event loop — the shape of the bug, not its symptom."""
+with a running event loop — the shape of the fault, not its symptom."""
 
 import asyncio
 import os

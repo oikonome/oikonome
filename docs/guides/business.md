@@ -100,7 +100,49 @@ into the business checking, or out of it to you — is not business income
 or expense. The Books list leaves it out; Owner equity lists it under
 **Money you moved in or out**, each row with a one-tap **Record as a
 contribution** or **Record as a draw** at the row's own amount and date
-(or *recorded as a …* once it is). A transfer between two of the
+(or *recorded as a …* once it is).
+
+A contribution, draw or distribution you enter by hand under Owner
+equity may be the same money as one of those transfers — or it may not:
+a computer you gave the business is a contribution that never passed
+through a bank. When one you entered and a transfer have the same
+amount to the cent, the same direction and dates within five days of
+each other, Oikonome counts them once and asks:
+
+- on the transfer's row, *Is this the contribution of $… recorded for
+  MM/DD?* — **Yes, same money** links your entry to the transfer;
+  **No, other money** keeps your entry apart from every transfer for
+  good and records the transfer as well, so both count;
+- on your entry's row, when the transfer was already recorded with the
+  button, *Counted once: the transfer of MM/DD was also recorded as a
+  $… draw. Same money?* — **Same — keep this one** keeps the entry you
+  typed (with its kind, date, member and note) and removes the one the
+  button made; **No, other money** counts both.
+
+Until you answer, the figures already count the money once, the way
+"same" will leave them (a greyed *Not counted* entry is the exception,
+below: it waits for your answer), and the capital figure says how many questions
+wait (*· 1 question*). When the two dates fall in different years the
+question names both and says which year the money counts in: the date
+you typed. The same question appears under the form right after you
+save an entry that matches. To undo **No, other money**, delete the
+entry and record it again. If a transfer you answered **Same** about
+later leaves your books while your entry stays — its account's data
+deleted, an import undone — what happens depends on the transfer. One
+that was on the ledger when it left was money that moved: your entry is
+an ordinary entry again and goes on counting, and when a matching
+transfer comes back you are asked again. One the bank had already
+withdrawn was money that, as far as the books can tell, never moved:
+your entry is kept on the list, greyed, with a line that begins *Not
+counted: its transfer is no longer on the ledger.* It stays out of every
+capital figure. When a matching transfer is on the ledger you are asked
+whether it is the same money, and the entry's line reads *Not counted
+until you answer whether it is the same money as the transfer that
+matches it.* It counts once you answer **Yes, same money**; **No, other
+money** records the transfer and leaves the entry greyed. If the money
+did move some other way, delete the entry and record it again. After an
+upgrade, entries an earlier version removed along with their transfer
+may reappear the same way, greyed and not counted. A transfer between two of the
 business's own accounts, and paying the business card, are neither
 income nor expense either. A
 business cost you paid personally can be **capitalized** (recorded as a
@@ -114,7 +156,8 @@ data deleted, a wallet or plan unlinked — its capitalized or reimbursable
 movement goes with it, with a line in the activity log saying what was
 removed, so importing the charge again and booking it counts once. A draw
 or distribution that merely names the charge is an entry of its own and
-stays.
+stays (greyed and not counted, as above, when the bank had already
+withdrawn the charge).
 Movements recorded before deletes took them along may have lost their
 charge and still count; when the household has any, the owner sees one
 line at the top of the Business page with the count and a link to the
@@ -140,6 +183,10 @@ Each business transaction sorts into one of three buckets:
   such charge it is bucketed by its own date.
 - **Operating** — ordinary post-open expenses, tagged to a Schedule C
   line.
+
+A cost nobody has put in a bucket yet counts in its default bucket (by
+its date), and the Books row says so: "Operating (not chosen)". Picking
+any bucket, the same one included, makes it a choice.
 
 The **Review** tab is the **Schedule C review** queue: every business
 transaction without a line yet, with a suggested bucket and line you
@@ -186,27 +233,55 @@ is known for — kept lean:
 - **Estimated taxes** — from your net profit the app estimates self-employment
   tax (Social Security capped at the wage base, less the W-2 Social
   Security wages — box 3 — of the person the business belongs to (only
-  a spouse's W-2 is counted: a W-2 under the primary earner may have
-  been filed there by an older app without asking, so it is not counted
-  and the line says so). Set
+  a W-2 whose person was said is counted: one an older app filed under
+  the primary earner without asking is not counted until you press
+  **Confirm whose** beside it under **Stored tax & income documents** on
+  the Import page, and the line says how many are waiting). Set
   **Whose business** (Primary earner, Spouse or Not set) in the business's
   **Edit details**; for a partnership it is the person who is the member
   marked **this is us**. Only the year's own W-2 counts: it arrives the
-  next January, so during the year no W-2 wages are counted and the line
-  under the SE tax says the estimate may be high until that W-2 is added
-  (an earlier year's W-2 is never used — a job may have ended). Until the
+  next January, so during the year the regular paychecks that person
+  has already received count instead — but only pay you said has Social
+  Security withheld. Beside the estimate each of the year's paychecks
+  asks **Is Social Security withheld from this pay?** (pensions,
+  benefits and some public-sector pay are not): **Yes — the primary
+  earner's job pay**, **Yes — the spouse's job pay** or **No**. Each
+  shows the payer (and, when one payroll processor pays for two
+  employers, which employer it pays for), the account, how often it
+  arrives and the usual check. Pay the bank describes in more than one
+  way is one row that lists every description with its number of checks
+  ("and 3 more descriptions, 5 checks" with **show all** past the first
+  twelve), and the answer covers only the checks the row lists. When
+  newer checks arrive under an answered pay, the row keeps its answer
+  and says "2 more checks under this pay are not counted yet":
+  **Count them too** lists them, and pressing it again counts them with
+  the same answer. Pay that arrives every week asks instead whether
+  **all of it** is one person's job pay — two people paid every other
+  week, a week apart, look like one weekly paycheck. A household of two
+  or more people also gets **two people's pay** as an answer of its own
+  (it counts for nobody's wage base, and is Shared in
+  [income by person](people.md#income-by-person)). A
+  paycheck not answered, answered No, or arriving as two people's checks
+  from one payer into one account counts for nobody, and pay still to
+  come never counts, so the line says the estimate may be high. Once the year's W-2 is
+  added and confirmed it replaces the paychecks (an earlier year's W-2
+  is never used — a job may have ended). Until the
   setting is made, no W-2 wages are counted either, and the line says
   so. The line also says when the same W-2 was stored
   twice (W-2s with the same box 1 and no EIN telling them apart count
-  once), a W-2's box 3 was not read, a W-2 is not marked
-  whose, a partnership's shares are incomplete or no member is marked, or
-  another business is set as the same person (they are not combined);
-  nothing at all when net
-  self-employment earnings are under $400) and, if you set an assumed
-  income-tax rate, income tax; in the year the business began, the
+  once), two W-2s of one year came from one employer (an original and its
+  correction: the smaller counts), a W-2's box 3 was not read, a W-2 is not marked
+  whose, or a partnership's shares are incomplete or no member is marked.
+  Businesses set as the same person share that person's one wage base:
+  each gets a share of it in proportion to its profit (a loss in one never
+  lowers another's estimate), and the line says this business's share; a
+  partnership with nobody marked is figured on its own, and the line says
+  so. Nothing at all when the person's net self-employment earnings are
+  under $400) and, if you set an assumed income-tax rate, income tax; in the year the business began, the
   start-up and organizational deduction comes off net profit first, and
   the equation names it (organizational costs, start-up costs, or both);
-  a year that ends in a loss says whose return the loss goes on; and it
+  a year that ends in a loss reads "a loss of $X, so $0 taxable", says
+  whose return the loss goes on, and says nothing about W-2 wages; and it
   gives you a **quarterly set-aside** number.
 - **Set aside for tax** — the card at the top of the **Tax** tab puts the
   year's estimate beside the cash that covers it and says **Covered by**

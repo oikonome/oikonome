@@ -25,6 +25,7 @@ import EmptyState from "../components/EmptyState";
 import { EMPTY_LINES } from "../moneymath";
 import AssistantBlocks, { type AnswerBlock, RichText } from "../components/AssistantBlocks";
 import { plainText } from "../richtext";
+import { useSingleFlight } from "../useSingleFlight";
 import { canEdit, isViewer } from "../role";
 import PageSkeleton from "../components/PageSkeleton";
 import Note from "../components/Note";
@@ -454,11 +455,12 @@ export default function Assistant() {
     onError: (e, { key }) => setPending((p) =>
       p.map((t) => t.key === key ? { ...t, err: errText(e) } : t)),
   });
+  const askOnce = useSingleFlight(ask);
   // the box continues the open conversation, or opens a new one when
   // none is (or the open one was never kept); the chips always open one
   const submit = (question: string, thread: string | null = open?.id ?? null) => {
     const v = question.trim();
-    if (v && !ask.isPending) ask.mutate({ key: Date.now(), q: v, thread });
+    if (v && !ask.isPending) askOnce({ key: Date.now(), q: v, thread });
   };
 
   const report = useMutation({

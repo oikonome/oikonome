@@ -1084,6 +1084,10 @@ def onboarding_api(user: dict = Depends(_user())):
             "connections": counts["connections"],
             "pending_proposals": pending,
             "budgets_set": budgets_set,
+            "budget_ask": (budget.ONE_NUMBER_ASK
+                           if not budgets_set
+                           and budget.budget_mode(cfg) == "one_number"
+                           else None),
             "budgets_saved_by_user": saved_by_user,
             "primary_checking_set": pin_live,
             "primary_checking_id": (cfg.get("checking_account_id") or None)

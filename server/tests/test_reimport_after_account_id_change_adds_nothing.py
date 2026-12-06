@@ -99,7 +99,7 @@ class FitidRowsAreNeverMergedByContent(unittest.TestCase):
     @staticmethod
     def _ofx(fitid):
         from .test_file_imports_keep_every_real_row import _ofx
-        return _ofx((fitid, "20260915", "-2.75", "MTA FARE"))
+        return _ofx((fitid, "20260915", "-2.75", "TRANSIT FARE"))
 
     def test_two_fitid_distinct_fares_stay_two_rows(self):
         from oikonome.sync import ofximport

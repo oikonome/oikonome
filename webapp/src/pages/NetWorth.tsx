@@ -6,7 +6,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useId, useRef, useState } from "react";
 import { Link } from "react-router";
 import { SETTINGS_SAVES, saveSettings } from "../api/cache";
-import { changeWords, nameKeys, parseMoneyDraft, rebaseNamedSave, signedPct }
+import { assetValueText, changeWords, nameKeys, parseMoneyDraft,
+         rebaseNamedSave, sharedLoanName, signedPct }
   from "../moneymath";
 import { api, errText,  money, type FeesReport, type ManualAsset, type NetWorthReport,
          type InvestedGroup, type TrendWindow, catLabel } from "../api/client";
@@ -254,7 +255,16 @@ export default function NetWorth() {
 
           </tbody>
         </table>
-        <ManualAssetsEditor />
+        {/* which typed-in mortgage a linked one replaces, and which still
+            count beside it — the server's words, as sent */}
+        {/* stored loans that share a name: the debt plan's line, as sent */}
+        {nw.loan_name_note && (
+          <div className="sub warn" style={{ marginTop: ".4rem" }}>
+            {nw.loan_name_note}</div>)}
+        {nw.mortgage_note && (
+          <div className="sub" style={{ marginTop: ".4rem" }}>
+            {nw.mortgage_note}</div>)}
+        <ManualAssetsEditor linkedMortgage={nw.linked_mortgage === true} />
       </div>
       {nw._built_at && (
         <div className="sub" style={{ marginTop: ".6rem" }}>
@@ -371,7 +381,16 @@ function InvestmentFees() {
 // preserved untouched; editing a value clears as_of so the server stamps
 // today. "Owned since" (acquired_on) is the month the item enters the
 // trend, and only this field changes it.
-function ManualAssetsEditor() {
+// what the settings save keeps: it refuses a longer list or name rather
+// than cutting either, so the editor stops at the same place
+const ASSET_CAP = 30;
+const ASSET_NAME_MAX = 60;
+
+// the mark on a typed-in mortgage row, offered while a linked mortgage is
+// counted (the phone's words)
+const SEPARATE_LOAN_LABEL = "This is a separate loan from my linked mortgage";
+
+function ManualAssetsEditor({ linkedMortgage }: { linkedMortgage: boolean }) {
   const qc = useQueryClient();
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
   const s = useQuery({ queryKey: ["settings"], queryFn: api.settings,
@@ -388,6 +407,9 @@ function ManualAssetsEditor() {
   const [opened, setOpened] = useState<ManualAsset[]>([]);
   const lastSent = useRef<ManualAsset[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  // what the save cleared (a rate kept under a name two loans shared),
+  // printed as the server sends it
+  const [cleared, setCleared] = useState<string[]>([]);
   const save = useMutation({
     scope: SETTINGS_SAVES,
     // The server replaces the whole list, and this one is a copy from
@@ -404,6 +426,10 @@ function ManualAssetsEditor() {
       const view = await api.settings();
       const live = view.manual_assets ?? [];
       const r = rebaseNamedSave(edited, opened, live, lastSent.current);
+      // every mortgage row says its mark, true or false: a row sent
+      // without it is one the server can only match by name
+      r.list = r.list.map((a) => (a.kind === "mortgage"
+        ? { ...a, separate_loan: a.separate_loan === true } : a));
       lastSent.current = r.list;
       setOpened(r.baseline);
       setRows((cur) => cur && cur.flatMap((row, j) => {
@@ -414,8 +440,9 @@ function ManualAssetsEditor() {
       }));
       return saveSettings(qc, { manual_assets: r.list }, view);
     },
-    onSuccess: () => {
+    onSuccess: (v) => {
       setErr(null); setRows(null);
+      setCleared(v.loan_override_notes ?? []);
       qc.invalidateQueries({ queryKey: ["report", "networth"] });
     },
     onError: (e) => setErr(errText(e)),
@@ -431,14 +458,19 @@ function ManualAssetsEditor() {
   const saved = s.data.manual_assets ?? [];
   if (rows === null) {
     return (
-      <button style={{ marginTop: ".6rem" }} onClick={() => {
-        const keys = nameKeys(saved);
-        setOpened(saved);
-        lastSent.current = null;
-        setRows(saved.map((a, i) => ({ ...a, orig: keys[i] })));
-      }}>
-        {saved.length ? "Edit assets" : "Add property, vehicle or mortgage"}
-      </button>
+      <>
+        {cleared.map((t) => (
+          <Note key={t} onDismiss={() => setCleared([])}>{t}</Note>))}
+        <button style={{ marginTop: ".6rem" }} onClick={() => {
+          const keys = nameKeys(saved);
+          setOpened(saved);
+          lastSent.current = null;
+          setCleared([]);
+          setRows(saved.map((a, i) => ({ ...a, orig: keys[i] })));
+        }}>
+          {saved.length ? "Edit assets" : "Add property, vehicle or mortgage"}
+        </button>
+      </>
     );
   }
   const upd = (i: number, patch: Partial<Row>) =>
@@ -461,6 +493,9 @@ function ManualAssetsEditor() {
       }
       out.push({ ...r, value: v });
     }
+    // two loans of one name: the server refuses them, in these words
+    const dup = sharedLoanName(out);
+    if (dup) { setErr(dup); return; }
     save.mutate({ edited: out, at });
   };
   return (
@@ -471,18 +506,21 @@ function ManualAssetsEditor() {
               padding: "12px 14px" }}>
           <div className="field-grid">
             <label>Name
-              <input value={r.name} placeholder="Home"
+              <input value={r.name} placeholder="Home" maxLength={ASSET_NAME_MAX}
                      onChange={(e) => upd(i, { name: e.target.value })} /></label>
             <label>Kind
               <select value={r.kind ?? "other"}
                       onChange={(e) => upd(i, { kind: e.target.value })}>
                 <option value="property">property</option>
                 <option value="vehicle">vehicle</option>
-                <option value="mortgage">mortgage (negative)</option>
+                <option value="mortgage">mortgage</option>
                 <option value="other">other</option>
               </select></label>
-            <Field label="Value $" error={!!err && errAt === i} errorId={errId}>
-              <input value={r.draft ?? String(r.value)}
+            {/* a mortgage is owed whatever sign is typed: the server
+                stores and reads it as a debt */}
+            <Field label={r.kind === "mortgage" ? "Balance owed $" : "Value $"}
+                   error={!!err && errAt === i} errorId={errId}>
+              <input value={r.draft ?? assetValueText(r)}
                      onChange={(e) => upd(i, { draft: e.target.value,
                                                as_of: null })} /></Field>
             {/* the month the item enters the trend; a value edit never
@@ -494,13 +532,22 @@ function ManualAssetsEditor() {
                                                e.target.value || null })} />
             </label>
           </div>
+          {/* a linked mortgage replaces every typed-in one unless the
+              household says it is a different loan */}
+          {linkedMortgage && r.kind === "mortgage" && (
+            <label style={{ display: "block", marginTop: ".4rem" }}>
+              <input type="checkbox" checked={r.separate_loan === true}
+                     onChange={(e) => upd(i, { separate_loan:
+                                               e.target.checked })} />
+              {" "}{SEPARATE_LOAN_LABEL}</label>)}
           <button type="button" style={{ marginTop: ".4rem" }}
                   onClick={() => setRows(rows.filter((_, j) => j !== i))}>
             Remove</button>
         </div>
       ))}
       <div style={{ display: "flex", gap: ".5rem", marginTop: ".5rem" }}>
-        <button type="button" onClick={() => setRows([...rows,
+        <button type="button" disabled={rows.length >= ASSET_CAP}
+                onClick={() => setRows([...rows,
           { name: "", kind: "property", value: 0 }])}>Add asset</button>
         <button className="pri" disabled={save.isPending}
                 onClick={submit}>
@@ -508,6 +555,10 @@ function ManualAssetsEditor() {
         <button type="button" onClick={() => { setRows(null); setErr(null); }}>
           Cancel</button>
       </div>
+      {rows.length >= ASSET_CAP && (
+        <p className="muted" style={{ marginTop: ".4rem" }}>
+          {ASSET_CAP} assets is the most that can be kept — remove one to
+          add another.</p>)}
     </div>
   );
 }

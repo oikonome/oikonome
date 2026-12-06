@@ -17,7 +17,8 @@ from ..engine import activity as _activity
 from .api_common import _conn, _may_edit, _today, _user, router
 from .fields import MONEY_MAX, Fields, json_fields
 from .schemas import documented
-from .schemas.retirement import DebtPlan, DebtPlanSave, RetirementData
+from .schemas.retirement import (DebtPlan, DebtPlanSave,
+                                 DebtSamePaymentAnswer, RetirementData)
 from .security import limit
 
 
@@ -322,11 +323,54 @@ def debt_plan_save_api(user: dict = Depends(_user()),
     conn = _conn(user)
     try:
         with budget.config_txn(conn) as cfg:
+            # loans sharing a name have display ids only: an empty row
+            # under one (every client sends one per listed debt) is
+            # dropped, a typed rate, minimum or skip is refused
+            shared = _debt.shared_loan_ids(conn, cfg)
+            for aid in [a for a in plan["debts"] if a in shared]:
+                ov = plan["debts"].pop(aid)
+                if (ov.get("apr") is not None
+                        or ov.get("min_payment") is not None
+                        or ov.get("skip")):
+                    raise HTTPException(
+                        400, _debt.shared_loan_words(shared[aid]))
             changed = cfg.get(_debt.PLAN_KEY) != plan
             cfg[_debt.PLAN_KEY] = plan
         if changed:
             _activity.record(conn, user, "settings", "debt_plan",
                              detail={"keys": [_debt.PLAN_KEY]})
         return _debt.build(conn, _today(conn))
+    finally:
+        conn.close()
+
+
+@router.post("/debt-plan/same-payment")
+@documented(response=DebtPlan, body=DebtSamePaymentAnswer)
+def debt_same_payment_api(user: dict = Depends(_user()),
+                          body: Fields = Depends(json_fields)):
+    """Answer "Two bills pay this loan — same payment?": `same` true keeps
+    only the largest of the loan's bills, false counts them all, null
+    takes the answer back. `bills` are the uids the question listed; when
+    the bills paying the loan are no longer those, nothing is written
+    (409). Returns the plan."""
+    _may_edit(user)
+    from ..engine import budget, debt as _debt
+    account_id = body.ident("account_id")
+    uids = body.list_of("bills", str, 50)
+    if not account_id or not uids or not body.present("same"):
+        raise HTTPException(400, "account_id, bills and same are required")
+    same = body.flag("same")
+    conn = _conn(user)
+    try:
+        today = _today(conn)
+        try:
+            _debt.answer_same_payment(
+                conn, budget.load_config(conn), today, account_id,
+                uids, same)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        _activity.record(conn, user, "settings", "debt_plan",
+                         detail={"keys": ["loan_same_payment"]})
+        return _debt.build(conn, today)
     finally:
         conn.close()

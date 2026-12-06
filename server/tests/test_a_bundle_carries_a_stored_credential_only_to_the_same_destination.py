@@ -29,6 +29,9 @@ class ABundleCarriesACredentialOnlyToItsDestination(unittest.TestCase):
         self.addCleanup(os.environ.pop, "OIKONOME_MASTER_KEY", None)
         self.conn = make_db()
         self.addCleanup(self.conn.close)
+        # the mail health probe dials every active household's relay on
+        # the shared test database: this one's goes with the test
+        self.addCleanup(self._forget_relay)
         write_config(
             self.conn,
             llm_url="http://10.0.0.6:11434/v1", llm_model="m",
@@ -41,6 +44,13 @@ class ABundleCarriesACredentialOnlyToItsDestination(unittest.TestCase):
                            "url": "http://10.0.0.5:8000/v1", "model": "m",
                            "api_key": crypto.encrypt(self.conn,
                                                      "sk-invented-b1")}])
+
+    def _forget_relay(self):
+        cfg = budget.load_config(self.conn)
+        for k in ("smtp_host", "smtp_port", "smtp_user", "smtp_password",
+                  "smtp_from", "smtp_starttls"):
+            cfg.pop(k, None)
+        budget.save_config(self.conn, cfg)
 
     def _apply(self, config=None, secrets=None, backends=None) -> dict:
         self.summary = cb.apply_payload(
@@ -121,6 +131,19 @@ class ABundleCarriesACredentialOnlyToItsDestination(unittest.TestCase):
         cfg = self._apply({"smtp_host": "MAIL.example.test"})
         self.assertEqual(self._plain(cfg, "smtp_password"), "pw-invented")
         self.assertEqual(cfg["smtp_user"], "relay-login-invented")
+
+    def test_the_same_relay_over_a_plain_connection_keeps_no_password(self):
+        # stored on implicit TLS with STARTTLS off; the bundle's port makes
+        # it a plain connection, so the password would go in the clear
+        cfg = budget.load_config(self.conn)
+        cfg.update(smtp_port=465, smtp_starttls=False)
+        budget.save_config(self.conn, cfg)
+        cfg = self._apply({"smtp_host": "mail.example.test",
+                           "smtp_port": 587})
+        self.assertNotIn("smtp_password", cfg)
+        self.assertNotIn("smtp_user", cfg)
+        self.assertIn("mail_password", self.summary.get(
+            "credentials_dropped", []))
 
     def test_a_backend_arrives_whole_with_the_bundles_own_key(self):
         cfg = self._apply(backends=[

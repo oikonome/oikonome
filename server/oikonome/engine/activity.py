@@ -266,6 +266,23 @@ def sentence(kind: str, action: str, label: str, detail: dict | None) -> str:
             return f"flagged {label} as a business expense"
         if action == "unflagged":
             return f"unflagged {label} as a business expense"
+        # the answers to "is this movement recorded by hand the same money
+        # as this owner transfer?" (equity.answer_owner_pairing)
+        if action == "matched_transfer":
+            return f"matched {label}"
+        if action == "kept_apart":
+            return f"kept {label} apart from bank transfers"
+        if action == "removed_repeat":
+            return (f"removed {label}, the same money as the transfer's "
+                    "record")
+        if action == "kept_as_record":
+            return (f"kept {label} as the record of its transfer, removing "
+                    "the one recorded from it")
+        # a record kept out of capital as its row was deleted for good
+        # (base.release_fronted_movements)
+        if action == "kept_stopped":
+            return (f"kept the {label}, not counted: its transfer is no "
+                    "longer on the ledger")
     if kind == "merchant":
         if action == "renamed":
             return f"renamed the merchant {label} to {_clip(after, 48)}"
@@ -424,6 +441,7 @@ _SETTING_NAMES = {
     "feedback_enabled": "feedback button",
     "history_months": "history length", "setup_mode": "setup mode",
     "today_view": "Today layout", "home_web": "home page (web)",
+    "budget_mode": "budget style",
     "home_mobile": "home page (phone)", "theme": "theme",
     "wizard_done": "setup finished", "wizard_steps": "setup steps",
     "biz_wizard_steps": "business setup steps",

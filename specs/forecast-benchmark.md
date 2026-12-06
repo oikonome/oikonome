@@ -18,7 +18,11 @@ scores `forecast.build` against what really happened. Every name and amount in i
   payer, monthly autopay, minimum-payment revolver, debit only, two earners, weekly gig income,
   hourly, quarterly commission, retiree, near-zero student, payday savings sweep, landlord,
   seasonal utilities, annual bills, two weeks of history, a job change, two checking accounts,
-  a non-US calendar, a first check of each year smaller than December's. Every persona carries weekday and pay-cycle rhythm, one-offs from many
+  a non-US calendar, a first check of each year smaller than December's, a quarterly bonus
+  deposited under the payroll's own name on a day of its own, a quarterly bonus paid inside
+  the regular check (one row on that payday carries both), a check that arrives as two
+  deposits from the same payer, and hourly pay with weeks of overtime around every
+  quarter-end. Every persona carries weekday and pay-cycle rhythm, one-offs from many
   merchants, pending lag, price drift, a missed bill paid late with a fee, a refund, and a
   reaction to a dip.
 - `feed.SimPlaid` serves the World through `sync.plaid.sync` and `sync_liabilities` (an httpx
@@ -33,7 +37,7 @@ scores `forecast.build` against what really happened. Every name and amount in i
 - The engine must read no clock when given `today`. `household.ClockWatch` records every read
   of the wall clock inside the product during a night and a forecast (`date.today()`,
   `datetime.now()`, `localtime.now_local`/`household_day`, and inside the forecast SQL's
-  `CURRENT_DATE`/`now()`), by function. The reads not yet fixed are listed with their reason in
+  `CURRENT_DATE`/`now()`), by function. The reads the engine is known to make are listed with their reason in
   `bench.KNOWN_CLOCK_READS`; the clock test is an expected failure while the list is not empty,
   and a read not on the list fails outright.
 
@@ -47,6 +51,24 @@ median days), shortfall precision and recall (against the counterfactual balance
 the real one), lead time, band warning recall and coverage when the reply carries a band
 (`band.lo`, else a `pace_low` walk). Every walk in the reply is scored under the engine's own
 name, so a new scenario is measured the day it appears.
+
+**The cautious line is scored too.** Every low the page quotes, and every decision a walk takes,
+reads the path without the income the forecast only estimates (`firm`, specs/today-figures.md,
+"Estimated income never silences the cash notice"); the drawn line adds the estimates back. A
+rule that moves the estimates can make the drawn line better and the quoted low worse, so both
+are measured. The reply carries the firm path's low figures but not its points, so the bench
+rebuilds it the way the engine builds the drawn line (`metrics.firm_series`, the one place): the
+walk's points less every estimated event (an `events` row the engine's own `forecast.is_estimate`
+names: the irregular income and an expected bonus, money in) dated after the forecast day and on
+or before the point. A walk with no estimate, and every walk of an engine without
+`is_estimate`, has a firm path equal to its line. Scored under `<walk>:firm` beside each walk, and for the headline the
+same metrics prefixed `firm_`: `firm_nmae_<h>`, `firm_bias_<h>`, `firm_low_amt`,
+`firm_low_days`, `firm_sf_precision` / `firm_sf_recall` (its `firm.negative_date` against the
+counterfactual dip) and `firm_sf_real_*`. They are held like their drawn twins
+(`metrics.compare`; the shortfall flags reported, not held) once a baseline records them; the
+scoreboard prints `firm_nmae_30`, `firm_bias_30`, `firm_low_amt` and `firm_sf_recall`.
+`tests/test_forecast_bench_scores_the_cautious_line.py` holds that the rebuilt path's low is
+the engine's own `firm.min`.
 
 ## Rules
 - Every `make test` runs six sentinel personas (biweekly hand payer, monthly autopay, revolver,

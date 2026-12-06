@@ -486,9 +486,9 @@ class PushNativeChannelTests(unittest.TestCase):
             conn.close()
 
     def test_a_relay_refusal_reaches_the_test_door_as_its_reason(self):
-        """A non-200 from the relay used to read as 'no live push
-        subscription', so the owner was told to sign in from the phone
-        they were holding. The detail names what the relay said, and a
+        """A non-200 from the relay must not read as 'no live push
+        subscription', which tells the owner to sign in from the phone
+        they are holding. The detail names what the relay said, and a
         partly refused batch says how many devices were held back."""
         from oikonome.notify import push_native
         conn = tenancy.control_connect()

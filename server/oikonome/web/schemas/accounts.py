@@ -119,6 +119,15 @@ class AccountsData(Shape):
     accounts: list[Account]
     primary_checking_id: str | None
     primary_pin_unused: str | None
+    ledger_checking_id: str | None = None
+    """the account the Transactions header names as the household's
+    checking: only one the household chose (a live pin), never the
+    forecast's fall-through guess. Null with `ledger_checking_ask` set
+    while Today asks for a pick; both null with no checking account. An
+    older server sends neither, and the header reads primary_checking_id"""
+    ledger_checking_ask: str | None = None
+    """the header's words in place of an account: Today's own checklist
+    step, "Pick your primary checking", while no live pin exists"""
     totals: AccountTotals
 
 

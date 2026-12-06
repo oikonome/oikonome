@@ -130,7 +130,13 @@ export interface MerchantCatalog {
                logo?: string | null; website?: string | null;
                kind?: string | null; plaid?: boolean; parent?: string | null;
                // the total with its direction ("$1,250 spent")
-               total_label?: string | null }[];
+               total_label?: string | null;
+               // with a person filter: their part of the store's
+               // spending, last 13 months
+               person_spend?: number | null }[];
+  // with a person filter: who the list is narrowed to, and the window
+  person?: { member: string; name: string; since: string; label: string }
+    | null;
   // `label` / `line`: the change in words, and the bank line when it is
   // neither name (merchant_dedup.rename_words)
   recent: { id: number; raw_merchant: string; from_canonical: string | null;
@@ -203,6 +209,15 @@ export type ActivityPage =
 // The continuity packet's doors, generated from the server's documented
 // shapes (specs/api-types.md).
 export type Continuity = S["Continuity"];
+export type People = S["People"];
+export type PeopleAccount = S["PeopleAccount"];
+export type PeopleCardUser = S["PeopleCardUser"];
+export type PeopleAmazonAccount = S["PeopleAmazonAccount"];
+export type Person = S["Person"];
+export type RolePeriod = S["RolePeriod"];
+export type RoleChange = S["PeopleRoleSet"];
+export type RowPeople = S["RowPeople"];
+export type SharePart = S["SharePart"];
 export type ContinuitySaved = S["ContinuitySaved"];
 export type ContinuityEmailed = S["ContinuityEmailed"];
 
@@ -332,7 +347,8 @@ export type RingFigures = OlderServer<S["RingFigures"], "shown">;
 export type NetWorthReport =
   Omit<OlderServer<S["NetWorthReport"],
     "full_trend" | "month_change" | "financial_month_change"
-    | "property_month_change" | "mortgage_payoff"
+    | "property_month_change" | "mortgage_payoff" | "mortgage_note"
+    | "linked_mortgage" | "loan_name_note"
     | "full_trend_estimated_until" | "trend_windows"
     | "snapshot_trend" | "savings_trend" | "_built_at">,
     "property_items" | "rings">
@@ -342,7 +358,7 @@ export type NetWorthReport =
 export type FeesReport =
   OlderServer<S["FeesReport"], "_built_at" | "platform_counts">;
 export type ManualAsset =
-  OlderServer<S["ManualAsset"], "kind" | "as_of">;
+  OlderServer<S["ManualAsset"], "kind" | "as_of" | "separate_loan">;
 export type SpendingReport = OlderServer<S["SpendingReport"], "_built_at">;
 // where the money came from and where it went, for one period — income by
 // kind on the left, fixed / variable / saved on the right (mirrors the web)
@@ -367,6 +383,8 @@ export type SpendingWindow =
     | "category_shares" | "per_month" | "per_month_by_category" | "change"
     | "category_changes" | "merchant_changes" | "movers" | "_built_at">;
 export type Change = S["Change"];
+export type SpendingPerson = S["SpendingPerson"];
+export type BudgetPerson = S["BudgetPerson"];
 export type SpendingMover = S["SpendingMover"];
 export type IncomeKinds = S["IncomeKinds"];
 export type IncomeWindow =
@@ -416,6 +434,10 @@ export interface EmailSchedule {
 
 export type MobileDevice = S["MobileDevice"];
 
+/** The rows a merchant type-ahead asks the catalog for: the eight it
+ *  shows and the merchant being merged, which it leaves out. */
+export const PICKER_ROWS = 9;
+
 /** What an unknown store is called on the Receipts screen (the web
  *  client's UNKNOWN_STORE). */
 export const UNKNOWN_STORE = "Unknown store";
@@ -450,7 +472,8 @@ export type WaitingReceipts =
 export type BillDetail =
   OlderServer<S["BillDetail"],
       "by_month_day" | "txn_category" | "companions" | "fee_total"
-      | "merchants">;
+      | "merchants" | "loan_account_id" | "loans" | "loan_part">;
+export type LoanChoice = OlderServer<S["LoanChoice"], "prefill">;
 export type Companion = S["Companion"];
 export type LedgerFit =
   OlderServer<S["LedgerFit"], "cycle_days" | "hits" | "by_month_day">;
@@ -510,16 +533,20 @@ export type RetirementData =
 export type DebtRow =
   OlderServer<S["DebtRow"], "apr_default" | "min_default" | "estimated"
                             | "payment_reported" | "due_now" | "origin"
-                            | "min_basis" | "rate_needed">;
+                            | "min_basis" | "rate_needed" | "payment"
+                            | "payment_source" | "payment_from"
+                            | "payment_note" | "same_payment">;
 export type DebtSchedule = OlderServer<S["DebtSchedule"], "finishes">;
 export type DebtPlan =
   Omit<OlderServer<S["DebtPlan"], "saves_vs_minimums" | "alt_extra_interest"
                                   | "overrides" | "paid_in_full"
-                                  | "alt_same_path">,
+                                  | "alt_same_path" | "paying_line"
+                                  | "loan_name_note">,
        "debts" | "plan" | "alt" | "minimums">
   & { debts: DebtRow[]; plan: DebtSchedule; alt: DebtSchedule;
       minimums: DebtSchedule };
 export type DebtPlanSave = S["DebtPlanSave"];
+export type DebtSamePaymentAnswer = S["DebtSamePaymentAnswer"];
 export type DebtMethod = S["DebtPlan"]["method"];
 
 export type Batch =
@@ -1370,9 +1397,15 @@ export function makeClient(baseUrl: string, token: string,
       req<ActivityPage>("/api/activity"
         + (Object.keys(params).length
           ? "?" + new URLSearchParams(params) : "")),
-    todayFull: (date?: string) =>
-      req<TodayFull>("/api/today/full"
-        + (date ? `?date=${encodeURIComponent(date)}` : "")),
+    // byPerson (Budget, while by person is shown) adds each person's part
+    // of what the month spent (`by_person`; an older server sends none)
+    todayFull: (date?: string, byPerson = false) => {
+      const q = new URLSearchParams();
+      if (date) q.set("date", date);
+      if (byPerson) q.set("by", "person");
+      const qs = q.toString();
+      return req<TodayFull>("/api/today/full" + (qs ? `?${qs}` : ""));
+    },
     // how close the cash forecast has landed (specs/forecast-grading.md);
     // an older server has neither door, and the phone offers no panel
     forecastScore: () => req<ForecastScorePanel>("/api/today/forecast-score"),
@@ -1453,16 +1486,32 @@ export function makeClient(baseUrl: string, token: string,
     // the saved pin is not that account (the web's)
     accounts: () => req<AccountsData>("/api/accounts"),
     // `month` (YYYY-MM) reads a past month's paid/received per bill
-    bills: (month?: string) =>
-      req<BillsData>(month ? `/api/bills?month=${month}` : "/api/bills"),
+    // `person` (an id or "shared") lists only the bills with a payment of
+    // theirs this month, each with that person's part of what it paid
+    bills: (month?: string, person?: string) => {
+      const qs = [month ? `month=${month}` : "",
+                  // income=1: income rows too, each with that person's part
+                  person ? `person=${encodeURIComponent(person)}&income=1`
+                    : ""]
+        .filter(Boolean).join("&");
+      return req<BillsData>(qs ? `/api/bills?${qs}` : "/api/bills");
+    },
     reportNetworth: () => req<NetWorthReport>("/api/reports/networth"),
     reportFees: () => req<FeesReport>("/api/reports/fees"),
     reportSpending: () => req<SpendingReport>("/api/reports/spending"),
     reportCashflow: () => req<CashflowReport>("/api/reports/cashflow"),
+    // one year's income by person, with the year's paycheck series and
+    // the question that says whose pay each is; no year is the current one
+    cashflowPeople: (year?: number) =>
+      req<S["CashflowPeople"]>("/api/reports/cashflow/people"
+                               + (year ? `?year=${year}` : "")),
     reportCashflowFlow: (range: FlowKey) =>
       req<FlowPeriod>(`/api/reports/cashflow/flow?range=${range}`),
-    reportSpendingWindow: (range: FlowKey) =>
-      req<SpendingWindow>(`/api/reports/spending/window?range=${range}`),
+    // byPerson (while by person is shown) adds each person's part of the
+    // window's figures (`by_person`; an older server sends none)
+    reportSpendingWindow: (range: FlowKey, byPerson = false) =>
+      req<SpendingWindow>(`/api/reports/spending/window?range=${range}`
+        + (byPerson ? "&by=person" : "")),
     reportIncomeWindow: (range: FlowKey) =>
       req<IncomeWindow>(`/api/reports/income/window?range=${range}`),
     reportCashCosts: () => req<CashCostsReport>("/api/reports/cash-costs"),
@@ -1749,6 +1798,114 @@ export function makeClient(baseUrl: string, token: string,
           headers: { "Content-Type": "application/json" },
           body: "{}",
         }),
+    // ---- the people the household's money is for ----
+    // not logins: a child is a person with no login; anything given to
+    // nobody is Shared, which is never a person
+    people: () => req<People>("/api/people"),
+    personAdd: (name: string) =>
+      req<S["PersonSaved"]>("/api/people", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }) }),
+    personEdit: (id: string, edit: { name?: string; colour?: string }) =>
+      req<S["PersonSaved"]>(`/api/people/${encodeURIComponent(id)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(edit) }),
+    peopleOrder: (ids: string[]) =>
+      req<S["PeopleSaved"]>("/api/people/order", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids }) }),
+    personArchive: (id: string, archived: boolean) =>
+      req<S["PersonSaved"]>(`/api/people/${encodeURIComponent(id)}/`
+        + (archived ? "archive" : "unarchive"), {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: "{}" }),
+    personRemove: (id: string) =>
+      req<S["PersonRemoved"]>(`/api/people/${encodeURIComponent(id)}`, {
+        method: "DELETE" }),
+    // one role change, a swap, or a dry run of either: every value is
+    // copied from role_timeline or typed (specs/person-attribution.md)
+    peopleRoleChange: (body: RoleChange) =>
+      req<S["PeopleRolesSaved"]>("/api/people/roles", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body) }),
+    // every account that can have a person, with its state (a person,
+    // Shared on purpose, or not answered yet); {shown: false} below two
+    peopleAccounts: () => req<S["PeopleAccounts"]>("/api/people/accounts"),
+    // whose an account's charges are (a person's id, or null for Shared),
+    // for its whole linked group; `count` false saves without counting
+    accountPersonSet: (id: string, member: string | null, count = true) =>
+      req<S["AccountPersonSet"]>(
+        `/api/accounts/${encodeURIComponent(id)}/person`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(count ? { member: member ?? "shared" }
+          : { member: member ?? "shared", count: false }) }),
+    // every card user the bank named on a card the household counts, by
+    // letter (never by name), named or not; {shown: false} below two
+    peopleCardUsers: () =>
+      req<S["PeopleCardUsers"]>("/api/people/card-users"),
+    // who a card user is (a person's id, or null for Shared), once for
+    // the card: any copy of a linked card answers for all of it
+    cardUserSet: (accountId: string, token: string, member: string | null) =>
+      req<S["CardUserSet"]>("/api/people/card-users", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_id: accountId, token,
+                               member: member ?? "shared" }) }),
+    // every Amazon account the household's orders came from, named or
+    // not; {shown: false} below two
+    peopleAmazonAccounts: () =>
+      req<S["PeopleAmazonAccounts"]>("/api/people/amazon-accounts"),
+    // whose an Amazon account is (a person's id, or null for Shared):
+    // every charge matched to one of its orders follows it
+    // `starts` (Y-M-D): the answer holds for the orders from that day;
+    // null for every order (a saved day is cleared)
+    amazonAccountSet: (account: string, member: string | null,
+                       starts: string | null = null, version?: string) =>
+      req<S["AmazonAccountSet"]>("/api/people/amazon-accounts", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account, member: member ?? "shared",
+                               starts, version }) }),
+    // whose a charge (or one split line) is: one person, Shared (member
+    // null), or parts in percent the server holds to exactly 100
+    txnPeopleSet: (id: string, edit: { member?: string | null;
+                                       people?: SharePart[]; line?: number }) =>
+      req<S["TxnPeopleSet"]>(
+        `/api/transactions/${encodeURIComponent(id)}/people`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(edit) }),
+    // drop the hand edit: the household's rules decide again
+    txnPeopleClear: (id: string, line = 0) =>
+      req<S["TxnPeopleSet"]>(
+        `/api/transactions/${encodeURIComponent(id)}/people`
+        + (line ? `?line=${line}` : ""), { method: "DELETE" }),
+    // the store and category rules; empty below two people
+    peopleRules: () => req<S["PeopleRules"]>("/api/people/rules"),
+    // set one rule (one per store or category): `dry_run` saves nothing
+    // and answers how many past charges the change would move; `enabled`
+    // false counts a pause or a delete the same way
+    peopleRuleSet: (body: { kind: "merchant" | "category"; key: string;
+                            people: SharePart[]; enabled?: boolean;
+                          // an edit: the listed rule's version; an add: new
+                          version?: string; new?: boolean;
+                            dry_run?: boolean }) =>
+      req<S["PeopleRuleSaved"]>("/api/people/rules", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body) }),
+    // `version` as listed: a rule changed since is refused 409
+    peopleRuleEnabled: (id: string, enabled: boolean, version: string) =>
+      req<S["PeopleRuleSaved"]>(
+        `/api/people/rules/${encodeURIComponent(id)}/enabled`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled, version }) }),
+    // the person has seen why a merge turned the rule off
+    peopleRuleSeen: (id: string) =>
+      req<S["PeopleRuleSaved"]>(
+        `/api/people/rules/${encodeURIComponent(id)}/seen`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: "{}" }),
+    peopleRuleDelete: (id: string, version: string) =>
+      req<S["PeopleRuleSaved"]>(
+        `/api/people/rules/${encodeURIComponent(id)}`
+        + `?version=${encodeURIComponent(version)}`, { method: "DELETE" }),
     // ---- household members + invites ----
     members: () =>
       // what each person receives: the owner gets every member's,
@@ -1963,13 +2120,22 @@ export function makeClient(baseUrl: string, token: string,
     // applies them before its cap answers over every merchant; one that
     // ignores them still gets `order`, and the screen filters what came back.
     merchantCatalog: (q = "", order: "count" | "alpha" = "count",
-                      opts: { sort?: string; filter?: string; limit?: number } = {}) =>
+                      opts: { sort?: string; filter?: string; limit?: number;
+                              picker?: boolean; person?: string } = {}) =>
       req<MerchantCatalog>("/api/merchants/catalog?q=" + encodeURIComponent(q)
                            + "&order=" + order
                            + (opts.sort ? "&sort=" + encodeURIComponent(opts.sort) : "")
                            + (opts.filter && opts.filter !== "all"
                               ? "&filter=" + encodeURIComponent(opts.filter) : "")
-                           + (opts.limit ? "&limit=" + opts.limit : "")),
+                           + (opts.limit ? "&limit=" + opts.limit : "")
+                           // a type-ahead: names only, no merge offers or
+                           // renames built (an older server ignores it and
+                           // answers the same shape in full)
+                           + (opts.picker ? "&picker=1" : "")
+                           // a person's id or "shared": only the stores they
+                           // spent at over the last 13 months
+                           + (opts.person ? "&person="
+                              + encodeURIComponent(opts.person) : "")),
     merchantDetail: (display: string) =>
       req<MerchantDetail>("/api/merchants/detail?display="
                           + encodeURIComponent(display)),
@@ -2041,6 +2207,14 @@ export function makeClient(baseUrl: string, token: string,
           ? "?" + new URLSearchParams(params) : "")),
     debtPlanSave: (body: DebtPlanSave) =>
       req<DebtPlan>("/api/debt-plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    // "Two bills pay this loan — same payment?": true keeps the larger,
+    // false counts them all, null takes the answer back
+    debtSamePayment: (body: DebtSamePaymentAnswer) =>
+      req<DebtPlan>("/api/debt-plan/same-payment", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -2122,11 +2296,20 @@ export function makeClient(baseUrl: string, token: string,
             /** why capital and net assets differ, the server's sentences
              *  (absent from an older server) */
             reconcile?: string[];
-            capital_gap?: number }>(
+            capital_gap?: number;
+            /** owner transfers waiting for an answer (absent from an
+             *  older server) */
+            questions?: number }>(
         `/api/business/entities/${encodeURIComponent(id)}/balance-sheet`),
     entityEquity: (id: string) =>
       req<{ movements: { id: string; kind: string; amount: number;
-              date: string | null; form: string | null }[];
+              date: string | null; form: string | null;
+              /** the transfer this one recorded by hand may be, as a
+               *  question (absent from an older server) */
+              pairing?: S["OwnerPairing"] | null;
+              /** why capital leaves this movement out, in the server's
+               *  words, or null (absent from an older server) */
+              not_counted?: string | null }[];
             capital: Capital;
             /** owner money moved in or out, offered as a contribution or
              *  a draw (absent from an older server) */
@@ -2134,8 +2317,19 @@ export function makeClient(baseUrl: string, token: string,
         `/api/business/entities/${encodeURIComponent(id)}/equity`),
     equityRecord: (id: string, body: { kind: string; amount: number;
                      date: string; form?: string }) =>
-      req<unknown>(
+      req<S["EquityMovement"]>(
         `/api/business/entities/${encodeURIComponent(id)}/equity`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+    // whether a movement recorded by hand is the same money as the owner
+    // transfer it is taken to be; `expect` is the state the person saw
+    equityPairingAnswer: (id: string, movementId: string,
+                          body: S["PairingAnswer"]) =>
+      req<S["PairingAnswered"]>(
+        `/api/business/entities/${encodeURIComponent(id)}/equity/${
+          encodeURIComponent(movementId)}/pairing`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
@@ -2660,6 +2854,22 @@ export function makeClient(baseUrl: string, token: string,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key, count_as, name }),
       }),
+    // whether one paycheck series is a person's job pay with Social
+    // Security withheld ("none" forgets it) — the web's paycheckSeriesAnswer
+    // A grouped row sends back the members it showed, so the answer
+    // covers only the checks the person saw (specs/w2-wages.md)
+    paycheckSeriesAnswer: (key: string,
+                           answer: "primary" | "spouse" | "no" | "joint"
+                                   | "none",
+                           members?: string[], year?: number) =>
+      req<S["PaycheckSeriesAnswered"]>("/api/business/paycheck-series", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        // the year rides along only from a view of one year's series
+        body: JSON.stringify({ key, answer,
+                               ...(members?.length ? { members } : {}),
+                               ...(year ? { year } : {}) }),
+      }),
     billsToggle: (payee: string, disabled: boolean) =>
       req<{ ok: boolean; disabled: boolean }>("/api/bills/toggle", {
         method: "POST",
@@ -2897,6 +3107,15 @@ export function makeClient(baseUrl: string, token: string,
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ parts }),
+        }),
+    // the same door with dry_run: the server checks the parts and names
+    // the lines whose people the save would drop, saving nothing
+    txnSplitPreview: (txnId: string, parts: SplitPart[]) =>
+      req<S["SplitSaved"]>(
+        `/api/transactions/${encodeURIComponent(txnId)}/split`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ parts, dry_run: true }),
         }),
     txnSplitClear: (txnId: string) =>
       req<S["SplitSaved"]>(

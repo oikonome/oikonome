@@ -66,5 +66,70 @@ class PrimaryCheckingPickTests(unittest.TestCase):
                          (None, None, False, False))
 
 
+class TheLedgerHeaderNamesOnlyAChosenChecking(unittest.TestCase):
+    """The ledger's header calls one account the household's checking.
+    The Today checklist asks "Pick your primary checking" until a live pin
+    exists, so the header must not name the forecast's fall-through guess
+    as settled — least of all a balance-less row kept for its history (a
+    closed account's import): it says what Today says instead."""
+
+    def setUp(self):
+        self.conn = make_db()
+        write_config(self.conn)
+        self.conn.execute(
+            "INSERT INTO accounts (id,name,type,subtype) VALUES "
+            "('old','Old Checking (closed)','depository','checking')")
+
+    def tearDown(self):
+        self.conn.close()
+
+    def _header(self, cfg):
+        from oikonome.web import api_accounts
+        return api_accounts.ledger_checking(self.conn, cfg)
+
+    def test_with_no_live_pin_the_header_asks_as_today_does(self):
+        # the pinned account's bank went away: the pin anchors nothing, and
+        # the forecast falls through to a balance-less history row
+        self.conn.execute("UPDATE items SET aggregator='plaid', "
+                          "status='archived' WHERE id='it1'")
+        cfg = {"checking_account_id": "chk"}
+        self.assertEqual(forecast.checking_pick(self.conn, cfg)[0], "old")
+        self.assertEqual(self._header(cfg),
+                         (None, "Pick your primary checking"))
+
+    def test_an_unpinned_guess_is_not_named_either(self):
+        self.assertEqual(self._header({}),
+                         (None, "Pick your primary checking"))
+
+    def test_a_live_pin_names_the_account_the_forecast_starts_from(self):
+        self.assertEqual(self._header({"checking_account_id": "chk"}),
+                         ("chk", None))
+
+    def test_a_live_pin_nobody_gave_a_balance_is_still_the_one_named(self):
+        """Today then asks for that account's balance; the header names it
+        with "balance not set", never the history row the walk fell to."""
+        self.conn.execute("UPDATE accounts SET balance_current=NULL, "
+                          "balance_available=NULL WHERE id='chk'")
+        self.assertEqual(self._header({"checking_account_id": "chk"}),
+                         ("chk", None))
+
+    def test_a_live_pin_without_a_balance_is_named_beside_one_with(self):
+        """The household chose the pin; the walk may start elsewhere while
+        the pin has no balance, but the header never names an account the
+        household did not choose."""
+        self.conn.execute(
+            "INSERT INTO accounts (id,item_id,name,type,subtype,"
+            "balance_current,balance_available) VALUES "
+            "('chk2','it1','Small Checking','depository','checking',"
+            "NULL,NULL)")
+        cfg = {"checking_account_id": "chk2"}
+        self.assertEqual(forecast.checking_pick(self.conn, cfg)[0], "chk")
+        self.assertEqual(self._header(cfg), ("chk2", None))
+
+    def test_no_checking_at_all_names_nothing_and_asks_nothing(self):
+        self.conn.execute("DELETE FROM accounts WHERE type='depository'")
+        self.assertEqual(self._header({}), (None, None))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -135,3 +135,17 @@ taken out. Refunds from a shop stay income.
 A bounced payment that counted as spending and its return both stay in
 the month, so the net is right without pairing them; linking the return
 to the payment as money back takes both out, as for any reimbursement.
+
+## Job pay with Social Security withheld
+
+Beside the household's word on whether a payer is paychecks, the
+settings hold one answer per paycheck SERIES (`series_key`: a payer's
+deposits into one account under one bank description):
+`paycheck_ss_withheld`, `{series key: "primary" | "spouse" | "no" |
+"joint"}` — that person's job pay with Social Security withheld, not
+such pay, or two people's pay in one deposit. The self-employment
+estimate reads it (`specs/business-books.md`, "This year's pay with
+Social Security withheld") and so does income by person
+(`specs/person-attribution.md`, "Income by person"); it is set through
+`POST /api/business/paycheck-series`. The income kinds above never read
+it.

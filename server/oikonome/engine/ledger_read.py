@@ -165,7 +165,16 @@ SPECS: dict[str, dict[str, dict]] = {
         "account_ids": {"type": "ids",
                         "description": "Account ids from get_overview."},
         "owner": {"type": "string", "max_len": TEXT_MAX,
-                  "description": "An owner label as get_overview returns it."},
+                  "description": "One owner: a name as get_overview or a "
+                                 "row returns it, or Shared. Once the "
+                                 "household lists people this needs both "
+                                 "start_date and end_date, at most 366 "
+                                 "days apart, and the totals and groupings "
+                                 "count each matched row whole: a charge "
+                                 "divided between people counts in full, "
+                                 "not as this owner's part "
+                                 "(divided_rows_counted_whole says how "
+                                 "many such rows matched)."},
         "min_amount": {"type": "number", "min": 0, "max": AMOUNT_MAX,
                        "description": "Smallest transaction size, ignoring "
                                       "sign."},
@@ -312,6 +321,9 @@ def _accounts(conn, tenant: str) -> list[dict]:
     ranges = data.account_date_ranges(conn)
     synced = {c["id"]: c["last_sync_at"]
               for c in integrations.connection_freshness(conn)}
+    # an account's owner is its person once the household has people,
+    # else its owner label
+    whose = data.account_owner_words(conn)
     out = []
     for a in data.accounts_detail(conn, counts=False):
         typ, _, sub = (a.get("kind") or "/").partition("/")
@@ -331,7 +343,9 @@ def _accounts(conn, tenant: str) -> list[dict]:
             "balance_as_of": synced.get(a.get("item_id")),
             "first_transaction_date": _iso(first),
             "last_transaction_date": _iso(last),
-            "owner": clean_text(a.get("owner")) or None,
+            "owner": clean_text(a.get("owner") if whose is None
+                                else whose.get(a["id"])) or None,
+            "_by_person": whose is not None,
             "counted": a["id"] not in shadow,
         })
         # why the money figures leave this account's rows out, if they do
@@ -359,7 +373,9 @@ def get_overview(conn, args: dict) -> dict:
                 for a in _accounts(conn, tenant)]
     return {"as_of": _today(conn).isoformat(), "currency": CURRENCY,
             "accounts": accounts,
-            "owners": [clean_text(o) for o in data.list_owners(conn)]}
+            # every owner a row or an account may print, so each can be
+            # asked by: former members and "Shared" once people are shown
+            "owners": [clean_text(o) for o in data.printed_owners(conn)]}
 
 
 # ---- search_transactions -----------------------------------------------------------
@@ -407,6 +423,35 @@ def _as_stored(value: str, stored) -> list[str]:
     return list(dict.fromkeys(hits)) or [value]
 
 
+def _row_owners(conn, ids) -> dict[str, str | None]:
+    """Whose each row is, as its `owner`, once the household has people:
+    the person's name, "Shared", or — for a charge divided between people
+    — each of them with their percent; a split charge whose lines differ
+    names everyone its lines do."""
+    from ..web import data
+    from . import attribution
+
+    def name(p):
+        return p["name"] if p["member"] else data.SHARED_OWNER
+
+    def words(parts):
+        if len(parts) == 1:
+            return name(parts[0])
+        # two decimals, as the row's own words print a percent
+        return ", ".join(f"{round(p['pct'], 2):g} % {name(p)}"
+                         for p in parts)
+
+    out = {}
+    for tid, a in attribution.row_people(conn, ids).items():
+        if a["parts"]:
+            out[tid] = words(a["parts"])
+        else:
+            out[tid] = ", ".join(dict.fromkeys(
+                name(p) for ln in a.get("lines") or () for p in ln["parts"]
+            )) or None
+    return out
+
+
 def _merchant_names(conn, value: str) -> list[str]:
     from ..web import data
     # the longest word left after the cut is in every spelling of the name
@@ -437,7 +482,7 @@ def search_transactions(conn, args: dict) -> dict:
                 f"unknown account id '{unknown[0][:40]}' (get_overview "
                 "lists this household's accounts)")
         picked = tuple(by_opaque[i]["_stored"] for i in a["account_ids"])
-    owners = (tuple(_as_stored(a["owner"], data.list_owners(conn)))
+    owners = (tuple(_as_stored(a["owner"], data.printed_owners(conn)))
               if a.get("owner") else None)
     merchants = (tuple(_merchant_names(conn, a["merchant"]))
                  if a.get("merchant") else None)
@@ -449,13 +494,18 @@ def search_transactions(conn, args: dict) -> dict:
         amount_min=lo, amount_max=hi, direction=a.get("direction"),
         spending_only=bool(a.get("spending_only")))
     limit, offset = a.get("limit") or LIMIT_DEFAULT, a.get("offset") or 0
-    rows, total, _sum, _amz, spend, _hits = data.search_transactions(
-        conn, a.get("query") or "",
-        date_from=start.isoformat() if start else None,
-        date_to=end.isoformat() if end else None,
-        category=category, per_page=limit, offset=offset,
-        scope="all", flows=True, groups=a.get("_top", TOP_MERCHANTS) or 10_000,
-        narrow=narrow)
+    try:
+        rows, total, _sum, _amz, spend, _hits = data.search_transactions(
+            conn, a.get("query") or "",
+            date_from=start.isoformat() if start else None,
+            date_to=end.isoformat() if end else None,
+            category=category, per_page=limit, offset=offset,
+            scope="all", flows=True,
+            groups=a.get("_top", TOP_MERCHANTS) or 10_000, narrow=narrow)
+    except data.OwnerFilterError as e:
+        # an owner the household's people cannot answer, or one asked
+        # over no stated range: refused in words, before any row is read
+        raise ToolInputError(str(e)) from None
     fl = spend.get("flows") or {}
     groups = spend.get("groups") or {}
     rows = [dict(r) for r in rows]
@@ -464,6 +514,11 @@ def search_transactions(conn, args: dict) -> dict:
     held = {r["id"]: r["account_id"] for r in conn.execute(
         "SELECT id, account_id FROM transactions WHERE id = ANY(%s)",
         ([r["id"] for r in rows],))} if rows else {}
+    # a row's owner is whose it is once the household has people, else
+    # its owner label
+    by_person = bool(accounts) and accounts[0]["_by_person"]
+    row_owner = (_row_owners(conn, [r["id"] for r in rows])
+                 if by_person and rows else {})
     out_rows = []
     for r in rows:
         key = r.get("category_override") or r.get("category_key") or "?"
@@ -477,7 +532,8 @@ def search_transactions(conn, args: dict) -> dict:
             "category_label": clean_text(categories.display_label(key)),
             "account": clean_text(r.get("account")),
             "account_id": acct["id"] if acct else None,
-            "owner": clean_text(r.get("owner")) or None,
+            "owner": clean_text(row_owner.get(r["id"]) if by_person
+                                else r.get("owner")) or None,
             "pending": bool(r.get("pending")),
             "counts_as_spending": bool(r.get("counts_as_spend")),
             "note": clean_text(r.get("note")) or None,
@@ -523,6 +579,17 @@ def search_transactions(conn, args: dict) -> dict:
                      f"the matched rows: {' and '.join(why)}. They are "
                      "listed, but a zero total does not mean they cost "
                      "nothing.")
+    if "owner_divided" in spend:
+        divided = int(spend["owner_divided"])
+        result["divided_rows_counted_whole"] = divided
+        if divided:
+            notes.append(
+                f"{divided} of the matched rows "
+                f"{'is' if divided == 1 else 'are'} divided between people "
+                "(by percent, or split into lines that are different "
+                "people's) and counted whole in the totals and groupings, "
+                "so those figures are more than this owner's own part and "
+                "the same rows count again under each other name.")
     cov = _coverage_note(start, scope)
     if cov:
         result["coverage_note"] = cov

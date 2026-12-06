@@ -45,7 +45,7 @@ from collections import defaultdict
 
 from ..engine.compat import MAX_AMOUNT, as_date, jsonb, strip_nul
 from . import heartbeat
-from .base import MERCHANT_NAME_ON_CONFLICT
+from .base import MAX_DESCRIPTOR, MERCHANT_NAME_ON_CONFLICT
 
 # items.aggregator for every plan-CSV item, whatever the provider slug
 AGGREGATOR = "plan_csv"
@@ -337,8 +337,10 @@ def import_csv(conn, plan: str, text: str, balance: float | None = None,
             tid = _txn_id(provider, plan, r, occ[k])
             amt = r["amount"] or 0.0
             cat = "TRANSFER_IN" if amt >= 0 else "TRANSFER_OUT"  # both spend-excluded
-            name = f"{plan_name}: {r['type']}" + (
-                f" ({r['fund']})" if r["fund"] else "")
+            # cut as the shared upsert cuts every other door's name: this
+            # door writes its rows itself, from cells the CSV sent
+            name = (f"{plan_name}: {r['type']}" + (
+                f" ({r['fund']})" if r["fund"] else ""))[:MAX_DESCRIPTOR]
             # Engine-wide Plaid sign convention: positive = money OUT.
             # A plan CSV is positive = money into the plan, so flip
             # (raw preserves the original for _retirement_pl / _security).
@@ -362,7 +364,8 @@ def import_csv(conn, plan: str, text: str, balance: float | None = None,
                                     THEN 1 ELSE 0 END,
                        raw=EXCLUDED.raw""",
                 (tid, aid, as_date(r["date"]), -amt, name, institution,
-                 cat, "PLAN_" + r["type"].upper().replace(" ", "_"),
+                 cat, ("PLAN_" + r["type"].upper().replace(" ", "_"))[
+                     :MAX_DESCRIPTOR],
                  jsonb(r)))
             inserted += 1
             pushed_ids.append(tid)

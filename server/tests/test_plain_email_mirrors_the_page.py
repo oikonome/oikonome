@@ -2,8 +2,8 @@
 the same money-map rows with the same words beside them (Today's pace
 basis, the one bills-still-due figure), the recent rows in the page's
 order, the non-monthly bills on a line of their own, and "×" for a count.
-It used to print its own table — "Fixed bills (info) posted / awaiting /
-month cash" and expected-basis deltas — that stated a different bills
+It never prints a table of its own — "Fixed bills (info) posted / awaiting /
+month cash" and expected-basis deltas — that states a different bills
 figure and different row figures from the HTML beside it. Figures are
 invented."""
 

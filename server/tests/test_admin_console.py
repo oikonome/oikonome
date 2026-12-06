@@ -196,8 +196,8 @@ class CreateInstanceRaceTests(_Base):
     """Provisioning an instance is a check ("no account for this address")
     followed by three inserts. Two submits for one address — a double
     click, or the person signing up at the same moment — must not both
-    pass the check: the loser used to hit the users.email unique index
-    with a 500 after its tenant had already been committed, leaving an
+    pass the check: the loser would hit the users.email unique index
+    with a 500 after its tenant is already committed, leaving an
     ownerless household that every sweep then visits for good."""
 
     def test_a_double_submit_makes_one_household_and_no_error(self):

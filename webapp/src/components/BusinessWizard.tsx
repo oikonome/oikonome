@@ -22,6 +22,7 @@ import { api, errText, kindIs, type BusinessSummary } from "../api/client";
 import { patchQuery, SETTINGS_SAVES, saveSettings } from "../api/cache";
 import { bizWizardEntryStep } from "../bizmath";
 import { isOwner } from "../role";
+import { useSingleFlight } from "../useSingleFlight";
 import { openPlaidHostedLink, plaidLinkOutcome } from "./ConnectHub";
 import DemoLock from "./DemoLock";
 import { bankAwaitsConfirm, CONFIRM_TO_CONNECT, VerifyEmailCard }
@@ -214,6 +215,7 @@ export default function BusinessWizard({ resume, onDone, onCancel }: {
     },
     onError: fail,
   });
+  const addAcctOnce = useSingleFlight(addAcct);
 
   // Connect the real bank. The manual form below makes a placeholder — a
   // container with no feed — and a label like "Business account not
@@ -438,7 +440,7 @@ export default function BusinessWizard({ resume, onDone, onCancel }: {
                 </select>
               </label>
               <button disabled={busy || !newName.trim()}
-                      onClick={() => addAcct.mutate()}>
+                      onClick={() => addAcctOnce()}>
                 {addAcct.isPending ? "adding…" : "Add account"}</button>
             </div>
           </div>

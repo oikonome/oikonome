@@ -115,7 +115,17 @@ def _budget_rows(bills_posted: float, bills_planned: float, bills_note: str,
         row("Envelopes", envelopes["drawn"], envelopes["cap"],
             over=envelopes["overflow"] > 0.5 or None,
             note=envelopes["note"])
-    for key, name in (("food", "Food"), ("other", "Everything else")):
+    one = buckets.get("variable")
+    if one is not None:
+        # a one-number plan: one bar, all everyday spending against the
+        # one number — never a Food bar
+        from ..engine.budget import ONE_NUMBER_LABEL, ONE_NUMBER_MIXED_LABEL
+    beside = one is not None and bool(buckets.get("variable_beside"))
+    if one is not None and not beside:
+        row(ONE_NUMBER_LABEL, one.get("actual") or 0,
+            one.get("month_budget") or 0)
+    for key, name in ((("food", "Food"), ("other", "Everything else"))
+                      if one is None or beside else ()):
         b = buckets.get(key) or {}
         actual = b.get("display_actual", b.get("actual", 0)) or 0
         plan = b.get("month_budget", 0) or 0
@@ -127,6 +137,9 @@ def _budget_rows(bills_posted: float, bills_planned: float, bills_note: str,
         row(name, actual, plan)
         for c in b.get("children") or []:
             row(c["name"], c.get("actual") or 0, c.get("month_budget") or 0)
+    if beside:
+        row(ONE_NUMBER_MIXED_LABEL, one.get("actual") or 0,
+            one.get("month_budget") or 0)
     for c in children:
         row(c["name"], c.get("actual") or 0, c.get("month_budget") or 0)
     for e in sorted(pinned, key=lambda e: (-(e.get("cap") or 0),
@@ -424,6 +437,15 @@ def month_mail_context(d: dict, year: dict, y: int, m: int,
                          "— no budget was set for this month, so there is no "
                          "verdict. Set one on the Budget page and next month's "
                          "card will judge it.")
+    elif d.get("budget_mode") == "one_number":
+        # one number: over it or not, in the month's own words
+        va_, vb_ = d.get("variable_actual") or 0, d.get("variable_budget") or 0
+        month_name = f"{dt.date(y, m, 1):%B}"
+        variable_line = (
+            f'<b class="neg">Over by {_money(variance)}</b> in {month_name}: '
+            f"spent <b>{_money(va_)}</b> of {_money(vb_)}."
+            if round(variance) >= 1 else
+            f"Spent <b>{_money(va_)}</b> of {_money(vb_)} in {month_name}.")
     else:
         variable_line = _variable_line(d.get("variable_actual") or 0,
                                        d.get("variable_budget") or 0,
@@ -621,6 +643,11 @@ def build_monthly(conn, today: dt.date) -> tuple[str, str, str]:
     verdict, variance = d["verdict"], d["variance"]
     if d.get("budget_set") is False or not verdict:
         subject = f"{ctx['label']} report card: no budget set"
+    elif d.get("budget_mode") == "one_number":
+        subject = (f"{ctx['label']} report card: "
+                   + (f"over by {_money(variance)}" if round(variance) >= 1
+                      else f"spent {_money(d.get('variable_actual') or 0)} "
+                           f"of {_money(d.get('variable_budget') or 0)}"))
     else:
         subject = (f"{ctx['label']} report card: {verdict_phrase(verdict)} "
                    f"({'+' if variance >= 0 else ''}{_money(variance)})")
@@ -722,9 +749,13 @@ def year_mail_context(d: dict, year: int) -> dict:
                  "sub": ("last year, for comparison" if prev_net is not None
                          else "income not known for all of last year")}
     ba = d.get("buckets_annual") or {}
-    va = (ba.get("food", {}).get("actual") or 0) + (ba.get("other", {}).get("actual") or 0)
-    vb = ((ba.get("food", {}).get("month_budget") or 0)
-          + (ba.get("other", {}).get("month_budget") or 0))
+    # every budgeted month's everyday spending against its own plan: the
+    # category months' Food and Everything else, and the one-number
+    # months' pool — the bars below, summed
+    va = sum((ba.get(k) or {}).get("actual") or 0
+             for k in ("food", "other", "variable"))
+    vb = sum((ba.get(k) or {}).get("month_budget") or 0
+             for k in ("food", "other", "variable"))
     budgeted = det.get("budgeted_months") or judged
     # the year has no engine verdict of its own; its line states the plain
     # over/under of the sums, with the monthly verdicts counted beside it
@@ -806,6 +837,14 @@ def year_mail_context(d: dict, year: int) -> dict:
             b["children"] = [{"name": c["name"], "actual": c["actual"],
                               "month_budget": c["month_budget"]} for c in kids]
         buckets[k] = b
+    if ba.get("variable"):
+        # the months that ran on one number: their pool is a bar of its
+        # own, beside the category bars in a year that also ran months by
+        # category, so the bars add up to the line above them
+        buckets["variable"] = ba["variable"]
+        buckets["variable_beside"] = any(
+            (ba.get(k) or {}).get("month_budget")
+            or (ba.get(k) or {}).get("actual") for k in ("food", "other"))
     rows = _budget_rows(bills_posted, bills_planned, " · ".join(bits),
                         buckets, [], pinned, envelopes)
     if not budgeted:

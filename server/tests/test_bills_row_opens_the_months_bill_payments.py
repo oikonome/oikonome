@@ -1,8 +1,8 @@
 """The money map's Bills row opens the month's bill payments.
 
 The variable rows (Food, Everything else, a carve-out) open the rows the
-engine counted under `?bucket=`; the Bills row used to be the one label
-with nothing behind it. `bucket_ledger(st, "fixed")` is the fixed bucket's
+engine counted under `?bucket=`, and the Bills row is no exception: no
+label has nothing behind it. `bucket_ledger(st, "fixed")` is the fixed bucket's
 own rows — occurrence-matched payments and envelope swipes — so the Bills
 row on Today, the Month lens and the Year lens drills in like the rest."""
 

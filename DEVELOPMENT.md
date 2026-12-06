@@ -49,7 +49,9 @@ specs/               design notes for shipped features
 # a throwaway Postgres for tests + the dev server
 podman run -d --name oikonome-dev-postgres -p 127.0.0.1:5433:5432 \
   -e POSTGRES_PASSWORD=devpass --log-driver k8s-file --log-opt max-size=50mb \
-  postgres:18-alpine
+  --shm-size=1g postgres:18-alpine
+# (--shm-size: parallel queries and the sharded suite exhaust the 64 MB
+#  default and fail with "could not resize shared memory segment".)
 # (the log driver matters on a journald host: the suite deliberately provokes
 #  ERRORs, and Postgres prints each one with its full STATEMENT to stderr,
 #  which podman's journald driver files at priority err - thousands of SQL

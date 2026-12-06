@@ -27,12 +27,13 @@ import time
 import traceback
 
 import psycopg
+from psycopg_pool import PoolTimeout
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from ..db import tenancy
-from ..engine import budget, ledger_read
+from ..engine import budget, ledger_read, links
 from ..envnum import env_flag
 from . import security, session_user
 
@@ -239,6 +240,26 @@ def _done(method: str, tool: str | None, status, started: float,
               int((time.monotonic() - started) * 1000), token_id)
 
 
+def _settle_settings(tenant_id) -> None:
+    """Read the household's settings once, BEFORE the read-only snapshot,
+    on a checkout of its own: a first read may store the derived starting
+    budget (budget.load_config seeds it once spending has closed a month),
+    the same write opening the app makes, and it cannot be made inside a
+    READ ONLY transaction. Every read inside the snapshot then finds it.
+    The read runs under the tool call's statement limit (SET LOCAL, so the
+    limit ends with this transaction and never rides the pooled
+    connection to its next borrower); passing it raises QueryCanceled,
+    which the call answers as "took too long"."""
+    conn = tenancy.tenant_connect(tenant_id)
+    try:
+        with conn.transaction():
+            conn.execute("SET LOCAL statement_timeout = "
+                         f"{int(ledger_read.STATEMENT_TIMEOUT_MS)}")
+            budget.load_config(conn)
+    finally:
+        conn.close()
+
+
 def _dispatch(user: dict, method: str, params: dict, rid):
     """(reply, tool name or None) for one request."""
     if method == "initialize":
@@ -264,14 +285,10 @@ def _dispatch(user: dict, method: str, params: dict, rid):
         args = ledger_read.parse_args(name, params.get("arguments"))
     except ledger_read.ToolInputError as e:
         return _fail(rid, BAD_PARAMS, str(e)), name
-    conn = tenancy.tenant_connect(user["tenant_id"])
+    conn = None
     try:
-        # the household's settings, read once BEFORE the read-only
-        # snapshot: a first read may store the derived starting budget
-        # (budget.load_config seeds it once spending has closed a month),
-        # the same write opening the app makes, and it cannot be made
-        # inside a READ ONLY transaction. Every read inside then finds it.
-        budget.load_config(conn)
+        _settle_settings(user["tenant_id"])
+        conn = tenancy.tenant_connect(user["tenant_id"])
         with ledger_read.one_snapshot(conn):
             # held to the end of this transaction, so it cannot outlive
             # the call on a pooled connection
@@ -281,6 +298,15 @@ def _dispatch(user: dict, method: str, params: dict, rid):
                 return _fail(rid, SERVER_ERROR,
                              "busy: another request for this household is "
                              "still running — retry in a moment"), name
+            # The accounts the money math ignores (linked copies, hidden
+            # accounts) and the business-entity scope were stamped on the
+            # connection when it was checked out, before this snapshot
+            # began; a link change committed in between would leave the
+            # SQL figures and the rows read here disagreeing. Re-read them
+            # from the snapshot itself. Session values, reset when the
+            # connection goes back to the pool like every checkout's.
+            links.set_shadow_scope(conn)
+            tenancy.set_entity_scope(conn)
             result = ledger_read.TOOLS[name](conn, args)
     except ledger_read.ToolInputError as e:
         return _fail(rid, BAD_PARAMS, str(e)), name
@@ -289,6 +315,10 @@ def _dispatch(user: dict, method: str, params: dict, rid):
         return _fail(rid, SERVER_ERROR,
                      "the search took too long: narrow it (a shorter date "
                      "range, an account or a category) and ask again"), name
+    except PoolTimeout:
+        # a starved pool is the web layer's 503 with Retry-After, as at
+        # every other door
+        raise
     except Exception as e:                               # noqa: BLE001
         # the class and where it was raised, never the message or the
         # traceback's locals: either can carry an argument or a figure
@@ -299,7 +329,8 @@ def _dispatch(user: dict, method: str, params: dict, rid):
         return _fail(rid, INTERNAL, "the tool failed on the server; nothing "
                                     "was changed — try again"), name
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     return _ok(rid, {"content": [{"type": "text",
                                   "text": json.dumps(result)}],
                      "structuredContent": result, "isError": False}), name

@@ -1,8 +1,8 @@
 """Every money-map row on Today reads against where it should be BY
 TODAY, the basis the headline's "more than planned by today" uses. A row
-past its whole month's budget used to say "over by" the budget while the
-row beside it said "more than planned" against the pace, and no row
-figure added up to either headline. Now each judged row says "over pace"
+past its whole month's budget does not say "over by" the budget while the
+row beside it says "more than planned" against the pace, with no row
+figure adding up to either headline. Each judged row says "over pace"
 or "under pace", the figures printed beside the rows add up to the one
 printed beside "Variable spending", and that one is the verdict's own
 variance — including a carve-out that has spent more today than its day's

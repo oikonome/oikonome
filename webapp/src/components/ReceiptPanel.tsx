@@ -6,6 +6,7 @@ import { patchList, patchQueries, removeFromList } from "../api/cache";
 import { forgetParseStart, parseStalled, rankWaiting, useMatchReceipt,
          useUnmatchReceipt, useWaitingReceipts, waitingMatches }
   from "../api/waiting";
+import { prepareReceiptFile } from "../receiptFile";
 import { isViewer } from "../role";
 import { FailedLine, StaleLine } from "./Loaded";
 import SlipNote from "./SlipNote";
@@ -66,8 +67,11 @@ export default function ReceiptPanel({ txnId }: { txnId: string }) {
     qc.invalidateQueries({ queryKey: ["txns"] });
   };
   const upload = useMutation({
-    mutationFn: ({ f, kind }: { f: File; kind: "receipt" | "check" }) =>
-      api.receiptUpload(txnId, f, kind),
+    // shrunk first where the server would refuse it as it is (a camera's
+    // full-size photo, a HEIC); a file that cannot be made to fit is
+    // explained in the line below the buttons instead of uploaded
+    mutationFn: async ({ f, kind }: { f: File; kind: "receipt" | "check" }) =>
+      api.receiptUpload(txnId, await prepareReceiptFile(f), kind),
     // the upload answers with the full list — seed the cache with it, so
     // the new receipt (and its progress bar) is on screen now
     onSuccess: (r) => {

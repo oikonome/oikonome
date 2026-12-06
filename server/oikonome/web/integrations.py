@@ -135,8 +135,12 @@ def summary(conn, today: dt.date | None = None, *, st: dict | None = None) -> di
     # judges — a ledger that began inside the month may spend only the
     # budget from its first day on, and a monitor reading the whole month
     # here would see room the app says the month never had
-    month_budget = todayview.paced_budget(
-        st, b["food"]["month_budget"] + b["other"]["month_budget"])
+    # (with one number, the number itself: month_status's paced figure)
+    month_budget = (st["variable_budget_paced"]
+                    if st.get("one_number") is not None else
+                    todayview.paced_budget(
+                        st, b["food"]["month_budget"]
+                        + b["other"]["month_budget"]))
 
     # balances: the Accounts page's rows, minus what the page hides
     accounts = []
@@ -200,6 +204,9 @@ def summary(conn, today: dt.date | None = None, *, st: dict | None = None) -> di
         "date": today.isoformat(),
         "version": os.environ.get("OIKONOME_VERSION") or "dev",
         "verdict": st["verdict"],
+        # how the month is budgeted: "categories" or "one_number" (then
+        # `pace` is the one-number sentence and by_bucket has one entry)
+        "budget_mode": st.get("budget_mode") or "categories",
         "pace": day["pace_line"],
         "today": {
             "left": _r2(day["simple"]["left_today"]),
@@ -207,7 +214,10 @@ def summary(conn, today: dt.date | None = None, *, st: dict | None = None) -> di
             "spent": _r2(day["day_spent"]),
             "by_bucket": {label: {"left": _r2(a["left_today"]),
                                   "allowance": _r2(a["today_allowance"])}
-                          for label, a in day["every_tile"]},
+                          for label, a in (
+                              day["allow_tiles"]
+                              if st.get("one_number") is not None
+                              else day["every_tile"])},
         },
         "month": {
             "budget": _r2(month_budget),
@@ -275,11 +285,17 @@ def metrics_text(s: dict) -> str:
     g("spent_today_dollars", "Variable spend posted today.", [({}, t["spent"])])
     g("bucket_left_today_dollars", "Left today, per bucket.",
       [({"bucket": k}, v["left"]) for k, v in t["by_bucket"].items()])
-    g("month_budget_dollars", "The month's variable budget.", [({}, m["budget"])])
+    g("month_budget_dollars",
+      "The month's variable budget; the one number under a one-number budget.",
+      [({}, m["budget"])])
     g("month_spent_dollars", "Variable spend month to date.", [({}, m["spent"])])
-    g("month_expected_dollars", "Variable spend expected by today at plan pace.",
+    g("month_expected_dollars",
+      "Variable spend expected by today at plan pace; the whole number "
+      "under a one-number budget.",
       [({}, m["expected"])])
-    g("month_variance_dollars", "Spent minus expected; positive is over pace.",
+    g("month_variance_dollars",
+      "Spent minus expected; positive is over pace, or over the number "
+      "under a one-number budget.",
       [({}, m["variance"])])
     g("month_fixed_spent_dollars", "Bills paid month to date.", [({}, m["fixed_spent"])])
     g("month_days_left", "Days left in the month, today included.", [({}, m["days_left"])])

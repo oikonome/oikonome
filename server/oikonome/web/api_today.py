@@ -13,8 +13,9 @@ from fastapi import Depends, HTTPException, Query, Request
 from . import data, demoguard
 from ..db import tenancy
 from ..engine import activity as _activity
+from ..engine import people as _people
 from .api_common import (_budgets_set, _category_why, _ck_year, _ck_ym,
-                         _conn, _ser, _stamp_recurring, _today, _user,
+                         _conn, _ser, _stamp_people, _stamp_recurring, _today, _user,
                          router)
 from .fields import Fields, iso_date as _iso_date, json_fields
 from .schemas import documented
@@ -34,17 +35,51 @@ def _paced_from(pace: dict | None) -> str | None:
     return pace["pace_start"].isoformat()
 
 
+def _spent_by_person(conn, st: dict, rows: list[dict]) -> list[dict]:
+    """The Budget page's spent figures by person: variable spending and
+    each plan row's actual (Savings and the plan's excess are no one's),
+    each cut over the very rows this month's run counted in it
+    (budget.bucket_rows), so the people and Shared add up to each printed
+    figure. The plans, caps and pools stay the household's."""
+    from ..engine import attribution, budget
+    b = st["buckets"]
+    figures = {"variable": (round(st["variable_actual"], 2),
+                            list(b["food"]["rows"]) + list(b["other"]["rows"]))}
+    keys = []
+    for i, r in enumerate(rows):
+        got = budget.bucket_rows(st, r["bucket"]) if r.get("bucket") else None
+        if got is None:
+            keys.append(None)
+            continue
+        keys.append(i)
+        figures[i] = (round(r["actual"], 2), got[0])
+    cut = attribution.by_person_rows(conn, figures)
+    order = ["variable", *[k for k in keys if k is not None]]
+    out = []
+    for p in attribution.listing(conn, cut, order):
+        cents = dict(zip(order, p.pop("cents")))
+        out.append({**p, "total": cents["variable"] / 100,
+                    "rows": [cents[k] / 100 if k is not None else None
+                             for k in keys]})
+    return out
+
+
 @router.get("/today/full",
             dependencies=[Depends(limit("engine", 60, 60))])
 @documented(response=TodayFull)
-def today_full(user: dict = Depends(_user()), date: str = ""):
+def today_full(user: dict = Depends(_user()), date: str = "", by: str = ""):
     """Everything the SPA Today page renders — the same gather()+context
     the Jinja page and email use, serialized. Single source preserved.
 
     `date=YYYY-MM-DD` (optional) renders a PAST day: same verdict/plan/
     bucket math as-of that day (gather's historical notion, not a fork),
     with the now-facts — cash forecast, runway, alerts — suppressed
-    (live=False). Out-of-range dates clamp to [first transaction, today]."""
+    (live=False). Out-of-range dates clamp to [first transaction, today].
+
+    `by=person` (the Budget page) adds each person's part of what the
+    month spent (`by_person`), cut over the rows this same run counted."""
+    if by not in ("", "person"):
+        raise HTTPException(400, "by is person or left out")
     from ..engine import budget
     from . import report, todayview
     if date:
@@ -73,6 +108,7 @@ def today_full(user: dict = Depends(_user()), date: str = ""):
         for o in recent:
             o["category_why"] = _category_why(o)
         _stamp_recurring(conn, recent)
+        _stamp_people(conn, recent)
         # "After paying cards and remaining bills" tile:
         # unpaid bill occurrences from now through month end plus the
         # envelope drip the walk would charge — computed in gather()
@@ -80,6 +116,9 @@ def today_full(user: dict = Depends(_user()), date: str = ""):
         # can never disagree. A now-fact, so live-only (None on a
         # past-day view, like the runway itself).
         bills_remaining = st["bills_remaining_month"]
+        rows, total = todayview.today_map(st)
+        spent_by_person = (_spent_by_person(conn, st, rows)
+                           if by and _people.shown(conn) else None)
     finally:
         conn.close()
     day, fc = ctx["day"], ctx["fc"]
@@ -90,6 +129,9 @@ def today_full(user: dict = Depends(_user()), date: str = ""):
         out = {"actual": round(v["actual"], 2),
                "expected": round(v["expected"], 2),
                "month_budget": round(v["month_budget"], 2)}
+        if k == "variable":     # the one-number plan's pool
+            out["paced_budget"] = round(
+                todayview.paced_budget(st, v["month_budget"]), 2)
         if "children" in v:     # food/other: custom-bucket carve-outs
             # `paced_budget`: the share of the budget the month may spend
             # (the whole of it unless the ledger began inside the month) —
@@ -113,8 +155,11 @@ def today_full(user: dict = Depends(_user()), date: str = ""):
 
     scale = st.get("variable_scale")
 
-    rows, total = todayview.today_map(st)
     return {
+        # with by=person and two or more people: each person's part of
+        # the month's spent figures (_spent_by_person); absent otherwise
+        **({"by_person": spent_by_person}
+           if spent_by_person is not None else {}),
         "date": st["today"].isoformat(),
         # back-nav state: is this the live today, where "now" actually is,
         # and how far back the ledger goes (the ‹ button's floor)
@@ -127,6 +172,11 @@ def today_full(user: dict = Depends(_user()), date: str = ""):
         "day_of_month": st["today"].day,
         "days_in_month": st["days_in_month"],
         "verdict": st["verdict"],
+        # how the household budgets, and the one-number month when it is
+        # by one number: the page and the phone pick their view from the
+        # reply their figures come from, never from the settings read
+        "budget_mode": st.get("budget_mode") or "categories",
+        "one_number": st.get("one_number"),
         # which hero face this account shows (simple = the one number;
         # advanced = the full tile/goal anatomy) — the page's toggle
         # writes it back through /api/settings. Page-only: the daily
@@ -139,8 +189,9 @@ def today_full(user: dict = Depends(_user()), date: str = ""):
         "variance": round(st["variance"], 2),
         "tolerance": round(st["tolerance"], 2),
         "variable_actual": round(st["variable_actual"], 2),
-        "variable_budget": round(b["food"]["month_budget"]
-                                 + b["other"]["month_budget"], 2),
+        "variable_budget": round(
+            b["variable"]["month_budget"] if "variable" in b else
+            b["food"]["month_budget"] + b["other"]["month_budget"], 2),
         # the hero's "$X of $Y left": the month's spendable share (the
         # whole month unless the ledger began inside it) and what is left
         # of it — composed once in month_status, read by the web, the app
@@ -168,6 +219,8 @@ def today_full(user: dict = Depends(_user()), date: str = ""):
         # surplus with the plan's own goal put back, the server's figure
         # (forecast.plan_savings_suggestion); null with no income
         "savings_suggested": st.get("savings_suggested"),
+        # the words naming the income that suggestion is measured on
+        "savings_suggested_basis": st.get("savings_suggested_basis"),
         "avg_bills": round(st.get("avg_bills") or 0, 2),
         # the plan line's "to spend": the configured budgets the excess
         # is computed from
@@ -259,7 +312,9 @@ def today_full(user: dict = Depends(_user()), date: str = ""):
         "left_label": day["left_label"],
         "why_chips": day["why_chips"],
         "headroom": day["headroom"],
-        "buckets": {k: bucket(k) for k in ("fixed", "food", "other")},
+        "buckets": {k: bucket(k) for k in ("fixed", "food", "other",
+                                           *(("variable",)
+                                             if "variable" in b else ()))},
         "fixed_unpaid_due": round(b["fixed"].get("unpaid_due") or 0, 2),
         "reasons": st["reasons"],
         # the Why narrative: server-composed once, rendered identically by
@@ -331,6 +386,9 @@ def today_full(user: dict = Depends(_user()), date: str = ""):
                       # a paycheck left out because its money stopped
                       # (todayview.stopped_paychecks_note)
                       "stopped_paychecks_note": ctx["stopped_paychecks_note"],
+                      # money the walk moves that no bill names
+                      # (todayview.counted_note)
+                      "counted_note": ctx["counted_note"],
                       # how close the forecast has landed, in words
                       # (todayview.score_sentences)
                       "score": ctx["forecast_score"],
@@ -481,6 +539,8 @@ def today_glance(request: Request, user: dict = Depends(_user())):
             "days_left": day["days_left"],
             "pace_line": day["pace_line"] or "",
             "chips": day["simple"]["chips"],
+            "budget_mode": st.get("budget_mode") or "categories",
+            "day_line": (day["one_number"] or {}).get("day_line"),
         }
     body["as_of"] = dt.datetime.now(dt.timezone.utc).isoformat(
         timespec="seconds")
@@ -552,6 +612,8 @@ def budget_snapshots(user: dict = Depends(_user())):
         # a saved budget, never the loader's unsaved first-month guess —
         # the backfill refuses to freeze that guess, so it is not offered
         has_budget = budget.budgets_set(conn)
+        # ...and one in use (budget.plan_in_use, the backfill's own gate)
+        plan_ok = has_budget and budget.plan_in_use(cfg, conn)
     finally:
         conn.close()
     from .. import localtime
@@ -576,6 +638,7 @@ def budget_snapshots(user: dict = Depends(_user())):
         food = float(c.get("food_monthly") or 0)
         other = float(c.get("other_monthly") or 0)
         entry = {"y": r["year"], "m": r["month"],
+                 "budget_mode": budget.budget_mode(c),
                  "food_monthly": round(food, 2),
                  "other_monthly": round(other, 2),
                  "variable_budget": round(food + other, 2),
@@ -595,9 +658,7 @@ def budget_snapshots(user: dict = Depends(_user())):
                 entry[k] = round(float(v), 2)
         months.append(entry)
     return {"months": months, "missing": missing,
-            "budget_set": bool(has_budget
-                               and ((cfg.get("food_monthly") or 0) > 0
-                                    or (cfg.get("other_monthly") or 0) > 0))}
+            "budget_set": bool(has_budget and plan_ok)}
 
 
 @router.post("/budget/snapshots/backfill")
@@ -775,8 +836,12 @@ _SERIES_KEYS = ("series", "min", "min_date", "negative_date",
 
 def _series(walk: dict) -> dict:
     """A forecast walk as the reply's Series: the walk's own working keys
-    (its card rows, outflows, charged bills) stay on the server."""
-    return {k: walk[k] for k in _SERIES_KEYS}
+    (its card rows, outflows, charged bills) stay on the server. Its low
+    point is the one the page quotes — the walk without the income it
+    only estimates (todayview.firm_walk); an installed phone prints it
+    beside the notice. The series' points stay the drawn walk's."""
+    from .todayview import firm_walk
+    return {k: firm_walk(walk)[k] for k in _SERIES_KEYS}
 
 
 @router.get("/calendar",
@@ -873,7 +938,7 @@ def calendar_api(user: dict = Depends(_user()), days: int = 35):
                     day = today.isoformat()
             # `name` and `note` are the two halves the clients place apart
             # — a narrow cell cut the joined label mid-word: a card row's
-            # card, and how it is paid ("Harbor card", "paid after payday")
+            # card, and how it is paid ("Harbor card", "projected balance, paid after payday")
             name, note = ((label.split(" — ", 1) + [None])[:2]
                           if kind == "card" else (label, None))
             by_day.setdefault(day, []).append(

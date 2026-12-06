@@ -148,6 +148,10 @@ def gather(conn, *, members: list[dict], base_url: str = "",
     ent_names = {str(r["id"]): r["name"] for r in conn.execute(
         "SELECT id, name FROM business_entity").fetchall()}
     shadows = set(links.shadow_ids(conn))
+    # whose each account is: its person once the household has people,
+    # else its owner label
+    from ..web import data
+    whose = data.account_owner_words(conn)
     rows = conn.execute(
         """SELECT a.id, COALESCE(a.display_name, a.name) AS name,
                   a.official_name, a.type, a.subtype, a.mask, a.owner,
@@ -172,7 +176,8 @@ def gather(conn, *, members: list[dict], base_url: str = "",
             "kind": _kind_words(r["type"], r["subtype"]),
             "type": r["type"] or "",
             "mask": r["mask"] or "",
-            "owner": r["owner"] or "",
+            "owner": ((r["owner"] if whose is None
+                       else whose.get(r["id"])) or ""),
             "balance": r["balance_current"],
             "limit": r["balance_limit"],
             "business": ent_names.get(str(r["entity_id"] or ""), ""),

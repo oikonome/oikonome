@@ -26,7 +26,7 @@ class ShortfallWithoutAPaycheck(unittest.TestCase):
         self.conn = make_db()
         add_txn(self.conn, TODAY - dt.timedelta(days=3), 40.0, "GROCER")
         # a bill far larger than checking, due inside the window
-        add_bill(self.conn, "Harbor Mortgage", 500_000.0,
+        add_bill(self.conn, "Brindlemoor Mortgage", 500_000.0,
                  next_due=TODAY + dt.timedelta(days=3))
 
     def tearDown(self):

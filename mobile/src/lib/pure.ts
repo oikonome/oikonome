@@ -254,7 +254,17 @@ export function resolveFace(o: {
 
 /** A day divider in the ledger, carrying that day's spend. */
 export type DayHead = { kind: "day"; key: string; label: string;
-                        count: number; spent: number };
+                        count: number; of: number; spent: number };
+
+/** A day divider's count: the rows listed, or "2 of 5 transactions
+ *  shown" when the day holds more rows than are listed (the server's
+ *  `day_rows`), so the day's whole spend beside it is never read as the
+ *  sum of the rows under it. The web's TxnTable prints the same words. */
+export function dayHeadCount(count: number, of: number): string {
+  return of > count
+    ? `${count} of ${of} transactions shown`
+    : `${count} transaction${count === 1 ? "" : "s"}`;
+}
 
 /** A ledger row, as far as day grouping cares. */
 type DatedRow = { id: string; date: string };
@@ -280,6 +290,19 @@ export const dayLabel = (iso: string) => {
     + dt.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 };
 
+const AXIS_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
+                     "Sep", "Oct", "Nov", "Dec"];
+
+/** A chart's axis label for a point's ISO key: "MM/DD" for a day, and a
+ *  month ("2041-06") by its short name and two-digit year, "Jun '41", as
+ *  the web chart prints one — "06/41" would read as a day beside a day
+ *  chart's MM/DD, and the month alone ("06") names no year. */
+export function axisDayLabel(d: string): string {
+  if (d.length === 7 && d[4] === "-")
+    return `${AXIS_MONTHS[Number(d.slice(5, 7)) - 1] ?? d.slice(5, 7)} '${d.slice(2, 4)}`;
+  return d.slice(5, 10).replace("-", "/");
+}
+
 /** Interleave a day header before each date change in a date-ordered list.
  *
  *  Returns one flat array so the virtualized list keeps recycling cells;
@@ -291,10 +314,13 @@ export const dayLabel = (iso: string) => {
  *  by ISO date: every row of that day in the result, a page not yet
  *  loaded included), never a sum of the rows listed so far; an older
  *  server sends none and the header carries $0, which prints no amount.
- *  Mirrors the web's TxnTable dayGroups. */
+ *  `of` is the day's row count over the whole result (`day_rows`, the
+ *  same keys), never below the rows listed; an older server sends none
+ *  and `of` is the rows listed. Mirrors the web's TxnTable dayGroups. */
 export function withDayHeads<T extends DatedRow>(
   rows: readonly T[],
   daySpend?: Readonly<Record<string, number>> | null,
+  dayRows?: Readonly<Record<string, number>> | null,
 ): (T | DayHead)[] {
   const out: (T | DayHead)[] = [];
   let start = 0;
@@ -309,6 +335,8 @@ export function withDayHeads<T extends DatedRow>(
       // key in the list, not just a cosmetic problem
       out.push({ kind: "day", key: `day:${group[0].id}`,
                  label: dayLabel(group[0].date), count: group.length,
+                 of: Math.max(group.length,
+                              dayRows?.[group[0].date.slice(0, 10)] ?? 0),
                  spent: daySpend?.[group[0].date.slice(0, 10)] ?? 0 });
       out.push(...group);
     }
@@ -1637,6 +1665,26 @@ export function pickedImagePart(
   return { uri: a.uri, name: `${kind}.${named ? named[0] : "jpg"}`, type };
 }
 
+/** The server's ceiling on one receipt or check file, photo or PDF. */
+export const RECEIPT_MAX_BYTES = 5 * 1024 * 1024;
+
+/** The JPEG quality the receipt pickers re-encode a photo at. The picker
+ *  cannot resize, and a photo from a high-resolution camera mode re-encoded
+ *  at 0.8 runs past the cap; a receipt is print on paper, which stays
+ *  legible well below that, and the server reads its own optimized copy. */
+export const RECEIPT_PHOTO_QUALITY = 0.5;
+
+/** What the phone says, before uploading, about a receipt file larger
+ *  than the server takes — or null when it fits or its size is unknown
+ *  (the server then judges it). */
+export function receiptTooLarge(bytes: number | null | undefined)
+    : string | null {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes)
+      || bytes <= RECEIPT_MAX_BYTES) return null;
+  return "This file is over the 5 MB a receipt can be. Photograph just "
+    + "the receipt, closer up, or pick a smaller copy.";
+}
+
 // ---- a whole-value save, rebased onto what is stored now ----
 // Some settings save whole: the server replaces the list or object it is
 // sent. An editor's copy is from when it opened, so posting it as-is
@@ -1718,9 +1766,42 @@ export function rebaseNamedList<T extends { name: string }>(
   return Object.values(rebaseKeyed(mine, byNameKey(baseline), byNameKey(live)));
 }
 
+/** The words that stop an asset Save when two loan rows — the rows the
+ *  debt plan reads: kind mortgage, or a negative value — share a name,
+ *  case and spacing not counted (the server's refusal, as it words it);
+ *  null when every loan's name is its own. */
+export function sharedLoanName(
+  rows: readonly { name: string; kind?: string | null; value?: unknown }[],
+): string | null {
+  const first = new Map<string, string>();
+  for (const r of rows) {
+    if (r.kind !== "mortgage" && !(Number(r.value ?? 0) < 0)) continue;
+    const name = String(r.name ?? "").trim().slice(0, 60);
+    const key = name.split(/\s+/).filter(Boolean).join(" ").toLowerCase();
+    if (!key) continue;
+    const was = first.get(key);
+    if (was !== undefined) {
+      return `Two loans are both named "${was}" — give one a different `
+        + "name so the debt plan can tell them apart.";
+    }
+    first.set(key, name);
+  }
+  return null;
+}
+
+/** The text an asset's value box opens on. The server stores a mortgage
+ *  as owed (-|value|) and its box reads "Balance owed", so a saved
+ *  mortgage shows the balance as a positive figure; saved back as shown
+ *  it is stored as before. Any other kind shows its value as stored. */
+export function assetValueText(a: { kind?: string | null;
+                                    value?: number | null }): string {
+  return String(a.kind || "other").trim() === "mortgage"
+    ? String(Math.abs(Number(a.value ?? 0))) : String(a.value);
+}
+
 /** Whether the stored asset list reads as `sent`, the list a Save wrote:
  *  compared the way the server stores a row (name trimmed and cut to 60,
- *  kind defaulted, value to the cent). A row sent without a date comes
+ *  kind defaulted, value to the cent, a mortgage as owed: -|value|). A row sent without a date comes
  *  back stamped with today, so its date is compared only when it had one. */
 export function assetListLanded(
   sent: readonly { name: string }[], live: readonly { name: string }[],
@@ -1729,9 +1810,12 @@ export function assetListLanded(
   return sent.length === live.length && sent.every((s, i) => {
     const a = s as Record<string, unknown>;
     const b = live[i] as Record<string, unknown>;
+    const kind = String(a.kind || "other").trim().slice(0, 30);
+    const value = kind === "mortgage" ? -Math.abs(Number(a.value ?? 0))
+      : a.value;
     return String(a.name ?? "").trim().slice(0, 60) === b.name
-      && String(a.kind || "other").trim().slice(0, 30) === b.kind
-      && cents(a.value) === cents(b.value)
+      && kind === b.kind
+      && cents(value) === cents(b.value)
       && (!a.as_of || String(a.as_of) === String(b.as_of))
       && (!a.acquired_on || String(a.acquired_on) === String(b.acquired_on));
   });
@@ -2497,6 +2581,16 @@ export function bizShownBucket(
   t: { bucket: string | null; effective_bucket?: string | null },
 ): string {
   return t.effective_bucket ?? t.bucket ?? "";
+}
+
+/** Whether a Books row's bucket is the books' default rather than a
+ *  choice: a cost the server marks undecided (the rows the Overview
+ *  counts as unclassified) with no class stored. An older server sends
+ *  no mark, and the bucket reads as before. */
+export function bizUnchosen(
+  t: { bucket: string | null; undecided?: boolean },
+): boolean {
+  return !!t.undecided && !t.bucket;
 }
 
 /** Whether a Books row still needs a Schedule C line: a cost given an
@@ -3616,6 +3710,37 @@ export function mergePilePages<T extends { id: string }>(
 /** Ids of rows this session retired or deleted, so the search pile
  *  never carries one back (see mergePilePages). */
 export const goneTxnIds = new Set<string>();
+
+/** The cached ledger pages whose `day_rows` must drop a row this session
+ *  removed, each with its count for the row's day one lower — so a day
+ *  divider does not keep saying "4 of 5 transactions shown" until the
+ *  next refetch. Every page of a query that held the row counted it in
+ *  its day's whole-result count (the pages of one search differ only in
+ *  `page`), so each page of that query naming the day is lowered, and
+ *  no other query's. Returns only the entries that change. */
+export function dayRowsWithoutRow<
+  P extends { rows: readonly DatedRow[]; day_rows?: Record<string, number> },
+>(entries: readonly (readonly [readonly unknown[], P | undefined])[],
+  id: string): [readonly unknown[], P][] {
+  const family = (key: readonly unknown[]) => JSON.stringify(key.map((k) => {
+    if (!k || typeof k !== "object" || Array.isArray(k)) return k;
+    const { page: _page, ...rest } = k as Record<string, unknown>;
+    return Object.keys(rest).sort().map((n) => [n, rest[n]]);
+  }));
+  const held = new Map<string, string>();     // query family -> ISO day
+  for (const [key, page] of entries) {
+    const row = page?.rows.find((r) => r.id === id);
+    if (row) held.set(family(key), row.date.slice(0, 10));
+  }
+  const out: [readonly unknown[], P][] = [];
+  for (const [key, page] of entries) {
+    const day = held.get(family(key));
+    const n = day === undefined ? undefined : page?.day_rows?.[day];
+    if (!page || day === undefined || !n || n <= 0) continue;
+    out.push([key, { ...page, day_rows: { ...page.day_rows, [day]: n - 1 } }]);
+  }
+  return out;
+}
 
 /** The pages in order, each row once (a row can shift across a page
  *  boundary between fetches; the first copy wins). */
@@ -4745,3 +4870,122 @@ export function bizViewWithout<V extends {
            unflagged: [...done, row.id] };
 }
 // ---- end of the flagged-business unflag patch twin block ----
+
+/** A card user as the Household list shows it: its letter on its card,
+ *  never a name ("Card user A on Blue card: 31 charges, latest Corner Gym
+ *  $40.00 on 11/02"). Same words as the web card. */
+// An Amazon account as the Household list shows it: its label as the
+// order import names it, with its orders. Same words as the web list.
+export const amazonWords = (a: { account: string; orders: number;
+                                 charges: number }) =>
+  `Amazon ${a.account}: ${a.orders} order${a.orders === 1 ? "" : "s"}, `
+  + `${a.charges} charge${a.charges === 1 ? "" : "s"}`;
+
+// An Amazon account's answer with the day it starts, when it has one
+// ("Sam from 01/15/25 — earlier orders follow the card"). Same words as
+// the web card.
+export const amazonStartWords = (who: string,
+                                 starts: string | null | undefined) => {
+  if (!starts) return who;
+  const [y, m, d] = starts.slice(0, 10).split("-");
+  return `${who} from ${m}/${d}/${y.slice(2)} — earlier orders follow the card`;
+};
+
+// The Household card's prompt for Amazon accounts nobody has named yet.
+export const amazonOpenLine = (n: number) =>
+  `${n} Amazon account${n === 1 ? " has" : "s have"} no person yet`;
+
+export const cardUserWords = (u: {
+  label: string; charges: number;
+  latest?: { date: string; amount: number; what: string } | null }) => {
+  const [, m, d] = (u.latest?.date ?? "").slice(0, 10).split("-");
+  return `${u.label}: ${u.charges} charge${u.charges === 1 ? "" : "s"}`
+    + (u.latest ? `, latest ${u.latest.what} ${money(u.latest.amount, true)}`
+        + ` on ${m}/${d}` : "");
+};
+
+/** What the short setup would still ask, as the Household card's line
+ *  says it ("3 accounts and 1 card user have no person yet"); "" when
+ *  nothing is open. */
+export const peopleOpenLine = (accounts: number, cards: number) => {
+  const what = [
+    accounts > 0 ? `${accounts} account${accounts === 1 ? "" : "s"}` : "",
+    cards > 0 ? `${cards} card user${cards === 1 ? "" : "s"}` : "",
+  ].filter(Boolean).join(" and ");
+  return what ? `${what} ${accounts + cards === 1 ? "has" : "have"} no person yet` : "";
+};
+
+/** The words of the question a business asks when a movement recorded by
+ *  hand and an owner transfer of the same amount a few days apart are
+ *  taken to be the same money (the server decides the pair). `covers`:
+ *  the transfer has nothing recorded, asked on the transfer's row;
+ *  `repeats`: the transfer was already recorded (as `recordedKind`),
+ *  asked on the hand record's row. Dates are YYYY-MM-DD; when the two
+ *  fall in different years the question names both and says which year
+ *  the money counts in — the hand record's, before and after the answer.
+ *  The phone and the browser say exactly the same. */
+export function bizPairingQuestion(p: {
+  state: "covers" | "repeats"; kind: string; amount: number;
+  handDate: string; bankDate: string | null;
+  recordedKind?: string | null;
+}): string {
+  const md = (d: string) => `${d.slice(5, 7)}/${d.slice(8, 10)}`;
+  // the server's amount carries at most two decimals: its cents, exactly
+  const cents = Number((Math.abs(p.amount) * 100).toFixed(0));
+  const amt = "$" + (cents % 100 === 0
+    ? (cents / 100).toLocaleString("en-US")
+    : (cents / 100).toLocaleString("en-US",
+        { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+  const bank = p.bankDate ?? "";
+  const handY = p.handDate.slice(0, 4);
+  const bankY = bank.slice(0, 4);
+  const year = bank && bankY !== handY
+    ? ` The bank dated it ${md(bank)}, ${bankY < handY ? "last" : "next"}`
+      + ` year: it counts in ${handY}, the year of ${md(p.handDate)}.`
+    : "";
+  if (p.state === "covers")
+    return `Is this the ${p.kind} of ${amt} recorded for `
+      + `${md(p.handDate)}?${year}`;
+  return `Counted once: the transfer of ${bank ? md(bank) : "that day"} `
+    + `was also recorded as a ${amt} ${p.recordedKind ?? p.kind}.${year}`
+    + " Same money?";
+}
+
+/** The two answers' labels, in the order they are shown. When the
+ *  transfer's record is the person's own earlier answer, "same" removes
+ *  the row it is asked on rather than keeping it. */
+export function bizPairingAnswers(state: "covers" | "repeats",
+                                  recordConfirmed = false): [string, string] {
+  return state === "covers"
+    ? ["Yes, same money", "No, other money"]
+    : recordConfirmed
+    ? ["Same — remove this one", "No, other money"]
+    : ["Same — keep this one", "No, other money"];
+}
+
+/** What sits beside the capital figure while pairs wait: "· 1 question",
+ *  "· 2 questions"; nothing when none do (or an older server sent no
+ *  count). */
+export function bizQuestionsNote(n: number | null | undefined): string {
+  if (!n || n <= 0) return "";
+  return `· ${n} question${n === 1 ? "" : "s"}`;
+}
+
+/** One request at a time for a door that makes a new row on every press.
+ *  A button greyed by a pending flag is still live between the press and
+ *  the render that greys it, so two quick taps both get through; this
+ *  gate shuts in the same tick as the first. Returns a runner: it calls
+ *  `start` and answers true, or answers false without calling it while
+ *  the last one has not settled. A refusal reopens it, as does a `start`
+ *  that throws before it returns. */
+export function singleFlight(): (start: () => Promise<unknown>) => boolean {
+  let busy = false;
+  const open = () => { busy = false; };
+  return (start) => {
+    if (busy) return false;
+    busy = true;
+    try { start().then(open, open); }
+    catch (e) { busy = false; throw e; }
+    return true;
+  };
+}

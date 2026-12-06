@@ -1,9 +1,9 @@
 """A merge offer says what approving it makes, in figures the server adds.
 
 The "After merge" box beside an offer prints both sides' rows and total
-together, the dates they span, and what the folded side adds. The clients
-used to add the two sides themselves and one of them always printed a
-"+" before the change, so a change below zero read "+-$50". The offer now
+together, the dates they span, and what the folded side adds. A client
+that adds the two sides itself and prints a "+" before the change reads
+"+-$50" for a change below zero. The offer
 carries `merged` (merchant_merge.merged_facts) and both clients print it.
 """
 

@@ -10,7 +10,8 @@ import { flushSync } from "react-dom";
 import { Link, useNavigate } from "react-router";
 import ReceiptPanel from "./ReceiptPanel";
 import SplitPanel from "./SplitPanel";
-import { api, BULK_CHUNK, BULK_MAX, errText, mmdd, money as money$, type Entity, type Txn, catKey, catLabel, isMovedMoney, promptCategoryName, rowCategoryLabel } from "../api/client";
+import PeoplePanel, { PeopleChip } from "./PeoplePanel";
+import { api, BULK_CHUNK, BULK_MAX, errText, mmdd, money as money$, type Entity, type RowPeople, type Txn, catKey, catLabel, isMovedMoney, promptCategoryName, rowCategoryLabel } from "../api/client";
 import { invalidateRollups, patchQueries } from "../api/cache";
 import MerchantAvatar from "./MerchantAvatar";
 import { isViewer } from "../role";
@@ -132,6 +133,7 @@ type RowProps = {
   noteOpen: boolean;
   receiptOpen: boolean;
   splitOpen: boolean;
+  peopleOpen: boolean;
   activeEntities: Entity[];
   catGroups: ReactNode;
   // the split editor's list: spend and custom names only (a split part
@@ -146,6 +148,8 @@ type RowProps = {
   onNote: (id: string) => void;
   onReceipt: (id: string) => void;
   onSplit: (id: string) => void;
+  onPeople: (id: string) => void;
+  onPeopleDone: (id: string, people: RowPeople | null | undefined) => void;
   onBiz: (id: string, on: boolean) => void;
   onRetire: (id: string) => void;
   onNoteDone: (id: string, note?: string) => void;
@@ -205,8 +209,8 @@ function TxnDetail({ t }: { t: Txn }) {
 
 const Row = memo(function Row({ t, viewer, showAccount, picked, armed,
   saving, bizPending, canRetire, retiring, menuOpen, noteOpen, receiptOpen,
-  splitOpen, activeEntities, catGroups, splitCatGroups, knownCats, onArm, onPick, onRecat,
-  onMenu, onNote, onReceipt, onSplit, onBiz, onRetire, onNoteDone,
+  splitOpen, peopleOpen, activeEntities, catGroups, splitCatGroups, knownCats, onArm, onPick, onRecat,
+  onMenu, onNote, onReceipt, onSplit, onPeople, onPeopleDone, onBiz, onRetire, onNoteDone,
   onPayee }: RowProps) {
   const xfer = isMovedMoney(t.category, t.amount, t.category_detailed);
   const expandCols = (showAccount ? 6 : 5) + (viewer ? 0 : 1);
@@ -256,6 +260,9 @@ const Row = memo(function Row({ t, viewer, showAccount, picked, armed,
         style={{ marginLeft: 6, textDecoration: "none" }}
         title={`${t.entity}'s account${t.account ? ` — ${t.account}` : ""}; managed on Business`}
         aria-label={`${t.entity} business account`}>{t.entity}</Link> : null}
+    {/* whose the charge is, in the server's words; a row from an older
+        server carries no people and shows nothing */}
+    {t.people ? <PeopleChip people={t.people} /> : null}
   </>);
   return (
     <>
@@ -284,7 +291,7 @@ const Row = memo(function Row({ t, viewer, showAccount, picked, armed,
         {t.item_summary && (
           <span className="mut txn-sum"> — <i>{t.item_summary}</i></span>
         )}
-        {/* the row's state pills: after the name on a wide screen; on a
+        {/* the row's state pills: on their own line under the name on a wide screen; on a
             phone they join the category chip's line (index.css), so the
             name line is not wrapped twice by them */}
         <span className="txn-pills-wide">{pills}</span>
@@ -438,6 +445,11 @@ const Row = memo(function Row({ t, viewer, showAccount, picked, armed,
           )}
           {/* the server's own answer: Split is offered exactly where
               the split door will take the row */}
+          {t.people && (
+          <button onClick={() => onPeople(t.id)}
+            title={t.people.words}>
+            👥 whose is this</button>
+          )}
           {!viewer && t.splittable && (
           <button onClick={() => onSplit(t.id)}
             title="one charge, several categories — the parts count where the row's category would">
@@ -492,6 +504,12 @@ const Row = memo(function Row({ t, viewer, showAccount, picked, armed,
         <SplitPanel t={t} catGroups={splitCatGroups} known={knownCats}
                     onDone={() => onSplit(t.id)} /></td></tr>
     )}
+    {peopleOpen && (
+      <tr className="tr-expand"><td className="c-expand" colSpan={expandCols}>
+        <PeoplePanel t={t} viewer={viewer}
+                     onDone={(people) => onPeopleDone(t.id, people)} />
+      </td></tr>
+    )}
     </>
   );
 });
@@ -501,11 +519,16 @@ const Row = memo(function Row({ t, viewer, showAccount, picked, armed,
 // month/search/filter queries resolving; when the rows prop hasn't
 // changed, none of that needs to touch this subtree.
 export default memo(function TxnTable({ rows, showAccount = true,
-  dayGroups = false, daySpend }: {
+  dayGroups = false, daySpend, dayRows }: {
   rows: Txn[]; showAccount?: boolean;
   // the server's whole-day spending per ISO date (TxnPage.day_spend); a
   // day it does not name prints its count alone
   daySpend?: Readonly<Record<string, number>>;
+  // how many rows each ISO date has in everything the page holds, when
+  // `rows` is only the part shown so far: a day "show more" has cut says
+  // "2 of 9 transactions shown", so its whole-day spend is never read as
+  // the sum of the rows under it
+  dayRows?: Readonly<Record<string, number>>;
   // Day dividers are OFF unless asked for. This table also draws Today's
   // recent pane, a merchant's bill history and the Business worksheet —
   // short lists where a header per day is chrome, not structure. It also
@@ -596,7 +619,8 @@ export default memo(function TxnTable({ rows, showAccount = true,
   const dayHeads = useMemo(() => {
     if (!dayGroups) return null;
     const heads = new Map<string,
-      { label: string; count: number; spent: number | undefined }>();
+      { label: string; count: number; of: number;
+        spent: number | undefined }>();
     let start = 0;
     for (let i = 0; i <= rows.length; i++) {
       if (i < rows.length
@@ -606,15 +630,18 @@ export default memo(function TxnTable({ rows, showAccount = true,
       if (group.length)
         heads.set(group[0].id, { label: dayLabel(group[0].date),
                                  count: group.length,
+                                 of: Math.max(group.length, dayRows?.[
+                                   group[0].date.slice(0, 10)] ?? 0),
                                  // the server's figure for the whole day; a
                                  // day it sent none for prints no figure
                                  spent: daySpend?.[group[0].date.slice(0, 10)] });
       start = i;
     }
     return heads;
-  }, [dayGroups, rows, daySpend]);
+  }, [dayGroups, rows, daySpend, dayRows]);
   const [receiptFor, setReceiptFor] = useState<string | null>(null);
   const [splitFor, setSplitFor] = useState<string | null>(null);
+  const [peopleFor, setPeopleFor] = useState<string | null>(null);
   const [noteFor, setNoteFor] = useState<string | null>(null);
   // Three always-rendered controls per row — a biz toggle plus a 📝 and a
   // 📎 at 30% opacity — is 300 buttons on a 100-row page, most of them
@@ -926,7 +953,10 @@ export default memo(function TxnTable({ rows, showAccount = true,
   const onMenu = useCallback((id: string) => {
     setMenuFor((cur) => (cur === id ? null : id));
     setNoteFor(null); setReceiptFor(null); setSplitFor(null);
+    setPeopleFor(null);
   }, []);
+  const onPeople = useCallback((id: string) =>
+    setPeopleFor((cur) => (cur === id ? null : id)), []);
   const onSplit = useCallback((id: string) =>
     setSplitFor((cur) => (cur === id ? null : id)), []);
   const onNote = useCallback((id: string) =>
@@ -935,6 +965,14 @@ export default memo(function TxnTable({ rows, showAccount = true,
     setReceiptFor((cur) => (cur === id ? null : id)), []);
   // a note changes no money: the saved text goes onto the cached row and
   // nothing is refetched (cancel passes no note and patches nothing)
+  // whose a charge is moves no household figure: the server's answer goes
+  // onto the cached row, and only the ledger lists refetch (a person
+  // filter may now include or leave out the row)
+  const onPeopleDone = useCallback((id: string,
+                                    people: RowPeople | null | undefined) => {
+    if (people !== undefined) patchRows((t) => t.id === id, { people });
+    qc.invalidateQueries({ queryKey: ["txns"] });
+  }, [patchRows, qc]);
   const onNoteDone = useCallback((id: string, note?: string) => {
     setNoteFor(null);
     if (note !== undefined) patchRows((t) => t.id === id, { note });
@@ -1121,7 +1159,9 @@ export default memo(function TxnTable({ rows, showAccount = true,
                       reads as a claim about the day rather than about
                       what this table excludes */}
                   <span className="dayhead-r">
-                    {head.count} transaction{head.count === 1 ? "" : "s"}
+                    {head.of > head.count
+                      ? `${head.count} of ${head.of} transactions shown`
+                      : `${head.count} transaction${head.count === 1 ? "" : "s"}`}
                     {head.spent !== undefined && head.spent > 0 && (
                       <> · <b>{money$(head.spent)}</b> spent</>)}
                   </span>
@@ -1138,6 +1178,8 @@ export default memo(function TxnTable({ rows, showAccount = true,
                retiring={retiring.has(t.id)}
                menuOpen={menuFor === t.id} noteOpen={noteFor === t.id}
                receiptOpen={receiptFor === t.id} splitOpen={splitFor === t.id}
+               peopleOpen={peopleFor === t.id}
+               onPeople={onPeople} onPeopleDone={onPeopleDone}
                activeEntities={activeEntities} catGroups={catGroups}
                splitCatGroups={splitCatGroups}
                knownCats={knownCats}

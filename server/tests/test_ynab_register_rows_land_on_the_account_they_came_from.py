@@ -201,6 +201,32 @@ class YnabRegisterAccountsTests(unittest.TestCase):
         self.assertEqual(r["removed_earlier"], 2)
         self.assertIn(gas, ynab_rows(self.conn, "chk"))
 
+    def test_an_earlier_row_someone_said_whose_it_is_is_kept_and_counted(self):
+        """Whose a charge is, the older per-row owner and a bare "use
+        automatic" pin are each a person's answer on the row: removing
+        the row would take the answer with it and say nothing."""
+        from oikonome.sync import batches
+        legacy = seed_whole_register_on(self.conn, "chk", REGISTER)
+        visa = [legacy[1], legacy[3], legacy[4]]
+        self.conn.execute(
+            "UPDATE transactions SET people_override ="
+            " '[{\"member\": null, \"pct\": 100}]'::jsonb WHERE id = %s",
+            (visa[0],))
+        self.conn.execute(
+            "UPDATE transactions SET owner_override = 'Robin' WHERE id = %s",
+            (visa[1],))
+        self.conn.execute(
+            "UPDATE transactions SET override_source = 'user' WHERE id = %s",
+            (visa[2],))
+        self.assertEqual(batches.annotated(self.conn, legacy), set(visa))
+        _, need = self._ask()
+        r = self._answer(need["token"], {"Checking": "chk", "Visa": "card"},
+                         {"Visa": True})
+        self.assertEqual(r["kept_annotated"], 3)
+        self.assertFalse(r.get("removed_earlier"))
+        for i in visa:
+            self.assertIn(i, ynab_rows(self.conn, "chk"))
+
     def test_a_foreign_row_from_another_export_is_left_and_counted(self):
         seed_whole_register_on(self.conn, "chk", REGISTER)
         # a Visa row another export put here: its id is no id this file

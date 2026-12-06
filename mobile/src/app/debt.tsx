@@ -77,6 +77,7 @@ export default function Debt() {
   const [opened, setOpened] = useState<Draft | null>(null);
   const noAccounts = useNoAccounts();
   const [err, setErr] = useState<string | null>(null);
+  const [sameErr, setSameErr] = useState<{ id: string; text: string } | null>(null);
   const query = useQuery({
     queryKey: ["debt-plan", params],
     queryFn: () => client!.debtPlan(params),
@@ -114,6 +115,22 @@ export default function Debt() {
       setErr(null);
     },
     onError: (e) => setErr(errText(e)),
+  });
+  // the answer to "Two bills pay this loan — same payment?" lives on the
+  // bills, not in the plan: it is written at once and leaves any unsaved
+  // what-if on the screen as it was
+  const sameAnswer = useMutation({
+    mutationFn: (v: { account_id: string; bills: string[]; same: boolean | null }) =>
+      client!.debtSamePayment(v),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["debt-plan"] }); setSameErr(null);
+    },
+    // a refusal means the bills changed since this screen loaded: show
+    // the server's sentence beside the question and read the plan again
+    onError: (e, v) => {
+      setSameErr({ id: v.account_id, text: errText(e) });
+      qc.invalidateQueries({ queryKey: ["debt-plan"] });
+    },
   });
   // A failed what-if leaves query.data empty (placeholderData only covers
   // the pending fetch), and every control lives under `r`. Keep the last
@@ -184,6 +201,10 @@ export default function Debt() {
         // estimated minimum
         const owed = plan.starting;
         const guessed = live.filter((x) => x.estimated === true).length;
+        // debts walked at a linked bill's pace rather than their minimum
+        // (older-server path: stands in for `payment_source` — a server
+        // without it walks every minimum, so none is by bill)
+        const byBill = live.filter((x) => x.payment_source === "bills");
         const savedVsMin = r.saves_vs_minimums ?? null;
         const altMore = r.alt_extra_interest ?? null;
         const byId = Object.fromEntries(plan.debts.map((x) => [x.id, x]));
@@ -229,15 +250,25 @@ export default function Debt() {
                     : " — add the APR and minimum below for an exact date."}
                 </Text>
               ) : null}
+              {/* typed-in loans that share a name: the server's words */}
+              {r.loan_name_note ? (
+                <Text style={[s.mut, { marginTop: 4, color: C.warn }]}>
+                  {r.loan_name_note}</Text>
+              ) : null}
               <KV k="Paying monthly" v={m$(plan.monthly)} />
-              <Text style={s.mut}>every minimum + {m$(plan.extra)} extra</Text>
+              {/* the server's words: every minimum, each loan a bill pays
+                  faster, and the extra on top of it */}
+              <Text style={s.mut}>
+                {/* older-server path: stands in for `paying_line` */}
+                {r.paying_line ?? `every minimum + ${m$(plan.extra)} extra`}
+              </Text>
               {finishes(plan) ? (<>
               <KV k={r.estimated ? "Interest to pay (estimated)" : "Interest to pay"}
                   v={m$(plan.total_interest)} />
               <Text style={[s.mut, savedVsMin !== null && savedVsMin > 0
                               && { color: C.good }]}>
                 {savedVsMin !== null && savedVsMin > 0
-                  ? (r.extra_monthly > 0
+                  ? (r.extra_monthly > 0 || byBill.length > 0
                     ? `saves ${m$(savedVsMin)} vs minimums only`
                     : `saves ${m$(savedVsMin)} by moving each paid-off minimum on`)
                   : base.debt_free
@@ -362,6 +393,48 @@ export default function Debt() {
                         {p?.paid_off ? `${m$(p.interest)} interest` : ""}
                       </Text>
                     </View>
+                    {/* older-server path: no `same_payment`, nothing asked */}
+                    {x.same_payment ? (() => {
+                      const sp = x.same_payment;
+                      const send = (same: boolean | null) => sameAnswer.mutate(
+                        { account_id: x.id, bills: sp.bills, same });
+                      return (
+                        <View style={{ marginLeft: 24, marginTop: 4, gap: 4 }}>
+                          {sp.question
+                            ? <Text style={{ color: C.text, fontSize: 13 }}>{sp.question}</Text>
+                            : null}
+                          <Text style={s.mut}>{sp.words}</Text>
+                          {viewer ? null : sp.question ? (
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                              <Pressable accessibilityRole="button"
+                                         disabled={sameAnswer.isPending}
+                                         style={[s.btn, s.btnAlt,
+                                                 sameAnswer.isPending && { opacity: 0.5 }]}
+                                         onPress={() => send(true)}>
+                                <Text style={s.btnText}>Same payment</Text>
+                              </Pressable>
+                              <Pressable accessibilityRole="button"
+                                         disabled={sameAnswer.isPending}
+                                         style={[s.btn, s.btnAlt,
+                                                 sameAnswer.isPending && { opacity: 0.5 }]}
+                                         onPress={() => send(false)}>
+                                <Text style={s.btnText}>Separate payments</Text>
+                              </Pressable>
+                            </View>
+                          ) : (
+                            <Pressable accessibilityRole="button" hitSlop={8}
+                                       accessibilityLabel={`Change the answer for ${x.name}`}
+                                       disabled={sameAnswer.isPending}
+                                       onPress={() => send(null)}>
+                              <Text style={{ color: C.accent, fontSize: 13 }}>Change</Text>
+                            </Pressable>
+                          )}
+                          {sameErr?.id === x.id
+                            ? <Text style={[s.mut, { color: C.bad }]}>{sameErr.text}</Text>
+                            : null}
+                        </View>
+                      );
+                    })() : null}
                     <View style={{ flexDirection: "row", alignItems: "flex-end",
                                    gap: 8, marginLeft: 24, marginTop: 4 }}>
                       <View style={{ width: 90 }}>
@@ -394,6 +467,16 @@ export default function Debt() {
                                        value={row?.min_payment ?? ""}
                                        onChangeText={(v) =>
                                          setRow(x.id, { min_payment: v })} />}
+                        {x.payment_source === "bills"
+                          ? <Text style={s.mut}>
+                              {/* older-server path: stands in for `payment` */}
+                              paying {m$(x.payment ?? x.min_payment)} {x.payment_from ?? ""}
+                            </Text>
+                          : null}
+                        {/* older-server path: stands in for `payment_note` */}
+                        {x.payment_note
+                          ? <Text style={s.mut}>{x.payment_note}</Text>
+                          : null}
                         {x.kind === "mortgage" && x.payment_reported != null
                           ? <Text style={s.mut}>
                               Reported payment incl. escrow{" "}

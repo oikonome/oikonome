@@ -1,11 +1,11 @@
 """The background worker refuses a hosted instance that does not say how it
 bills, exactly as the web process does.
 
-The check used to run only when the web app was imported. On a hosted
-image built without the billing add-on and with OIKONOME_HOSTED_BILLING
-unset, the web container then refused to start while the worker came up
-under the permissive no-add-on gate: polling the aggregators (billed per
-connection), mailing and pushing households, and running the nightly
+A check that runs only when the web app is imported is not enough. On a
+hosted image built without the billing add-on and with
+OIKONOME_HOSTED_BILLING unset, the web container would refuse to start
+while the worker came up under the permissive no-add-on gate: polling the aggregators,
+mailing and pushing households, and running the nightly
 sweeps for an instance that bills nobody. Each case runs in a fresh
 interpreter, because the check runs at import.
 """

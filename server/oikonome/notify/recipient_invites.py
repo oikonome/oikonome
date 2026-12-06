@@ -554,7 +554,10 @@ def lookup(token: str) -> dict | None:
     A mail scanner prefetching the link must
     not be able to accept an invite on the recipient's behalf — that would be
     a machine consenting to receive someone's finances. The GET renders a
-    page; only the POST calls `accept`."""
+    page; only the POST calls `accept`.
+
+    The inviter is named only while they still belong to the inviting
+    household; one who has moved to another is not named at all."""
     if not token:
         return None
     try:
@@ -565,6 +568,7 @@ def lookup(token: str) -> dict | None:
                           i.created_at, u.email AS invited_by_email
                      FROM recipient_invites i
                      LEFT JOIN users u ON u.id = i.invited_by
+                                      AND u.tenant_id = i.tenant_id
                     WHERE i.token_hash = %s AND i.expires_at > now()
                       AND i.accepted_at IS NULL AND i.declined_at IS NULL""",
                 (_h(token),)).fetchone()

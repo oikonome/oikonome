@@ -1,6 +1,6 @@
 """A bill pays its merchants, not any row whose letters resemble them.
 
-A bill's merchant used to be stored as text and matched by tokens
+A bill's merchant stored as text is matched by tokens
 ("northwind headquarters" needs both words in the row). When the aggregator
 later resolves the payee to an entity and starts sending plain "Northwind",
 or the person merges two spellings on the Merchants page, the new charges
@@ -252,7 +252,7 @@ class ALongMerchantNameKeepsItsMatch(_Ledger):
 class IdentityFollowsTheMerchantRow(_Ledger):
     """The stored id is the key: a rename or merge of the merchant on the
     Merchants page carries the bill without an offer; the name is only
-    the fallback for a bill that arrived from another instance."""
+    the fallback for a bill restored from another instance."""
 
     def setUp(self):
         super().setUp()
@@ -295,7 +295,7 @@ class IdentityFollowsTheMerchantRow(_Ledger):
                          [{"id": survivor, "name": "Northwind, PBC"}])
 
     def test_a_foreign_id_falls_back_to_the_name_and_is_resolved_here(self):
-        """A bill mirrored from another instance carries that instance's
+        """A bill restored from another instance carries that instance's
         ids; the name still finds the merchant here, and the nightly pass
         writes the local id in."""
         self.conn.execute(
@@ -703,8 +703,8 @@ class AStaleNightlyNeverOverwritesAPin(_Ledger):
 
 
 class RefsNoMerchantAnswersTo(_Ledger):
-    """A bill mirrored or restored from another instance carries that
-    instance's ids. The NAME is the fallback and resolves here
+    """A bill restored from another instance carries that instance's
+    ids. The NAME is the fallback and resolves here
     (IdentityFollowsTheMerchantRow). When neither resolves the bill has an
     identity that matches nothing — never the letters, which is the whole
     point of an identity — and the nightly offers it the local name."""

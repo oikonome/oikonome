@@ -2,9 +2,9 @@
 
 A web or phone form that cannot parse a typed amount (a stray trailing
 point, a comma in the wrong place) holds NaN, and JSON carries NaN as
-null. The settings door used to read that null as 0, so the save
-succeeded and the person's figure was silently replaced by zero. A blank
-box is still an answer of 0; a null for a field that was sent is refused
+null. The settings door must not read that null as 0: the save would
+succeed and the person's figure be silently replaced by zero. A blank
+box is an answer of 0; a null for a field that was sent is refused
 with a 400 and nothing is written.
 """
 

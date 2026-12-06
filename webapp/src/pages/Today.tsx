@@ -12,7 +12,7 @@ import { Link } from "react-router";
 import Onboarding from "./Onboarding";
 import { checklistOpen } from "../checklist";
 import { api, dueLabel, errText, mmdd, money, type TodayFull, type Txn, catLabel } from "../api/client";
-import { patchQueries, saveSettings } from "../api/cache";
+import { patchQueries, useQueuedSettingsSave } from "../api/cache";
 import AreaChart from "../components/AreaChart";
 import MoneyMap, { Track } from "../components/MoneyMap";
 import { sentPlanRows, sentPlanTotal } from "../components/PlanBars";
@@ -86,8 +86,15 @@ const sevClass = (sev: string) =>
 
 // date = a past day (YYYY-MM-DD) the user stepped back to; null = live
 // today. The cache key must carry the date — every day is its own payload.
+// the plan line's arrow, held to the figure after it by a no-break space
+function Arrow() {
+  return <span className="mut" aria-hidden="true">→{"\u00a0"}</span>;
+}
+
 export default function Today({ date = null }: { date?: string | null }) {
   const qc = useQueryClient();
+  // two face taps a moment apart commit in the order they were made
+  const saveQueued = useQueuedSettingsSave(qc);
   const q = useQuery({ queryKey: ["today", date ?? "now"],
                        queryFn: () => api.todayFull(date ?? undefined) });
   const ob = useQuery({ queryKey: ["onboarding"], queryFn: api.onboarding });
@@ -144,7 +151,7 @@ export default function Today({ date = null }: { date?: string | null }) {
     // a view preference moves nothing in the verdict — seed the saved
     // settings and the cached faces directly rather than recomputing the
     // whole Today payload to learn a value we just wrote
-    saveSettings(qc, { today_view: f })
+    saveQueued({ today_view: f })
       .then(() => patchQueries<TodayFull>(qc, ["today"],
                                           (t) => ({ ...t, today_view: f })))
       .catch((e) => {
@@ -184,6 +191,10 @@ export default function Today({ date = null }: { date?: string | null }) {
   const note = noChecking ? null : (d.cash_notice ?? null);
   // per-category tiles: X / Y — what's left TODAY of the daily rate that
   // finishes the month on budget — one framing, combined
+  // the one-number month (budget.one_number_month): the household budgets
+  // against one figure, so the hero prints the server's two sentences and
+  // no category tile; null by category, and from an older server
+  const one = d.one_number ?? null;
   const tiles = ([["Food", d.allow.food], ["Everything else", d.allow.other],
     ...d.allow_kids.map((k) => [k.name, k] as const)] as const)
     // a parent whose whole budget went to its carve-outs would read
@@ -203,7 +214,9 @@ export default function Today({ date = null }: { date?: string | null }) {
   const tileTo = (label: string) =>
     `/transactions?bucket=${encodeURIComponent(
       label === "Food" ? "food"
-      : label === "Everything else" ? "other" : label)}${ym}`;
+      // in a one-number month "Everything else" is the whole pool
+      : label === "Everything else" ? (one ? "variable" : "other")
+      : label)}${ym}`;
 
   // top-pane bars are DAY-scoped: today's spend against today's
   // allowance (todayview.simple_day_meter, the same bar as the email).
@@ -378,16 +391,21 @@ export default function Today({ date = null }: { date?: string | null }) {
            household has not made. The setup card above is the only thing
            worth showing at that point. Undefined onboarding data (still
            loading) keeps the hero, so it never flashes away. ---- */}
-      {!(ob.data && !ob.data.budgets_set) && (
+      {/* (a one-number household with no income yet keeps the card: it
+          carries the one sentence that says what to add) */}
+      {(!(ob.data && !ob.data.budgets_set) || one) && (
       <div className="card">
         {/* the verdict as ONE colored sentence: state word + the
             engine's pace phrase; the month total demotes
             to context on the right — it's the number you check second */}
         <div className="hero-verdict">
+          {/* a one-number month with no income to start from has no
+              verdict to give: the sentence beside it asks for the paycheck */}
+          {one?.state !== "no_income" && (
           <span className={`hv-state ${v.cls === "r" ? "neg" : "pos"}`}>
             {d.verdict === "OVER BUDGET" ? "Over budget"
               : d.verdict === "UNDER BUDGET" ? "Under budget" : "On budget"}
-          </span>
+          </span>)}
           {/* pace carries the same good/bad color as the verdict word —
               it is the same signal, said in dollars */}
           {d.pace_line && (
@@ -396,14 +414,38 @@ export default function Today({ date = null }: { date?: string | null }) {
           )}
           {/* the month's one figure on Today; its bars and the plan
               live on Budget, so the figure opens it */}
+          {/* (a one-number month's sentence already is the month's
+              figure; its link to Budget rides with the lines below) */}
+          {!one && (
           <Link to="/budget" className="hv-month sub"
                 style={{ color: "var(--mut)", textDecoration: "none" }}
                 title="the month's budget, bar by bar">
             <b className={remaining < 0 ? "neg" : ""}>
               {money(Math.abs(remaining))}</b>
             {" "}{d.month_words} ›
-          </Link>
+          </Link>)}
         </div>
+
+        {one ? (
+          // ONE NUMBER: what a day may spend for the days left, the
+          // server's words (the same two sentences as the email and the
+          // widget); the purchases behind the total are one tap away
+          <div style={{ marginTop: ".5rem" }}>
+            {one.day_line && (
+              <div className="hero-remaining" style={{ fontSize: "1.5rem" }}>
+                {one.day_line}</div>)}
+            {one.note && (
+              <div className="sub" style={{ marginTop: ".3rem" }}>
+                {one.state === "no_income"
+                  ? <>{one.note} · <Link to="/bills">Bills &amp; Income ›</Link></>
+                  : one.note}</div>)}
+            <div className="sub" style={{ marginTop: ".4rem", fontSize: 12 }}>
+              <Link className="catlink" to={tileTo("Everything else")}>
+                what it was spent on ›</Link>
+              {" · "}<Link to="/budget">budget ›</Link>
+            </div>
+          </div>
+        ) : (<>
 
         {/* LEFT TO SPEND TODAY — the star. It's the only number that
             changes what you do today, so it gets the big type; the meter
@@ -504,6 +546,7 @@ export default function Today({ date = null }: { date?: string | null }) {
           })}
         </div>
         )}
+        </>)}
         {/* PINNED BILLS — bills flagged "pin to Today" in their settings.
             Envelope pins say what's left in the pool this period; fixed
             pins say what's still to go out and when. Sentences are
@@ -631,7 +674,19 @@ export default function Today({ date = null }: { date?: string | null }) {
         )}
         {/* "This month's plan" as ONE flow line — monthly facts,
             not daily news; Budget owns the detail */}
-        {adv && d.plan_line && (() => {
+        {/* a one-number month's plan is the sum itself, in the server's
+            words (one_number.line) */}
+        {adv && one?.line && (
+          <div className="planflow sub"
+               style={{ marginTop: ".9rem", paddingTop: ".7rem",
+                        borderTop: "1px solid var(--line)", fontSize: 13,
+                        display: "flex", gap: ".55rem", flexWrap: "wrap",
+                        alignItems: "baseline" }}>
+            <span>Plan: <span style={{ color: "var(--ink)" }}>{one.line}</span></span>
+            <Link to="/budget" style={{ marginLeft: "auto", fontSize: 12 }}>
+              budget →</Link>
+          </div>)}
+        {adv && !one && d.plan_line && (() => {
           // the terms in the whole dollars the server rounded to the
           // printed excess (plan_line), so the line adds up as printed;
           // no plan line (no income yet) prints nothing in its place
@@ -644,24 +699,21 @@ export default function Today({ date = null }: { date?: string | null }) {
                         alignItems: "baseline" }}>
             <span className="sub">Plan:</span>
             <span className="sub"><b style={{ color: "var(--ink)" }}>{money(pl.income)}</b> in</span>
-            <span className="mut" aria-hidden="true">→</span>
+            {/* each arrow rides with the figure it leads to, so a wrapped
+                line never ends on an arrow or starts a figure without one */}
             {/* the plan's own figures — bills evened over the year, the
                 budgets as set — the basis the excess is computed from,
                 so the chain adds up (same figures and words as the email) */}
-            <span className="sub"><b style={{ color: "var(--ink)" }}>{money(pl.bills)}</b> {d.plan_bills_label ?? "bills"}
+            <span className="sub"><Arrow /><b style={{ color: "var(--ink)" }}>{money(pl.bills)}</b> {d.plan_bills_label ?? "bills"}
               {/* this month against the average — the server's words */}
               {d.bills_weight && <> ({d.bills_weight})</>}</span>
-            <span className="mut" aria-hidden="true">→</span>
-            <span className="sub"><b style={{ color: "var(--ink)" }}>{money(pl.to_spend)}</b> to spend</span>
-            <span className="mut" aria-hidden="true">→</span>
-            {pl.saved !== null && (<>
-              <span className="sub"><b style={{ color: "var(--ink)" }}>{money(pl.saved)}</b> saved</span>
-              <span className="mut" aria-hidden="true">→</span>
-            </>)}
+            <span className="sub"><Arrow /><b style={{ color: "var(--ink)" }}>{money(pl.to_spend)}</b> to spend</span>
+            {pl.saved !== null && (
+              <span className="sub"><Arrow /><b style={{ color: "var(--ink)" }}>{money(pl.saved)}</b> saved</span>)}
             {/* the excess in the Budget summary's words and tone — "planned
                 excess", "· none this month" once the overrun has used it
                 up (todayview.plan_excess_words) */}
-            <span className="sub"><b className={d.plan_excess_words
+            <span className="sub"><Arrow /><b className={d.plan_excess_words
                 ? d.plan_excess_words.tone : pl.excess >= 0 ? "pos" : "neg"}>
               {money(pl.excess)}</b> {d.plan_excess_words?.text ?? "excess"}</span>
             {/* sweep goals sit beside the chain, not inside it — the
@@ -949,6 +1001,12 @@ export default function Today({ date = null }: { date?: string | null }) {
             <div className="sub" style={{ fontSize: 12, marginTop: ".3rem" }}>
               {fc.score.bias_text}</div>
           )}
+          {/* how close the quoted low has landed — absent from an older
+              server */}
+          {fc?.score?.low_text && (
+            <div className="sub" style={{ fontSize: 12, marginTop: ".3rem" }}>
+              {fc.score.low_text}</div>
+          )}
           {fc?.score?.note && (
             <div className="sub" style={{ fontSize: 12, marginTop: ".3rem" }}>
               {fc.score.note}</div>
@@ -968,6 +1026,13 @@ export default function Today({ date = null }: { date?: string | null }) {
           {fc?.stopped_paychecks_note && (
             <div className="sub" style={{ fontSize: 12, marginTop: ".3rem" }}>
               {fc.stopped_paychecks_note}</div>
+          )}
+          {/* money the walk moves that no bill names (the bank's usual
+              transfer to savings) — the server's words
+              (todayview.counted_note); an older server sends none */}
+          {fc?.counted_note && (
+            <div className="sub" style={{ fontSize: 12, marginTop: ".3rem" }}>
+              {fc.counted_note}</div>
           )}
           {/* own-account transfers the forecast leaves out — the
               server's words (todayview.transfers_note) */}

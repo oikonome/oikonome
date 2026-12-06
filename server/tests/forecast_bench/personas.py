@@ -25,7 +25,15 @@ Knobs (defaults in `Persona`):
     `plantable` — whether a household could enter it as a series (False
     for gig work and bonuses: no stable cadence or amount),
     `year_start` {share, checks} — the first `checks` deposits of each
-    new calendar year smaller by `share` (deductions that reset).
+    new calendar year smaller by `share` (deductions that reset),
+    `same_deposit` — the stream is paid inside the first stream's check:
+    on a day both pay, one row carries both amounts under the first
+    stream's payer (a bonus paid in the regular check),
+    `split` — each deposit arrives as two rows from the same payer on the
+    same day, the second of exactly `split` dollars.
+    `quarter_end_boost` — overtime around every quarter-end: each deposit
+    from the 10th of a quarter's last month to the 15th of the next up by
+    that share times 0.5–1.5.
 * `bills` — scheduled bills, each a dict: `payee`, `amount`, `cadence`
   monthly | quarterly | semiannual | annual, `day` (and `month` for the
   longer cadences), `account` (`chk`, `chk2` or a card id), `category`,
@@ -225,6 +233,18 @@ _SPECS: dict[str, dict] = {
         # passes the ceilings (long mode: nmae_30 0.167, bias_30 +0.067,
         # recall 0.91 over 70 dips)
         claimed=True),
+    "hourly_overtime": dict(
+        title="Hourly pay with overtime around every quarter-end",
+        incomes=(_payroll("Brightline Payroll", 930.0, "weekly", anchor=4,
+                          cv=0.15, quarter_end_boost=0.3),),
+        bills=(_RENT, _POWER, _WATER, _PHONE, _NET, _STREAM),
+        cards=(_card("card1", "Northwind card", 17, "autopay_full"),),
+        checking_open=1600.0, savings_open=1000.0, card_share=0.6,
+        food_monthly=600.0, other_monthly=600.0,
+        # oversized checks bunched a week apart around every quarter-end
+        # must never read as a bonus paid inside the check: no bonus is
+        # learned, and its figures equal a forecast without that rule
+        ),
     "commission_quarterly": dict(
         title="Monthly base pay plus a quarterly bonus",
         incomes=(_payroll("Brightline Payroll", 3600.0, "monthly", day=30),
@@ -240,6 +260,52 @@ _SPECS: dict[str, dict] = {
         food_monthly=800.0, other_monthly=1000.0,
         known_weak="the quarterly bonus has no stable amount and is not "
                    "forecast"),
+    "commission_same_name": dict(
+        title="Monthly base pay plus a quarterly bonus deposited under the "
+              "payroll's own name",
+        incomes=(_payroll("Brightline Payroll", 3600.0, "monthly", day=30),
+                 {"payer": "Brightline Payroll", "amount": 4200.0,
+                  "cadence": "quarterly", "months": (3, 6, 9, 12), "day": 15,
+                  "cv": 0.45, "category": WAGES, "plantable": False}),
+        bills=(_RENT, _POWER, _WATER, _PHONE, _NET, _INSURE, _CAR, _STREAM),
+        cards=(_card("card1", "Northwind card", 9, "autopay_full",
+                     weight=0.6),
+               _card("card2", "Harbor card", 23, "hand", hand_weeks=(3, 5),
+                     weight=0.4)),
+        checking_open=3000.0, savings_open=5000.0, card_share=0.75,
+        food_monthly=800.0, other_monthly=1000.0,
+        known_weak="the quarterly bonus has no stable amount and is not "
+                   "forecast; it shares the paycheck's payer name"),
+    "commission_in_check": dict(
+        title="Monthly base pay with a quarterly bonus paid inside the "
+              "regular check",
+        incomes=(_payroll("Brightline Payroll", 3600.0, "monthly", day=30),
+                 {"payer": "Brightline Payroll", "amount": 4200.0,
+                  "cadence": "quarterly", "months": (3, 6, 9, 12), "day": 30,
+                  "cv": 0.45, "category": WAGES, "plantable": False,
+                  "same_deposit": True}),
+        bills=(_RENT, _POWER, _WATER, _PHONE, _NET, _INSURE, _CAR, _STREAM),
+        cards=(_card("card1", "Northwind card", 9, "autopay_full",
+                     weight=0.6),
+               _card("card2", "Harbor card", 23, "hand", hand_weeks=(3, 5),
+                     weight=0.4)),
+        checking_open=3000.0, savings_open=5000.0, card_share=0.75,
+        food_monthly=800.0, other_monthly=1000.0,
+        # the part of the quarter's check above its usual size is walked
+        # as a bonus at half (long mode: nmae_30 0.251, bias_30 -0.098)
+        ),
+    "split_check": dict(
+        title="Biweekly pay that arrives as two deposits from the same "
+              "payer",
+        incomes=(_payroll("Brightline Payroll", 3600.0, anchor=4,
+                          split=600.0),),
+        bills=(_RENT, _POWER, _WATER, _PHONE, _NET, _INSURE, _STREAM),
+        cards=(_card("card1", "Northwind card", 10, "autopay_full",
+                     weight=0.6),
+               _card("card2", "Harbor card", 24, "autopay_full",
+                     weight=0.4)),
+        checking_open=3000.0, savings_open=5000.0, card_share=0.75,
+        food_monthly=900.0, other_monthly=1100.0),
     "retiree": dict(
         title="Retiree: monthly benefit, pension, quarterly withdrawal",
         incomes=(

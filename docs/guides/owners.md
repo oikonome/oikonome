@@ -1,5 +1,19 @@
 # Household ownership
 
+> **Superseded once a household has two people.** Owner labels were the
+> first answer to "whose money is this?". When people first came to the
+> app, the labels already saved became people of the household (a label
+> meaning everyone — "joint", "shared", "ours" — became Shared), and each
+> account's label became its person. That was a one-time conversion: a
+> label typed later does **not** become a person when you add people, so
+> answer each account's person under Settings → Household then. With two
+> or more people, [spending by person](people.md) takes over: the Owner
+> box leaves the account's edit row (web and phone), the person filter
+> replaces the owner filter on Transactions, and the figures are divided
+> by person on Spending, Budget, Bills and Merchants. The rest of this
+> page describes the labels as they still read with fewer than two
+> people.
+
 Owner labels answer one question about any account or transaction:
 **whose money is this?** Yours, mine, ours, the kids' — any labels you
 like — as a way to *view* household money, never a way to change it.
@@ -58,6 +72,11 @@ Property, vehicles, and the historical trend are **household-level** —
 they carry no owner label, so an API owner view shows only that
 owner's account total and omits the property layer and the trend
 chart. For what the full report includes, see the net worth guide.
+
+With two or more people, an API owner view takes a person's name (or a
+word meaning everyone, such as "shared") and counts the accounts answered
+as that person's under Settings → Household; an account with no person
+yet is in no one's view.
 
 ## Not the same as member roles
 

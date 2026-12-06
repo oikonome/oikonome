@@ -6,7 +6,7 @@
 // round trip. So the rule is: patch the cached shape first, then invalidate
 // only the keys the write could really have moved. These are the shared
 // one-liners for that; mirrors webapp/src/api/cache.ts.
-import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import { useMutation, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import type { Client, SettingsView } from "./api";
 import { saveWholeLists, SettingsMovedError, smsPauseSentence } from "./pure";
 
@@ -71,6 +71,27 @@ export function removeFromList<T extends object, R>(
  *  one to land holds every change before it. Mirrors the web's. */
 export const SETTINGS_SAVES = { id: "settings-email" };
 
+/** The keys a one-tap save may carry: single values, never a whole-list
+ *  setting, so the save needs no basis (saveWholeLists) and the queue
+ *  below cannot carry one around it. */
+export type OneTapSetting = Partial<Record<
+  "theme" | "today_view" | "home_web" | "home_mobile", string>>;
+
+/** A one-tap settings save (the Today face, a theme chip, the home page)
+ *  sent through SETTINGS_SAVES. Sent on its own, each tap is a request of
+ *  its own, and two taps a moment apart can commit in either order,
+ *  storing the older choice while the screen shows the newer; in the queue
+ *  the later tap is the later commit and the later reply. */
+export function useQueuedSettingsSave(
+  qc: QueryClient, client: Client | null | undefined,
+): (body: OneTapSetting) => Promise<SettingsView> {
+  return useMutation({
+    scope: SETTINGS_SAVES,
+    mutationFn: (body: OneTapSetting) =>
+      saveSettings(qc, client!, body),
+  }).mutateAsync;
+}
+
 /** Where the assistant and the other AI tasks send their data is read from
  *  ["assistant-status"], and every "nothing leaves the box" line reads that
  *  key. Anything that can move an AI route — an AI-settings save, a
@@ -78,6 +99,20 @@ export const SETTINGS_SAVES = { id: "settings-email" };
  *  line never vouches for a route that was just changed. */
 export function invalidateAiRoute(qc: QueryClient): void {
   void qc.invalidateQueries({ queryKey: ["assistant-status"] });
+}
+
+/** A restore replaces the whole household — the ledger, settings, goals,
+ *  bills, scenarios, the mail relay and the AI routes — so when it
+ *  finishes every cached read is from before it. Reads no screen is
+ *  showing are dropped (on the phone that also keeps them out of the next
+ *  disk copy), and everything on screen refetches, the AI-route line
+ *  among them, so "nothing leaves the box" never vouches for a route the
+ *  archive just changed. Called when the restore job settles, not when it
+ *  starts: until then the server still holds the old data. */
+export function invalidateAfterRestore(qc: QueryClient): void {
+  qc.removeQueries({ predicate: (q) => q.getObserversCount() === 0 });
+  void qc.invalidateQueries();
+  invalidateAiRoute(qc);
 }
 
 /** An AI-settings key in a settings body (llm_backends, llm_roles, …). */

@@ -2,7 +2,7 @@
 ends (specs/counted-figures.md, "The month bars end where the window
 ends"). The server names the months each timeframe draws; a timeframe of
 complete months carries neither the month in progress nor the forecast,
-which both clients used to add after every window.
+and neither client adds them after the window.
 """
 import datetime as dt
 import pathlib

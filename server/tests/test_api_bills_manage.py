@@ -700,32 +700,32 @@ class RecurringManageApiTests(unittest.TestCase):
             "merchants": ["Z" * 230]})
         self.assertEqual(r.status_code, 400, r.text)
 
-    def test_a_mirrored_name_this_instance_lacks_can_still_be_saved(self):
-        """A bill that arrived from another instance can carry a ref naming
+    def test_a_restored_name_this_instance_lacks_can_still_be_saved(self):
+        """A bill restored from another instance can carry a ref naming
         a merchant this one has never seen. Editing the amount must not be
         refused because of it — the
         door is shut on chips being ADDED, not on what the bill already
         carries."""
         self.client.post("/api/bills/save", json={
-            "payee": "Mirror Bill", "amount": 30, "cadence": "MONTHLY:1"})
+            "payee": "Restored Bill", "amount": 30, "cadence": "MONTHLY:1"})
         conn = tenancy.tenant_connect(self.tid)
         try:
             conn.execute(
                 """UPDATE bills SET raw = raw || %s::jsonb
-                    WHERE payee='Mirror Bill'""",
+                    WHERE payee='Restored Bill'""",
                 ('{"merchant_refs": [{"id": null, "name": "Far Instance Co"}],'
                  ' "merchant_names": ["Far Instance Co"]}',))
         finally:
             conn.close()
         r = self.client.post("/api/bills/save", json={
-            "payee": "Mirror Bill", "amount": 31, "cadence": "MONTHLY:1",
+            "payee": "Restored Bill", "amount": 31, "cadence": "MONTHLY:1",
             "merchants": ["Far Instance Co"]})
         self.assertEqual(r.status_code, 200, r.text)
-        b = self.client.get("/api/bills/bill?payee=Mirror Bill").json()
+        b = self.client.get("/api/bills/bill?payee=Restored Bill").json()
         self.assertEqual(b["merchants"], ["Far Instance Co"])
         # adding a stranger beside it is still refused
         r = self.client.post("/api/bills/save", json={
-            "payee": "Mirror Bill", "amount": 31, "cadence": "MONTHLY:1",
+            "payee": "Restored Bill", "amount": 31, "cadence": "MONTHLY:1",
             "merchants": ["Far Instance Co", "Nowhere Cable"]})
         self.assertEqual(r.status_code, 400)
 

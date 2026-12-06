@@ -248,6 +248,10 @@ export function errText(e: unknown): string {
   return failCause(e, "web") ?? (body || raw);
 }
 
+/** The rows a merchant type-ahead asks the catalog for: the eight it
+ *  shows and the merchant being merged, which it leaves out. */
+export const PICKER_ROWS = 9;
+
 export const json = <T = { ok: boolean }>(path: string, body: unknown) =>
   req<T>(path, {
     method: "POST",
@@ -296,6 +300,15 @@ export type Invite = S["InvitePending"];
  *  their own row's (null on the rest). */
 export type MemberNotify = S["MemberNotify"];
 export type Member = S["HouseholdUser"];
+export type Person = S["Person"];
+export type RowPeople = S["RowPeople"];
+export type SharePart = S["SharePart"];
+export type People = S["People"];
+export type PeopleAccount = S["PeopleAccount"];
+export type PeopleCardUser = S["PeopleCardUser"];
+export type PeopleAmazonAccount = S["PeopleAmazonAccount"];
+export type RolePeriod = S["RolePeriod"];
+export type RoleChange = S["PeopleRoleSet"];
 // the household activity log: one hand-authored act per row, the sentence
 // composed by the server so every client reads the same words
 export type ActivityRow = S["ActivityRow"];
@@ -405,6 +418,8 @@ export type FlowKey = "cur" | "1m" | "3m" | "6m" | "1y" | "3y" | "5y" | "all";
 // the Spending tab's windowed view — ranked lists each carry the previous
 // equal window's figure (null when the range is 'all': no previous window)
 export type SpendingWindow = S["SpendingWindow"];
+export type SpendingPerson = S["SpendingPerson"];
+export type BudgetPerson = S["BudgetPerson"];
 export type Change = S["Change"];
 export type SpendingMover = S["SpendingMover"];
 export type IncomeKinds = S["IncomeKinds"];
@@ -436,6 +451,7 @@ export type RetSavingSource = RetirementInputs["saving_source"];
 export type DebtPlan = S["DebtPlan"];
 export type DebtPlanSave = S["DebtPlanSave"];
 export type DebtRow = S["DebtRow"];
+export type DebtSamePaymentAnswer = S["DebtSamePaymentAnswer"];
 export type DebtSchedule = S["DebtSchedule"];
 export type DebtMethod = DebtPlan["method"];
 
@@ -695,8 +711,15 @@ export const api = {
   logout: (push_endpoint?: string) =>
     json<S["Ok"]>("/api/logout", push_endpoint ? { push_endpoint } : {}),
   // date (optional, YYYY-MM-DD) renders a past day — omit for live today
-  todayFull: (date?: string) =>
-    req<TodayFull>(`/api/today/full${date ? `?date=${date}` : ""}`),
+  // byPerson (the Budget page, while by person is shown) adds each
+  // person's part of what the month spent (`by_person`)
+  todayFull: (date?: string, byPerson = false) => {
+    const q = new URLSearchParams();
+    if (date) q.set("date", date);
+    if (byPerson) q.set("by", "person");
+    const qs = q.toString();
+    return req<TodayFull>(`/api/today/full${qs ? `?${qs}` : ""}`);
+  },
   // how close the cash forecast has landed (specs/forecast-grading.md)
   forecastScore: () => req<ForecastScorePanel>("/api/today/forecast-score"),
   forecastMiss: (day: string, horizon = 30) =>
@@ -760,13 +783,21 @@ export const api = {
   // applies them before its cap answers over every merchant; one that
   // ignores them still gets `order`, and the page filters what came back.
   merchantCatalog: (q = "", order: "count" | "alpha" = "count",
-                    opts: { sort?: string; filter?: string; limit?: number } = {}) =>
+                    opts: { sort?: string; filter?: string; limit?: number;
+                            picker?: boolean; person?: string;
+                            offset?: number } = {}) =>
     req<S["MerchantCatalog"]>(
       "/api/merchants/catalog?" + new URLSearchParams({
         q, order,
         ...(opts.sort ? { sort: opts.sort } : {}),
         ...(opts.filter && opts.filter !== "all" ? { filter: opts.filter } : {}),
-        ...(opts.limit ? { limit: String(opts.limit) } : {}) })),
+        ...(opts.limit ? { limit: String(opts.limit) } : {}),
+        ...(opts.offset ? { offset: String(opts.offset) } : {}),
+        // a person's id or "shared": only the stores they spent at over
+        // the last 13 months, each with their part
+        ...(opts.person ? { person: opts.person } : {}),
+        // a type-ahead: names only, no merge offers or renames built
+        ...(opts.picker ? { picker: "1" } : {}) })),
   // approve = merge through the journalled rename (undo works); reject =
   // keep apart, never offered again
   // bulk = "Merge all": a pair the batch already changed answers 409
@@ -1049,6 +1080,15 @@ export const api = {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ parts }),
       }),
+  // the same door with dry_run: the server checks the parts and names the
+  // lines whose people the save would drop, saving nothing
+  txnSplitPreview: (txnId: string, parts: SplitPart[]) =>
+    req<S["SplitSaved"]>(
+      `/api/transactions/${encodeURIComponent(txnId)}/split`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ parts, dry_run: true }),
+      }),
   txnSplitClear: (txnId: string) =>
     req<S["SplitSaved"]>(
       `/api/transactions/${encodeURIComponent(txnId)}/split`,
@@ -1328,6 +1368,89 @@ export const api = {
   inviteClaim: (token: string, email: string, password: string) =>
     json<S["SignedIn"]>("/api/invite/claim", { token, email, password }),
   members: () => req<S["HouseholdUsers"]>("/api/users"),
+  // the people the household's money is for (not logins: a child is a
+  // person with no login); anything given to nobody is Shared
+  people: () => req<S["People"]>("/api/people"),
+  personAdd: (name: string) =>
+    json<S["PersonSaved"]>("/api/people", { name }),
+  personEdit: (id: string, edit: { name?: string; colour?: string }) =>
+    json<S["PersonSaved"]>(`/api/people/${encodeURIComponent(id)}`, edit),
+  peopleOrder: (ids: string[]) =>
+    json<S["PeopleSaved"]>("/api/people/order", { ids }),
+  personArchive: (id: string, archived: boolean) =>
+    json<S["PersonSaved"]>(`/api/people/${encodeURIComponent(id)}/`
+      + (archived ? "archive" : "unarchive"), {}),
+  personRemove: (id: string) =>
+    req<S["PersonRemoved"]>(`/api/people/${encodeURIComponent(id)}`,
+      { method: "DELETE" }),
+  // one role change, a swap, or a dry run of either (specs/person-attribution.md,
+  // "The two tax roles"): every value is copied from role_timeline or typed
+  peopleRoleChange: (body: RoleChange) =>
+    json<S["PeopleRolesSaved"]>("/api/people/roles", body),
+  // every account that can have a person, with its state (a person,
+  // Shared on purpose, or not answered yet); {shown: false} below two
+  peopleAccounts: () => req<S["PeopleAccounts"]>("/api/people/accounts"),
+  // whose an account's charges are (a person's id, or null for Shared),
+  // for its whole linked group; `count` false saves without counting
+  accountPersonSet: (id: string, member: string | null, count = true) =>
+    json<S["AccountPersonSet"]>(
+      `/api/accounts/${encodeURIComponent(id)}/person`,
+      count ? { member: member ?? "shared" }
+            : { member: member ?? "shared", count: false }),
+  // every card user the bank named on a card the household counts, by
+  // letter (never by name), named or not; {shown: false} below two
+  peopleCardUsers: () => req<S["PeopleCardUsers"]>("/api/people/card-users"),
+  // who a card user is (a person's id, or null for Shared), once for the
+  // card: any copy of a linked card answers for all of it
+  cardUserSet: (accountId: string, token: string, member: string | null) =>
+    json<S["CardUserSet"]>("/api/people/card-users",
+      { account_id: accountId, token, member: member ?? "shared" }),
+  // every Amazon account the household's orders came from, named or
+  // not; {shown: false} below two
+  peopleAmazonAccounts: () =>
+    req<S["PeopleAmazonAccounts"]>("/api/people/amazon-accounts"),
+  // whose an Amazon account is (a person's id, or null for Shared): every
+  // charge matched to one of its orders follows it
+  // `starts` (Y-M-D): the answer holds for the orders from that day; null
+  // for every order (a saved day is cleared)
+  amazonAccountSet: (account: string, member: string | null,
+                     starts: string | null = null, version?: string) =>
+    json<S["AmazonAccountSet"]>("/api/people/amazon-accounts",
+      { account, member: member ?? "shared", starts, version }),
+  // whose a charge (or one split line) is: one person, Shared (member
+  // null), or parts in percent the server holds to exactly 100
+  txnPeopleSet: (id: string, edit: { member?: string | null;
+                                     people?: SharePart[]; line?: number }) =>
+    json<S["TxnPeopleSet"]>(
+      `/api/transactions/${encodeURIComponent(id)}/people`, edit),
+  // drop the hand edit: the household's rules decide again
+  txnPeopleClear: (id: string, line = 0) =>
+    req<S["TxnPeopleSet"]>(
+      `/api/transactions/${encodeURIComponent(id)}/people`
+      + (line ? `?line=${line}` : ""), { method: "DELETE" }),
+  // the store and category rules; empty below two people
+  peopleRules: () => req<S["PeopleRules"]>("/api/people/rules"),
+  // set one rule (one per store or category): `dry_run` saves nothing and
+  // answers how many past charges the change would move; `enabled` false
+  // counts a pause or a delete the same way
+  peopleRuleSet: (body: { kind: "merchant" | "category"; key: string;
+                          people: SharePart[]; enabled?: boolean;
+                          // an edit: the listed rule's version; an add: new
+                          version?: string; new?: boolean;
+                          dry_run?: boolean }) =>
+    json<S["PeopleRuleSaved"]>("/api/people/rules", body),
+  // `version` as listed: a rule changed since is refused 409
+  peopleRuleEnabled: (id: string, enabled: boolean, version: string) =>
+    json<S["PeopleRuleSaved"]>(
+      `/api/people/rules/${encodeURIComponent(id)}/enabled`,
+      { enabled, version }),
+  // the person has seen why a merge turned the rule off
+  peopleRuleSeen: (id: string) =>
+    json<S["PeopleRuleSaved"]>(
+      `/api/people/rules/${encodeURIComponent(id)}/seen`, {}),
+  peopleRuleDelete: (id: string, version: string) =>
+    req<S["PeopleRuleSaved"]>(`/api/people/rules/${encodeURIComponent(id)}`
+      + `?version=${encodeURIComponent(version)}`, { method: "DELETE" }),
   // who changed which category, bill, note… and when — newest first;
   // `before` pages by the last row's timestamp, kind/who/target filter
   activity: (params: Record<string, string> = {}) =>
@@ -1567,6 +1690,13 @@ export const api = {
     req<{ ok: boolean }>(
       `/api/business/entities/${encodeURIComponent(id)}/equity/${movementId}`,
       { method: "DELETE" }),
+  // whether a movement recorded by hand is the same money as the owner
+  // transfer it is taken to be; `expect` is the state the person saw
+  equityPairingAnswer: (id: string, movementId: string,
+                        body: S["PairingAnswer"]) =>
+    json<S["PairingAnswered"]>(
+      `/api/business/entities/${encodeURIComponent(id)}/equity/`
+        + `${encodeURIComponent(movementId)}/pairing`, body),
   // an owner transfer on a business account, recorded as a contribution
   // (money in) or a draw (money out) at the row's own amount and date
   bizOwnerTransfer: (id: string, txnId: string) =>
@@ -1743,8 +1873,17 @@ export const api = {
       "/api/import/rollback",
       forceKept ? { batch_id, force_kept: true } : { batch_id }),
   // `month` (YYYY-MM) reads a past month's paid/received per bill
-  bills: (month?: string) =>
-    req<BillsData>(month ? `/api/bills?month=${month}` : "/api/bills"),
+  // `person` (an id or "shared") lists only the bills with a payment of
+  // theirs this month, each with that person's part of what it paid
+  bills: (month?: string, person?: string) => {
+    const p = new URLSearchParams({ ...(month ? { month } : {}),
+                                    // income: income rows too, each
+                                    // with that person's part
+                                    ...(person ? { person, income: "1" }
+                                      : {}) });
+    const qs = p.toString();
+    return req<BillsData>(qs ? `/api/bills?${qs}` : "/api/bills");
+  },
   billsDetect: () =>
     req<S["BillsDetected"]>(
       "/api/bills/detect", { method: "POST" }),
@@ -1775,8 +1914,11 @@ export const api = {
   reportCashflow: () => req<CashflowReport>("/api/reports/cashflow"),
   reportCashflowFlow: (range: FlowKey) =>
     req<FlowPeriod>(`/api/reports/cashflow/flow?range=${range}`),
-  reportSpendingWindow: (range: FlowKey) =>
-    req<SpendingWindow>(`/api/reports/spending/window?range=${range}`),
+  // byPerson (while by person is shown) adds each person's part of the
+  // window's figures (`by_person`), from the same request
+  reportSpendingWindow: (range: FlowKey, byPerson = false) =>
+    req<SpendingWindow>(`/api/reports/spending/window?range=${range}`
+      + (byPerson ? "&by=person" : "")),
   reportIncomeWindow: (range: FlowKey) =>
     req<IncomeWindow>(`/api/reports/income/window?range=${range}`),
   reportFees: () => req<FeesReport>("/api/reports/fees"),
@@ -1792,6 +1934,10 @@ export const api = {
     req<DebtPlan>("/api/debt-plan" +
       (Object.keys(params).length ? "?" + new URLSearchParams(params) : "")),
   debtPlanSave: (body: DebtPlanSave) => json<DebtPlan>("/api/debt-plan", body),
+  // "Two bills pay this loan — same payment?": true keeps the larger,
+  // false counts them all, null takes the answer back
+  debtSamePayment: (body: DebtSamePaymentAnswer) =>
+    json<DebtPlan>("/api/debt-plan/same-payment", body),
   // bill CRUD (/api/bills/*)
   billsBill: (payee: string) =>
     req<BillDetail>(`/api/bills/bill?payee=${encodeURIComponent(payee)}`),
@@ -1824,6 +1970,24 @@ export const api = {
   incomePayer: (key: string, count_as: "paycheck" | "never" | "auto",
                 name?: string) =>
     json<S["IncomePayerSaved"]>("/api/income/payer", { key, count_as, name }),
+  // whether one paycheck series is a person's job pay with Social
+  // Security withheld ("none" forgets the answer) — specs/business-books.md,
+  // "This year's pay with Social Security withheld"
+  // A grouped row sends back the members it showed, so the answer
+  // covers only the checks the person saw (specs/w2-wages.md)
+  // `year`: the year whose list showed the series (the Income page's
+  // by-person view shows past years); absent, this year
+  paycheckSeriesAnswer: (key: string,
+                         answer: "primary" | "spouse" | "no" | "joint" | "none",
+                         members?: string[], year?: number) =>
+    json<S["PaycheckSeriesAnswered"]>("/api/business/paycheck-series",
+      { key, answer, ...(members?.length ? { members } : {}),
+        ...(year ? { year } : {}) }),
+  // a year's income by person, with the paycheck series that decide it;
+  // {shown: false} below two people
+  cashflowPeople: (year?: number) =>
+    req<S["CashflowPeople"]>("/api/reports/cashflow/people"
+      + (year ? `?year=${year}` : "")),
   billsToggle: (payee: string, disabled: boolean) =>
     json<S["BillToggled"]>(
       "/api/bills/toggle", { payee, disabled }),

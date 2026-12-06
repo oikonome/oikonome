@@ -1,18 +1,19 @@
 """One declared lander per restored table, driven by one step.
 
-A restore lands every archive member inside one transaction. Each table
-used to be its own loop inside `restore._restore_zip`, so its idea of "the
-same row" and "already held" was spelled inline, once per loop. A lander
+A restore lands every archive member inside one transaction. A table
+landed by its own loop inside `restore._restore_zip` spells its idea of
+"the same row" and "already held" inline, once per loop. A lander
 declares those once: which members it reads, the cells a row cannot do
 without, the parents it hangs on, how a row's cells become the values it
 writes, and its identity, which is the one definition of "the same row"
 the write's presence check, the restore's "present" outcome and the
-round-trip test all read. `land_one` runs one lander at the point in the
-restore where its loop stood, so the order, the locks and the transaction
-are what they were. Design and the remaining tables: specs/restore-landers.md.
+round-trip test all read. `land_one` runs one lander at its table's point
+in the restore, so the order, the locks and the transaction are the
+restore's own. Design and the remaining tables: specs/restore-landers.md.
 """
 from __future__ import annotations
 
+import datetime as dt
 import functools
 import re
 import uuid
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Mapping
 
 from ..engine import compliance as _compliance
+from ..engine import receipts as _receipts
 from ..engine import selfemploy as _selfemploy
 from . import restore as R
 
@@ -202,6 +204,19 @@ class Ctx:
     # the businesses this restore wrote, whose tax reserve is judged once
     # their accounts have landed
     landed_entities: list | None = None
+    # the people here once the archive's own have landed (ids, as text),
+    # and each archived person the destination held under another id (a
+    # live person of the same name) -> that id
+    people: set | None = None
+    people_map: dict | None = None
+    # the tax roles whose archived timeline lands none of its rows, each
+    # with why: the destination holds that role ("present"), the timeline
+    # names someone not here ("orphaned"), or it would make one person
+    # hold both roles on a day, which no door writes ("malformed")
+    roles_out: dict | None = None
+    # each landing role's periods in normal form, since -> member, taken
+    # off as its rows land
+    roles_keep: dict | None = None
     # the businesses this restore gave a type in place of one the Business
     # page does not offer, id -> name, until they land
     retyped_entities: dict | None = None
@@ -216,6 +231,9 @@ class Ctx:
     notes: list | None = None
     # second fronted movements for one charge this restore left out
     fronted_clash: int = 0
+    # archived transaction ids a movement of the archive is linked to
+    # that are not here and that the archive itself holds as removed
+    withdrawn_links: frozenset = frozenset()
     # account ids the archive spells with a comma, and the name each
     # restores under
     renamed: dict | None = None
@@ -276,6 +294,13 @@ class Ctx:
     # hand-made accounts whose id still spells a full number
     known_items: set | None = None
     landed_accounts: set | None = None
+    # each archived account's (person, answered at) under the id it lands
+    # as, for an account here that was never answered
+    account_pairs: dict | None = None
+    # the card users a restore lands: those naming someone it did not land
+    # (`again`, landed not named), those keyed under another copy's secret
+    # (`foreign`), the household's own mark, and the letters before
+    card_users_again: dict | None = None
     numbered_ids: list | None = None
     # the accounts a stand-in note may name, and the card accounts a bare
     # "payment" reads as a settlement on
@@ -287,6 +312,8 @@ class Ctx:
     # override)
     overridden: list | None = None
     landed_ofx: list | None = None
+    # every transaction id this restore wrote
+    landed_txns: list | None = None
     user_ids: list | None = None
     user_cats: list | None = None
     txn_pending: list | None = None
@@ -845,6 +872,12 @@ def _forecast_walks_ok(walks) -> bool:
             return False
         if not (offset(w.get("min_day")) and offset(w.get("neg_day"))):
             return False
+        # the low the page quoted (forecast_score._walk_at), when kept
+        if "firm_min" in w and not cents(w["firm_min"]):
+            return False
+        if not (offset(w.get("firm_min_day"))
+                and offset(w.get("firm_neg_day"))):
+            return False
         co = w.get("cards_out")
         if co is not None and not (isinstance(co, list)
                                    and len(co) == len(HORIZONS)
@@ -948,7 +981,8 @@ def _amazon_order(r, ctx, out):
     day = _store_day(r)
     if isinstance(day, Refuse):
         return day
-    return {"dedup_key": r["dedup_key"], "account": r.get("account") or "",
+    return {"dedup_key": r["dedup_key"],
+            "account": _amazon_label(r.get("account")),
             "date": day, "amount": R._money(r.get("amount")) or 0.0,
             "payee": r.get("payee") or "Amazon",
             "seller": r.get("seller") or "", "memo": r.get("memo") or "",
@@ -1203,6 +1237,390 @@ LANDERS: dict[str, Lander] = {L.table: L for L in (
            required=("id", "entity_id", "date", "miles"), defaults=_NOW,
            **_ON_BUSINESS),
 )}
+
+
+# ---- the people money is for (specs/person-attribution.md)
+
+def _person(r, ctx, out):
+    from ..engine import people as _people
+    try:
+        pid = str(uuid.UUID(str(r.get("id"))))
+    except (TypeError, ValueError, AttributeError):
+        return Refuse("malformed")
+    name = _people.tidy_name(r.get("name"))
+    if not name or len(name) > _people.NAME_MAX:
+        return Refuse("malformed")
+    colour = str(r.get("colour") or "").strip().lower()
+    if not re.match(r"^#[0-9a-f]{6}$", colour):
+        colour = _people.PALETTE[0]
+    try:
+        sort = int(r.get("sort") or 0)
+    except (TypeError, ValueError):
+        sort = 0
+    return {"id": pid, "name": name, "colour": colour,
+            "sort": max(-1_000_000, min(sort, 1_000_000)),
+            "archived_at": R._ts(r.get("archived_at")),
+            "created_at": R._ts(r.get("created_at"))}
+
+
+def _people_lock(conn):
+    # the household's people lock, held to the end of the restore's one
+    # transaction: a person's people door meanwhile answers "busy" within
+    # its bound (people.lock_for_request) instead of writing beside it
+    from ..engine import people as _people
+    _people._lock(conn)
+
+
+def _account_person(r, ctx) -> dict:
+    """An archived account's (default_member_id, default_member_set_at):
+    moved as one pair, so a person this restore did not land leaves the
+    account never answered rather than Shared on purpose."""
+    raw = r.get("default_member_id")
+    stamp = R._ts(r.get("default_member_set_at"))
+    if raw not in (None, ""):
+        member = _person_here(raw, ctx)
+        if member is None:
+            return {"default_member_id": None, "default_member_set_at": None}
+        return {"default_member_id": member,
+                "default_member_set_at": stamp or dt.datetime.now(
+                    dt.timezone.utc)}
+    return {"default_member_id": None, "default_member_set_at": stamp}
+
+
+def _known_people(conn, ctx, out):
+    # an account's default person, a rule's and an edit's, is kept when
+    # that person is here; an archived person the destination held under
+    # another id (a live person of the same name, in a household that
+    # already had them) is read as that person, and anyone else leaves the
+    # pointer to Shared rather than dangling
+    from ..engine import people as _people
+    ctx.people = {str(r["id"]) for r in conn.execute(
+        "SELECT id FROM household_members").fetchall()}
+    live = {_people.fold(r["name"]): str(r["id"]) for r in conn.execute(
+        "SELECT id, name FROM household_members WHERE archived_at IS NULL")}
+    ctx.people_map = {}
+    for r in R._rows(ctx.z, "household_members.csv"):
+        pid = _uuid_cell(r.get("id"))
+        if pid and pid not in ctx.people and _people.fold(r.get("name")) in live:
+            ctx.people_map[pid] = live[_people.fold(r.get("name"))]
+
+
+def _person_here(v, ctx) -> str | None:
+    """An archived person's id as the person it is here, or None."""
+    pid = _uuid_cell(v)
+    pid = ctx.people_map.get(pid, pid) if pid else None
+    return pid if pid in ctx.people else None
+
+
+def _people_cell(v, ctx):
+    """A hand edit's or a rule's people as stored, when every person it
+    names is here; else None (a hand edit naming someone the destination
+    does not hold is dropped, and the rules decide the row)."""
+    from ..engine import attribution
+    parts = attribution._as_parts(R._j(v) if isinstance(v, str) else v)
+    if not parts:
+        return None
+    here = [(m if m is None or m == attribution.RULES
+             else _person_here(m, ctx), p) for m, p in parts]
+    if any(h is None and m is not None for (h, _p), (m, _q) in
+           zip(here, parts)):
+        return None
+    if len({h for h, _p in here}) != len(here):
+        return None
+    out = attribution.stored_shares(here)
+    if isinstance(v, str):
+        v = R._j(v)
+    if isinstance(v, list) and any(isinstance(x, dict) and
+                                   x.get("kept_from_lines") for x in v):
+        out = [{**x, "kept_from_lines": True} for x in out]
+    return R.jsonb(out)
+
+
+def _amazon_label(raw) -> str:
+    from ..engine import people as _people_mod
+    return _people_mod.amazon_label(raw)
+
+
+def _person_rule(r, ctx, out):
+    from ..engine import attribution
+    kind = r.get("kind")
+    # the kinds person_rules' CHECK admits: any other is a malformed row,
+    # refused alone rather than aborting the restore at the insert
+    if kind not in ("merchant", "category", "amazon_account", "payer"):
+        return Refuse("malformed")
+    # an Amazon account's label is kept as given, as its orders keep it
+    key = (_amazon_label(r.get("key")) if kind == "amazon_account"
+           else str(r.get("key") or "").strip())
+    if kind == "merchant":
+        key = R._known_merchant(key, ctx._ready("known_merchants"),
+                                ctx._ready("merchant_map")) or ""
+        if not key:
+            return Refuse("orphaned")
+    elif kind == "category":
+        key = attribution.category_key(key)
+    if not key or len(key) > 200:
+        return Refuse("malformed")
+    shares = _people_cell(r.get("shares"), ctx)
+    if shares is None:
+        return Refuse("orphaned")
+    return {"id": _uuid_cell(r.get("id")) or str(uuid.uuid4()),
+            "kind": kind, "key": str(key), "shares": shares,
+            "disabled_reason": (str(r.get("disabled_reason"))[:300]
+                                if r.get("disabled_reason") else None),
+            "reason_seen": R._b(r.get("reason_seen")),
+            "enabled": R._b(r.get("enabled")) if r.get("enabled") not in
+            (None, "") else True,
+            # only an Amazon account's answer starts on a day; an older
+            # archive has no column, and its answers hold for every order
+            "starts_on": (R._opt_date(r.get("starts_on"))
+                          if kind == "amazon_account" else None),
+            "created_at": R._ts(r.get("created_at")),
+            "updated_at": R._ts(r.get("updated_at"))}
+
+
+def _role_cells(r, ctx):
+    """An archived role row as (role, member here or None, since), or None
+    when it reads as no row the app writes."""
+    role = r.get("role")
+    if role not in ("primary", "spouse"):
+        return None
+    since = None
+    if r.get("since") not in (None, ""):
+        try:
+            since = dt.date.fromisoformat(str(r.get("since")).strip()[:10])
+        except ValueError:
+            return None
+    raw = r.get("member_id")
+    if raw in (None, ""):
+        if since is None:
+            return None
+        return role, None, since
+    return role, _person_here(raw, ctx) or False, since
+
+
+def _start_member_roles(conn, z, ctx):
+    from ..engine import people as _people_mod
+    # A role lands whole or not at all, decided once per role on the
+    # household as it was before this lander writes, under the people
+    # lock the lander took first: a timeline cut short would hand its days
+    # to the wrong person. The destination's own timeline stands ("held",
+    # counted present); one naming a person this restore did not land is
+    # left out (orphaned); so is one that would make a person both roles
+    # on some day, against the other role as it will stand (malformed:
+    # no door writes it). A landing role's rows land in normal form; a
+    # row normal form drops (a repeat of its neighbour, an opening no
+    # one, a second start on one day) is malformed.
+    held = _people_mod.timelines(conn)
+    got: dict = {}
+    bad: set = set()
+    for r in (R._rows(z, "member_roles.csv")
+              if "member_roles.csv" in z.namelist() else ()):
+        cells = _role_cells(r, ctx)
+        if cells is None:
+            continue
+        role, member, since = cells
+        if member is False:
+            bad.add(role)
+        got.setdefault(role, {}).setdefault(since, member)
+    ctx.roles_out = {**{r: "orphaned" for r in bad},
+                     **{r: "present" for r in held if held[r]}}
+    final = {role: _people_mod.normal(t.items())
+             for role, t in got.items() if role not in ctx.roles_out}
+    for role, t in held.items():
+        if t:
+            final[role] = t
+    if len(final) == 2 and _people_mod.both_on_a_day(final["primary"],
+                                                   final["spouse"]):
+        for role in got:
+            ctx.roles_out.setdefault(role, "malformed")
+    ctx.roles_keep = {role: dict(final[role]) for role in got
+                      if role not in ctx.roles_out}
+
+
+def _member_role(r, ctx, out):
+    cells = _role_cells(r, ctx)
+    if cells is None:
+        return Refuse("malformed")
+    role, member, since = cells
+    if role in ctx.roles_out:
+        return Refuse(ctx.roles_out[role])
+    keep = ctx.roles_keep.get(role, {})
+    if since not in keep or keep[since] != member:
+        return Refuse("malformed")
+    del keep[since]
+    return {"id": _uuid_cell(r.get("id")) or str(uuid.uuid4()),
+            "role": role, "member_id": member, "since": since,
+            "set_at": R._ts(r.get("set_at"))}
+
+
+def _fill_never_answered(conn, ctx, out):
+    # An account held here keeps its row (the accounts lander replaces
+    # nothing), so the archive's answer for it would be lost. It is taken,
+    # both columns as one pair, on that account alone, only where the
+    # account's linked group holds no answer here at all (group_person,
+    # read once before anything is filled, after the links land): a person
+    # or Shared on purpose given here, on any member, stays the group's.
+    # Nothing is copied to the other members — the group reads its person
+    # from every member's answer. A row this restore inserted already
+    # holds its pair and is not touched. Under the people lock the
+    # household_members lander took (taken again here: free for the
+    # holder). Old labels convert later only for an archive written before
+    # people, which carries no answers to fill.
+    from ..engine import people as _people
+    _people_lock(conn)
+    pairs = {aid: p for aid, p in (ctx.account_pairs or {}).items()
+             if p["default_member_set_at"] is not None}
+    live = _people.group_person(conn, pairs) if pairs else {}
+    fill = sorted(aid for aid in pairs if live.get(
+        aid, _people.NEVER_ANSWERED).state == "unanswered")
+    n = 0
+    if fill:
+        n = conn.execute(
+            "UPDATE accounts a SET default_member_id = v.m, "
+            "default_member_set_at = v.s FROM unnest(%s::text[], "
+            "%s::uuid[], %s::timestamptz[]) AS v(id, m, s) "
+            "WHERE a.id = v.id AND a.default_member_id IS NULL "
+            "AND a.default_member_set_at IS NULL",
+            (fill, [str(pairs[a]["default_member_id"])
+                    if pairs[a]["default_member_id"] else None
+                    for a in fill],
+             [pairs[a]["default_member_set_at"] for a in fill])).rowcount
+    if n:
+        ctx._ready("notes").append(
+            f"{R._plural(n, 'account', 'accounts')} took "
+            f"{'its' if n == 1 else 'their'} person from the backup")
+
+
+def _people_from_labels(conn, ctx, out):
+    # an archive written before the household had people carries owner
+    # labels instead: they become people as the migration made them here.
+    # Only on the rows this restore landed: a label left on a row the
+    # household already held is its own, which its upgrade converted and a
+    # person may since have renamed, archived or sent back to the rules
+    from ..engine import people as _people
+    accounts = ctx._ready("landed_accounts")
+    txns = ctx._ready("landed_txns")
+    if "household_members.csv" not in ctx.z.namelist():
+        _people.from_owner_labels(conn, accounts, txns)
+    # and its per-charge labels become hand edits, as migration 242 made
+    # them here, when its ledger is older than the hand edit
+    first = next(iter(R._rows(ctx.z, "transactions.csv")), None) \
+        if "transactions.csv" in ctx.z.namelist() else None
+    if first is not None and "people_override" not in first:
+        _people.overrides_as_edits(conn, txns)
+
+
+_CARD_TOKEN = re.compile(r"^u:[0-9a-f]{8}:[0-9a-f]{32}$")
+
+
+def _start_card_users(conn, z, ctx):
+    from ..engine import people as _people
+    ctx.card_users_again = {"again": set(), "foreign": set(),
+                            "mark": _people.card_key_mark(conn),
+                            "letters": _people.card_letters(conn)}
+
+
+def _card_user(r, ctx, out):
+    # A token only: the name it stands for never travels. Its person and
+    # when it was named are one answer: one naming someone not here lands
+    # not named yet, asked again on that card.
+    from ..engine import people as _people
+    token = str(r.get("token") or "").strip()
+    if not _CARD_TOKEN.match(token):
+        return Refuse("malformed")
+    seen = ctx._ready("card_users_again")
+    if _people.from_another_copy(token, seen["mark"]):
+        seen["foreign"].add(token)
+    member, named = None, R._ts(r.get("named_at"))
+    if r.get("member_id") not in (None, ""):
+        member = _person_here(r.get("member_id"), ctx)
+        if member is None:
+            named = None
+            seen["again"].add(token)
+        elif named is None:
+            return Refuse("malformed")
+    return {"account_id": r["account_id"], "token": token,
+            "member_id": member, "named_at": named,
+            "first_seen": R._ts(r.get("first_seen"))}
+
+
+def _tell_card_users_again(conn, ctx, out):
+    from ..engine import people as _people
+    seen = ctx.card_users_again or {}
+    notes = ctx._ready("notes")
+    n = len(seen.get("again", ()))
+    if n:
+        notes.append(
+            f"{R._plural(n, 'card user', 'card users')} to name again: "
+            f"the person {'it' if n == 1 else 'they'} named did not "
+            "come back with the backup")
+    # a token is keyed under the household's own secret, which never
+    # travels: card users from another copy of the household stay listed
+    # under their names here, and the same cardholders' charges synced
+    # here carry new tokens, asked again
+    n = len(seen.get("foreign", ()))
+    if n:
+        notes.append(
+            f"{R._plural(n, 'card user', 'card users')} came from another "
+            "copy — name them again when they reappear")
+    if "letters" in seen:
+        notes.extend(_people.renumbered_notes(seen["letters"],
+                                              _people.card_letters(conn)))
+
+
+LANDERS.update({L.table: L for L in (
+    # A clash with a live person's name (a merge into a household that
+    # already lists them) counts as held.
+    Lander("household_members", ("household_members.csv",),
+           ("id", "name", "colour", "sort", "archived_at",
+            "created_at"), _person, columns("id"),
+           presence=Exact(any_key=True), required=("id", "name"),
+           defaults={"created_at": "now()"},
+           batch=1, sequential=True, locks=(_people_lock,)),
+    # Which person each tax role is, a timeline per role that lands whole
+    # (_start_member_roles decides which roles do, once per role).
+    Lander("member_roles", ("member_roles.csv",),
+           ("id", "role", "member_id", "since", "set_at"), _member_role,
+           columns("id"), presence=Exact(any_key=True), required=("role",),
+           defaults={"set_at": "now()"}, locks=(_people_lock,),
+           plan=_start_member_roles, reads=("people", "people_map"),
+           writes=("roles_out", "roles_keep")),
+    # Who uses each card. A card user the household already holds keeps its
+    # answer unless it was never named, then takes the archive's (the two
+    # columns as one pair), and was first seen when either first saw it.
+    Lander("card_users", ("card_users.csv",),
+           ("account_id", "token", "member_id", "named_at", "first_seen"),
+           _card_user, columns("account_id", "token"),
+           presence=Exact(replace=Replace(
+               set=(("member_id", "CASE WHEN card_users.named_at IS NULL "
+                     "THEN EXCLUDED.member_id ELSE card_users.member_id END"),
+                    ("named_at", "COALESCE(card_users.named_at, "
+                     "EXCLUDED.named_at)"),
+                    ("first_seen", "LEAST(card_users.first_seen, "
+                     "EXCLUDED.first_seen)")),
+               when="(card_users.named_at IS NULL AND EXCLUDED.named_at IS "
+                    "NOT NULL) OR EXCLUDED.first_seen < card_users.first_seen")),
+           required=("account_id", "token"),
+           defaults={"first_seen": "now()"}, locks=(_people_lock,),
+           plan=_start_card_users, after_land=(_tell_card_users_again,),
+           remap={"account_id": "account"},
+           parents={"account_id": ("account", "orphaned")},
+           reads=("accounts", "people", "people_map", "notes"),
+           writes=("card_users_again",)),
+    # A rule for a merchant the restore folded onto a live one follows it;
+    # one naming a person the destination does not hold is left out. A
+    # rule the destination holds for the same kind and key stays.
+    Lander("person_rules", ("person_rules.csv",),
+           ("id", "kind", "key", "shares", "enabled", "disabled_reason",
+            "reason_seen", "starts_on", "created_at", "updated_at"),
+           _person_rule,
+           columns("id"),
+           presence=Exact(any_key=True), required=("kind", "key"),
+           defaults={"created_at": "now()", "updated_at": "now()"},
+           casts={"shares": "jsonb"},
+           reads=("people", "people_map", "known_merchants",
+                  "merchant_map")),
+)})
 
 
 # ---- a transaction's children and the tables that replace on a condition
@@ -1542,9 +1960,13 @@ def _receipt_item(r, ctx, out):
         # never stores
         return Refuse("malformed")
     return {"receipt_id": r["receipt_id"], "line": R._i(r.get("line"), 0),
-            "description": r.get("description") or "",
+            # cut as a parsed line is: every read of a receipt's lines runs
+            # the tender test over the description
+            "description": (r.get("description")
+                            or "")[:_receipts.ITEM_DESC_MAX],
             "qty": R._f(r.get("qty")), "amount": amount,
-            "tag": r.get("tag") or ""}
+            # and the tag as the tag editor stores one
+            "tag": str(r.get("tag") or "").strip()[:_receipts.ITEM_TAG_MAX]}
 
 
 def _activity(r, ctx, out):
@@ -2120,11 +2542,38 @@ def _movements_in_order(conn, z, ctx, out):
                   ([m["txn_id"] for m in movements
                     if m.get("txn_id")],)).fetchall()}
 
+    # A linked record whose transaction is not here lands unlinked. When
+    # the archive itself held that row as off the ledger, the record was
+    # not counted there and must not start counting here: it lands
+    # stopped. The archive's rows are read once more for that, and only
+    # when some link is missing.
+    missing = {m["txn_id"] for m in movements
+               if m.get("txn_id") and m["txn_id"] not in booked}
+    withdrawn = set()
+    if missing:
+        for t in R._rows(z, "transactions.csv"):
+            # a boolean spelling of "not removed" is live too
+            if t.get("id") in missing and (
+                    t.get("removed") or "").strip().lower() \
+                    not in ("", "0", "0.0", "false", "f"):
+                withdrawn.add(t["id"])
+    ctx.withdrawn_links = frozenset(withdrawn)
+
     def keep_first(r):
         ent = (r.get("entity_id") or "").strip().lower() or None
         return (booked.get(r.get("txn_id")) != ent,
                 str(r.get("created_at") or ""), str(r.get("id") or ""))
     return sorted(movements, key=keep_first)
+
+
+def _movement_link(r, ctx):
+    """Whether the archived movement was linked, read before a missing
+    transaction empties the link (_parents): a person's answer on a
+    linked movement is about that transfer, and lands with it or not at
+    all."""
+    r["_was_linked"] = bool(r.get("txn_id"))
+    r["_linked_to"] = r.get("txn_id") or None
+    return None
 
 
 def _movement(r, ctx, out):
@@ -2162,9 +2611,36 @@ def _movement(r, ctx, out):
             "kind": r.get("kind"), "amount": amount, "date": m_date,
             "member_id": member, "txn_id": txn,
             "form": r.get("form") or None, "note": r.get("note") or None,
+            # the person's answer about a hand record: unlinked, other
+            # money than any owner transfer; linked, that transfer's
+            # record — so a link this household lacks lands unanswered,
+            # to be asked again. An archive from before it has none
+            "stands_alone": (R._b(r.get("stands_alone"))
+                             and not (r.get("_was_linked") and not txn)),
+            # stopped: the record lost its link while its row was off the
+            # ledger. Never with a link that lands (the linked row says
+            # whether it counts); as archived on a record that was
+            # unlinked there, which is none for an archive from before
+            # the column; and from now for one whose link is lost in
+            # this restore to a row the archive held as removed
+            "stopped_at": _landed_stopped_at(r, ctx, txn),
             # it decides which of two fronted movements is the earlier one,
             # here and on every upgrade
             "created_at": R._ts(r.get("created_at"))}
+
+
+def _landed_stopped_at(r, ctx, txn):
+    import datetime as _dt
+    if txn:
+        return None
+    if r.get("_was_linked"):
+        return (_dt.datetime.now(_dt.timezone.utc)
+                if r.get("_linked_to") in ctx.withdrawn_links else None)
+    told = r.get("stopped_at")
+    if not told:
+        return None
+    # a moment that cannot be read still says the record was stopped
+    return R._ts(told) or _dt.datetime.now(_dt.timezone.utc)
 
 
 def _tell_fronted_clash(conn, ctx, out):
@@ -2239,15 +2715,18 @@ LANDERS.update({L.table: L for L in (
     # Written one at a time: the second of a pair must find the first.
     Lander("equity_movement", ("equity_movement.csv",),
            ("id", "entity_id", "kind", "amount", "date", "member_id",
-            "txn_id", "form", "note", "created_at"), _movement,
-           columns("id"), presence=Exact(any_key=True),
+            "txn_id", "form", "note", "created_at", "stands_alone",
+            "stopped_at"),
+           _movement,
+           columns("id"), presence=Exact(any_key=True), pre=_movement_link,
            required=("id", "entity_id", "date", "kind", "amount"),
            defaults={"created_at": "now()"}, source=_movements_in_order,
            remap=_ON_BUSINESS["remap"],
            parents={**_ON_BUSINESS["parents"],
                     "txn_id": ("transaction", "null")},
            batch=1, sequential=True, after_land=(_tell_fronted_clash,),
-           reads=("conn", "entities", "notes"), writes=("fronted_clash",)),
+           reads=("conn", "entities", "notes"),
+           writes=("fronted_clash", "withdrawn_links")),
     # A destination that already marked this vendor under another id holds
     # it (the table is unique on the business and merchant too). Written
     # one at a time: a mark's name and merchant are chosen against the
@@ -2299,6 +2778,10 @@ def _bills_in_plan(conn, z, ctx, out):
             out.refuse("bills", "malformed")
             continue
         raw = R.clean_bill_raw(R._j(r.get("raw")))
+        # the loan the bill pays down is an account id: it restores under
+        # the id that account restores under (a comma rename, a move)
+        if isinstance(raw.get(bills.LOAN_LINK_KEY), str):
+            raw[bills.LOAN_LINK_KEY] = R._account_id(raw[bills.LOAN_LINK_KEY])
         # an archive made before the mean-year rate carries the old 52-week
         # figure; restate it as migration 183 did for stored rows
         monthly = bills.restated_monthly(amount, monthly, raw)
@@ -2551,7 +3034,8 @@ def _split_groups(conn, z, ctx, out):
         lines.setdefault(r["txn_id"], at)
         groups.setdefault(r["txn_id"], []).append(
             (line or 0, r["category"], amount,
-             (r.get("source") or "user").strip() or "user"))
+             (r.get("source") or "user").strip() or "user",
+             r.get("people")))
     for txn_id, parts in groups.items():
         parts.sort(key=lambda p: p[0])
         yield {"txn_id": txn_id, "_parts": parts, "_line": lines[txn_id]}
@@ -2563,7 +3047,7 @@ def _split(g, ctx, out):
     n = len(parts)
     # a store's parts are regenerated by its matcher from the restored
     # records; only a person's are worth carrying
-    if any(src != "user" for *_, src in parts):
+    if any(p[3] != "user" for p in parts):
         return Refuse("rebuilt", n=n)
     # only a PERSON's split here outranks the archive's: a store matcher's
     # parts are the receipt's reading, recomputed on every match run, and
@@ -2582,10 +3066,13 @@ def _split(g, ctx, out):
         return Refuse("malformed", n=n)
     try:
         clean = splits.validate(row["amount"], [
-            {"category": c, "amount": a} for _, c, a, _src in parts])
+            {"category": c, "amount": a} for _, c, a, _src, _pp in parts])
     except splits.SplitError:
         return Refuse("malformed", n=n)
-    return {"txn_id": txn_id, "lines": clean}
+    # a line's own hand edit of whose it is rides with it, when its people
+    # are here (validate keeps the parts in order, one line per part)
+    return {"txn_id": txn_id, "lines": clean,
+            "people": [_people_cell(p[4], ctx) for p in parts]}
 
 
 def _write_split(conn, ctx, out, L, groups):
@@ -2593,8 +3080,10 @@ def _write_split(conn, ctx, out, L, groups):
         # Every part judged against its columns before anything is deleted:
         # one the database would refuse refuses the split here, and the
         # store's parts stay, rather than ending the restore after them.
-        lines = [(g["txn_id"], line, p["category"], p["amount"])
-                 for line, p in enumerate(g["lines"], 1)]
+        lines = [(g["txn_id"], line, p["category"], p["amount"], who)
+                 for line, (p, who) in enumerate(
+                     zip(g["lines"], g.get("people")
+                         or [None] * len(g["lines"])), 1)]
         why = next((w for _, _, w in (R._fit_row(conn, L.sql, row)
                                       for row in lines) if w), None)
         if why is not None:
@@ -2830,6 +3319,14 @@ def _document(d, ctx, out):
         owner = r.get("owner") or "primary"
         if owner not in ("primary", "spouse", "unassigned"):
             owner = "unassigned"
+    # Whether a person said whose it is (owner_chosen): only when it lands
+    # under the very person the archive named — a W-2 the rules above moved
+    # is nobody's answer. An archive older than migration 240 carries no
+    # mark and lands as the migration marks: a W-2 under the spouse, whom
+    # only a person's answer ever named.
+    chosen = (owner in taxdocs.W2_OWNERS and r.get("owner") == owner
+              and (R._b(r.get("owner_chosen")) if "owner_chosen" in r
+                   else form == "W-2" and owner == "spouse"))
     doc_id = d["id"]
     # a taken id moves to the next free one, under the document-id lock
     if conn.execute("SELECT 1 FROM income_documents WHERE id = %s",
@@ -2856,7 +3353,8 @@ def _document(d, ctx, out):
             "primary_amount": ident[4], "amounts": ident[5],
             "notes": ident[6], "upload_id": upload_id,
             # an archive older than migration 233 carries no mark: unmarked
-            "payer_named_by_person": R._b(r.get("payer_named_by_person"))}
+            "payer_named_by_person": R._b(r.get("payer_named_by_person")),
+            "owner_chosen": chosen}
 
 
 def _uploads(conn, z, ctx, out):
@@ -3087,11 +3585,12 @@ LANDERS.update({L.table: L for L in (
     # otherwise the archive's parts must pass the same validation a
     # person's edit does against the restored amount, or none are written.
     Lander("transaction_splits", ("transaction_splits.csv",),
-           ("txn_id", "line", "category", "amount", "source"), _split,
-           columns("txn_id"),
+           ("txn_id", "line", "category", "amount", "people", "source"),
+           _split, columns("txn_id"),
            presence=Group(why="a split is its charge's parts together"),
-           fixed={"source": "'user'"}, source=_split_groups,
-           write=_write_split, reads=("conn",)),
+           fixed={"source": "'user'"}, casts={"people": "jsonb"},
+           source=_split_groups, write=_write_split,
+           reads=("conn", "people", "people_map")),
     Lander("income_annual", ("income_annual.csv",),
            ("year", "total_income", "agi", "taxable_income", "tax_paid",
             "wages", "primary_wages", "investment_income", "capital_gain",
@@ -3124,7 +3623,7 @@ LANDERS.update({L.table: L for L in (
     Lander("income_documents", ("income_documents.csv",),
            ("id", "year", "form", "owner", "payer", "ein_last4",
             "primary_amount", "amounts", "notes", "upload_id",
-            "payer_named_by_person"), _document,
+            "payer_named_by_person", "owner_chosen"), _document,
            columns("year", "form", "payer", "ein_last4", "primary_amount",
                    "amounts", "notes"),
            presence=Counted(
@@ -3257,6 +3756,7 @@ def _start_accounts(conn, z, ctx):
         "SELECT id FROM items").fetchall()}
     ctx.landed_accounts, ctx.numbered_ids = set(), []
     ctx.personal_ids = set()
+    ctx.account_pairs = {}
 
 
 def _account(r, ctx, out):
@@ -3284,6 +3784,8 @@ def _account(r, ctx, out):
         if (R.card_number.LONG_RUN_RE.search(restored)
                 and not R._sync_base.NUMBERED_MANUAL_ID_RE.search(restored)):
             ctx.numbered_ids.append(name or "an account")
+    pair = _account_person(r, ctx)
+    ctx.account_pairs[aid] = pair
     return {"id": aid,
             "item_id": (r.get("item_id")
                         if r.get("item_id") in ctx.known_items else None),
@@ -3299,6 +3801,9 @@ def _account(r, ctx, out):
             # the account's default owner label ("yours/mine/ours"); an
             # archive without the column restores as unattributed
             "owner": r.get("owner") or None,
+            # the account's default person and when it was answered, one
+            # pair: a person not here leaves both blank (never answered)
+            **pair,
             "raw": R.jsonb(R.scrub_account_raw(R._raw_dict(R._j(
                 r.get("raw"))))),
             # user_removed_at (the soft-hide): without it an export→restore
@@ -3365,6 +3870,7 @@ def _start_ledger(conn, z, ctx):
     # the context that lets a bare "payment" read as a card settlement
     ctx.cards = R._sync_base.credit_account_ids(conn)
     ctx.overridden, ctx.landed_ofx, ctx.txn_pending = [], [], []
+    ctx.landed_txns = []
     ctx.user_ids, ctx.user_cats = [], []
     # whether the archive predates the column saying who decided a row's
     # category: only then is an empty source derived as 098 derived it
@@ -3502,6 +4008,14 @@ def _txn_values(r, ctx):
             # statement-derived outlet brand (payee display/search, the
             # merchant rename screen)
             "owner_override": r.get("owner_override") or None,
+            # a person's hand edit of whose the charge is, when the people
+            # it names are here
+            "people_override": _people_cell(r.get("people_override"), ctx),
+            # who used the card, as the feed's token (never the name)
+            "card_user": (str(r.get("card_user")).strip()
+                          if _CARD_TOKEN.match(
+                              str(r.get("card_user") or "").strip())
+                          else None),
             "merchant_outlet": outlet,
             # the aggregator's name for this one charge, which the resolver
             # set aside in favour of the merchant the bank line means. NULL
@@ -3571,6 +4085,7 @@ def _ledger_landed(ctx, got):
                           if g is not None and over)
     ctx.landed_ofx.extend(g for g in got
                           if isinstance(g, str) and g.startswith("ofx:"))
+    ctx.landed_txns.extend(g for g in got if g is not None)
 
 
 def _settle_ledger(conn, ctx, out):
@@ -3616,7 +4131,7 @@ _LEDGER_COLUMNS = (
     "category_source", "check_number", "payment_processor", "location_city",
     "location_region", "location_address", "location_postal", "location_lat",
     "location_lon", "location_store", "mcc", "override_source", "retired_at",
-    "removed_at")
+    "removed_at", "people_override", "card_user")
 
 LANDERS.update({L.table: L for L in (
     Lander("items", ("items.csv",),
@@ -3655,12 +4170,14 @@ LANDERS.update({L.table: L for L in (
            ("id", "item_id", "name", "display_name", "official_name",
             "type", "subtype", "mask", "balance_current",
             "balance_available", "currency", "entity_id", "owner", "raw",
-            "user_removed_at", "type_user_set", "balance_limit"), _account,
+            "user_removed_at", "type_user_set", "balance_limit",
+            "default_member_id", "default_member_set_at"), _account,
            columns("id"), required=("id",), plan=_start_accounts,
            landed=_accounts_landed, after_land=(_settle_accounts,),
-           reads=("entities", "renamed", "notes", "unread_entities"),
+           reads=("entities", "renamed", "notes", "unread_entities",
+                  "people", "people_map"),
            writes=("known_items", "landed_accounts", "numbered_ids",
-                   "personal_ids")),
+                   "personal_ids", "account_pairs")),
     # Transactions are BATCHED. Every other member is bounded by what
     # people do — accounts, bills, notes — but this one is the ledger: a
     # restore can be tens of thousands of rows, and a per-row execute()
@@ -3674,10 +4191,11 @@ LANDERS.update({L.table: L for L in (
            pre=_ledger_account_check, batch=1000, plan=_start_ledger,
            landed=_ledger_landed, after_land=(_settle_ledger,),
            reads=("carried", "known_merchants", "merchant_map", "entities",
-                  "z"),
+                  "z", "people", "people_map"),
            writes=("ledger_accounts", "noted_accounts", "cards",
                    "overridden", "pre_098",
-                   "landed_ofx", "user_ids", "user_cats", "txn_pending")),
+                   "landed_ofx", "landed_txns", "user_ids", "user_cats",
+                   "txn_pending")),
 )})
 
 
@@ -3872,11 +4390,23 @@ ORDER: tuple = (
     "items", "merchants", "business_entity",
     Step("entities", _known_entities, writes=("entities",)),
     Step("renames", _start_renames, writes=("renamed",)),
+    "household_members",
+    Step("people", _known_people, reads=("z",),
+         writes=("people", "people_map")),
+    "member_roles",
     "accounts", "transactions",
+    "person_rules",
     Step("bill_names", _start_bill_names,
          writes=("bill_ids", "bill_payees")),
     "bills", "bill_proposals", "import_batches", "manual_categories",
     "reimbursements", "reimburse_flags", "account_links",
+    # after the links land, so a group the archive brings is answered whole
+    Step("account_answers", _fill_never_answered,
+         reads=("account_pairs", "notes")),
+    # an archive older than people: its labels, after the links land and
+    # after the archive's own answers, fill only groups still unanswered
+    Step("people_from_labels", _people_from_labels,
+         reads=("z", "landed_accounts", "landed_txns")),
     "account_adoptions", "account_sources", "receipts", "receipt_items",
     "business_flags",
     # the business tables: entities and transactions are both here now
@@ -3887,7 +4417,8 @@ ORDER: tuple = (
     "alerts_log",
     # history and reference tables
     Step("balance_accounts", _balance_accounts, writes=("accounts",)),
-    "liabilities", "holdings", "crypto_holdings", "networth_recorded",
+    "liabilities", "holdings", "crypto_holdings", "card_users",
+    "networth_recorded",
     "networth_snapshot", "forecast_nights", "budget_snapshots",
     "income_annual",
     "income_uploads", "income_upload_values", "income_documents",

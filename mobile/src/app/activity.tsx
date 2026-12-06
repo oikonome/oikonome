@@ -200,7 +200,7 @@ export default function Activity() {
 const s = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: C.bg },
   center: { color: C.mut, textAlign: "center", padding: 20 },
-  // the rows draw the card the log used to sit in: sides on every row,
+  // the rows draw the card around the log themselves: sides on every row,
   // the first row its top, the footer its bottom
   row: { borderTopColor: C.border, borderTopWidth: StyleSheet.hairlineWidth,
          paddingVertical: 8, gap: 2, backgroundColor: C.card,

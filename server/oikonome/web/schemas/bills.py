@@ -7,6 +7,7 @@ from typing import Literal
 
 from . import Shape
 from .ledger import HistoryTxn
+from .people import PeopleRule, SharePart
 
 Cadences = list[tuple[str, str]]
 """the cadence picker's options: [value, label]"""
@@ -79,9 +80,90 @@ class Companion(Shape):
     window_days: int
 
 
+class BillStore(Shape):
+    """One store a bill pays, and whose its store rule says every charge
+    there is."""
+    merchant_id: str
+    name: str
+    answer: str | None = None
+    """the store rule's answer: a person's id, "shared", or null for no
+    rule in force (or a split between people)"""
+    rule: PeopleRule | None = None
+    """the store's rule as the rules list shows it; its version is what a
+    change through the rules door sends back"""
+
+
+class BillCategory(Shape):
+    """One category a category-pool bill counts, and whose its category
+    rule says every charge in it is."""
+    category: str
+    """the stored category, as a category rule keys it"""
+    answer: str | None = None
+    """the category rule's answer: a person's id, "shared", or null for
+    no rule in force (or a split between people)"""
+    rule: PeopleRule | None = None
+    """the category's rule as the rules list shows it; its version is
+    what a change through the rules door sends back"""
+
+
+class BillTagPart(Shape):
+    """One person (or Shared) in a bill's people tag."""
+    member: str | None
+    """a person's id; null for Shared"""
+    name: str
+    colour: str | None
+
+
+class BillPeopleTag(Shape):
+    """Whose a bill's payments are, as the tag beside its name."""
+    label: str
+    """the words: "Sam", "Shared", or the names joined, largest share
+    first ("Sam + Shared")"""
+    members: list[str]
+    """the people's ids in the tag, Shared left out"""
+    shared: bool
+    """whether Shared holds a part"""
+    parts: list[BillTagPart]
+    """the tag's people in its order, each with their colour"""
+
+
 class Bill(Shape):
     """One active bill or income on the list, with this month's stats and
     the edit form's prefill."""
+    people_tag: BillPeopleTag | None = None
+    """with two or more people, a spending bill with a payment: whose its
+    payments are, decided by the rules that decide every charge — over
+    the month's payments, else its last matched payment. Absent for
+    income, for a bill never paid and below two people"""
+    person_stores: list[BillStore] | None = None
+    """with two or more people: the stores the bill pays, each with its
+    store rule's answer (a bill names no one; its payments follow their
+    store's rule). Empty for a bill matched by its words alone, which has
+    no store to name; absent below two people"""
+    person: str | None = None
+    """with two or more people: the answer all the bill's store rules
+    agree on (a person's id or "shared"), else null"""
+    person_state: Literal["person", "shared", "unset", "mixed"] | None = None
+    """with two or more people: what the bill's stores (else its
+    categories) say together — "person" / "shared" (`person` names it)
+    when every rule is on and says it, "unset" when none has a rule,
+    "mixed" when they differ or a rule is a split or paused"""
+    person_split: list[SharePart] | None = None
+    """while every rule is on and says the same split: that split (the
+    state stays "mixed", which is all an older client knows of a split)"""
+    person_categories: list[BillCategory] | None = None
+    """with two or more people, on a bill that pays no store and counts
+    every charge of its category (a category pool): the stored categories
+    it counts, each with its category rule's answer. Absent otherwise"""
+    person_part: float | None = None
+    """with a person filter: that person's part of `paid_amount` (each
+    bill's people and Shared add up to it to the cent)"""
+    person_text: str | None = None
+    """with a person filter: the part in words, "Sam's part $35.00 of
+    $70.00" """
+    person_unplaced: bool = False
+    """Shared only: the paid figure went wholly to Shared because no
+    counted charge carries it"""
     paid_text: str | None = None
     """the month's paid state in words ("paid 05/03 · next 06/03", "1 of
     2 paid", "received 05/15"); null while nothing of it is paid"""
@@ -143,7 +225,9 @@ class Bill(Shape):
     """this month's missed occurrence: when the bank feed withdrew it"""
     health_withdrawn_on: str | None
     due_label: str | None = None
-    """the Due column: "today", "tomorrow", else the date MM/DD/YY
+    """the Due column: "today", "tomorrow", else the date MM/DD/YY, and
+    for a bill due on a weekend or a bank holiday the day it posts
+    ("tomorrow · posts 11/30", the cash forecast's day)
     (api_bills.due_words); null on a closed month, an envelope or a row
     with no due date"""
     due_text: str | None = None
@@ -218,6 +302,21 @@ class BillsCalendarDay(Shape):
     events: list[BillsCalendarEvent]
 
 
+class BillsPerson(Shape):
+    """The person a Bills list is filtered by."""
+    member: str
+    """the person's id, or the word shared"""
+    name: str
+    total: float
+    """the sum of the person's parts of the listed bills"""
+    total_text: str
+    income_total: float | None = None
+    """the sum of the person's parts of the listed income rows' received
+    figures"""
+    income_text: str | None = None
+    """that sum in words, null when none of the month's income is theirs"""
+
+
 class BillsData(Shape):
     """GET /api/bills."""
     proposals: list[BillProposal]
@@ -230,6 +329,22 @@ class BillsData(Shape):
     month_calendar: list[BillsCalendarDay] | None = None
     """a closed month only: its dated money — bills paid on the day they
     were paid, paychecks received, bills left unpaid on their due day"""
+    person: BillsPerson | None = None
+    """with `person=`: the person the list is filtered by and the sum of
+    their parts"""
+
+
+class LoanChoice(Shape):
+    """An open loan a bill may name as the one it pays down."""
+    id: str
+    name: str
+    mask: str | None
+    prefill: float | None = None
+    """what the loan-part box may start with for this loan: the bill's
+    amount, for a loan kind that carries no escrow and a minimum no larger
+    than the bill; for a mortgage, a monthly bill less the escrow the
+    servicer's reported payment shows over principal and interest. null:
+    start empty. Stored only when the person saves"""
 
 
 class BillDetail(Shape):
@@ -254,6 +369,16 @@ class BillDetail(Shape):
     companions: list[Companion]
     fee_total: float
     cadences: Cadences
+    loan_account_id: str | None = None
+    """the loan this bill pays down (the Debt page walks it at the bill's
+    pace); null: none, or a link to a loan that is no longer open"""
+    loan_part: float | None = None
+    """of each payment, the dollars the household says go to the loan
+    itself (not escrow, tax or insurance); null: not said, and the Debt
+    page does not use the link"""
+    loans: list[LoanChoice] = []
+    """the open loans the bill editor's "This bill pays down" picker
+    offers"""
 
 
 class HistoryMonth(Shape):
@@ -405,6 +530,12 @@ class BillSave(Shape):
     show_today: bool | None = None
     match_category: bool | None = None
     txn_category: str | None = None
+    loan_account_id: str | None = None
+    """the loan this bill pays down; "" or null clears it (and its part),
+    absent keeps it"""
+    loan_part: float | str | None = None
+    """of each payment, the dollars that go to the loan itself; "" or null
+    clears it, absent keeps it"""
     restore: bool = False
     """true: bring an archived bill under this payee back"""
 

@@ -78,6 +78,7 @@ MEMBER_OK = {
     "POST /api/bills/restore",
     "POST /api/bills/toggle",
     "POST /api/income/payer",
+    "POST /api/business/paycheck-series",
     "POST /api/bills/detect",
     "POST /api/bills/hint",
     "POST /api/bills/proposal",
@@ -109,7 +110,7 @@ MEMBER_OK = {
     "POST /api/budget/snapshots/backfill",
     # the debt payoff plan (method, extra payment, rate overrides) is a
     # budget the household keeps, not the account
-    "POST /api/debt-plan",
+    "POST /api/debt-plan", "POST /api/debt-plan/same-payment",
     "POST /api/settings",
     "POST /settings",
     "POST /api/assistant",
@@ -131,6 +132,7 @@ MEMBER_OK = {
     "POST /api/business/entities/{entity_id}/vendors",
     "POST /api/business/entities/{entity_id}/equity",
     "POST /api/business/entities/{entity_id}/owner-transfer",
+    "POST /api/business/entities/{entity_id}/equity/{movement_id}/pairing",
     "DELETE /api/business/entities/{entity_id}/equity/{movement_id}",
     "POST /api/business/entities/{entity_id}/mileage",
     "DELETE /api/business/entities/{entity_id}/mileage/{trip_id}",
@@ -144,6 +146,25 @@ MEMBER_OK = {
     "POST /api/business/{txn_id:path}/unflag",
     "POST /api/accounts/{account_id}/entity",
     "POST /api/accounts/{account_id}/owner",
+    # the people money is for, and which person each tax role is: the
+    # household's bookkeeping, like an account's owner label
+    "DELETE /api/people/{person_id}",
+    "POST /api/people",
+    "POST /api/people/order",
+    "POST /api/people/roles",
+    "POST /api/people/{person_id}",
+    "POST /api/people/{person_id}/archive",
+    "POST /api/people/{person_id}/unarchive",
+    # whose each charge is: a hand edit, a rule, an account's default
+    "DELETE /api/people/rules/{rule_id}",
+    "DELETE /api/transactions/{txn_id:path}/people",
+    "POST /api/accounts/{account_id}/person",
+    "POST /api/people/amazon-accounts",
+    "POST /api/people/card-users",
+    "POST /api/people/rules",
+    "POST /api/people/rules/{rule_id}/enabled",
+    "POST /api/people/rules/{rule_id}/seen",
+    "POST /api/transactions/{txn_id:path}/people",
 
     # --- accounts as DATA (naming, tidying, manual balances). Linking,
     # re-keying and disconnecting are the owner's and live in the policy

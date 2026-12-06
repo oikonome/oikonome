@@ -96,5 +96,88 @@ class YearLensSpanTests(unittest.TestCase):
         self.assertEqual(y["prev_through"], "2027-02-28")
 
 
+SPEND_KINDS = ("FOOD_AND_DRINK", "GENERAL_SERVICES", "GENERAL_MERCHANDISE",
+               "RENT_AND_UTILITIES", "MEDICAL", "ENTERTAINMENT",
+               "TRANSPORTATION", "HOME_IMPROVEMENT", "BANK_FEES",
+               "PERSONAL_CARE", "TRAVEL", "GOVERNMENT_AND_NON_PROFIT",
+               "EDUCATION", "OTHER")
+
+
+class TheCategoriesPastTheTableTests(unittest.TestCase):
+    """The table lists the year's largest categories; the rest are one
+    row the server sends, so the rows the page prints add up to the
+    total spend beneath them."""
+
+    def setUp(self):
+        self.conn = make_db()
+        write_config(self.conn, food_monthly=900, other_monthly=600)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_the_rest_of_the_categories_are_one_row(self):
+        # a distinct amount per category (invented), largest first
+        for n, kind in enumerate(SPEND_KINDS):
+            add_txn(self.conn, dt.date(2026, 3, 4), 900.0 - 40 * n,
+                    f"SHOP {n}", primary=kind)
+            add_txn(self.conn, dt.date(2025, 3, 4), 520.0 - 20 * n,
+                    f"SHOP {n}", primary=kind)
+        y = lenses.year_summary(self.conn, 2026, today=dt.date(2026, 11, 7))
+        shown = y["categories"]
+        self.assertEqual(len(shown), 12)
+        other = y["other_categories"]
+        self.assertEqual(other["label"], "Other categories")
+        self.assertEqual(other["count"], len(SPEND_KINDS) - 12)
+        self.assertEqual(other["amount"], 900.0 - 40 * 12 + 900.0 - 40 * 13)
+        self.assertEqual(other["prev"], 520.0 - 20 * 12 + 520.0 - 20 * 13)
+        self.assertEqual(round(sum(c[1] for c in shown) + other["amount"], 2),
+                         y["totals"]["spend"])
+        self.assertEqual(other["change"],
+                         lenses.reporting.change(other["amount"],
+                                                 other["prev"]))
+
+    def test_last_years_categories_past_the_table_are_in_its_other_row(self):
+        # this year fits the table; last year also spent in a category
+        # this year has none of, and its column must still add up
+        add_txn(self.conn, dt.date(2026, 3, 4), 430.0, "SHOP A",
+                primary="FOOD_AND_DRINK")
+        add_txn(self.conn, dt.date(2025, 3, 4), 310.0, "SHOP A",
+                primary="FOOD_AND_DRINK")
+        add_txn(self.conn, dt.date(2025, 3, 9), 170.0, "SHOP B",
+                primary="TRAVEL")
+        y = lenses.year_summary(self.conn, 2026, today=dt.date(2026, 11, 7))
+        other = y["other_categories"]
+        self.assertIsNotNone(other)
+        self.assertEqual((other["amount"], other["prev"]), (0.0, 170.0))
+        self.assertEqual(sum(c[2] for c in y["categories"]) + other["prev"],
+                         y["prev_totals"]["spend"])
+
+    def test_twelve_categories_with_odd_cents_have_no_other_row(self):
+        # every category is listed: rounding each row on its own is no
+        # reason for a row of nothing
+        for n, kind in enumerate(SPEND_KINDS[:12]):
+            add_txn(self.conn, dt.date(2026, 3, 4), 300.37 + n,
+                    f"SHOP {n}", primary=kind)
+            add_txn(self.conn, dt.date(2025, 3, 4), 210.49 + n,
+                    f"SHOP {n}", primary=kind)
+        y = lenses.year_summary(self.conn, 2026, today=dt.date(2026, 11, 7))
+        self.assertEqual(len(y["categories"]), 12)
+        self.assertIsNone(y["other_categories"])
+
+    def test_the_other_row_is_the_real_sum_of_the_categories_past_it(self):
+        for n, kind in enumerate(SPEND_KINDS[:13]):
+            add_txn(self.conn, dt.date(2026, 3, 4), 300.37 + 10 * (12 - n),
+                    f"SHOP {n}", primary=kind)
+        y = lenses.year_summary(self.conn, 2026, today=dt.date(2026, 11, 7))
+        other = y["other_categories"]
+        self.assertEqual((other["count"], other["amount"], other["prev"]),
+                         (1, 300.37, 0.0))
+
+    def test_a_year_that_fits_the_table_has_no_other_row(self):
+        steady_household(self.conn, (2025,))
+        y = lenses.year_summary(self.conn, 2025, today=dt.date(2026, 11, 7))
+        self.assertIsNone(y["other_categories"])
+
+
 if __name__ == "__main__":
     unittest.main()

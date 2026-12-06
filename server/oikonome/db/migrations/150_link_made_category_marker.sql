@@ -4,10 +4,10 @@
 -- A full link gives both sides a transfer category through the same pin a
 -- person's edit writes, so every automatic writer leaves it alone. Unlink
 -- has to take back only what the link wrote. Telling the two apart by
--- WHEN the pin was set could not work both ways: a person who re-picked
--- the transfer category after linking had their answer cleared by the
--- unlink, and a person's own category that the link replaced was lost
--- for good, because nothing remembered it.
+-- WHEN the pin was set cannot work both ways: a person who re-picks
+-- the transfer category after linking would have their answer cleared by
+-- the unlink, and a person's own category that the link replaced would be
+-- lost for good, because nothing remembers it.
 --
 -- link_made: this pin was written by a link. Every person-facing writer
 -- resets it, so a category chosen after the link survives an unlink.
@@ -15,8 +15,8 @@
 -- their "no category" answer); NULL when there was none. Unlink puts it
 -- back.
 --
--- Existing pins are classified by the rule unlink used until now: a
--- transfer pin a person did not set before the row's first link.
+-- Existing pins are classified by when they were set: a transfer pin a
+-- person did not set before the row's first link is the link's.
 ALTER TABLE manual_categories
     ADD COLUMN IF NOT EXISTS link_made BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE manual_categories ADD COLUMN IF NOT EXISTS link_prior TEXT;

@@ -10,10 +10,12 @@ wrong.
 The top of the page shows your **primary checking** balance — the account
 the cash forecast starts from, with its available balance when the bank
 reports one. It is the account you pinned on the Accounts page (open it
-by clicking the balance); with no pin, the checking account with the
-largest balance. A checking account that has no balance yet reads
-"balance not set"; a household with no checking account shows nothing
-here.
+by clicking the balance). Until you pin one (or while the pinned
+account is one the forecast cannot use, such as a closed one), the header names no
+account and reads **Pick your primary checking**, a link to the
+Accounts page — the same thing Today asks. A pinned account that has no
+balance yet reads "balance not set"; a household with no checking
+account shows nothing here.
 
 ## Month view and search
 
@@ -29,7 +31,11 @@ figures. In the current month, **In** is what has landed so far, with
 the paychecks still due before month end shown under it as "+$X
 expected" — the Budget page's plan counts the two together. **A day** is the month's spending per day: out
 divided by the days so far in the current month, or by every day of a
-closed month. A category opened for a month, a budget label (Food,
+closed month. The month's rows are grouped by day, each day under a
+divider with its count and what it spent, and the list shows 60 rows at
+a time (**show more** adds the next). A day the cut splits says how much
+of it is on screen — "2 of 9 transactions shown" — and its spending is
+still the whole day's. A category opened for a month, a budget label (Food,
 Everything else) or a from/to date range shows the same per-day figure
 for its own spending over its window; a search with no start date has
 no window, so it shows none. Picking an **account** or **category** from the dropdowns, or
@@ -73,7 +79,8 @@ when two of them are on):
 - An **owner** dropdown appears once any account or transaction has an
   owner label; it filters the month view by effective owner
   (per-transaction override, else the account's owner). Display only —
-  it never changes budget math.
+  it never changes budget math. With two or more people in the household
+  the **person** filter takes its place (see "Whose a charge is" below).
 - A payment-channel dropdown — **any channel**, **in store**, **online**,
   **other** — narrows to how the bank says a purchase was paid.
 - **checks only** keeps just the transactions the bank reports as checks.
@@ -373,6 +380,20 @@ Every hand edit on a row — a category correction, a split, a note, a
 receipt, a flag — is recorded with the person and the time in the
 household's activity log: **Settings → Household → Activity** on the web,
 **More → Activity** in the app. See [Account security → Activity](security.md).
+
+## Whose a charge is
+
+With two or more people in the household (see [people.md](people.md)),
+every row shows its people — a person, Shared, or a split by percent —
+and the words that say what decided it. Open the row to set the charge's
+people by hand (one person, Shared, or a split by percent; a split charge
+can give each line its own), or **Use the rules** to let the household's
+rules decide again. In the month view, **more ▾** offers a **person**
+filter (each person, or Shared): it lists the charges any line of which
+is theirs, and the list's "spent" line and day subtotals count only that
+person's part of each one — the same figure Spending by person shows when no other filter is on. It works on one month's list only — a search, or a list opened
+from a figure elsewhere, answers "Filter by person works on one month's
+list — clear the search to use it."
 
 ## Gotchas
 

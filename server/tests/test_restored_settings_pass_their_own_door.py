@@ -79,6 +79,9 @@ def settings_body(rng: random.Random) -> dict:
             {"name": "Later", "take_home": float(rng.randint(1000, 4000)),
              "cadence": "semimonthly"}]
         body["active_scenario"] = rng.choice(("Now", "Later"))
+        # the budget style needs an income to start from, so it rides
+        # with the scenarios
+        body["budget_mode"] = rng.choice(("one_number", "categories"))
     return body
 
 

@@ -1,3 +1,11 @@
+# Every connection this process opens (and every pg_dump or psql it
+# starts) carries one application name, so a check that reads
+# pg_stat_activity can tell this suite's backends from those of another
+# suite on the same server (tests/lock_order_util.py, stuck_backends).
+import os as _os
+
+_os.environ.setdefault("PGAPPNAME", f"oikonome-tests-{_os.getpid()}")
+
 # Every documented door's JSON reply the suite receives is validated
 # against its documented shape (tests/api_conformance.py).
 from . import api_conformance as _api_conformance

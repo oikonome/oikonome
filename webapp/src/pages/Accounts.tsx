@@ -13,6 +13,7 @@ import DemoLock from "../components/DemoLock";
 import { bankAwaitsConfirm, CONFIRM_TO_CONNECT, VerifyEmailCard }
   from "../components/VerifyEmailCard";
 import { sharedLock } from "../sharedlogin";
+import { useSingleFlight } from "../useSingleFlight";
 import ImportPage from "./Import";
 import { Fragment, useEffect, useState } from "react";
 import { ext } from "../ext";
@@ -1261,6 +1262,11 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
   // the account's OWNER LABEL (whose money — yours / mine / ours), which
   // is data, not the role prop above
   const [ownerLbl, setOwnerLbl] = useState(a.owner ?? "");
+  // once the household has two people an account is answered by person
+  // (Settings → Household), and the old label box goes: nothing reads a
+  // label then, and the server refuses one naming no one (mobile same)
+  const peopleQ = useQuery({ queryKey: ["people"], queryFn: api.people });
+  const byPerson = peopleQ.data?.shown === true;
   const [removing, setRemoving] = useState(false);
   const manual = a.institution_name === "Manual"
     || a.aggregator === "manual";
@@ -1299,7 +1305,7 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
       if (kind !== a.kind || pinMoved)
         await api.accountClassify(a.id, kind,
                                   pinMoved ? isPrimary : undefined);
-      if (ownerLbl.trim() !== (a.owner ?? ""))
+      if (!byPerson && ownerLbl.trim() !== (a.owner ?? ""))
         await api.setAccountOwner(a.id, ownerLbl.trim());
       if (manual && bal.trim() !== "" &&
           (parseMoneyDraft(bal) ?? NaN) !== a.balance_current)
@@ -1312,7 +1318,9 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
       // values instead of the old ones. The name is the one the server
       // answered with (it may cut what was typed); every other door is a
       // plain field write, so its prediction is the truth.
-      const newBal = (parseMoneyDraft(bal) ?? NaN);
+      // a card's or a loan's is stored as owed whatever sign was typed
+      const typedBal = (parseMoneyDraft(bal) ?? NaN);
+      const newBal = owedKind(kind) ? Math.abs(typedBal) : typedBal;
       const savedName = stored ?? nextName;
       if (stored !== null) setName(stored);
       patchList<AccountsData, Account>(qc, ["accounts"], "accounts",
@@ -1402,11 +1410,17 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
                       onClick={() => setName("")}>revert</button>
             </span>
           )}
-          <input aria-label="Owner" type="text" value={ownerLbl} style={{ width: "8rem" }}
+          {byPerson
+            ? <Link to="/settings/household" className="mut"
+                    style={{ fontSize: 12, whiteSpace: "nowrap" }}
+                    title="whose this account's charges are is answered by
+                           person in Settings → Household">
+                person: Settings → Household</Link>
+            : <input aria-label="Owner" type="text" value={ownerLbl} style={{ width: "8rem" }}
                  title="owner — whose money (yours / mine / ours). A reporting
                         filter; never affects the budget."
                  placeholder="owner"
-                 onChange={(e) => setOwnerLbl(e.target.value)} />
+                 onChange={(e) => setOwnerLbl(e.target.value)} />}
           <select aria-label="Account type" value={kind} onChange={(e) => setKind(e.target.value)}>
             {KINDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
             {/* a type the five choices cannot express keeps its own
@@ -1432,7 +1446,9 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
           </label>)}
           {manual && (
             <label className="mut">$ <input value={bal} size={9}
-                   onChange={(e) => setBal(e.target.value)} placeholder="balance"
+                   aria-label={owedKind(kind) ? "Amount owed" : "Balance"}
+                   onChange={(e) => setBal(e.target.value)}
+                   placeholder={owedKind(kind) ? "amount owed" : "balance"}
                    style={{ textAlign: "right" }} /></label>
           )}
           <button className="pri" disabled={save.isPending}>save</button>
@@ -1627,6 +1643,10 @@ function ConnectCard({ onDone, me, hosted = false, used, cap }: {
   );
 }
 
+/** A card's or a loan's balance is the amount owed: the server stores a
+ *  typed one that way whatever sign was typed, so its box says so. */
+const owedKind = (kind: string) => /^(credit|loan)(\/|$)/.test(kind);
+
 /** A manual account is a CONTAINER FOR A FILE, not a peer of a bank
  *  connection — it pulls nothing on its own. It sat beside the Plaid
  *  button, which made "connect" and "type a name in a box" look like two
@@ -1642,6 +1662,9 @@ export function ManualAccountRow({ onDone }: { onDone: DoneFn }) {
     onSuccess: () => { setName(""); onDone(`Added ${name}.`, ["accounts"]); },
     onError: (e) => onDone(errText(e)),
   });
+  // every request makes a new account, and isPending disables the button
+  // a render late: the second click of a double click is dropped here
+  const addOnce = useSingleFlight(add);
   return (
     <>
       <p className="sub" style={{ margin: ".9rem 0 .35rem" }}>
@@ -1655,11 +1678,14 @@ export function ManualAccountRow({ onDone }: { onDone: DoneFn }) {
         <select aria-label="Account type" value={kind} onChange={(e) => setKind(e.target.value)}>
           {KINDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
-        <input aria-label="Opening balance" value={bal} placeholder="opening balance (0)"
+        <input aria-label={owedKind(kind) ? "Amount owed" : "Opening balance"}
+               value={bal}
+               placeholder={owedKind(kind) ? "amount owed (0)"
+                                           : "opening balance (0)"}
                inputMode="decimal" style={{ width: "9rem" }}
                onChange={(e) => setBal(e.target.value)} />
         <button className="pri" disabled={!name.trim() || add.isPending}
-                onClick={() => add.mutate()}>+ add account</button>
+                onClick={() => addOnce()}>+ add account</button>
       </div>
     </>
   );

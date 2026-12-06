@@ -3,8 +3,8 @@
 The history page's "Merge into…" files every row of one display name under
 another merchant and promises the bill, if any, follows. A bill names its
 merchants by id AND name (raw.merchant_refs); the id follows merged_into,
-but a ref that carries only the name (a bill mirrored or restored from
-another instance) names nothing once the old name is gone, and the name is
+but a ref that carries only the name (a bill restored from another
+instance) names nothing once the old name is gone, and the name is
 what both clients list. So the merge re-points every bill that paid the
 old name at the survivor in the same transaction — one chip, never a
 duplicate — and the merge's undo puts the old chip back.
@@ -89,7 +89,7 @@ class MergeCarriesTheBill(unittest.TestCase):
         self.assertNotIn("merchant_merges", self._raw())
 
     def test_a_ref_known_only_by_name_follows_too(self):
-        # a bill mirrored from another instance: its ref has no id here
+        # a bill restored from another instance: its ref has no id here
         self._bill([TWIN])
         self.conn.execute(
             "UPDATE bills SET raw = raw || %s::jsonb WHERE payee=%s",

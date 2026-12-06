@@ -984,7 +984,12 @@
           // and a form.submit() that never asks the question again.
           if (e.defaultPrevented) return;
           var field = form.querySelector("[name=stepup]");
-          if (!field || field.value) return;          // already ticketed — let it go
+          if (!field) return;
+          // A ticket is single-use, so one still in the field was spent by
+          // an earlier submit of this page (a download or a post into
+          // another tab leaves the page standing; Back restores it filled).
+          // Every submit collects its own.
+          field.value = "";
           e.preventDefault();
           say(form, "");
           var btn = form.querySelector("button");
@@ -995,6 +1000,9 @@
               if (btn) btn.disabled = false;
               if (!field.value) throw new Error("no confirmation issued");
               form.submit();
+              // the fields are read as submit() runs; nothing keeps the
+              // ticket once it has gone
+              setTimeout(function () { field.value = ""; }, 0);
             })
             .catch(function (err) {
               if (btn) btn.disabled = false;
@@ -1009,6 +1017,15 @@
             });
         });
       }(stepupForms[i]));
+    }
+    if (stepupForms.length) {
+      // a page brought back by Back comes with its fields as they were left
+      window.addEventListener("pageshow", function () {
+        for (var j = 0; j < stepupForms.length; j++) {
+          var f = stepupForms[j].querySelector("[name=stepup]");
+          if (f) f.value = "";
+        }
+      });
     }
   }());
 

@@ -1,9 +1,8 @@
--- Whether two receipts are the same slip becomes a stored fact
--- (specs/receipts.md, "A receipt is one slip"). It used to be worked out
--- on every request from where each copy sat and what it read as, and the
--- answer changed whenever a hold posted, a receipt was released or a read
--- landed: a copy released to wait was counted beside its twin, and a real
--- purchase was held on a retired row because a look-alike counted.
+-- Whether two receipts are the same slip is a stored fact
+-- (specs/receipts.md, "A receipt is one slip"). Worked out on every
+-- request from where each copy sits and what it reads as, the answer
+-- would change whenever a hold posts, a receipt is released or a read
+-- lands.
 --
 -- Two receipts are one slip for exactly two reasons: the same image
 -- (equal bytes), or a person said so. Neither depends on where a receipt
@@ -15,8 +14,8 @@
 -- build older than this one) gets it without knowing about it. Adding it
 -- rewrites the whole receipts table, image bytes included, under an
 -- ACCESS EXCLUSIVE lock (no read or write of receipts meanwhile) for the
--- length of this file: about 0.6 s per 100 MB of stored receipts in a
--- rehearsal on a local Postgres, so size the deploy window by the
+-- length of this file: roughly 0.6 s per 100 MB of stored receipts on
+-- a local Postgres, so size the deploy window by the
 -- table's size (pg_total_relation_size('receipts')).
 --
 -- slip_id is a label, not a foreign key: deleting the receipt whose id it

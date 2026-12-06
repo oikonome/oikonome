@@ -2,8 +2,8 @@
 
 A hand-made or imported account's id is opaque (`manual:<letters>`, or
 `manual:<importer>-<letters>` for one a multi-account file split off),
-minted once and never derived from its name. What a door used to re-derive
-from the name is looked up here instead: one row per (door, source) says
+minted once and never derived from its name. Which account a name means
+is looked up here instead: one row per (door, source) says
 which account that source fills. The source is the name as the door was
 given it — a typed new-account name, a file's account name, a split file's
 source account — and the row holds only an HMAC of it under the

@@ -2,7 +2,7 @@
   "expo": {
     "name": "Oikonome",
     "slug": "oikonome",
-    "version": "1.2.149",
+    "version": "1.2.179",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "oikonome",
@@ -41,6 +41,14 @@
     },
     "plugins": [
       "expo-router",
+      [
+        "expo-build-properties",
+        {
+          "ios": {
+            "enableSceneSupport": true
+          }
+        }
+      ],
       "./plugins/with-android-hardening.js",
       [
         "expo-splash-screen",

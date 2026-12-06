@@ -323,6 +323,20 @@ def _income_days(inc: dict, start: dt.date, end: dt.date, cal: str,
                           cal)
         if lo <= nominal <= hi and start <= day <= end:
             res.append((day, nominal, round(amt, 2)))
+    qb = inc.get("quarter_end_boost")
+    if qb and res:
+        # overtime around every quarter-end: the checks from the 10th of
+        # a quarter's last month to the 15th of the next up by `share` x
+        # 0.5–1.5, the factor read off the day (no draw, so the streams
+        # of every other persona are unchanged)
+        out3 = []
+        for day, nominal, amt in res:
+            if (day.month in (3, 6, 9, 12) and day.day >= 10) or (
+                    day.month in (1, 4, 7, 10) and day.day <= 15):
+                f = 0.5 + (day.toordinal() * 37 % 11) / 10
+                amt = round(amt * (1 + qb * f), 2)
+            out3.append((day, nominal, amt))
+        res = out3
     # the first `checks` deposits of each new calendar year smaller by
     # `share` (deductions that reset with the year); no draw, so the
     # streams of every other persona are unchanged
@@ -356,19 +370,37 @@ def _draw(p: Persona, seed: int, start: dt.date, end: dt.date) -> _Plan:
     cal = p.calendar
     schedule: list[Series] = []
     incomes = []
+    main_paydays_set: set = set()
     for i, inc in enumerate(p.incomes):
         rng = rng_for(p.key, seed, f"income{i}")
         s = Series(inc["payer"], "income", inc["cadence"], inc,
                    inc.get("plantable", True), tuple(inc["category"]))
         for day, nominal, amt in _income_days(inc, start, end, cal, rng):
             acct = inc.get("account", "chk")
-            incomes.append((day, nominal, inc["payer"], amt, acct,
-                            tuple(inc["category"]), s.plantable))
+            row = (day, nominal, inc["payer"], amt, acct,
+                   tuple(inc["category"]), s.plantable)
             s.occurrences.append(Occurrence(nominal, day, amt, acct))
+            if i == 0:
+                main_paydays_set.add(day)
+            if inc.get("same_deposit"):
+                # paid inside the first stream's check that day: one row
+                # under its payer carries both amounts (the schedule
+                # keeps each stream's own truth)
+                k = next(j for j, r in enumerate(incomes)
+                         if r[0] == day and r[4] == acct
+                         and r[2] == p.incomes[0]["payer"])
+                r = incomes[k]
+                incomes[k] = r[:3] + (round(r[3] + amt, 2),) + r[4:]
+            elif inc.get("split"):
+                part = round(inc["split"], 2)
+                incomes.append(row[:3] + (round(amt - part, 2),) + row[4:])
+                incomes.append(row[:3] + (part,) + row[4:])
+            else:
+                incomes.append(row)
         schedule.append(s)
-    primary = p.incomes[0]["payer"] if p.incomes else None
-    main_paydays = sorted({d for d, _n, payer, *_ in incomes
-                           if payer == primary})
+    # the primary paydays are the first stream's, even when another stream
+    # is paid under the same name
+    main_paydays = sorted(main_paydays_set)
     # the bills; one checking bill misses a payment in the history and is
     # paid with the next one plus a late fee
     rng = rng_for(p.key, seed, "bills")

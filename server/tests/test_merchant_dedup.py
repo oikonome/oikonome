@@ -72,19 +72,19 @@ class CanonicalMerchantTests(unittest.TestCase):
 
     def test_two_letter_brand_word_is_not_noise(self):
         """A whole two-letter word must survive: a blanket three-letter
-        floor would delete the brand and leave the generic half ('NW Bank'
-        as 'Bank', 'JT Outfitters' as 'Outfitters', 'Nova Fi' as 'Nova'). A whole two-letter WORD counts as
+        floor would delete the brand and leave the generic half ('QZ Bank'
+        as 'Bank', 'QJ Outfitters' as 'Outfitters', 'Nova Fi' as 'Nova'). A whole two-letter WORD counts as
         name evidence; where it sits decides whether it is a name."""
         cm = merchant_dedup.canonical_merchant
         # leading — an initialism, and the point of the name
-        self.assertEqual(cm("NW BANK"), "NW Bank")
-        self.assertEqual(cm("nw bank"), "NW Bank")
-        self.assertEqual(cm("JT OUTFITTERS #3030"), "JT Outfitters")
+        self.assertEqual(cm("QZ BANK"), "QZ Bank")
+        self.assertEqual(cm("qz bank"), "QZ Bank")
+        self.assertEqual(cm("QJ OUTFITTERS #3030"), "QJ Outfitters")
         self.assertEqual(cm("QX APPLIANCES"), "QX Appliances")
         self.assertEqual(cm("NV DMV RENEWAL ELMHAVEN"), "NV Dmv Renewal Elmhaven")
         # a leading word that is a word keeps its lowercase-word shape
         self.assertEqual(cm("AT NOOK 2033"), "At Nook")
-        self.assertEqual(cm("LA PALMA INN"), "La Palma Inn")
+        self.assertEqual(cm("LA QORVANA INN"), "La Qorvana Inn")
         # trailing, on a two-word name, the second word IS the product
         self.assertEqual(cm("NOVA FI"), "Nova Fi")
         # trailing, anywhere else, two letters are what the bank truncated
@@ -261,21 +261,21 @@ class ApplyTests(unittest.TestCase):
         merchant it now names. The merchant ROW is what every surface
         displays, and the ordinary resolve pass only visits rows that have
         none — so without this a rule fix is invisible on existing data and
-        the ledger reads the old name forever ('NW BANK' shown as 'Bank')."""
+        the ledger reads the old name forever ('QZ BANK' shown as 'Bank')."""
         from oikonome.engine import merchant_identity
-        add_txn(self.conn, "2025-07-01", 25, "NW BANK", merchant="NW BANK")
+        add_txn(self.conn, "2025-07-01", 25, "QZ BANK", merchant="QZ BANK")
         # a stale state: an older cleaning's canonical, and rows resolved
         # to a merchant carrying that name
         self.conn.execute(
             "INSERT INTO merchant_canonical (raw_merchant, canonical, method) "
-            "VALUES ('NW BANK', 'Bank', 'layer1')")
+            "VALUES ('QZ BANK', 'Bank', 'layer1')")
         merchant_identity.resolve(self.conn)
         self.assertEqual(self._display(), "Bank")
 
         merchant_dedup.apply(self.conn)
 
-        self.assertEqual(self._canon("NW BANK"), ("NW Bank", "layer1"))
-        self.assertEqual(self._display(), "NW Bank")
+        self.assertEqual(self._canon("QZ BANK"), ("QZ Bank", "layer1"))
+        self.assertEqual(self._display(), "QZ Bank")
         # and the emptied merchant does not linger in name matching
         self.assertIsNone(self.conn.execute(
             "SELECT id FROM merchants WHERE name='Bank' "

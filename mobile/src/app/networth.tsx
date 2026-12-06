@@ -21,8 +21,8 @@ import { changeWords, DEFAULT_TREND_RANGE, overCaption, signedPct,
 import { useSession } from "../lib/session";
 import { useViewer } from "../lib/viewer";
 import { C, mmddyy, money } from "../lib/theme";
-import { catLabel, nameKeys, ownedSinceIso, parseMoneyDraft,
-         rebaseNamedSave } from "../lib/pure";
+import { assetValueText, catLabel, nameKeys, ownedSinceIso,
+         parseMoneyDraft, rebaseNamedSave, sharedLoanName } from "../lib/pure";
 import { RangePicker } from "../components/segmented-control";
 import { fieldA11y } from "../components/field";
 
@@ -406,7 +406,17 @@ export default function NetWorth() {
               ) : null}
             </View>
           ))}
-          <ManualAssets />
+          {/* which typed-in mortgage a linked one replaces, and which
+              still count beside it (the web's line, as sent) */}
+          {/* stored loans that share a name: the debt plan's line */}
+          {d.loan_name_note ? (
+            <Text style={[s.mut, { marginTop: 4, color: C.warn }]}>
+              {d.loan_name_note}</Text>
+          ) : null}
+          {d.mortgage_note ? (
+            <Text style={[s.mut, { marginTop: 4 }]}>{d.mortgage_note}</Text>
+          ) : null}
+          <ManualAssets linkedMortgage={d.linked_mortgage === true} />
         </Card>
       )}
       {/* the caveat stands at the page foot even when the trend card
@@ -432,7 +442,16 @@ export default function NetWorth() {
 // manual_assets editor — add/edit/delete; "Owned since" (acquired_on) is
 // the month an item enters the trend; editing a value clears as_of
 // so the server stamps today
-function ManualAssets() {
+// what the settings save keeps: it refuses a longer list or name rather
+// than cutting either, so the editor stops at the same place
+const ASSET_CAP = 30;
+const ASSET_NAME_MAX = 60;
+
+// the mark on a typed-in mortgage row, offered while a linked mortgage is
+// counted (the web's words)
+const SEPARATE_LOAN_LABEL = "This is a separate loan from my linked mortgage";
+
+function ManualAssets({ linkedMortgage }: { linkedMortgage: boolean }) {
   const { client } = useSession();
   const viewer = useViewer();
   const qc = useQueryClient();
@@ -455,6 +474,9 @@ function ManualAssets() {
   const [err, setErr] = useState<string | null>(null);
   // the row whose value stopped the save: its field is marked, as the web's
   const [errAt, setErrAt] = useState<number | null>(null);
+  // what the save cleared (a rate kept under a name two loans shared),
+  // printed as the server sends it, as the web's
+  const [cleared, setCleared] = useState<string[]>([]);
   const save = useMutation({
     scope: SETTINGS_SAVES,
     // The server replaces the whole list, and this one is a copy from
@@ -470,6 +492,10 @@ function ManualAssets() {
       const view = await client!.settingsFull();
       const live = (view.manual_assets as ManualAsset[] | null) ?? [];
       const r = rebaseNamedSave(edited, opened, live, lastSent.current);
+      // every mortgage row says its mark, true or false: a row sent
+      // without it is one the server can only match by name
+      r.list = r.list.map((a) => (a.kind === "mortgage"
+        ? { ...a, separate_loan: a.separate_loan === true } : a));
       lastSent.current = r.list;
       setOpened(r.baseline);
       setRows((cur) => cur && cur.flatMap((row, j) => {
@@ -480,8 +506,9 @@ function ManualAssets() {
       }));
       return saveSettings(qc, client!, { manual_assets: r.list }, view);
     },
-    onSuccess: () => {
+    onSuccess: (v) => {
       setErr(null); setRows(null);
+      setCleared(v.loan_override_notes ?? []);
       // the report itself is rebuilt server-side from the new assets
       qc.invalidateQueries({ queryKey: ["report", "networth"] });
     },
@@ -492,19 +519,25 @@ function ManualAssets() {
     (settings.data.manual_assets as ManualAsset[] | null) ?? [];
   if (rows === null) {
     return (
-      <Pressable accessibilityRole="button"
-                 style={[s.btn, { alignSelf: "flex-start", marginTop: 8 }]}
-                 onPress={() => {
-                   const keys = nameKeys(saved);
-                   setOpened(saved);
-                   lastSent.current = null;
-                   setRows(saved.map((a, i) => ({ ...a, orig: keys[i] })));
-                 }}>
-        <Text style={s.btnText}>
-          {saved.length ? "Edit assets"
-            : "Add property, vehicle or mortgage"}
-        </Text>
-      </Pressable>
+      <>
+        {cleared.map((t) => (
+          <Note key={t} style={{ fontSize: 12, marginTop: 8 }}
+                onPress={() => setCleared([])}>{t}</Note>))}
+        <Pressable accessibilityRole="button"
+                   style={[s.btn, { alignSelf: "flex-start", marginTop: 8 }]}
+                   onPress={() => {
+                     const keys = nameKeys(saved);
+                     setOpened(saved);
+                     lastSent.current = null;
+                     setCleared([]);
+                     setRows(saved.map((a, i) => ({ ...a, orig: keys[i] })));
+                   }}>
+          <Text style={s.btnText}>
+            {saved.length ? "Edit assets"
+              : "Add property, vehicle or mortgage"}
+          </Text>
+        </Pressable>
+      </>
     );
   }
   const upd = (i: number, patch: Partial<Row>) =>
@@ -535,6 +568,9 @@ function ManualAssets() {
       }
       out.push({ ...r, value: v });
     }
+    // two loans of one name: the server refuses them, in these words
+    const dup = sharedLoanName(out);
+    if (dup) { setErr(dup); return; }
     save.mutate({ edited: out, at });
   };
   const KINDS = ["property", "vehicle", "mortgage", "other"];
@@ -549,6 +585,7 @@ function ManualAssets() {
                                borderRadius: 8, padding: 10, gap: 6 }}>
           <TextInput {...fieldA11y("Asset name")} style={s.input} placeholder="Home"
                      placeholderTextColor={C.mut} value={r.name}
+                     maxLength={ASSET_NAME_MAX}
                      onChangeText={(v) => upd(i, { name: v })} />
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {KINDS.map((k) => (
@@ -558,18 +595,22 @@ function ManualAssets() {
                          onPress={() => upd(i, { kind: k })}>
                 <Text style={{ color: (r.kind ?? "other") === k
                                  ? C.text : C.mut, fontSize: 11 }}>
-                  {k === "mortgage" ? "mortgage (negative)" : k}
+                  {k}
                 </Text>
               </Pressable>
             ))}
           </View>
-          <TextInput {...fieldA11y(`${r.name || "Asset"} value ($)`,
+          {/* a mortgage is owed whatever sign is typed: the server
+              stores and reads it as a debt (the web's label) */}
+          <TextInput {...fieldA11y(`${r.name || "Asset"} ${r.kind === "mortgage"
+                                     ? "balance owed" : "value"} ($)`,
                                    errAt === i ? err : null)}
                      style={[s.input, errAt === i && { borderColor: C.bad }]}
-                     placeholder="value ($)"
+                     placeholder={r.kind === "mortgage" ? "balance owed ($)"
+                                  : "value ($)"}
                      placeholderTextColor={C.mut}
                      keyboardType="numbers-and-punctuation"
-                     value={r.draft ?? String(r.value)}
+                     value={r.draft ?? assetValueText(r)}
                      onChangeText={(v) => upd(i, { draft: v,
                                                    as_of: null })} />
           {/* the month the item enters the trend; a value edit never
@@ -581,6 +622,20 @@ function ManualAssets() {
                      keyboardType="numbers-and-punctuation"
                      value={r.since ?? (r.acquired_on ?? "")}
                      onChangeText={(v) => upd(i, { since: v })} />
+          {/* a linked mortgage replaces every typed-in one unless the
+              household says it is a different loan (the web's mark) */}
+          {linkedMortgage && r.kind === "mortgage" ? (
+            <Pressable accessibilityRole="checkbox"
+                       accessibilityLabel={SEPARATE_LOAN_LABEL}
+                       accessibilityState={{ checked: r.separate_loan === true }}
+                       onPress={() => upd(i, { separate_loan:
+                                               r.separate_loan !== true })}>
+              <Text style={{ color: r.separate_loan === true ? C.text : C.mut,
+                             fontSize: 12 }}>
+                {r.separate_loan === true ? "☑" : "☐"} {SEPARATE_LOAN_LABEL}
+              </Text>
+            </Pressable>
+          ) : null}
           <Text style={{ color: C.bad, fontSize: 12 }}
                 onPress={() => { setRows(rows.filter((_, j) => j !== i));
                                  setErrAt(null); }}>
@@ -589,7 +644,10 @@ function ManualAssets() {
         </View>
       ))}
       <View style={{ flexDirection: "row", gap: 8 }}>
-        <Pressable accessibilityRole="button" style={[s.btn, s.btnQuiet]}
+        <Pressable accessibilityRole="button"
+                   style={[s.btn, s.btnQuiet,
+                           rows.length >= ASSET_CAP && { opacity: 0.5 }]}
+                   disabled={rows.length >= ASSET_CAP}
                    onPress={() => setRows([...rows,
                      { name: "", kind: "property", value: 0 }])}>
           <Text style={[s.btnText, { color: C.mut }]}>Add asset</Text>
@@ -607,6 +665,10 @@ function ManualAssets() {
           <Text style={[s.btnText, { color: C.mut }]}>Cancel</Text>
         </Pressable>
       </View>
+      {rows.length >= ASSET_CAP ? (
+        <Text style={{ color: C.mut, fontSize: 12 }}>
+          {ASSET_CAP} assets is the most that can be kept — remove one to
+          add another.</Text>) : null}
     </View>
   );
 }

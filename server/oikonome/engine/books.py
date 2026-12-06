@@ -175,8 +175,8 @@ SCHED_C_LINES = (
     "Other expenses",
 )
 
-# What the review queue used to suggest from the ledger's own category. It
-# no longer suggests anything from it (a web host and an ad network both
+# The line the ledger's own category would suggest. The review queue
+# suggests nothing from it (a web host and an ad network both
 # arrive as "general services"): kept only so a saved line that is exactly
 # this guess — most likely a guess accepted, not the owner's own choice —
 # is not "learned" and repeated for that merchant (suggest_lines).
@@ -414,6 +414,13 @@ _NEEDS_LINE = ("(c.txn_id IS NULL OR (c.sched_c_line IS NULL "
                "AND c.bucket = 'operating'))")
 
 
+# A business cost that still needs its Schedule C decision: what the
+# Overview counts (`unclassified_count`) and what each row says it is
+# (`undecided` on entity_transactions), one predicate so the two agree.
+# Needs `t` (transactions) and `c` (business_txn_class, left-joined).
+_UNDECIDED = f"(t.amount > 0 AND {_NEEDS_LINE}{_NOT_FLOW})"
+
+
 # The one P&L key for an operating cost that has no Schedule C line yet: a
 # raw ledger category is never printed as if it were a line.
 UNLINED = "Uncategorized — needs a line"
@@ -431,8 +438,7 @@ def unclassified_count(conn, entity_id: str) -> int:
         f"""SELECT COUNT(*) AS n
               FROM transactions t
               LEFT JOIN business_txn_class c ON c.txn_id = t.id
-             WHERE {_BIZ_TXN} AND t.removed = 0 AND t.amount > 0
-               AND {_NEEDS_LINE}{_NOT_FLOW}""",
+             WHERE {_BIZ_TXN} AND t.removed = 0 AND {_UNDECIDED}""",
         {"eid": entity_id}).fetchone()["n"]
 
 
@@ -636,6 +642,7 @@ def entity_transactions(conn, entity_id: str, year: int | None = None) -> list[d
         else:
             r["effective_bucket"] = None
     row_roles(rows)
+    _read_owner_cover(conn, entity_id, rows, year)
     for r in rows:
         # money that moved is in no bucket, whatever its sign
         if r["role"] not in ("cost", "refund"):
@@ -681,6 +688,268 @@ def _role(t: dict) -> str:
     if t.get("paid_personally"):
         return "owner_side"
     return "owner_in" if (t["amount"] or 0) < 0 else "owner_out"
+
+
+# How far apart a contribution or draw recorded by hand may be dated from
+# the transfer it records: entered on the day it was sent, or the day it
+# posted, which for an ACH is a few business days later.
+OWNER_COVER_DAYS = 5
+# which recorded kinds are the record of money in, and of money out
+_COVER_KINDS = {"owner_in": ("contribution",),
+                "owner_out": ("draw", "distribution")}
+
+
+def cover_owner_transfers(rows: list[dict], movements: list[dict],
+                          settled=frozenset(),
+                          confirmed=frozenset()) -> list[dict]:
+    """THE rule for which owner transfer a movement recorded by hand is
+    taken to be (specs/business-books.md, "A contribution recorded by
+    hand and the transfer it may be"). `rows` are one business's rows
+    with `role` set (row_roles), its whole history; `movements` that
+    business's movements with no transaction linked that may pair
+    ({id, kind, amount, date, stopped_at}); `settled` the transfers no one is asked
+    about (a movement of another business sits on them); `confirmed` the
+    linked movements the person already answered are their transfer's
+    record. A movement pairs
+    with an owner transfer of its kind's direction, the same amount to
+    the cent, dated within OWNER_COVER_DAYS.
+
+    Four rounds, each one-to-one and closest in date first (then the
+    earlier movement, then the earlier transfer, so the order rows are
+    read in never changes the answer). The movements that count on their
+    own go first: against the OPEN transfers (no movement linked), then
+    the ones left over against the RECORDED ones (linked to a movement
+    of a kind that records that direction). Only then the STOPPED
+    movements (`stopped_at`: their withdrawn transfer left the ledger),
+    against the transfers still unpaired, open and then recorded. A hand
+    record that is the record of an open transfer is never drawn to a
+    recorded one beside it; and a stopped record, which counts nothing
+    until the person answers, never takes a transfer from a record that
+    counts — beside a live record of the same money it stays stopped and
+    the money counts once. Every pair is a question for the person,
+    never a decision.
+
+    Sets on every owner transfer `owner_covered` (an open transfer: the
+    {kind, date, amount, movement_id} of the movement taken to be its
+    record, else None) and `owner_repeated` (a recorded transfer: the
+    {movement_id, recorded_id, confirmed} of the movement that repeats
+    it, of the one linked to it, and whether that link is a confirmed
+    answer, else None); writes nothing."""
+    open_, recorded = [], []
+    for t in rows:
+        if t.get("role") in _COVER_KINDS:
+            t["owner_covered"] = None
+            t["owner_repeated"] = None
+            if t["id"] in settled:
+                continue
+            rec = t.get("owner_recorded")
+            if not rec:
+                open_.append(t)
+            elif rec in _COVER_KINDS[t["role"]] and t.get("owner_recorded_id"):
+                recorded.append(t)
+    used_m: set[int] = set()
+    used_t: set[str] = set()
+    for stopped, pool in ((False, open_), (False, recorded),
+                          (True, open_), (True, recorded)):
+        by_cents: dict[int, list[dict]] = {}
+        for t in pool:
+            if t["id"] not in used_t:
+                by_cents.setdefault(round(abs(t["amount"]) * 100),
+                                    []).append(t)
+        pairs = []
+        for n, m in enumerate(movements):
+            if n in used_m or (m.get("stopped_at") is not None) != stopped:
+                continue
+            md = m["date"]
+            for t in by_cents.get(round(abs(float(m["amount"])) * 100), ()):
+                td = _row_date(t)
+                if (td is None or m["kind"] not in _COVER_KINDS[t["role"]]
+                        or abs((td - md).days) > OWNER_COVER_DAYS):
+                    continue
+                pairs.append((abs((td - md).days), md, n, td, t["id"], t))
+        for _gap, md, n, _td, tid, t in sorted(pairs, key=lambda p: p[:5]):
+            if n in used_m or tid in used_t:
+                continue
+            used_m.add(n)
+            used_t.add(tid)
+            m = movements[n]
+            if t.get("owner_recorded"):
+                rid = str(t["owner_recorded_id"])
+                t["owner_repeated"] = {
+                    "movement_id": str(m["id"]), "recorded_id": rid,
+                    "confirmed": rid in confirmed}
+            else:
+                t["owner_covered"] = {
+                    "kind": m["kind"], "date": md.isoformat(),
+                    "amount": round(abs(float(m["amount"])), 2),
+                    "movement_id": str(m["id"])}
+    return rows
+
+
+def pairable_movements(conn, entity_id: str) -> list[dict]:
+    """The business's movements that may be taken for an owner transfer
+    (cover_owner_transfers): a contribution, draw or distribution with no
+    transaction linked, that the person has not answered about, and that
+    is not the record of a cost paid personally whose charge is gone
+    (that records the cost, never a transfer). A stopped one is among
+    them, with its `stopped_at`: it pairs after the others."""
+    from .equity import FRONTED_NOTES
+    return [{"id": str(m["id"]), "kind": m["kind"],
+             "amount": float(m["amount"]), "date": m["date"],
+             "stopped_at": m["stopped_at"]}
+            for m in conn.execute(
+        """SELECT id, kind, amount, date, stopped_at FROM equity_movement
+            WHERE entity_id = %s AND txn_id IS NULL AND NOT stands_alone
+              AND kind IN ('contribution', 'draw', 'distribution')
+              AND note IS DISTINCT FROM %s
+            ORDER BY date, created_at, id""",
+        (entity_id, FRONTED_NOTES["contribution"])).fetchall()]
+
+
+def settled_transfers(conn, entity_id: str, txn_ids: list[str]
+                      ) -> tuple[set, set]:
+    """For `txn_ids`: (the transfers no pair is ever offered on — one a
+    movement of ANOTHER business sits on, where linking this business's
+    record could only clash —, the ids of this business's linked
+    movements the person confirmed by "Same money", `stands_alone` on a
+    linked movement). A confirmed record is never moved or left out; a
+    hand record of the same money typed later is asked about beside it,
+    and is the one left out until answered."""
+    if not txn_ids:
+        return set(), set()
+    settled, confirmed = set(), set()
+    for r in conn.execute(
+            """SELECT txn_id, id::text AS id, entity_id <> %s AS other
+                 FROM equity_movement
+                WHERE txn_id = ANY(%s)
+                  AND (entity_id <> %s OR stands_alone)""",
+            (entity_id, list(txn_ids), entity_id)).fetchall():
+        if r["other"]:
+            settled.add(r["txn_id"])
+        else:
+            confirmed.add(r["id"])
+    return settled, confirmed
+
+
+def transfer_role_now(conn, entity_id: str, txn_id: str) -> str | None:
+    """What one row of the business is right now (`_role`, read the way
+    entity_transactions reads it), or None when it is no longer one of
+    the business's rows. Cheap: the one row."""
+    got = _select_rows(conn, entity_id, None, only=txn_id)
+    return _role(got[0]) if got else None
+
+
+def refresh_owner_pairs(conn, entity_id: str, rows: list[dict]) -> None:
+    """Re-decide the pairs on `rows` (the business's whole history, read
+    earlier) from the movements as they stand now: which movement each
+    transfer is linked to, which hand records may pair, which transfers
+    are settled. Reads only equity_movement — cheap enough to run under
+    the household's pairing lock, where re-reading the history is not."""
+    ids = [t["id"] for t in rows if t.get("role") in _COVER_KINDS]
+    linked: dict = {}
+    if ids:
+        for r in conn.execute(
+                """SELECT DISTINCT ON (txn_id) txn_id, kind, id::text AS id
+                     FROM equity_movement
+                    WHERE entity_id = %s AND txn_id = ANY(%s)
+                    ORDER BY txn_id, created_at, id""",
+                (entity_id, ids)).fetchall():
+            linked[r["txn_id"]] = r
+    for t in rows:
+        if t.get("role") in _COVER_KINDS:
+            r = linked.get(t["id"])
+            t["owner_recorded"] = r["kind"] if r else None
+            t["owner_recorded_id"] = r["id"] if r else None
+    cover_owner_transfers(rows, pairable_movements(conn, entity_id),
+                          *settled_transfers(conn, entity_id, ids))
+
+
+def _read_owner_cover(conn, entity_id: str, rows: list[dict],
+                      year: int | None) -> None:
+    """`cover_owner_transfers` over the business's whole history: a
+    year's rows take the pairs the whole history gives them, so a
+    transfer on December 31 recorded on January 2 reads the same in both
+    years."""
+    movements = pairable_movements(conn, entity_id)
+    if not movements:
+        for t in rows:
+            if t.get("role") in _COVER_KINDS:
+                t["owner_covered"] = None
+                t["owner_repeated"] = None
+        return
+    whole = rows if year is None else row_roles(
+        _select_rows(conn, entity_id, None))
+    settled, confirmed = settled_transfers(
+        conn, entity_id,
+        [t["id"] for t in whole if t.get("role") in _COVER_KINDS])
+    cover_owner_transfers(whole, movements, settled, confirmed)
+    if year is None:
+        return
+    got = {t["id"]: t for t in whole}
+    for t in rows:
+        if t.get("role") in _COVER_KINDS:
+            w = got.get(t["id"]) or {}
+            t["owner_covered"] = w.get("owner_covered")
+            t["owner_repeated"] = w.get("owner_repeated")
+
+
+def owner_pairing(rows: list[dict]) -> dict:
+    """The pairs cover_owner_transfers found, read from the movement's
+    side: {movement id: {state, txn_id, date, amount, recorded_kind,
+    recorded_id, recorded_confirmed}}. `state` is "covers" (an open
+    transfer) or "repeats" (a transfer already recorded by another
+    movement, `recorded_id`, whose kind is `recorded_kind`);
+    `date` and `amount` are the transfer's. `rows` are the business's
+    whole history as entity_transactions returns it."""
+    out: dict = {}
+    for t in rows:
+        if t.get("role") not in _COVER_KINDS:
+            continue
+        cov, rep = t.get("owner_covered"), t.get("owner_repeated")
+        if cov and cov.get("movement_id"):
+            out[cov["movement_id"]] = {
+                "state": "covers", "txn_id": t["id"], "date": t["date"],
+                "amount": round(abs(t["amount"]), 2), "recorded_kind": None,
+                "recorded_id": None, "recorded_confirmed": False}
+        elif rep:
+            out[rep["movement_id"]] = {
+                "state": "repeats", "txn_id": t["id"], "date": t["date"],
+                "amount": round(abs(t["amount"]), 2),
+                "recorded_kind": t.get("owner_recorded"),
+                "recorded_id": rep.get("recorded_id"),
+                "recorded_confirmed": bool(rep.get("confirmed"))}
+    return out
+
+
+def uncounted_pairs(rows: list[dict]) -> list[tuple[str, str]]:
+    """For each transfer recorded by one movement and repeated by one
+    recorded by hand, while the pair waits for its answer: (the movement
+    "Same money" removes — the linked one, or, when the link is the
+    person's confirmed answer, the new hand record —, the hand record).
+    The first is the one the capital figures leave out, so that every
+    figure — the total, draw or distribution, whose it is, the year it
+    falls in — is already what that answer leaves, and a confirmed
+    record never stops counting. Not when the hand record is stopped
+    (the second is there for the reader to check): a stopped record
+    counts nothing, so the transfer's own record goes on counting."""
+    out = []
+    for t in rows:
+        rep = t.get("owner_repeated") if t.get("role") in _COVER_KINDS else None
+        if rep:
+            out.append((rep["movement_id"] if rep.get("confirmed")
+                        else rep["recorded_id"], rep["movement_id"]))
+    return out
+
+
+def uncounted_movements(rows: list[dict]) -> list[str]:
+    """The movements uncounted_pairs names as left out while a pair
+    waits, whatever the hand record's state."""
+    return [left for left, _hand in uncounted_pairs(rows)]
+
+
+def pairing_questions(rows: list[dict]) -> int:
+    """How many pairs wait for the person's answer."""
+    return len(owner_pairing(rows))
 
 
 def row_roles(rows: list[dict]) -> list[dict]:
@@ -756,7 +1025,9 @@ def ledger_line(t: dict) -> str:
             return "Start-up cost (§195)"
         return t.get("sched_c_line") or UNLINED
     if role in ("owner_in", "owner_out"):
-        recorded = _RECORDED_LINES.get(t.get("owner_recorded") or "")
+        recorded = _RECORDED_LINES.get(
+            t.get("owner_recorded")
+            or (t.get("owner_covered") or {}).get("kind") or "")
         if recorded:
             return recorded
         return ("Owner money in — not yet recorded as a contribution"
@@ -792,6 +1063,8 @@ def owner_transfers(rows: list[dict]) -> list[dict]:
     return [{"txn_id": t["id"], "date": t["date"], "amount": t["amount"],
              "payee": t.get("payee") or "", "role": t["role"],
              "owner_recorded": t.get("owner_recorded"),
+             "owner_covered": t.get("owner_covered"),
+             "owner_repeated": t.get("owner_repeated"),
              "offer": ("contribution" if t["role"] == "owner_in"
                        else "draw")}
             for t in rows if t.get("role") in ("owner_in", "owner_out")]
@@ -799,19 +1072,25 @@ def owner_transfers(rows: list[dict]) -> list[dict]:
 
 def unrecorded_owner_money(rows: list[dict]) -> float:
     """Owner transfers on the business's accounts with no contribution or
-    draw recorded: money in less money out (what the capital account is
-    missing that the cash already holds)."""
+    draw recorded — linked, or recorded by hand (`owner_covered`): money
+    in less money out (what the capital account is missing that the cash
+    already holds)."""
     return round(sum(-t["amount"] for t in rows
                      if t.get("role") in ("owner_in", "owner_out")
-                     and not t.get("owner_recorded")), 2)
+                     and not t.get("owner_recorded")
+                     and not t.get("owner_covered")), 2)
 
 
-def _select_rows(conn, entity_id: str, year: int | None) -> list[dict]:
+def _select_rows(conn, entity_id: str, year: int | None,
+                 only: str | None = None) -> list[dict]:
     params: dict = {"eid": entity_id}
     yr = ""
     if year:
         yr = " AND EXTRACT(YEAR FROM t.date) = %(yr)s"
         params["yr"] = year
+    if only is not None:
+        yr += " AND t.id = %(only)s"
+        params["only"] = only
     rows = conn.execute(
         f"""SELECT t.id, t.date, t.amount, {_NET_SIGNED} AS net_amount,
                    {_md.DISPLAY_MERCHANT} AS payee, {_md.MERCHANT_LOGO} AS merchant_logo,
@@ -825,13 +1104,17 @@ def _select_rows(conn, entity_id: str, year: int | None) -> list[dict]:
                                 WHERE pa.id = t.account_id
                                   AND pa.entity_id = %(eid)s)
                        AS paid_personally,
-                   (SELECT m.kind FROM equity_movement m
-                     WHERE m.txn_id = t.id AND m.entity_id = %(eid)s
-                     ORDER BY m.created_at, m.id LIMIT 1) AS owner_recorded,
-                   t.account_id AS account_id
+                   orec.kind AS owner_recorded,
+                   orec.id AS owner_recorded_id,
+                   t.account_id AS account_id,
+                   {_UNDECIDED} AS undecided
             FROM transactions t {_md.MC_JOIN}
                  LEFT JOIN business_txn_class c ON c.txn_id = t.id
                  LEFT JOIN transaction_notes tn ON tn.txn_id = t.id
+                 LEFT JOIN LATERAL (
+                     SELECT m.kind, m.id::text AS id FROM equity_movement m
+                      WHERE m.txn_id = t.id AND m.entity_id = %(eid)s
+                      ORDER BY m.created_at, m.id LIMIT 1) orec ON true
             WHERE {_BIZ_TXN} AND t.removed = 0{yr}
             ORDER BY t.date DESC, t.amount DESC, t.id""", params).fetchall()
     return [{"id": r["id"], "date": r["date"].isoformat() if r["date"] else None,
@@ -844,7 +1127,9 @@ def _select_rows(conn, entity_id: str, year: int | None) -> list[dict]:
              "bucket": r["bucket"], "sched_c_line": r["sched_c_line"],
              "paid_personally": bool(r["paid_personally"]),
              "owner_recorded": r["owner_recorded"],
-             "account_id": r["account_id"]}
+             "owner_recorded_id": r["owner_recorded_id"],
+             "account_id": r["account_id"],
+             "undecided": bool(r["undecided"])}
             for r in rows]
 
 

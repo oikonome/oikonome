@@ -85,18 +85,62 @@ close it has landed. Amounts in examples are invented.
   shares of the pace, the envelope drips on a card, the bills a card pays) on the day it is
   charged.
 
+## The low the page quoted is graded too
+
+The page, the phone and the emails quote one low: the walk without the income it only estimates
+(`firm`, specs/today-figures.md, "Estimated income never silences the cash notice"). Each night
+keeps it (`walks.usual.firm_min`, whole cents, and its day). It is a promise of its own — "you
+will not go lower than this" — so it is graded against the lowest balance that really arrived.
+
+- **The one function** (`forecast_score.graded_lows`, pure): for each kept night with a quoted
+  low, once its whole window — the night itself through `forecast.HORIZON_DAYS` = 60 days after —
+  has been recorded, the real low is the least starting balance of the nights in that window (the
+  same real balance the horizons are graded on). The miss is real low − quoted low: positive when
+  the real balance stayed above the quoted low, which is the side a cautious low should err on.
+- **Skipped, never guessed**: a night kept before the quoted low was (`before`), a stale night,
+  and a window holding a night not kept (`offline`, one of them may have been the low), a stale
+  one (`stale`), another checking account (`account_changed`) or the other side of a restore
+  (`restore`). A window still open is not graded yet and not counted.
+- **The figures** (`forecast_score.summarise_lows`, stored in the night's `score` as `low`):
+  over the windows that closed in the last `WINDOW_DAYS` = 90 days, `n`, `span_days`,
+  `independent` (separate 60-day stretches, (span + 60) ÷ 60), `age_days` (days from the oldest window's close to today), and — under the sentence's own
+  gate, at least `MIN_PAIRS` windows spread over `MIN_SPAN_DAYS` — `within` (the 80th percentile
+  of |miss|, rounded up as the sentence rounds), `typical` (the median |miss|, the same way),
+  `held` (the share of windows whose real low stayed at or above the quoted one) and `bias` (the
+  median miss, to the cent); `skips` by reason. Before the gate those four are null.
+- **Where it is read**: `GET /api/today/forecast-score` → `low` (the same block, without
+  `skips`; null on a score stored before it, until the next night).
+- **What the household reads** (`todayview.score_sentences` → `low_text`, decided once on the
+  server): once `typical` is set, "Over your last 13 weeks, the low point the forecast quoted was
+  typically within $180 of your real low, and your real low usually stayed above it." "Low
+  point" is the page's own name for the quoted low (the cautious one, read without estimated
+  income, so it can sit under the real low while the lean says the forecast ran above). The
+  weeks are counted back from today to the oldest graded window's close (`age_days` in
+  `summarise_lows`, `forecast_score.weeks_back`), so a gap in the nights never shortens the period said;
+  each window closing in that period was quoted about two months (`HORIZON_DAYS`) before it
+  closed. The figure is `typical`. The ending follows `held`: above 0.5 "usually stayed above
+  it", below 0.5 "usually came out below it", exactly 0.5 "came out above it about as often as
+  below". Before the gate, or on a score stored before `age_days` was kept, it is null and
+  nothing prints. The page, the phone, the Today email (HTML and plain text) print it as sent,
+  right after the lean (`bias_text`). An older server sends no `low_text` and nothing prints;
+  an older phone ignores the field.
+
 ## What the household sees
 
 - `forecast.score.text` (web, phone, both emails, under the chart), from the misses whose day
   came in the last 90 days at the horizons with at least 30 results spread over at least 45
   days. Overlapping misses are not independent results — thirty 30-day misses over 90 days are
   about four separate stretches — so a frequency is said only for the longest of 30, 14 or 7
-  days with at least `INDEPENDENT_MIN` = 6 separate stretches ((span + h) ÷ h): "Over the last 3
-  months, the 14-day forecast landed within $250 of your real balance 4 times in 5." (the 80th
+  days with at least `INDEPENDENT_MIN` = 6 separate stretches ((span + h) ÷ h): "Over your last 13
+  weeks, the 14-day forecast landed within $250 of your real balance 4 times in 5." (the 80th
   percentile of its misses, rounded up to a plain figure: $10 steps under $200, $50 under
   $1,000, $100 above, never under $10). A longer horizon without enough separate stretches says
   its typical (median) miss and the weeks it rests on: "Over your last 13 weeks the 30-day
-  forecast was typically within $600." Either part may stand alone.
+  forecast was typically within $600." The weeks are counted back from today to the oldest of
+  those results' days (`forecast_score.weeks_back`, the one count all three sentences use: the
+  frequency's `age_days`, the typical miss's `typical_age_days`, the quoted low's `age_days`),
+  so a gap in the nights never shortens the period said; a score stored before the age was
+  kept says its own `window` ("Over the last 3 months, …") or `typical_weeks`. Either part may stand alone.
 - When taking the money the household moved between its OWN accounts out of the misses at
   least halves their total size, the figures are the ones without it and the sentence says so:
   "…, not counting money you moved between your own accounts." A transfer on checking counts
@@ -175,8 +219,8 @@ close it has landed. Amounts in examples are invented.
 
 ## Rules
 
-- One function each: `forecast_score.record`, `graded_pairs`, `summarise`, `band`, `panel`,
-  `miss`; the sentences in `todayview.score_sentences`. Clients print what is sent.
+- One function each: `forecast_score.record`, `graded_pairs`, `summarise`, `graded_lows`,
+  `summarise_lows`, `band`, `panel`, `miss`; the sentences in `todayview.score_sentences`. Clients print what is sent.
 - Export and restore carry `forecast_nights` (it cannot be rebuilt from anything else; losing it
   on a move throws away months of calibration); restored rows land `restored`, with no score,
   and are graded only against each other. Only a night this instance could have kept lands:

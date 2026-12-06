@@ -18,12 +18,14 @@ import contextvars
 import datetime as dt
 import hashlib
 import logging
+import math
 import re
 import statistics
 
 from .. import localtime
 from ..sync import card_number
 from . import budget, merchant_dedup
+from . import recurrence as _recurrence
 from .compat import as_date, as_dict, jsonb
 
 
@@ -137,8 +139,9 @@ def offer_monthly(p) -> float:
 # cycle's LENGTH, not the interval count — 240 reads as twenty years only
 # for MONTHLY; a YEARLY interval of 240 rolls the due date centuries out,
 # past the dates the rest of the product can read, and every night's bill
-# maintenance would fail on that one row.
-MAX_CYCLE_DAYS = 7305
+# maintenance would fail on that one row. One figure with the rule's own
+# definition (recurrence.py).
+MAX_CYCLE_DAYS = _recurrence.MAX_CYCLE_DAYS
 
 
 def cadence_too_long(frequency: str | None, interval) -> bool:
@@ -336,8 +339,13 @@ def row_amount(amount: float, raw: dict | None,
 def companion_matches(c: dict, text_tokens: set, amount: float) -> bool:
     """Does a ledger row look like this companion — its words present, its
     amount within a fee-sized tolerance (50¢ or 25%)."""
-    return (c["tokens"] <= text_tokens
-            and abs(abs(amount) - c["amount"]) <= max(0.5, c["amount"] * 0.25))
+    return c["tokens"] <= text_tokens and companion_amount_fits(c, amount)
+
+
+def companion_amount_fits(c: dict, amount: float) -> bool:
+    """companion_matches' amount half alone: within a fee-sized tolerance
+    (50¢ or 25%) of the companion's amount."""
+    return abs(abs(amount) - c["amount"]) <= max(0.5, c["amount"] * 0.25)
 
 
 def in_manual_grace(raw: dict, today: dt.date | None = None) -> bool:
@@ -529,6 +537,10 @@ def save_bill(conn, *, payee: str, amount: float, bill_type: str = "occurrence",
                                      else prev_day or 1))
                 recurrence["byMonthDay"] = _monthly_rule_days(
                     by_month_day, day, interval, prev_raw.get("recurrence"))
+                # the one definition of a rule (recurrence.clean): a day an
+                # offer or a restored rule carried in is held to it before
+                # anything reads it
+                recurrence = _recurrence.clean(recurrence)
                 on_days = budget.monthly_rule_days(recurrence)
                 monthly = (_monthly(amount, frequency, interval)
                            * max(1, len(on_days)))
@@ -550,7 +562,7 @@ def save_bill(conn, *, payee: str, amount: float, bill_type: str = "occurrence",
                # detected series pass their last observed hit
                "lastDueOn": (stored_date(last_seen).isoformat()
                              if stored_date(last_seen) else None),
-               "recurrence": recurrence}
+               "recurrence": _recurrence.clean(recurrence)}
         if prev_raw.get("lock_amount"):
             raw["lock_amount"] = True
         # the first day the bill counts as part of the schedule: an edit
@@ -596,7 +608,7 @@ def save_bill(conn, *, payee: str, amount: float, bill_type: str = "occurrence",
                 raw[flag] = True
         tc = (prev_raw.get("txn_category") if txn_category is None
               else txn_category.strip())
-        if tc:
+        if tc and isinstance(tc, str):
             raw["txn_category"] = tc
         comps = (prev_raw.get("companions") if companions is None else companions)
         comps = [{"tokens": c["label"], "amount": c["amount"],
@@ -674,6 +686,155 @@ def save_bill(conn, *, payee: str, amount: float, bill_type: str = "occurrence",
             else:
                 _fill_starts_best_effort(conn, [payee], today)
         return _slug(payee)
+
+
+# The loan a bill pays down, kept in the bill's own document so every save,
+# export and restore carries it (specs/debt-plan.md, "A bill that pays a
+# loan faster is believed"). Not `bills.account_id`: that column means the
+# account the bill is paid FROM.
+LOAN_LINK_KEY = "loan_account_id"
+LOAN_LINK_REFUSED = "a bill can only pay down an open loan in this household"
+# a link to a loan whose account a reconnect, a restore or another edit
+# holds right now
+LOAN_LINK_MOVING = ("this loan's account is being changed right now — save "
+                    "again in a moment")
+# the dollars of each payment that go to the loan itself, as the household
+# states them: nothing in the data separates principal from escrow
+LOAN_PART_KEY = "loan_part"
+LOAN_PART_REFUSED = ("the part of each payment that goes to the loan is "
+                     "more than $0 and at most the bill's amount")
+
+
+# of several bills naming one loan, the household's answer on the Debt
+# page (specs/debt-plan.md, "Two bills that name one loan"): {"same":
+# true (the same payment as the others) | false (a separate one),
+# "bills": the sorted uids of the set the answer was given for}; absent:
+# not said
+LOAN_SAME_KEY = "loan_same_payment"
+
+
+def loan_choices(conn, cfg: dict | None = None) -> list[dict]:
+    """The loans a bill may name: accounts of type loan in the Debt page's
+    scope (this household, this entity view, not excluded, not a linked
+    twin), not removed, with a balance (none is a closed lineage). The
+    write refuses anything else and the read ignores it."""
+    from .forecast import CARD_SCOPE_SQL
+    cfg = cfg if cfg is not None else budget.load_config(conn)
+    return [dict(r) for r in conn.execute(
+        f"""SELECT a.id, COALESCE(a.display_name, a.name) AS name, a.mask,
+                   a.subtype
+            FROM accounts a
+            WHERE a.type = 'loan' AND a.user_removed_at IS NULL
+              AND a.balance_current IS NOT NULL
+              {CARD_SCOPE_SQL}
+            ORDER BY name, a.id""",
+        (budget.excluded_account_ids(cfg),)).fetchall()]
+
+
+def loan_link_of(raw) -> str | None:
+    """The account id a bill's document names as the loan it pays, or None
+    (a restored or hand-edited value that is not an id reads as no link)."""
+    v = raw.get(LOAN_LINK_KEY) if isinstance(raw, dict) else None
+    return v if isinstance(v, str) and v else None
+
+
+def loan_part_of(raw) -> float | None:
+    """The dollars of each payment the household says go to the loan
+    itself (not escrow, tax or insurance), or None when it has not said —
+    a value that is not a positive finite number reads as not said."""
+    v = raw.get(LOAN_PART_KEY) if isinstance(raw, dict) else None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def loan_same_of(raw) -> tuple[bool, tuple[str, ...]] | None:
+    """The household's answer on this bill and the bills it was given
+    for — (True: the same payment as the others | False: a separate one,
+    the sorted uids of the set answered) — or None when it has not said
+    (anything but that shape reads as not said)."""
+    v = raw.get(LOAN_SAME_KEY) if isinstance(raw, dict) else None
+    if not isinstance(v, dict) or not isinstance(v.get("same"), bool):
+        return None
+    ids = v.get("bills")
+    if (not isinstance(ids, list) or not ids
+            or not all(isinstance(u, str) for u in ids)):
+        return None
+    return v["same"], tuple(sorted(ids))
+
+
+def set_loan_same(conn, account_id: str, uids: list[str],
+                  same: bool | None) -> int:
+    """Write (or, with None, take back) the same-payment answer on the
+    bills with these uids, with the set it is given for; the caller
+    (debt.answer_same_payment) decides which bills the answer is about.
+    Only a bill that names `account_id` as its loan when the write lands
+    takes it: one re-pointed meanwhile is left alone."""
+    if same is None:
+        return conn.execute(
+            "UPDATE bills SET raw = raw - %s WHERE uid::text = ANY(%s) "
+            "AND raw->>%s = %s",
+            (LOAN_SAME_KEY, list(uids), LOAN_LINK_KEY, account_id)).rowcount
+    return conn.execute(
+        "UPDATE bills SET raw = jsonb_set(COALESCE(raw, '{}'::jsonb), %s, "
+        "%s::jsonb) WHERE uid::text = ANY(%s) AND raw->>%s = %s",
+        ([LOAN_SAME_KEY], jsonb({"same": bool(same), "bills": sorted(uids)}),
+         list(uids), LOAN_LINK_KEY, account_id)).rowcount
+
+
+def set_loan_link(conn, payee: str, account_id: str | None,
+                  loan_part: float | None = None) -> None:
+    """Name (or, with None, clear) the loan this bill pays down, and how
+    much of each payment goes to the loan itself (None: not said — the
+    Debt page then does not use the link). Clearing the link clears the
+    part; clearing it or naming another loan drops the same-payment
+    answer, which was about the old loan's bills. Raises ValueError for an account that is not one of
+    loan_choices, for a bill that is income or an envelope, and for a
+    part that is not between $0 and the bill's amount."""
+    row = conn.execute("SELECT amount, raw FROM bills WHERE id = %s",
+                       (_slug(payee),)).fetchone()
+    if row is None:
+        raise ValueError("no such bill")
+    if account_id is None:
+        conn.execute(
+            "UPDATE bills SET raw = raw - %s - %s - %s WHERE id = %s",
+            (LOAN_LINK_KEY, LOAN_PART_KEY, LOAN_SAME_KEY, _slug(payee)))
+        return
+    raw = as_dict(row["raw"])
+    if (row["amount"] or 0) >= 0 or raw.get("bill_type") == "envelope":
+        raise ValueError("only a bill that is paid out can pay down a loan")
+    # The link is a string in raw that no foreign key reaches, so the
+    # account is held here as a key would hold it (FOR KEY SHARE, which a
+    # reconnect's or a restore-merge's FOR UPDATE waits for: the move then
+    # carries the link once this commits). Only TRIED: this save already
+    # holds the bill a move updates after its account, so waiting here
+    # could close a cycle; a loan mid-move refuses the save instead.
+    import psycopg
+    try:
+        with conn.transaction():
+            conn.execute("SELECT 1 FROM accounts WHERE id = %s "
+                         "FOR KEY SHARE NOWAIT", (account_id,))
+    except psycopg.errors.LockNotAvailable:
+        raise ValueError(LOAN_LINK_MOVING) from None
+    if account_id not in {c["id"] for c in loan_choices(conn)}:
+        raise ValueError(LOAN_LINK_REFUSED)
+    if loan_part is not None and not (
+            math.isfinite(loan_part)
+            and 0 < loan_part <= abs(row["amount"]) + 0.005):
+        raise ValueError(LOAN_PART_REFUSED)
+    conn.execute(
+        "UPDATE bills SET raw = jsonb_set(COALESCE(raw, '{}'::jsonb) - %s, "
+        "%s, to_jsonb(%s::text)) WHERE id = %s",
+        (LOAN_PART_KEY, [LOAN_LINK_KEY], account_id, _slug(payee)))
+    if loan_part is not None:
+        conn.execute(
+            "UPDATE bills SET raw = jsonb_set(raw, %s, to_jsonb(%s::float8)) "
+            "WHERE id = %s",
+            ([LOAN_PART_KEY], round(float(loan_part), 2), _slug(payee)))
+    if loan_link_of(raw) != account_id:
+        conn.execute("UPDATE bills SET raw = raw - %s WHERE id = %s",
+                     (LOAN_SAME_KEY, _slug(payee)))
 
 
 # the batch of saves whose starts are filled once, at its end
@@ -960,12 +1121,7 @@ def apply_txn_categories(conn, *, bill_id: str | None = None,
         q += " WHERE id=%s"; args.append(bill_id)
     q += " ORDER BY id"
     bills = conn.execute(q, args).fetchall()
-    keep: dict[str, str] = {}
-    for b in bills:
-        raw = as_dict(b["raw"])
-        tc = (raw.get("txn_category") or "").strip()
-        if b["active"] and tc:
-            keep[b["id"]] = tc
+    keep = _kept_categories(bills)
     with conn.transaction():
         # 1. revert marks that no longer belong: bill gone/archived/cleared,
         #    or the bill's category changed (the mark carries the old one)
@@ -984,13 +1140,16 @@ def apply_txn_categories(conn, *, bill_id: str | None = None,
         # whole stamp transaction, or the person's edit. The rows are
         # chosen first (reverts here, stamps after the ledger scan) and
         # locked together, so the pass's own lock order is one sorted run.
+        # each revert carries the mark as scanned, (row, bill, category):
+        # the write takes back only that mark, so one a bill's own save
+        # stamped since (same row and bill, its new category) stays
         reverts = []
         for m in stale:
             bid = m["bill_id"] if not bill_id else bill_id
             if keep.get(bid) != m["category"]:
-                reverts.append((m["transaction_id"], bid))
+                reverts.append((m["transaction_id"], bid, m["category"]))
         if not keep:
-            _lock_rows(conn, [t for t, _ in reverts])
+            _lock_rows(conn, [t for t, _, _ in reverts])
             _revert_marks(conn, reverts, stats)
             return stats
         # 2. stamp the rows each kept bill matches. One ledger scan per
@@ -1044,7 +1203,7 @@ def apply_txn_categories(conn, *, bill_id: str | None = None,
         from . import categories as _cats
         # the scan read the rows before the reverts above are written:
         # read each reverted row as it will stand once its mark is gone
-        reverting = {t for t, _ in reverts}
+        reverting = {t for t, _, _ in reverts}
         stamps = []
         for r in rows:
             if r["id"] in reverting:
@@ -1070,31 +1229,63 @@ def apply_txn_categories(conn, *, bill_id: str | None = None,
             if r["mark_bill"] == bid and r["mark_cat"] == cat \
                     and r["category_override"] == cat:
                 continue                       # already right
-            stamps.append((r["id"], cat, bid))
-        _lock_rows(conn, reverting | {t for t, _, _ in stamps})
+            # the mark the stamp may replace: the one scanned, or none for
+            # a row whose mark this pass takes back first
+            seen = ((None, None) if r["id"] in reverting
+                    else (r["mark_bill"], r["mark_cat"]))
+            stamps.append((r["id"], cat, bid, seen))
+        _lock_rows(conn, reverting | {t for t, _, _, _ in stamps})
         _revert_marks(conn, reverts, stats)
-        for tid, cat, bid in stamps:
-            # the write re-checks ownership: a row a person claimed since
-            # the scan (bill_id NULL) is left exactly as they set it
+        for tid, cat, bid, (seen_bill, seen_cat) in stamps:
+            # Every write is a compare-and-write on what the pass read: the
+            # bills were read before this transaction and the ledger scan
+            # takes seconds, so the bill may have been archived or given
+            # another category since (its own pass has already marked its
+            # rows), and the row's mark may have moved. The stamp lands
+            # only while the bill still stamps this category, and only over
+            # no mark or the mark scanned — never over a person's (bill_id
+            # NULL). A row changed in between is left for the next pass.
+            # No bill row is locked: the bill writers (`run` among them)
+            # take the bills in their own order.
             n = conn.execute(
                 """INSERT INTO manual_categories
                        (transaction_id, category, set_at, bill_id)
-                   VALUES (%s,%s,now(),%s)
+                   SELECT %s, %s, now(), %s
+                    WHERE EXISTS (SELECT 1 FROM bills b
+                                   WHERE b.id = %s
+                                     AND COALESCE(b.active, 0) <> 0
+                                     AND btrim(b.raw->>'txn_category',
+                                               E' \\t\\n\\r') = %s)
                    ON CONFLICT (tenant_id, transaction_id) DO UPDATE SET
                        category=EXCLUDED.category, set_at=now(),
                        bill_id=EXCLUDED.bill_id
-                   WHERE manual_categories.bill_id IS NOT NULL""",
-                (tid, cat, bid)).rowcount
+                   WHERE manual_categories.bill_id IS NOT NULL
+                     AND manual_categories.bill_id = %s
+                     AND manual_categories.category = %s""",
+                (tid, cat, bid, bid, cat, seen_bill, seen_cat)).rowcount
             if n:
                 conn.execute(
                     """UPDATE transactions SET category_override=%s,
                                                override_source='bill'
                         WHERE id=%s AND EXISTS (SELECT 1 FROM manual_categories m
                                                 WHERE m.transaction_id=%s
-                                                  AND m.bill_id=%s)""",
-                    (cat, tid, tid, bid))
+                                                  AND m.bill_id=%s
+                                                  AND m.category=%s)""",
+                    (cat, tid, tid, bid, cat))
                 stats["applied"] += 1
     return stats
+
+
+def _kept_categories(bills) -> dict[str, str]:
+    """Bill id → the transaction category it stamps, for the active bills
+    that carry one."""
+    keep: dict[str, str] = {}
+    for b in bills:
+        tc = as_dict(b["raw"]).get("txn_category")
+        tc = tc.strip() if isinstance(tc, str) else ""
+        if b["active"] and tc:
+            keep[b["id"]] = tc
+    return keep
 
 
 def _lock_rows(conn, txn_ids) -> None:
@@ -1106,23 +1297,33 @@ def _lock_rows(conn, txn_ids) -> None:
 
 
 def _revert_marks(conn, reverts, stats) -> None:
-    """Take back the bill marks in `reverts` ((transaction id, bill id)),
-    their rows already locked."""
-    for txn_id, bid in reverts:
-        # re-check ownership in the write: a no-op if a person claimed
-        # the row in the meantime (their write nulls bill_id) or another
-        # bill's pass restamped it (bill_id moved) — only THIS bill's
-        # mark, as scanned, is reverted
+    """Take back the bill marks in `reverts` ((transaction id, bill id,
+    category as scanned)), their rows already locked."""
+    for txn_id, bid, cat in reverts:
+        # re-check in the write: a no-op if a person claimed the row in the
+        # meantime (their write nulls bill_id), another bill's pass
+        # restamped it (bill_id moved), or this bill's own save stamped
+        # its new category (category moved) — only the mark as scanned is
+        # reverted. The bill is read again here too: the pass's bills read
+        # is older than its marks scan, so a save that committed between
+        # them looks like a stale mark to it; a mark the bill stamps NOW
+        # is never taken back.
         n = conn.execute(
             "DELETE FROM manual_categories WHERE transaction_id=%s "
-            "AND bill_id=%s", (txn_id, bid)).rowcount
+            "AND bill_id=%s AND category=%s AND NOT EXISTS ("
+            "SELECT 1 FROM bills b WHERE b.id=%s "
+            "AND COALESCE(b.active, 0) <> 0 "
+            "AND btrim(b.raw->>'txn_category', E' \\t\\n\\r') = %s)",
+            (txn_id, bid, cat, bid, cat)).rowcount
         if n:
-            # only the BILL's own override is taken back: an item match
-            # or a person's pin that landed on the row since stays
+            # only the BILL's own override, as scanned, is taken back: an
+            # item match or a person's pin that landed on the row since
+            # stays
             conn.execute("UPDATE transactions SET category_override=NULL, "
                          "override_source=NULL WHERE id=%s "
-                         "AND override_source IS NOT DISTINCT FROM 'bill'",
-                         (txn_id,))
+                         "AND override_source IS NOT DISTINCT FROM 'bill' "
+                         "AND category_override IS NOT DISTINCT FROM %s",
+                         (txn_id, cat))
             stats["reverted"] += 1
 
 
@@ -1736,8 +1937,8 @@ def reconcile_bill_merchants(conn, today: dt.date | None = None) -> dict:
             continue
         # bookkeeping, not a change of identity: an id whose merchant was
         # renamed or merged shows its current name; a name that arrived
-        # without an id (mirror, restore) gains the id of the merchant it
-        # names here
+        # without an id (a restore) gains the id of the merchant it names
+        # here
         ident = _identity(conn, refs)
         if ident["merchant_refs"] != refs:
             # same unlocked snapshot as the bootstrap: write only while the
@@ -1765,7 +1966,7 @@ def reconcile_bill_merchants(conn, today: dt.date | None = None) -> dict:
 # ---- a merchant renamed or merged on the Merchants page ------------------
 # A bill names its merchants twice over (merchant_refs: id + name). The id
 # already follows a merge (resolve_refs walks merged_into), but the name is
-# what a ref falls back on when its id is not known here (a bill mirrored or
+# what a ref falls back on when its id is not known here (a bill copied or
 # restored from another instance), what the clients list, and what the
 # person reads on the bill — and after a merge no live merchant answers to
 # the old name. So the moment a display name is folded into another, every
@@ -2046,6 +2247,31 @@ def get_bill(conn, payee: str):
                         (payee,)).fetchone()
 
 
+def named_bill(conn, payee: str | None):
+    """The bill a REQUEST names, or None — the one lookup every door that
+    takes a bill's name from a client goes through.
+
+    A stored name can carry leading, trailing or doubled whitespace (an
+    older write, a feed's display name, a restored file that cut a name
+    mid-word). The list prints the name as stored and a client sends back
+    what it was shown, but a request body is read trimmed, so the string
+    alone finds no row for a bill that is on the page. The exact name is
+    tried first; failing that, the row under the name's slug (which is
+    blind to whitespace) is the bill when its name differs from the one
+    asked for by whitespace only. The caller then acts under the row's own
+    `payee`: everything kept by a bill's name (the pause list, caps,
+    dismissed hints) is kept under the stored one."""
+    if not payee:
+        return None
+    row = get_bill(conn, payee)
+    if row is None:
+        held = conn.execute("SELECT * FROM bills WHERE id = %s",
+                            (_slug(payee),)).fetchone()
+        if held is not None and (held["payee"] or "").split() == payee.split():
+            row = held
+    return row
+
+
 # ---- proposals ----------------------------------------------------------
 
 
@@ -2265,21 +2491,52 @@ def merchant_offer_summary(conn, p) -> str:
     named like the merchant it pays, so the names alone cannot say what
     is at stake: how many charges would start counting toward the bill,
     and which merchants it counts today."""
-    ev = as_dict(p["evidence"])
-    name = ev.get("merchant_name") or p["payee"]
-    row = conn.execute(
-        "SELECT count(*) AS n, max(t.date) AS last FROM transactions t "
-        "JOIN merchants m ON m.id = t.merchant_id "
-        "WHERE m.name = %s AND t.amount > 0", (name,)).fetchone()
-    n = row["n"] if row else 0
-    bits = [f"{n} charge{'' if n == 1 else 's'} under {name}"
-            + (f", last {as_date(row['last']):%m/%d/%y}" if n and row["last"] else "")]
-    bill = conn.execute("SELECT raw FROM bills WHERE payee = %s",
-                        (ev.get("bill_payee") or "",)).fetchone()
-    have = (as_dict(bill["raw"]).get("merchant_names") or []) if bill else []
-    if have:
-        bits.append("the bill counts " + ", ".join(have) + " today")
-    return " · ".join(bits)
+    return merchant_offer_summaries(conn, [p])[p["id"]]
+
+
+def merchant_offer_summaries(conn, proposals) -> dict:
+    """merchant_offer_summary for every proposal given, by proposal id, in
+    two queries however many there are. The charges counted are the
+    ledger's live rows: one the feed withdrew or a re-link superseded
+    (removed) and the second feed of a linked card (links.shadow_ids) are
+    on no total, so they are not among the n nor its "last"."""
+    if not proposals:
+        return {}
+    from . import links
+    evs = {p["id"]: as_dict(p["evidence"]) or {} for p in proposals}
+    names = {p["id"]: evs[p["id"]].get("merchant_name") or p["payee"]
+             for p in proposals}
+    seen = {r["name"]: r for r in conn.execute(
+        "SELECT m.name, count(*) AS n, max(t.date) AS last"
+        "  FROM transactions t JOIN merchants m ON m.id = t.merchant_id"
+        " WHERE m.name = ANY(%s) AND t.amount > 0 AND t.removed = 0"
+        "   AND NOT (t.account_id = ANY(%s))"
+        " GROUP BY m.name",
+        (sorted({n for n in names.values() if isinstance(n, str)}),
+         links.shadow_ids(conn))).fetchall()}
+    payees = {pid: ev.get("bill_payee") or "" for pid, ev in evs.items()}
+    # a restored raw may hold anything here: only its strings are names
+    counts = {r["payee"]: [n for n in as_dict(r["raw"]).get("merchant_names")
+                           if isinstance(n, str)]
+              if isinstance(as_dict(r["raw"]).get("merchant_names"), list)
+              else []
+              for r in conn.execute(
+                  "SELECT payee, raw FROM bills WHERE payee = ANY(%s)",
+                  (sorted({v for v in payees.values()
+                           if isinstance(v, str)}),)).fetchall()}
+    out = {}
+    for pid, name in names.items():
+        row = seen.get(name) if isinstance(name, str) else None
+        n = row["n"] if row else 0
+        bits = [f"{n} charge{'' if n == 1 else 's'} under {name}"
+                + (f", last {as_date(row['last']):%m/%d/%y}"
+                   if n and row["last"] else "")]
+        have = (counts.get(payees[pid]) if isinstance(payees[pid], str)
+                else None) or []
+        if have:
+            bits.append("the bill counts " + ", ".join(have) + " today")
+        out[pid] = " · ".join(bits)
+    return out
 
 
 def recent_auto_changes(conn, days: int = 1) -> list[dict]:
@@ -2345,6 +2602,19 @@ def _offer_text(kind, payee, evidence):
     return payee, ev
 
 
+# The offers the detection pass in flight has found, by id (run sets it;
+# None outside a pass). Whatever a complete pass did not find again is
+# withdrawn at its end (_withdraw_unfound_offers).
+_PASS_FOUND: contextvars.ContextVar = contextvars.ContextVar(
+    "bill_pass_found", default=None)
+
+# The evidence key a withdrawn-as-no-longer-found offer carries, so the
+# pass that finds it again reopens it — and only it: an offer superseded
+# for another reason (a bill now covers it, an archive withdrew it, a
+# twin was approved) is never reopened by being found.
+UNFOUND_MARK = "withdrawn_not_found"
+
+
 def _insert_proposal(conn, *, pid, kind, payee, amount, bill_type="occurrence",
                      frequency=None, interval=1, next_due=None, evidence=None,
                      status="pending") -> bool:
@@ -2355,6 +2625,9 @@ def _insert_proposal(conn, *, pid, kind, payee, amount, bill_type="occurrence",
     # a card payment is never offered as a bill (card_payment_offer)
     if kind == "add" and card_payment_offer(payee, evidence):
         return False
+    found = _PASS_FOUND.get()
+    if found is not None:
+        found.add(pid)
     payee, evidence = _offer_text(kind, payee, evidence)
     now = dt.datetime.now(dt.timezone.utc)
     # An offer to add a series that is still pending takes the series'
@@ -2378,6 +2651,21 @@ def _insert_proposal(conn, *, pid, kind, payee, amount, bill_type="occurrence",
         (pid, kind, bill_type, payee, amount, frequency, interval,
          due, ev, status, now, now if status == "auto" else None)).fetchone()
     if row:
+        return True
+    # an offer the finder withdrew because it stopped finding it is
+    # offered again, with today's figures, once it is found again
+    if status == "pending" and conn.execute(
+            """UPDATE bill_proposals SET status = 'pending', decided_at = NULL,
+                      payee = %s, amount = %s, bill_type = %s, frequency = %s,
+                      interval = %s, next_due = %s, evidence = %s,
+                      created_at = %s
+               WHERE id = (SELECT id FROM bill_proposals
+                           WHERE id = %s AND kind = %s
+                             AND status = 'superseded'
+                             AND jsonb_exists(evidence, %s)
+                           FOR UPDATE SKIP LOCKED)""",
+            (payee, amount, bill_type, frequency, interval, due, ev, now,
+             pid, kind, UNFOUND_MARK)).rowcount:
         return True
     if kind == "add":
         conn.execute(
@@ -2913,7 +3201,7 @@ def _apply_approved(conn, p, ev, roll: bool = True) -> dict:
                          "decided_at=now() WHERE id=%s", (p["id"],))
             return {"error": f"'{p['payee']}' has changed since this offer "
                              "was made — it was withdrawn"}
-        rec = old.get("recurrence") or {}
+        rec = _recurrence.of(old)
         bmd = rec.get("byMonthDay") or []
         # the schedule stays; only the amount moves, and save_bill files
         # the amount it replaces under the bill's history so the earlier
@@ -3034,7 +3322,7 @@ def _ledger_rows(conn, today: dt.date, *, include_pending: bool = False,
             # the bank sends, and the payee it lands on becomes the bill's
             # match key (budget._key_token(payee)) — a display rename here
             # would create bills whose key matches no transaction text.
-            f"""SELECT t.date, t.amount, {budget.MATCH_PAYEE_SQL} AS payee,
+            f"""SELECT t.id, t.date, t.amount, {budget.MATCH_PAYEE_SQL} AS payee,
                        t.name, t.account_id,
                        COALESCE(t.category_override, t.category_primary, '') AS category,
                        {budget.FOOD_SQL} AS is_food,
@@ -3060,8 +3348,12 @@ def _ledger_rows(conn, today: dt.date, *, include_pending: bool = False,
                 ORDER BY t.date, t.id""",
             (bool(include_pending), shadows, *narrow_p, since, today)).fetchall():
         text = budget.match_text(r["payee"], r["name"])
-        out.append({"date": as_date(r["date"]), "amount": r["amount"],
+        out.append({"id": r["id"],
+                    "date": as_date(r["date"]), "amount": r["amount"],
                     "payee": r["payee"] or "?", "category": r["category"],
+                    # the bank's own line, beside the payee: the month's
+                    # bill matching reads the two together (_sibling_claims)
+                    "name": r["name"],
                     "account_id": r["account_id"],
                     "merchant_id": r["merchant_id"],
                     "is_food": bool(r["is_food"]), "text": text,
@@ -3073,14 +3365,19 @@ def _ledger_rows(conn, today: dt.date, *, include_pending: bool = False,
 
 
 def _events(rows: list[dict]) -> list[dict]:
-    """Merge same-day rows for one merchant into one event."""
+    """Merge same-day rows for one merchant into one event. `txns` keeps
+    the charges behind it ({txn_id, amount}) where the rows carry their
+    id, so whose a payment was can be asked of the charges themselves."""
     by_day: dict[dt.date, dict] = {}
     for r in rows:
         e = by_day.setdefault(r["date"], {"date": r["date"], "amount": 0.0,
                                           "payee": r["payee"],
                                           "category": r["category"],
-                                          "is_food": r["is_food"]})
+                                          "is_food": r["is_food"],
+                                          "txns": []})
         e["amount"] += r["amount"]
+        if r.get("id") is not None:
+            e["txns"].append({"txn_id": str(r["id"]), "amount": r["amount"]})
     return sorted(by_day.values(), key=lambda e: e["date"])
 
 
@@ -3345,11 +3642,31 @@ def run(conn, today: dt.date | None = None, *, propose: bool = True) -> dict:
     # bill without an identity yet one, and offer the names a payee gained
     backfill_merchants(conn, today=today)
     stats.update(reconcile_bill_merchants(conn, today))
-    # The disabled list is read WITH the rows, in one statement and so one
-    # snapshot: read separately, a rename committing between the two reads
-    # hands the pass a row under its old name and a config under the new
-    # one, and the bill is watched for a night as though it were enabled.
+    found: set[str] = set()
+    token = _PASS_FOUND.set(found)
+    try:
+        _detect(conn, rows, groups, today, stats, propose, found)
+    finally:
+        _PASS_FOUND.reset(token)
+    # bills that carry a transaction category stamp the rows they match
+    # (and let go of rows they no longer should) — after the maintenance
+    # above so a drifted amount's new tolerance is what gets applied
+    tc = apply_txn_categories(conn)
+    stats["txn_category_applied"] = tc["applied"]
+    stats["txn_category_reverted"] = tc["reverted"]
+    return stats
+
+
+def _detect(conn, rows, groups, today, stats, propose, found) -> None:
+    """The part of `run` that files and withdraws offers, in one
+    transaction. Every offer it files lands in `found`; the ones it
+    evaluated and did not find again are withdrawn at its end — and only
+    there, so a pass that raises partway withdraws nothing."""
     with conn.transaction():
+        # The disabled list is read WITH the rows, in one statement and so one
+        # snapshot: read separately, a rename committing between the two reads
+        # hands the pass a row under its old name and a config under the new
+        # one, and the bill is watched for a night as though it were enabled.
         bills = conn.execute(
             """SELECT b.*,
                       COALESCE((SELECT jsonb_exists(s.config->'disabled_bills',
@@ -3360,11 +3677,15 @@ def run(conn, today: dt.date | None = None, *, propose: bool = True) -> dict:
                  FROM bills b WHERE b.active = 1
                 ORDER BY b.created_on NULLS FIRST, lower(b.payee), b.uid"""
         ).fetchall()
+        # what stands before the pass looks: only these can be withdrawn
+        # at its end, so an offer that turns pending meanwhile (a restore
+        # releasing one) is left for the next pass to judge
+        standing = _standing_offers(conn, bills, propose)
         stats["superseded"] += _supersede_covered_offers(conn, bills)
         # A bill the household ARCHIVED is a decision about its series.
         # archive_bill withdraws the standing offer where the button is
-        # pressed, but an instance that receives the archived bill by copy
-        # never runs it — so the pass withdraws, too, any pending offer
+        # pressed, but an archived bill a restore writes as data never
+        # runs it — so the pass withdraws, too, any pending offer
         # whose rows the archived bill's own rule claims.
         declined_rows = _declined_bills(conn)
         declined = _declined_matchers(conn, declined_rows)
@@ -3396,13 +3717,81 @@ def run(conn, today: dt.date | None = None, *, propose: bool = True) -> dict:
             _propose_new(conn, groups, active_keys, today, stats,
                          declined=declined)
             _propose_income(conn, today, stats, declined=declined)
-    # bills that carry a transaction category stamp the rows they match
-    # (and let go of rows they no longer should) — after the maintenance
-    # above so a drifted amount's new tolerance is what gets applied
-    tc = apply_txn_categories(conn)
-    stats["txn_category_applied"] = tc["applied"]
-    stats["txn_category_reverted"] = tc["reverted"]
-    return stats
+        n = _withdraw_unfound_offers(conn, standing, found)
+        stats["withdrawn_not_found"] = n
+        stats["superseded"] += n
+
+
+# Only the offers each complete pass judges from the whole history, under
+# an id that names the question and nothing that drifts (no rounded amount,
+# no month), are swept. A cadence offer (_sig("freq", key, new cycle, old
+# cycle)), filed by _maintain_bills / _offer_income_cadence for every bill
+# the pass watches, fits the bill's whole matched run.
+_UPKEEP_KINDS = ("frequency_change",)
+# An attach (_sig("attach", key, bill)) is judged from every fee group in
+# the ledger, but only when the pass proposes (_propose_new).
+_SEARCH_KINDS = ("attach",)
+# Never swept: an add or an amount_change carries a rounded amount or a
+# charge month in its id, so a re-reading files a twin under a new id —
+# withdrawing the old one would let it come back past a "Not a bill" on
+# the twin; a price change is judged only around the due date nearest
+# today, so it falls out of view mid-cycle while still true; a removal's
+# id carries the month of the last payment and a type change's a rounded
+# total. Merchant-name offers and Plaid's streams are other jobs'.
+
+
+def _standing_offers(conn, bills, propose: bool) -> list[tuple[str, str]]:
+    """(id, payee) of each pending offer this pass will judge afresh: a
+    cadence offer about a bill the pass watches (active, not paused, with
+    a merchant or a word to match by — the bills _maintain_bills walks),
+    and, when the pass proposes, every offer to attach a fee."""
+    watched = [b["payee"] for b in bills
+               if not b["budget_disabled"]
+               and (b["merchant"] or budget._key_token(b["payee"] or ""))]
+    kinds = list(_UPKEEP_KINDS) + (list(_SEARCH_KINDS) if propose else [])
+    return [(r["id"], r["payee"]) for r in conn.execute(
+        """SELECT id, payee FROM bill_proposals
+            WHERE status = 'pending' AND kind = ANY(%s)
+              AND (kind = ANY(%s) OR payee = ANY(%s))""",
+        (kinds, list(_SEARCH_KINDS) if propose else [], watched)).fetchall()]
+
+
+def _withdraw_unfound_offers(conn, standing, found: set) -> int:
+    """Withdraw each `standing` offer the pass did not find again: a cadence
+    or fee offer on the Bills page is one the finder finds today. Superseded and
+    marked (UNFOUND_MARK), so the night it is found again it is offered
+    again (_insert_proposal) and a person's Approve on a stale tab is told
+    it was withdrawn. Only a row still pending under the same payee
+    (a rename moves its offers), whose bill — for an upkeep offer — is
+    still watched; a row a person holds right now is skipped (the next
+    pass judges it), never waited on: their decision holds the offer while
+    waiting on a bill this pass has locked."""
+    gone = [(pid, payee) for pid, payee in standing if pid not in found]
+    if not gone:
+        return 0
+    return conn.execute(
+        """UPDATE bill_proposals p
+              SET status = 'superseded', decided_at = now(),
+                  evidence = (CASE WHEN jsonb_typeof(p.evidence) = 'object'
+                                   THEN p.evidence ELSE '{}'::jsonb END)
+                             || jsonb_build_object(%s::text, true)
+            WHERE p.id IN (
+                SELECT q.id FROM bill_proposals q
+                  JOIN unnest(%s::text[], %s::text[]) AS g(id, payee)
+                    ON g.id = q.id AND g.payee IS NOT DISTINCT FROM q.payee
+                 WHERE q.status = 'pending'
+                   AND (NOT (q.kind = ANY(%s)) OR EXISTS (
+                        SELECT 1 FROM bills b
+                         WHERE b.payee = q.payee AND b.active = 1
+                           AND NOT COALESCE((
+                               SELECT jsonb_exists(s.config->'disabled_bills',
+                                                   b.payee)
+                                 FROM tenant_settings s
+                                WHERE jsonb_typeof(s.config->'disabled_bills')
+                                      = 'array'), false)))
+                 FOR UPDATE OF q SKIP LOCKED)""",
+        (UNFOUND_MARK, [g[0] for g in gone], [g[1] for g in gone],
+         list(_UPKEEP_KINDS))).rowcount
 
 
 def _supersede_covered_offers(conn, bills) -> int:
@@ -3503,7 +3892,7 @@ def _advance_due_dates(conn, today, stats, payee: str | None = None):
             "AND (%s::text IS NULL OR payee = %s) " + _BILL_ORDER,
             (payee, payee)).fetchall():
         raw = as_dict(b["raw"])
-        rec = raw.get("recurrence") or {}
+        rec = _recurrence.of(raw)
         # One bill whose stored date or cycle is out of range (written
         # before the twenty-year cycle bound, or by an older install) is
         # left where it is: raising here would roll back the whole night's
@@ -3588,7 +3977,7 @@ def advance_received_income(conn, today: dt.date | None = None) -> int:
     ids = budget.bill_merchant_ids(conn, due_rows)
     for b in due_rows:
         raw = as_dict(b["raw"])
-        rec = raw.get("recurrence") or {}
+        rec = _recurrence.of(raw)
         due = as_date(b["due_on"])
         if raw.get("bill_type") == "envelope" or not rec.get("frequency"):
             continue
@@ -3674,6 +4063,38 @@ def _companion_context(conn, groups):
     return covered, hosts
 
 
+def _attach_was_rejected(conn, key: str, bill_payee: str) -> bool:
+    """Did the household already turn down riding this fee group with this
+    bill? The offer's id is worked out from the bill's name, so after a
+    rename it is a new id; the decided row itself follows the rename
+    (rename_bill moves its `bill_payee`), so the question is asked of the
+    row: the bill it names now, and the fee group its own label leads."""
+    return any(budget._key_token(r["payee"] or "") == key
+               for r in conn.execute(
+                   "SELECT payee FROM bill_proposals WHERE kind = 'attach' "
+                   "AND status = 'rejected' "
+                   "AND jsonb_typeof(evidence) = 'object' "
+                   "AND evidence->>'bill_payee' = %s", (bill_payee,)))
+
+
+def _cadence_was_rejected(conn, payee: str, cyc, old_cycle: int) -> bool:
+    """Did the household already turn down moving this bill from its
+    `old_cycle` to this cadence? The offer's id carries the bill's lead
+    word, which a rename can change; the decided row follows the rename
+    (rename_bill moves its payee), so it is looked up by the bill's
+    current name and the move it proposed. The new cycle's length is
+    compared too: twice a month and once a month are both stored as
+    monthly, and turning down one is no answer about the other."""
+    return conn.execute(
+        "SELECT 1 FROM bill_proposals WHERE kind = 'frequency_change' "
+        "AND status = 'rejected' AND payee = %s AND frequency = %s "
+        "AND interval = %s AND jsonb_typeof(evidence) = 'object' "
+        "AND evidence->>'old_cycle_days' = %s "
+        "AND evidence->>'cycle_days' = %s LIMIT 1",
+        (payee, cyc[1], cyc[2], str(old_cycle),
+         str(cyc[0]))).fetchone() is not None
+
+
 def _suggest_attach(conn, key, rws, events, med, hosts, stats):
     """A small, fee-shaped group whose charges land within a few days of
     one bill's charges, on the same account, at least three cycles running
@@ -3697,6 +4118,8 @@ def _suggest_attach(conn, key, rws, events, med, hosts, stats):
         return False
     label = max((r["payee"] for r in rws),
                 key=lambda p: sum(1 for r in rws if r["payee"] == p))
+    if _attach_was_rejected(conn, key, best["payee"]):
+        return True
     pid = _sig("attach", key, best["payee"])
     if _insert_proposal(conn, pid=pid, kind="attach", payee=label,
                         amount=round(med, 2), frequency=None, interval=1,
@@ -4194,6 +4617,8 @@ def _offer_changed_cadence(conn, b, key, payee, cycle, matched, today, stats,
             med = statistics.mean(statistics.median(g[-3:]) for g in groups)
         ev = _cycle_to_proposal(cyc, run_dates, med, matched)
         ev["old_cycle_days"] = cycle
+        if _cadence_was_rejected(conn, payee, cyc, cycle):
+            return
         pid = _sig("freq", key, cyc[0], cycle)
         if _offer_cadence(conn, b, pid=pid, kind="frequency_change",
                           payee=payee, amount=round(med, 2),
@@ -4211,7 +4636,7 @@ def _offer_income_cadence(conn, bills, today, stats) -> None:
     such a series exists."""
     series = []
     for b in bills:
-        rec = as_dict(b["raw"]).get("recurrence") or {}
+        rec = _recurrence.of(as_dict(b["raw"]))
         if ((b["amount"] or 0) > 0 and not b["budget_disabled"]
                 and rec.get("frequency")
                 and budget._cycle_days(rec) in (14, TWICE_MONTHLY[0], 30)):
@@ -4232,6 +4657,61 @@ def _offer_income_cadence(conn, bills, today, stats) -> None:
                 cycle, matched, today, stats, only_twice_monthly=True)
 
 
+def _sibling_claims(conn, bills, matched_of: dict, today: dt.date) -> dict:
+    """{id(row): payee} — which bill each payment pays, for the rows that
+    more than one active occurrence bill's rule accepts (one store, two
+    bills: a plan paid on the 5th and another on the 19th). Decided by the
+    month's own bill matching (budget.match_occurrences: nearest due day,
+    then nearest amount), over every occurrence the detection window holds,
+    so the nightly pass reads a shared store's payments the way the Bills
+    page and Today pay them. The bills in the budget match first and a
+    paused bill takes only what they leave, as month_occurrence_pass does.
+
+    Empty — and nothing loaded — when no two bills share a payment."""
+    owners: dict[int, set] = {}
+    for payee, rws in matched_of.items():
+        for r in rws:
+            owners.setdefault(id(r), set()).add(payee)
+    shared = {p for ps in owners.values() if len(ps) > 1 for p in ps}
+    if not shared:
+        return {}
+    paused = {b["payee"] for b in bills if b["budget_disabled"]}
+    sched = [dict(b, floor=None) for b in budget._recurring_bills(conn)
+             if b["payee"] in shared]
+    # only the payments two bills' rules both accept are in question: a
+    # row one bill alone accepts is that bill's, whatever the month's
+    # matching would make of it
+    seen: set[int] = set()
+    rows = []
+    for p in shared:
+        for r in matched_of.get(p, ()):
+            if len(owners[id(r)]) > 1 and id(r) not in seen:
+                seen.add(id(r))
+                rows.append(r)
+    if not rows or not sched:
+        return {}
+    rows.sort(key=lambda r: (r["date"], str(r.get("id") or "")))
+    reach = dt.timedelta(days=budget.PREPAY_MATCH_DAYS)
+    months = budget._months_between(rows[0]["date"] - reach, today + reach)
+    out: dict[int, str] = {}
+    left = rows
+    for part in ([b for b in sched if b["payee"] not in paused],
+                 [b for b in sched if b["payee"] in paused]):
+        occs = [o for y, m in months
+                for o in budget.month_occurrences(part, y, m)
+                if o["due"] <= today + reach]
+        if not occs or not left:
+            continue
+        taken, occs = budget.match_occurrences(left, occs)
+        for o in occs:
+            # a bill takes only a payment its own rule accepts
+            if (o["txn"] is not None
+                    and o["bill"]["payee"] in owners.get(id(o["txn"]), ())):
+                out[id(o["txn"])] = o["bill"]["payee"]
+        left = [r for i, r in enumerate(left) if i not in taken]
+    return out
+
+
 def _maintain_bills(conn, bills, rows, today, stats):
     months3 = _complete_months(today, 3)
     months2 = _complete_months(today, 2)
@@ -4249,6 +4729,23 @@ def _maintain_bills(conn, bills, rows, today, stats):
             withdrawn.append(_withdrawn_rows(conn, today))
         return withdrawn[0]
 
+    # Each occurrence bill's rows first, paused ones included: when two
+    # bills share a store, a payment the other bill pays (its due day, its
+    # amount) is not evidence about this one — counted for both, two
+    # monthly plans read as one bill charged every two weeks.
+    matchers, matched_of = {}, {}
+    for b in bills:
+        payee = b["payee"] or ""
+        key = budget._key_token(payee)
+        matchers[payee] = budget.merchant_matcher(b["merchant"], key,
+                                                  ids.get(payee))
+        if ((b["amount"] or 0) < 0
+                and as_dict(b["raw"]).get("bill_type") != "envelope"):
+            matched_of[payee] = [
+                r for r in rows
+                if matchers[payee](r["text"], r["tokens"], r.get("merchant_id"))]
+    claimed = _sibling_claims(conn, bills, matched_of, today)
+
     for b in bills:
         payee = b["payee"] or ""
         if b["budget_disabled"]:
@@ -4256,9 +4753,16 @@ def _maintain_bills(conn, bills, rows, today, stats):
         raw = as_dict(b["raw"])
         bill_type = raw.get("bill_type", "occurrence")
         key = budget._key_token(payee)
-        match = budget.merchant_matcher(b["merchant"], key, ids.get(payee))
-        matched = [r for r in rows
-                   if match(r["text"], r["tokens"], r.get("merchant_id"))]
+        match = matchers[payee]
+        matched = matched_of.get(payee)
+        if matched is None:
+            matched = [r for r in rows
+                       if match(r["text"], r["tokens"], r.get("merchant_id"))]
+        if claimed and payee in matched_of:
+            # occurrence bills only: a pool on the same store is filled by
+            # every charge there, whichever plan it paid
+            matched = [r for r in matched
+                       if claimed.get(id(r), payee) == payee]
         if not b["merchant"] and not key:
             continue
         events = _events(matched)
@@ -4343,7 +4847,7 @@ def _maintain_bills(conn, bills, rows, today, stats):
         bands = budget.bill_amount_bands(b["amount"], raw)
         paid = [e for e in events
                 if budget.amount_fits(bands, e["amount"], e["date"])]
-        rec = raw.get("recurrence") or {}
+        rec = _recurrence.of(raw)
         cycle = budget._cycle_days(rec) if rec.get("frequency") else None
 
         if not rec.get("frequency"):
@@ -4600,7 +5104,7 @@ def _phase_off_days(raw: dict, fit: dict | None, cycle: int) -> int | None:
     phase, folded into [0, cycle/2]. Only DAILY/WEEKLY (day-exact) cadences
     are judged — MONTHLY/YEARLY are anchored by calendar day, so a raw
     day-difference is noisy."""
-    rec = raw.get("recurrence") or {}
+    rec = _recurrence.of(raw)
     if (rec.get("frequency") or "").upper() not in ("DAILY", "WEEKLY"):
         return None
     if not fit or fit.get("kind") != "occurrence" or not fit.get("next_due"):
@@ -4625,7 +5129,7 @@ def _fit_suggests_change(raw: dict, fit: dict | None, bill_amt: float) -> bool:
         return False
     if abs((fit.get("amount") or 0) - bill_amt) > max(DRIFT_MIN, bill_amt * 0.02):
         return True
-    rec = raw.get("recurrence") or {}
+    rec = _recurrence.of(raw)
     cfg_cycle = budget._cycle_days(rec)
     fc = fit.get("cycle_days")
     if fc and cfg_cycle and abs(fc - cfg_cycle) > max(10, cfg_cycle * 0.25):
@@ -4712,7 +5216,7 @@ def _bill_health(b, raw: dict, events: list[dict], today: dt.date,
     bill reads stale as before."""
     bill_amt = abs(b["amount"] or 0)
     bill_type = raw.get("bill_type", "occurrence")
-    rec = raw.get("recurrence") or {}
+    rec = _recurrence.of(raw)
     fit = ledger_fit(events, today)
 
     if bill_type == "envelope":
@@ -4726,6 +5230,7 @@ def _bill_health(b, raw: dict, events: list[dict], today: dt.date,
                     *_complete_months(today, budget.envelope_months(raw))}
             health = "ok" if any(_month_key(e["date"]) in live for e in events) else "stale"
         return {"health": health, "last_match": last, "fit": fit,
+                "last_match_txns": (events[-1].get("txns") or []) if events else [],
                 "matched": len(events), "fit_diverges": False,
                 "cycle_days": None,
                 "suggestion": _suggest(health, fit, None,
@@ -4750,6 +5255,9 @@ def _bill_health(b, raw: dict, events: list[dict], today: dt.date,
     # what that last payment was, to the cent: an income row prints it
     # (row_amount)
     last_amount = round(paid[-1]["amount"], 2) if paid else None
+    # the charges behind that last payment: whose it was (the Bills row's
+    # people tag when the month on view has no payment yet)
+    last_txns = (paid[-1].get("txns") or []) if paid else []
 
     if not rec.get("frequency"):          # one-time scheduled bill
         due = stored_date(raw.get("dueOn"))
@@ -4766,6 +5274,7 @@ def _bill_health(b, raw: dict, events: list[dict], today: dt.date,
                        as_date(paid[-1]["date"]) >= due - dt.timedelta(days=ONE_TIME_EARLY_DAYS))
         return {"health": health, "last_match": last, "fit": fit,
                 "last_match_amount": last_amount if its_own else None,
+                "last_match_txns": last_txns,
                 "matched": len(amt_matched),
                 "cycle_days": None,
                 "suggestion": _suggest(health, fit, None,
@@ -4809,6 +5318,7 @@ def _bill_health(b, raw: dict, events: list[dict], today: dt.date,
             health = "ok"
     return {"health": health, "last_match": last, "fit": fit,
             "last_match_amount": last_amount,
+            "last_match_txns": last_txns,
             "matched": len(amt_matched),
             # the date of the withdrawn charge behind a "withdrawn" verdict;
             # last_match stays the last LIVE charge
@@ -5456,7 +5966,7 @@ def _rolled_on(raw: dict, old_due: dt.date | None,
     nothing the offer was worked out from (the approval keeps the later
     date), so it must not withdraw the offer. A date typed off the
     schedule still does."""
-    rec = raw.get("recurrence") or {}
+    rec = _recurrence.of(raw)
     if not (old_due and due and due > old_due and rec.get("frequency")):
         return False
     try:
@@ -5555,7 +6065,7 @@ def _apply_drift(conn, bill_row, new_amt: float, evidence: dict, stats,
         monthly = (bill_row["monthly_amount"] or 0) * (new_amt / old)
     else:
         # $0 legacy row: recompute from the recurrence instead of ratio
-        rec = as_dict(bill_row["raw"]).get("recurrence") or {}
+        rec = _recurrence.of(as_dict(bill_row["raw"]))
         monthly = sign * _monthly(new_amt, rec.get("frequency"),
                                   rec.get("interval") or 1)
     # the drift IS an amount-set: the next drift needs an occurrence after

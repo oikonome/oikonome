@@ -240,6 +240,21 @@ class CompanionDoorTests(unittest.TestCase):
                               params={"payee": "Zenith Storage"}).json()
         self.assertEqual(one["fee_total"], 2.49)
 
+    def test_a_fee_typed_as_money_text_saves_as_its_amount(self):
+        """Both bill editors' fee box is free text: "$2.95", "2,95" and a
+        padded " 2.95 " are the amount, read by the money rule every other
+        typed amount follows."""
+        for typed in ("$2.95", "2,95", " 2.95 "):
+            with self.subTest(typed=typed):
+                r = self.client.post("/api/bills/save", json={
+                    "payee": "Zenith Storage", "amount": 500,
+                    "cadence": "MONTHLY:1", "next_due": TODAY.isoformat(),
+                    "companions": [{"tokens": "payportal", "amount": typed}]})
+                self.assertEqual(r.status_code, 200, r.text)
+                one = self.client.get("/api/bills/bill",
+                                      params={"payee": "Zenith Storage"})
+                self.assertEqual(one.json()["fee_total"], 2.95)
+
     def test_save_refuses_a_fee_that_is_really_a_bill(self):
         r = self.client.post("/api/bills/save", json={
             "payee": "Zenith Storage", "amount": 500, "cadence": "MONTHLY:1",

@@ -37,10 +37,12 @@ Two more kinds of debt are handled on their own:
   carries the loan's name (its lender's word, like "Northwind" in
   "Northwind Mortgage") in at least two of the last three months — and
   shows **from your payments**. Its rate is asked once: type it on the
-  row and save. A linked mortgage account replaces a typed-in mortgage,
-  as on Net Worth — only one Net Worth counts, so a business account,
-  the backup copy of a linked pair or a mortgage with no balance
-  replaces nothing.
+  row and save. A linked mortgage account replaces a typed-in
+  mortgage, as on Net Worth, unless you marked the typed one **a
+  separate loan** under **Edit assets** on Net Worth — then both are in
+  the plan. Only a mortgage Net Worth counts replaces one, so a business
+  account, the backup copy of a linked pair or a mortgage with no
+  balance replaces nothing.
 
 Each debt needs two numbers beyond its balance, and the page says where
 each came from:
@@ -112,7 +114,34 @@ and the chart draws both balance curves.
   it adds *the minimums don't cover the interest*, at least one balance
   is growing at the payments entered.
 - **Paying monthly** is every minimum plus the extra — the cash the plan
-  assumes leaves each month.
+  assumes leaves each month. A loan a bill pays faster than its minimum
+  is walked at the bill's pace instead, and the line under the figure
+  names it: "every minimum, and Maple Auto Loan from your Maple Auto
+  bill, $310 of each payment, monthly, plus your $100 extra". The extra
+  stacks on top of that. Link the bill to its loan, and say how much of
+  each payment goes to the loan itself, in the bill's editor on the
+  Bills page; the loan's row then reads "paying $310 from your …
+  bill". A link with no amount asks for one ("say how much of Maple
+  Auto goes to the loan itself and the payoff will follow it"), and a
+  mortgage paid well above its minimum asks you to check that the
+  amount leaves out escrow.
+- **Two bills pay this loan — same payment?** appears on a loan's row
+  when more than one bill is linked to it and the answer would change
+  the payment the plan uses — most often a bill the app found from your
+  bank and a second one you added by hand for the same payment. (Two
+  bills that together stay under the loan's minimum change nothing, so
+  nothing is asked.) Until you answer, only the larger bill counts, so the loan
+  never looks paid twice a month. **Same payment** keeps it that way
+  (whichever bill is larger at the time counts); **Separate payments**
+  counts every one of them — a regular payment and a standing extra one,
+  say. When the bills are each less than the loan's payment and together
+  come to about it (a payment made in two halves), they are counted
+  together and the row says so; answer **Same payment** if that is
+  wrong. The row keeps your answer with a **Change** link. Link another
+  bill to the loan later, or archive or unlink one, and the question is
+  asked again for the bills now linked: an answer only ever applies to
+  the bills it was given for. With three or more bills where only some are the same payment,
+  open the extra bill and set **This bill pays down** to none.
 - **Interest to pay** is the total over the whole plan, with the saving
   against paying minimums only with nothing rolled forward (the
   baseline holds each minimum flat, so it is the cost of *keep paying

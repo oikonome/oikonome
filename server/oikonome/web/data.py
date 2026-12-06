@@ -176,9 +176,38 @@ _TXN_FIELDS = f"""t.id, t.date, t.amount, {_DISPLAY_MERCHANT} AS payee,
                   -- the order's summary rides here. NULL for everything else,
                   -- which keeps this a display nicety rather than a schema
                   -- assumption: no order data, no change.
+                  -- The store keeps one order record per payment, each
+                  -- with the WHOLE order's items, so the charges of an
+                  -- order paid in parts all read the same items: each says
+                  -- it is one of N — the order's purchase records on the
+                  -- same Amazon account matched to a live charge. A refund
+                  -- is never one of its charges and never says so. The map of
+                  -- such records is uncorrelated, so it is worked out once
+                  -- per query, not once per row.
                   COALESCE(
-                    (SELECT s.summary FROM amazon_matches am
-                      JOIN amazon_summaries s ON s.dedup_key = am.dedup_key
+                    (SELECT s.summary
+                            || COALESCE(' · one of ' || ((
+                                 SELECT jsonb_object_agg(o.dedup_key, g.k)
+                                   FROM amazon_orders o
+                                   JOIN (SELECT o2.account, o2.order_number,
+                                                COUNT(DISTINCT o2.dedup_key) AS k
+                                           FROM amazon_orders o2
+                                          WHERE o2.order_number <> ''
+                                            AND o2.is_refund = 0
+                                            AND EXISTS (
+                                              SELECT 1 FROM amazon_matches m2
+                                                JOIN transactions t2
+                                                  ON t2.id = m2.transaction_id
+                                                 AND t2.removed = 0
+                                               WHERE m2.dedup_key = o2.dedup_key)
+                                          GROUP BY 1, 2
+                                         HAVING COUNT(DISTINCT o2.dedup_key) > 1
+                                        ) g USING (account, order_number)
+                                  WHERE o.is_refund = 0
+                               ) ->> am.dedup_key)
+                               || ' charges for this order', '')
+                       FROM amazon_matches am
+                       JOIN amazon_summaries s ON s.dedup_key = am.dedup_key
                       WHERE am.transaction_id = t.id),
                     -- a Costco receipt's breakdown by what was bought
                     -- ("groceries $180 · household $60"), the same slot
@@ -305,7 +334,7 @@ def _like(term: str) -> str:
 def transactions(conn, year: int, month: int, *, search: str = "",
                  account_id: str | None = None, pending_only: bool = False,
                  reimb_only: bool = False, owner: str | None = None,
-                 scope: str = "all"):
+                 scope: str = "all", person: str | None = None):
     start = dt.date(year, month, 1)
     end = (start + dt.timedelta(days=32)).replace(day=1)
     # Business-entity rows are LISTED (labelled by `entity`) unless the
@@ -337,6 +366,13 @@ def transactions(conn, year: int, month: int, *, search: str = "",
         # account's owner). A display filter only — never touches the budget.
         q += " AND COALESCE(t.owner_override, a.owner) = %s"
         args.append(owner)
+    if person:
+        # whose the charge is (any of its lines); a row the worker has
+        # not answered yet is decided in memory, never stored from here
+        from ..engine import attribution
+        frag, fargs = attribution.filter_sql(conn, person, start, end)
+        q += " AND " + frag
+        args += list(fargs)
     if pending_only:
         q += " AND t.pending = 1"
     if reimb_only:
@@ -366,18 +402,90 @@ def transactions(conn, year: int, month: int, *, search: str = "",
 # per-transaction override, and the distinct owner labels for the filter axis.
 # Pure attribution/display; the verdict + spend-exclusion math never read it.
 
+def _label_person(conn, owner: str | None):
+    """What an old owner label says of an account's or a charge's person,
+    for the old owner doors an older client still calls: ("person", id),
+    ("shared", None) for a word meaning everyone, ("cleared", None) for a
+    label removed, or (None, None) when it names no one — and always that
+    below two active people, where nothing by person is written."""
+    from ..engine import people as _people
+    if not _people.shown(conn):
+        return None, None
+    if not owner:
+        return "cleared", None
+    if _people.fold(owner) in _people.SHARED_WORDS:
+        return "shared", None
+    m = _people.member_for_label(conn, owner)
+    return ("person", m) if m else (None, None)
+
+
+# the words an older client's account label naming no one is refused with
+LABEL_NAMES_NO_ONE = ("This household answers accounts by person now — "
+                      "update the app to choose this account's person.")
+
+
 def set_account_owner(conn, account_id: str, owner: str | None) -> int:
-    """Set (or clear, owner=None/'') an account's default owner label."""
-    cur = conn.execute("UPDATE accounts SET owner=%s WHERE id=%s",
-                       (owner or None, account_id))
+    """Set (or clear, owner=None/'') an account's default owner label.
+    With two or more people, a label naming a person (or everyone) sets
+    the account's person too, answered now; a label removed leaves the
+    account never answered, to be asked again — an older client that took
+    a label away said "no owner", not "Shared on purpose". A label naming
+    no one is refused there (PeopleError 409): nothing reads it once
+    accounts are answered by person."""
+    from ..engine import people as _people
+    with conn.transaction():
+        # whether the label decides a person is judged once, under the
+        # people lock (bounded): judged before it, a second person added
+        # meanwhile would leave the label naming no one
+        _people.lock_for_request(conn)
+        kind, member = _label_person(conn, owner)
+        if kind is None and owner and _people.shown(conn):
+            raise _people.PeopleError(LABEL_NAMES_NO_ONE, 409)
+        if kind is not None:
+            # the person is the account's linked group's, as the person
+            # door writes it: every member, in id order
+            group = _people.link_members(conn, account_id)
+            conn.execute("SELECT 1 FROM accounts WHERE id = ANY(%s) "
+                         "ORDER BY id FOR UPDATE", (group,))
+            conn.execute(
+                "UPDATE accounts SET default_member_id = %s, "
+                "default_member_set_at = CASE WHEN %s THEN NULL ELSE now() "
+                "END WHERE id = ANY(%s)",
+                (member, kind == "cleared", group))
+        cur = conn.execute("UPDATE accounts SET owner=%s WHERE id=%s",
+                           (owner or None, account_id))
     return cur.rowcount
 
 
 def set_txn_owner(conn, txn_id: str, owner: str | None) -> int:
-    """Per-transaction owner override (owner=None/'' clears → inherit account)."""
+    """Per-transaction owner override (owner=None/'' clears → inherit
+    account). With two or more people, a label naming a person (or
+    everyone) is that person's hand edit of the charge too, and clearing
+    clears the edit; below two only the label is written. The caller
+    holds the charge's pairing lock; the people lock comes next, and
+    whether the label decides a person is judged once, under it."""
+    from ..engine import attribution
+    from ..engine.compat import jsonb
+    from ..engine import people as _people
+    _people.lock_for_request(conn)
+    kind, member = _label_person(conn, owner)
+    if kind is not None:
+        # a label is one person; it may stand in for no edit or a
+        # one-person edit, never over a person's % split (nor clear one)
+        held = conn.execute("SELECT people_override FROM transactions "
+                            "WHERE id = %s", (txn_id,)).fetchone()
+        parts = attribution._as_parts(held["people_override"]) if held \
+            else None
+        if parts and len(parts) > 1:
+            raise _people.PeopleError(
+                "this charge is split between people by percent — update "
+                "the app to change this charge's people", 409)
+    edit = (None if kind == "cleared" else
+            jsonb(attribution.stored_shares(((member, 100),))))
     cur = conn.execute(
-        "UPDATE transactions SET owner_override=%s WHERE id=%s AND removed=0",
-        (owner or None, txn_id))
+        "UPDATE transactions SET owner_override=%s, people_override = CASE "
+        "WHEN %s THEN %s ELSE people_override END WHERE id=%s AND removed=0",
+        (owner or None, kind is not None, edit, txn_id))
     return cur.rowcount
 
 
@@ -404,8 +512,15 @@ def live_edit_ids(conn, ids: list[str]) -> dict[str, str]:
 
 
 def list_owners(conn) -> list[str]:
-    """Distinct owner labels in use — from account defaults and per-txn
-    overrides — for the filter dropdown."""
+    """The owner filter's choices an older client offers: the live people
+    of the household once by person is shown (two or more), else the
+    distinct owner labels in use (account defaults and per-txn
+    overrides), as before there were people."""
+    from ..engine import people as _people
+    if _people.shown(conn):
+        return [r["name"] for r in conn.execute(
+            "SELECT name FROM household_members WHERE archived_at IS NULL "
+            "ORDER BY sort, lower(name)")]
     rows = conn.execute("""
         SELECT DISTINCT owner FROM (
             SELECT owner FROM accounts WHERE owner IS NOT NULL AND owner <> ''
@@ -417,6 +532,80 @@ def list_owners(conn) -> list[str]:
     return [r["owner"] for r in rows]
 
 
+SHARED_OWNER = "Shared"      # the owner a Shared account or charge reads as
+
+
+def account_owner_words(conn) -> dict[str, str] | None:
+    """Each account's owner as a reader prints it once people are shown:
+    the name of its person (its linked group's, people.group_person),
+    "Shared" for one Shared on purpose, and no entry for one never
+    answered. None below two active people, where the account's own
+    owner label is still what a reader prints."""
+    from ..engine import people as _people
+    if not _people.shown(conn):
+        return None
+    names = {r["id"]: r["name"] for r in conn.execute(
+        "SELECT id, name FROM household_members")}
+    out = {}
+    for aid, p in _people.group_person(conn).items():
+        if p.state == "shared":
+            out[aid] = SHARED_OWNER
+        elif p.state == "person" and p.member in names:
+            out[aid] = names[p.member]
+    return out
+
+
+def owner_people(conn, owner: str | None):
+    """Whose money an owner a READER was handed names, once people are
+    shown: ("person", their ids) for a person's name — a former member's
+    too, since their accounts and charges still print it — ("shared",
+    {None}) for a word meaning everyone, and (None, empty) for words
+    naming no one, and always below two active people. The doors that
+    WRITE a label keep `_label_person`: nothing new is given to a former
+    member."""
+    from ..engine import people as _people
+    none = (None, frozenset())
+    if not owner or not _people.shown(conn):
+        return none
+    if _people.fold(owner) in _people.SHARED_WORDS:
+        return "shared", frozenset({None})
+    k = _people.fold(owner)[:_people.NAME_MAX].strip()
+    if not k:
+        return none
+    ids = frozenset(r["id"] for r in conn.execute(
+        "SELECT id FROM household_members WHERE "
+        "lower(regexp_replace(btrim(name), '\\s+', ' ', 'g')) = %s", (k,)))
+    return ("person", ids) if ids else none
+
+
+def printed_owners(conn) -> list[str]:
+    """Every owner a reader may print, so one handed back can be resolved
+    to its stored spelling: once people are shown every person's name
+    (former members too) and "Shared", else the owner labels in use."""
+    from ..engine import people as _people
+    if not _people.shown(conn):
+        return list_owners(conn)
+    return [r["name"] for r in conn.execute(
+        "SELECT name FROM household_members ORDER BY sort, lower(name)")
+        ] + [SHARED_OWNER]
+
+
+def accounts_of_owner(conn, owner: str, account_ids) -> set[str] | None:
+    """Which of `account_ids` are the owner's once people are shown: the
+    accounts answered as the person the label names (a former member
+    included), or the ones Shared on purpose for a word meaning everyone.
+    None when the label keeps its old reading — below two active people,
+    or naming no one."""
+    from ..engine import people as _people
+    kind, members = owner_people(conn, owner)
+    if kind is None:
+        return None
+    whose = _people.group_person(conn, account_ids)
+    return {a for a in account_ids
+            if (p := whose.get(a)) is not None and p.state == kind
+            and (kind == "shared" or p.member in members)}
+
+
 UNCATEGORIZED = "?"          # the category filter's name for "has none"
 
 
@@ -425,8 +614,10 @@ class Narrow:
     """Filters the universal search takes on top of its own, each one more
     AND. `account_ids` names several accounts the way `account_id` names
     one (asking for an account explicitly reaches it even when hidden);
-    `owners` are effective owners (any of them), as the month browse
-    filters one; `merchants` are names a row is SHOWN under, matched
+    `owners` are owners as a reader prints them (any of them): once
+    people are shown a person's name or a word meaning everyone, read by
+    whose the charge is over a stated range of dates (`_owners_sql`),
+    else the owner label; `merchants` are names a row is SHOWN under, matched
     exactly, so a name a grouping returned finds exactly its rows;
     `amount_min` / `amount_max` bound the size of the charge or deposit
     (ABS(amount)); `direction` is "out" (amount > 0, Plaid's sign) or
@@ -441,14 +632,115 @@ class Narrow:
     spending_only: bool = False
 
 
-def _narrow_sql(conn, narrow: Narrow) -> tuple[list[str], list]:
-    """The WHERE clauses and parameters a Narrow adds (accounts aside)."""
+_OWNER_LABEL_SQL = ("COALESCE(t.owner_override, (SELECT ao.owner FROM "
+                    "accounts ao WHERE ao.id = t.account_id)) = ANY(%s)")
+
+
+# the longest range an owner filter decides by person: a year's rows
+OWNER_FILTER_DAYS = 366
+
+OWNER_NEEDS_DATES = (
+    "a search by owner needs both start_date and end_date, at most "
+    f"{OWNER_FILTER_DAYS} days apart: whose each charge is gets decided "
+    "row by row, so it reads a stated range and never the whole history")
+OWNER_NAMES_NO_ONE = (
+    "owner must be one person's name as get_overview lists them (or a "
+    "former member's, as a row prints it) or Shared; a charge divided "
+    "between people is found under each of their names")
+
+
+class OwnerFilterError(ValueError):
+    """An owner filter that cannot be answered by person, in words."""
+
+
+def _owner_rows(conn, owners, date_from, date_to, category=None
+                ) -> tuple[set, set] | None:
+    """The rows dated in [date_from, date_to] an owner filter finds, and
+    which of them are DIVIDED: partly someone else's, so a figure that
+    counts the row whole counts more than the owner's part. None below
+    two active people, where the filter is the owner label, as ever.
+    Once people are shown every owner must name a person (a former
+    member included) or mean everyone, and both dates must be given, at
+    most OWNER_FILTER_DAYS apart (OwnerFilterError otherwise): it finds
+    the rows any of whose lines are theirs (or Shared), decided as every
+    reader decides them (attribution.shares_for) over the rows of those
+    dates. Under a `category` filter a hand-split row is theirs only
+    when a line of that category is, so the part the sums then count is
+    never only another person's line — and only those lines say whether
+    the row is divided."""
+    from ..engine import people as _people
+    if not _people.shown(conn):
+        return None
+    whose: set = set()
+    for o in owners:
+        kind, members = owner_people(conn, o)
+        if kind is None:
+            raise OwnerFilterError(OWNER_NAMES_NO_ONE)
+        whose |= members
+    if not date_from or not date_to:
+        raise OwnerFilterError(OWNER_NEEDS_DATES)
+    first, last = as_date(date_from), as_date(date_to)
+    if (last - first).days > OWNER_FILTER_DAYS:
+        raise OwnerFilterError(OWNER_NEEDS_DATES)
+    from ..engine import attribution
+    answers = attribution.shares_for(
+        conn, where="t.removed = 0 AND t.date >= %s AND t.date <= %s",
+        params=(first, last))
+    theirs = {key for key, a in answers.items()
+              if any(m in whose for m, _f in a.parts)}
+    hits = {t for t, _ln in theirs}
+    lines: dict[str, list] = {}
+    if category and category != UNCATEGORIZED and hits:
+        for r in conn.execute(
+                "SELECT txn_id, line, category FROM transaction_splits "
+                "WHERE txn_id = ANY(%s)", (sorted(hits),)):
+            lines.setdefault(r["txn_id"], []).append(
+                (r["line"], r["category"]))
+        hits = {t for t in hits if t not in lines or any(
+            cat == category and (t, ln) in theirs for ln, cat in lines[t])}
+    # the lines of a row the figures count: all of them, or under a
+    # category filter a split row's lines of that category
+    counted = {(t, ln) for t, ln in answers if t in hits and (
+        t not in lines or any(
+            x == ln and cat == category for x, cat in lines[t]))}
+    divided = {t for t, ln in counted
+               if (t, ln) not in theirs
+               or any(m not in whose for m, _f in answers[(t, ln)].parts)}
+    return hits, divided
+
+
+def _owners_sql(conn, owners, date_from, date_to, category=None
+                ) -> tuple[str, list]:
+    """The owner filter over `transactions t` dated in [date_from,
+    date_to]: the owner label below two active people, else the rows
+    `_owner_rows` finds."""
+    got = _owner_rows(conn, owners, date_from, date_to, category)
+    if got is None:
+        return _OWNER_LABEL_SQL, [list(owners)]
+    return "t.id = ANY(%s)", [sorted(got[0])]
+
+
+def _narrow_sql(conn, narrow: Narrow, date_from=None, date_to=None,
+                category=None, divided: list | None = None
+                ) -> tuple[list[str], list]:
+    """The WHERE clauses and parameters a Narrow adds (accounts aside).
+    The dates and the category are the search's own: the owner filter
+    decides whose each row is over no more rows than the search can
+    match, by the line the category filter counts. A caller that hands
+    in `divided` (a list) gets the ids of the rows an owner filter by
+    person finds that are partly someone else's appended to it."""
     where: list[str] = []
     args: list = []
     if narrow.owners:
-        where.append("COALESCE(t.owner_override, (SELECT ao.owner FROM accounts ao"
-                     " WHERE ao.id = t.account_id)) = ANY(%s)")
-        args.append(list(narrow.owners))
+        got = _owner_rows(conn, narrow.owners, date_from, date_to, category)
+        if got is None:
+            where.append(_OWNER_LABEL_SQL)
+            args.append(list(narrow.owners))
+        else:
+            where.append("t.id = ANY(%s)")
+            args.append(sorted(got[0]))
+            if divided is not None:
+                divided.append(sorted(got[1]))
     if narrow.merchants:
         join, shown = _merchant_join_for("tn", "tnmc", "tnmm")
         where.append(f"""t.id IN (SELECT tn.id FROM transactions tn {join}
@@ -617,8 +909,12 @@ def search_transactions(conn, search: str, *, account_id: str | None = None,
         where.append("t.payment_channel = %s"); args.append(channel)
     if checks_only:
         where.append("t.check_number IS NOT NULL")
+    # the rows an owner filter by person found that are partly someone
+    # else's: [ids] once such a filter ran, else empty
+    owner_divided: list = []
     if narrow is not None:
-        n_where, n_args = _narrow_sql(conn, narrow)
+        n_where, n_args = _narrow_sql(conn, narrow, date_from, date_to,
+                                       category, owner_divided)
         where += n_where; args += n_args
     # the search group must stay the LAST clause: the account-name hits
     # below re-open it by position
@@ -825,33 +1121,57 @@ def search_transactions(conn, search: str, *, account_id: str | None = None,
                                          top=groups)
     elif flows and scope != "business":
         window = reporting.flows(conn, ids=ids, category=part_cat)
+    # under an owner filter by person every figure counts a matched row
+    # whole: how many of the matched rows are divided between people
+    by_owner = {}
+    if owner_divided:
+        by_owner["owner_divided"] = conn.execute(
+            f"SELECT COUNT(*) AS n FROM transactions t WHERE {rows_sql} "
+            "AND t.id = ANY(%s)",
+            (*rows_args, owner_divided[0])).fetchone()["n"] \
+            if owner_divided[0] else 0
     return (rows, total, round(amount_sum, 2), amazon_items,
             {"count": spend_n, "sum": spend_sum, "biz_count": biz_n,
-             "flows": window, "groups": grouped,
-             "by_day": ({} if chunk > 0 or groups > 0
-                        else _whole_day_spend(conn, ids, page_ids,
-                                              spend_expr, spend_args, excl))},
+             "flows": window, "groups": grouped, **by_owner,
+             **_whole_days(conn, ids, page_ids, spend_expr, spend_args,
+                           excl, skip=chunk > 0 or groups > 0)},
             account_hits)
+
+
+def _whole_days(conn, ids: list[str], page_ids: list[str], spend_expr: str,
+                spend_args: list, excl: list[str], *, skip: bool) -> dict:
+    """The spend dict's `by_day` and `day_rows`: each page day's whole spend
+    and its whole row count over the result set (_whole_day_spend), or
+    both empty where the page has no day dividers (a download, a grouped
+    read)."""
+    if skip:
+        return {"by_day": {}, "day_rows": {}}
+    by_day, day_rows = _whole_day_spend(conn, ids, page_ids, spend_expr,
+                                        spend_args, excl)
+    return {"by_day": by_day, "day_rows": day_rows}
 
 
 def _whole_day_spend(conn, ids: list[str], page_ids: list[str],
                      spend_expr: str, spend_args: list,
-                     excl: list[str]) -> dict[str, float]:
+                     excl: list[str]
+                     ) -> tuple[dict[str, float], dict[str, int]]:
     """What each day on this page spent across the WHOLE result set, by the
     rule each row's spend_amount follows (the same expression and the same
-    counts-as-spend test): a day the page boundary cuts in two still reads
-    its whole total on its divider. Keyed by ISO date, for the page's days
-    only."""
+    counts-as-spend test), and how many of the result's rows that day
+    holds: a day the page boundary cuts in two still reads its whole total
+    on its divider, and says it shows only part of its rows. Both keyed by
+    ISO date, for the page's days only."""
     if not page_ids:
-        return {}
+        return {}, {}
     rows = conn.execute(
         f"SELECT t.date AS d, COALESCE(SUM({spend_expr}) FILTER "
-        f"           (WHERE {_COUNTS_AS_SPEND}), 0) AS s "
+        f"           (WHERE {_COUNTS_AS_SPEND}), 0) AS s, COUNT(*) AS n "
         f"FROM transactions t WHERE t.id = ANY(%s) AND t.date IN "
         f"     (SELECT p.date FROM transactions p WHERE p.id = ANY(%s)) "
         f"GROUP BY t.date",
         (*spend_args, excl, ids, page_ids)).fetchall()
-    return {str(r["d"])[:10]: round(float(r["s"]), 2) for r in rows}
+    return ({str(r["d"])[:10]: round(float(r["s"]), 2) for r in rows},
+            {str(r["d"])[:10]: int(r["n"]) for r in rows})
 
 
 def day_spend(rows: list[dict]) -> dict[str, float]:
@@ -863,6 +1183,16 @@ def day_spend(rows: list[dict]) -> dict[str, float]:
         d = str(r.get("date") or "")[:10]
         out[d] = out.get(d, 0.0) + (r.get("spend_amount") or 0)
     return {d: round(v, 2) for d, v in out.items()}
+
+
+def day_rows(rows: list[dict]) -> dict[str, int]:
+    """How many of the listed rows each day holds — what a day divider
+    that shows only part of its day names as the whole."""
+    out: dict[str, int] = {}
+    for r in rows:
+        d = str(r.get("date") or "")[:10]
+        out[d] = out.get(d, 0) + 1
+    return out
 
 
 def listed_spend(conn, rows: list[dict]) -> dict:
@@ -891,6 +1221,47 @@ def listed_spend(conn, rows: list[dict]) -> dict:
     if row["hh"]:
         return household
     return {"amount": round(float(row["biz"]), 2), "scope": "business"}
+
+
+def person_listed_spend(conn, person: str, rows: list[dict], year: int,
+                        month: int, *, whole_month: bool
+                        ) -> tuple[float, dict[str, float]]:
+    """What one person's (an id, or "shared") filtered month spent, and
+    each listed day's part of it: THEIR part of each charge, never the
+    whole charge any part of which is theirs.
+
+    The figure is Spending by person's own cut (attribution.by_person_cut
+    over the Spending tab's scope, by category), so it matches that page
+    to the cent. `whole_month` says the list holds every row of the month
+    any part of which is theirs; otherwise (a narrowed list) only the
+    listed rows are cut. The days divide that figure by each day's own cut,
+    so the dividers add up to the line."""
+    import uuid as _uuid
+    from decimal import Decimal
+    from ..engine import attribution
+    member = None if person == attribution.SHARED else _uuid.UUID(person)
+    start = dt.date(year, month, 1)
+    end = (start + dt.timedelta(days=32)).replace(day=1)
+    where, params = reporting._spend_scope(conn, start, end)
+    if not whole_month:
+        where = f"{where} AND t.id = ANY(%s)"
+        params = (*params, [r["id"] for r in rows])
+    ctx = attribution.context(conn)
+    total = attribution.by_person_cut(conn, where, params,
+                                      ctx=ctx).totals().get(member, 0)
+    per_day = attribution.by_person_cut(
+        conn, where, params, printed={},
+        group="to_char(t.date, 'YYYY-MM-DD')", ctx=ctx).per_group
+    days = {str(r.get("date") or "")[:10]: 0 for r in rows}
+    weights = {d: per.get(member, 0) for d, per in per_day.items()
+               if per.get(member, 0)}
+    whole = sum(weights.values())
+    if total and whole:
+        order = sorted(weights)
+        for d, c in zip(order, attribution.allocate(
+                total, [Decimal(weights[d]) / whole for d in order])):
+            days[d] = c
+    return total / 100, {d: round(c / 100, 2) for d, c in days.items()}
 
 
 # The longest category name any door writes. The rename door keeps it too,
@@ -1401,12 +1772,20 @@ def rename_category(conn, old: str, new: str) -> dict:
             "you created can be renamed")
 
     with conn.transaction():
+        # The people lock first (the one order: people, then rows): a
+        # rename carries person rules and split lines' people with it
+        from ..engine import people as _people
+        _people.lock_for_request(conn)
         # The bills that stamp the old name are locked before any charge is
         # rewritten, in id order: an approval holds its bill while it
         # stamps that bill's charges, so a rename that rewrote the charges
         # first and reached for the bill after would close a cycle with it.
         conn.execute("SELECT 1 FROM bills WHERE raw->>'txn_category' = %s "
                      "OR category = %s ORDER BY id FOR UPDATE", (old, old))
+        # a person rule on the category follows it, read before the rows
+        # move so the charges that carried the old name are known
+        from ..engine import attribution
+        attribution.follow_category(conn, old, new)
         overrides = conn.execute(
             "UPDATE transactions SET category_override=%s "
             "WHERE category_override=%s", (new, old)).rowcount
@@ -1454,6 +1833,38 @@ def rename_category(conn, old: str, new: str) -> dict:
             "splits": splits, "buckets": buckets}
 
 
+def _merge_line_people(conn, old: str, new: str) -> None:
+    """For each charge whose hand-made split has a line under `old` and one
+    under `new`, give the `new` line the amount-weighted people of both
+    (each line's own edit, else the charge's, else a share that follows
+    the rules). Lines that say nothing of their own are left saying
+    nothing."""
+    from decimal import Decimal
+
+    from ..engine import attribution
+    from ..engine.compat import jsonb
+    for r in conn.execute(
+            """SELECT n.txn_id, n.line, o.amount AS o_amt, o.people AS o_p,
+                      n.amount AS n_amt, n.people AS n_p, t.people_override
+                 FROM transaction_splits o
+                 JOIN transaction_splits n ON n.txn_id = o.txn_id
+                  AND n.category = %s AND n.source = 'user'
+                 JOIN transactions t ON t.id = o.txn_id
+                WHERE o.category = %s AND o.source = 'user'
+                  AND (o.people IS NOT NULL OR n.people IS NOT NULL)""",
+            (new, old)).fetchall():
+        parts = attribution.weighted_people([
+            (Decimal(str(abs(r["o_amt"] or 0))),
+             attribution._contribution(r["o_p"], r["people_override"])),
+            (Decimal(str(abs(r["n_amt"] or 0))),
+             attribution._contribution(r["n_p"], r["people_override"]))])
+        if parts:
+            conn.execute("UPDATE transaction_splits SET people = %s WHERE "
+                         "txn_id = %s AND line = %s",
+                         (jsonb(attribution.stored_shares(parts)),
+                          r["txn_id"], r["line"]))
+
+
 def _rename_split_parts(conn, old: str, new: str) -> int:
     """Carry a category rename into hand-split parts. Returns the parts
     renamed or merged.
@@ -1488,6 +1899,10 @@ def _rename_split_parts(conn, old: str, new: str) -> int:
             WHERE s.source <> 'user' AND s.txn_id IN (
                   SELECT o.txn_id FROM transaction_splits o
                    WHERE o.category = %s AND o.source <> 'user')""", (old,))
+    # Two of a charge's own lines about to become one: the line that stays
+    # takes both lines' people, weighted by amount, before the other goes
+    # — a rename is not an act on whose a charge is
+    _merge_line_people(conn, old, new)
     merged = conn.execute(
         """WITH o AS (
                DELETE FROM transaction_splits s
@@ -1510,6 +1925,9 @@ def _rename_split_parts(conn, old: str, new: str) -> int:
             "SELECT count(*) AS n FROM transaction_splits WHERE txn_id=%s",
             (r["txn_id"],)).fetchone()["n"]
         if left < 2:
+            # the lines' people outlive the lines
+            from ..engine import attribution
+            attribution.keep_lines_as_charge(conn, [r["txn_id"]])
             conn.execute("DELETE FROM transaction_splits WHERE txn_id=%s",
                          (r["txn_id"],))
             # the override stands in for a split a person made, so it is
@@ -3923,8 +4341,18 @@ def unflag_reimbursement(conn, txn_id: str) -> bool:
                         (txn_id,)).rowcount > 0
 
 
+# reimb_left for every row of a list in the list's own query (`t` = its
+# transactions alias): a charge's amount less what came back to it
+# (_charge_room reads the same REIMB_RECEIVED), a deposit's unclaimed rest
+# (_deposit_left reads the same _DEPOSIT_LEFT), never below 0.
+_LEFT_AMOUNT = f"""ROUND(GREATEST(CASE WHEN t.amount > 0
+        THEN t.amount - {budget.REIMB_RECEIVED}
+        ELSE {_DEPOSIT_LEFT} END, 0)::numeric, 2)::double precision"""
+
 def pending_reimbursements(conn) -> list:
-    """Charges flagged as awaiting reimbursement, oldest first.
+    """Charges flagged as awaiting reimbursement, oldest first, every one
+    of them. Each row carries `left_amount`, what it still has to be
+    matched for (reimb_left's figure).
 
     Not those in a hidden account or on the duplicate copy of a linked
     account: no deposit can be linked to them (link_reimbursement refuses
@@ -3936,7 +4364,8 @@ def pending_reimbursements(conn) -> list:
                    REPLACE(COALESCE(t.category_override, t.category_primary,'?'),'_',' ') AS category,
                    {_ACCT_FULL} AS account, f.flagged_at,
                    f.partial, f.expected,
-                   {budget.REIMB_RECEIVED} AS received
+                   {budget.REIMB_RECEIVED} AS received,
+                   {_LEFT_AMOUNT} AS left_amount
             FROM reimburse_flags f
             JOIN transactions t ON t.id = f.txn_id AND t.removed = 0
             LEFT JOIN accounts a ON a.id = t.account_id
@@ -3944,7 +4373,8 @@ def pending_reimbursements(conn) -> list:
             {_MC_JOIN}
             WHERE a.user_removed_at IS NULL
               AND NOT COALESCE(t.account_id = ANY(%s), false)
-            ORDER BY t.date ASC""", (links.shadow_ids(conn),)).fetchall()
+            ORDER BY t.date ASC, t.id ASC""",
+        (links.shadow_ids(conn),)).fetchall()
 
 
 def recent_reimbursement_pairs(conn, limit: int = 50, offset: int = 0,

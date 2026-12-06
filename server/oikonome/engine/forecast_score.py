@@ -109,6 +109,14 @@ def _walk_at(w: dict, today: dt.date) -> dict:
     out = {"at": at, "min": _c(w.get("min") or 0),
            "min_day": (as_date(lo) - today).days if lo else None,
            "neg_day": (as_date(neg) - today).days if neg else None}
+    # the low the page quoted: the walk without the income it only
+    # estimates (forecast's `firm`); a night kept before it has none
+    firm = w.get("firm")
+    if isinstance(firm, dict):
+        flo, fneg = firm.get("min_date"), firm.get("negative_date")
+        out["firm_min"] = _c(firm.get("min") or 0)
+        out["firm_min_day"] = (as_date(flo) - today).days if flo else None
+        out["firm_neg_day"] = (as_date(fneg) - today).days if fneg else None
     if "outflows" in w:
         outs = [(as_date(d), a) for d, a, _cid in w["outflows"]]
         out["cards_out"] = [
@@ -135,12 +143,17 @@ def _now_cards_out(fc: dict, today: dt.date) -> list[int]:
 def _event_kind(label: str, amount: float) -> str:
     if label.startswith("Card payment on its way"):
         return "on_way"
+    if label == forecast.IRREGULAR_LABEL:
+        return "irregular"
+    if amount > 0 and label.endswith(forecast.BONUS_SUFFIX.strip()):
+        return "bonus"
     if amount > 0:
         return "paycheck"
-    # the walk's own savings events (a monthly plan, a month-end sweep),
-    # named by the suffix the walk gives them — never a payee that happens
-    # to say "savings"
-    if label.endswith(("(savings plan)", "(sweep savings)")):
+    # the walk's own savings events (a monthly plan, a month-end sweep, the
+    # bank's usual transfer), named by the suffix the walk gives them —
+    # never a payee that happens to say "savings"
+    if label.endswith(("(savings plan)", "(sweep savings)",
+                       forecast.BANK_SWEEP_SUFFIX.strip())):
         return "sweep"
     return "bill"
 
@@ -405,6 +418,130 @@ def graded_pairs(nights: list[dict], today: dt.date,
     return pairs, skips
 
 
+# --- the low the page quoted --------------------------------------------------
+
+@dataclass(frozen=True)
+class LowPair:
+    as_of: dt.date
+    end: dt.date           # the window's last day
+    quoted: float          # the cautious low the page quoted
+    actual: float          # the lowest balance that really arrived
+    error: float           # actual − quoted
+    quoted_day: dt.date | None
+    actual_day: dt.date
+    model: str
+
+
+# the low grade's figures the panel serves
+LOW_FIELDS = ("n", "span_days", "independent", "within", "typical", "held",
+              "bias")
+LOW_SKIP_REASONS = ("before", "stale", "account_changed", "restore",
+                    "offline")
+
+
+def kept_low(walks) -> int | None:
+    """A kept night's quoted low (`walks.usual.firm_min`), whole cents, or
+    None: a night kept before the quoted low was, or a restored row whose
+    field is not a number, has none."""
+    w = walks.get("usual") if isinstance(walks, dict) else None
+    x = w.get("firm_min") if isinstance(w, dict) else None
+    ok = (isinstance(x, (int, float)) and not isinstance(x, bool)
+          and math.isfinite(x))
+    return int(round(x)) if ok else None
+
+
+def graded_lows(nights: list[dict], today: dt.date
+                ) -> tuple[list[LowPair], dict]:
+    """Every kept night's quoted low whose whole window (the night through
+    forecast.HORIZON_DAYS after it) has been recorded, against the least
+    starting balance of the nights in that window, and the skips by
+    reason (pure). A window with a night not kept, a stale one, another
+    checking account or the other side of a restore is skipped: the
+    missing day may have been the low, and nothing is guessed."""
+    by_day = {as_date(r["as_of"]): r for r in nights}
+    last = today - dt.timedelta(days=1)
+    span = forecast.HORIZON_DAYS
+    lows: list[LowPair] = []
+    skips = {k: 0 for k in LOW_SKIP_REASONS}
+    for r in nights:
+        d0 = as_date(r["as_of"])
+        end = d0 + dt.timedelta(days=span)
+        if end > last:
+            continue
+        q = kept_low(r["walks"])
+        if q is None:
+            skips["before"] += 1
+            continue
+        if not r["fresh"]:
+            skips["stale"] += 1
+            continue
+        why, lo, lo_day = None, None, None
+        for k in range(span + 1):
+            d = d0 + dt.timedelta(days=k)
+            t = by_day.get(d)
+            if t is None:
+                why = "offline"
+            elif t["checking_id"] != r["checking_id"]:
+                why = "account_changed"
+            elif bool(t["restored"]) != bool(r["restored"]):
+                why = "restore"
+            elif not t["fresh"]:
+                why = "stale"
+            if why:
+                break
+            v = float(t["start_checking"])
+            if lo is None or v < lo:
+                lo, lo_day = v, d
+        if why:
+            skips[why] += 1
+            continue
+        w = r["walks"]["usual"]
+        qd = w.get("firm_min_day")
+        quoted = q / 100
+        lows.append(LowPair(
+            d0, end, quoted, lo, round(lo - quoted, 2),
+            (d0 + dt.timedelta(days=qd)
+             if isinstance(qd, int) and not isinstance(qd, bool) else None),
+            lo_day, r["model"]))
+    return lows, skips
+
+
+def summarise_lows(lows: list[LowPair], today: dt.date, *,
+                   skips: dict | None = None) -> dict:
+    """How close the quoted low has landed (pure), in the track record's
+    own terms: over the windows that closed in the last WINDOW_DAYS, `n`,
+    `span_days`, `independent` separate stretches, `age_days` (how many
+    days before `today` the oldest of them closed: the period a sentence
+    may say, counted back from today), and — once at least
+    MIN_PAIRS windows span MIN_SPAN_DAYS — `within` (80th percentile of
+    |miss|, rounded up as the sentence rounds), `typical` (the median
+    |miss|, likewise), `held` (the share whose real low stayed at or
+    above the quoted one) and `bias` (the median miss)."""
+    win0 = today - dt.timedelta(days=WINDOW_DAYS)
+    ps = [x for x in lows if x.end > win0]
+    span = ((max(x.end for x in ps) - min(x.end for x in ps)).days
+            if ps else 0)
+    h = forecast.HORIZON_DAYS
+    out = {"n": len(ps), "span_days": span,
+           "independent": round((span + h) / h, 1) if ps else 0.0,
+           "age_days": ((today - min(x.end for x in ps)).days
+                        if ps else None),
+           "within": None, "typical": None, "held": None, "bias": None,
+           "skips": dict(skips or {k: 0 for k in LOW_SKIP_REASONS})}
+    if len(ps) < MIN_PAIRS or span < MIN_SPAN_DAYS:
+        return out
+    errs = sorted(abs(x.error) for x in ps)
+    signed = sorted(x.error for x in ps)
+    n = len(signed)
+    med = (signed[n // 2] if n % 2
+           else (signed[n // 2 - 1] + signed[n // 2]) / 2)
+    out.update(within=plain_up(_p80(errs)),
+               typical=plain_up(errs[len(errs) // 2]),
+               held=round(sum(1 for x in ps if x.error >= 0) / n, 3),
+               bias=round(med, 2))
+    return out
+
+
 def weighted_quantile(vals: list[float], weights: list[float],
                       q: float) -> float:
     """The q-quantile of `vals` with `weights` (the lower of two values
@@ -417,6 +554,14 @@ def weighted_quantile(vals: list[float], weights: list[float],
         if acc >= q * total - 1e-9:
             return v
     return pts[-1][0]
+
+
+def weeks_back(age_days: int) -> int:
+    """The weeks a track-record sentence says ("Over your last N weeks"):
+    counted back from today to the oldest graded result's day, so the
+    period holds every result the figure rests on, a gap in the nights
+    included (pure)."""
+    return max(1, math.ceil(age_days / 7))
 
 
 def plain_up(x: float) -> float:
@@ -476,6 +621,7 @@ def summarise(pairs: list[Pair], today: dt.date, *, income: float = 0.0,
                 adj = None
         use = adj if adj is not None else errs
         stats[h] = {"n": len(ps), "span": span, "use": use,
+                    "age": (today - min(p.target for p in ps)).days,
                     "transfers": adj is not None,
                     # the separate h-day stretches the misses cover:
                     # overlapping misses are not independent results
@@ -490,7 +636,11 @@ def summarise(pairs: list[Pair], today: dt.date, *, income: float = 0.0,
         st = stats[freq]
         out.update(horizon=freq, n=st["n"], span_days=st["span"],
                    within=plain_up(_p80(st["use"])),
+                   # `window` is an older server's wording, sized from the
+                   # results' spread; the sentence counts its weeks back
+                   # from today to the oldest result's day (weeks_back)
                    window="3 months" if st["span"] >= 75 else "6 weeks",
+                   age_days=st["age"],
                    independent=st["independent"],
                    transfers_out=st["transfers"])
     if typ is not None:
@@ -498,6 +648,11 @@ def summarise(pairs: list[Pair], today: dt.date, *, income: float = 0.0,
         med = sorted(st["use"])[len(st["use"]) // 2]
         out.update(typical_horizon=typ, typical=plain_up(med),
                    typical_weeks=math.ceil((st["span"] + 1) / 7),
+                   # the period a sentence may say, counted back from today
+                   # to the oldest result's day (weeks_back); typical_weeks
+                   # is an older server's spread, kept for a score read
+                   # before this
+                   typical_age_days=st["age"],
                    typical_independent=st["independent"])
         out["transfers_out"] = out["transfers_out"] or st["transfers"]
     # a lean is said for the longest horizon whose misses of the last
@@ -633,7 +788,17 @@ OWN_TRANSFER_DAYS = 3
 def own_transfer_ids(conn, account: str, since: dt.date,
                      until: dt.date, *,
                      partner_until: dt.date | None = None) -> set[str]:
-    """The checking account's transfer rows dated in (since, until] that
+    """own_transfer_pairs' checking-side rows (their ids)."""
+    return set(own_transfer_pairs(conn, account, since, until,
+                                  partner_until=partner_until))
+
+
+def own_transfer_pairs(conn, account: str, since: dt.date,
+                       until: dt.date, *,
+                       partner_until: dt.date | None = None
+                       ) -> dict[str, str]:
+    """{checking row id: the other leg's account id} for the checking
+    account's transfer rows dated in (since, until] that
     are the household's own money moving: each paired one to one with a
     transfer row on ANOTHER of the household's accounts — both legs
     transfer-typed, the opposite amount, within OWN_TRANSFER_DAYS — the
@@ -650,9 +815,10 @@ def own_transfer_ids(conn, account: str, since: dt.date,
             ORDER BY date, id""",
         (account, list(TRANSFERS), since, until)).fetchall()
     if not legs:
-        return set()
+        return {}
     others = conn.execute(
-        """SELECT id, date, ROUND(amount * 100) AS c FROM transactions
+        """SELECT id, date, ROUND(amount * 100) AS c, account_id
+             FROM transactions
             WHERE account_id <> %s AND removed = 0 AND pending = 0
               AND category_primary = ANY(%s) AND date >= %s AND date <= %s
             ORDER BY date, id""",
@@ -668,14 +834,14 @@ def own_transfer_ids(conn, account: str, since: dt.date,
             gap = abs((as_date(o["date"]) - d0).days)
             if gap <= OWN_TRANSFER_DAYS:
                 cands.append((gap, as_date(o["date"]), str(o["id"]),
-                              d0, str(leg["id"])))
+                              d0, str(leg["id"]), str(o["account_id"])))
     cands.sort()
-    used, out = set(), set()
-    for _g, _d, oid, _d0, lid in cands:
+    used, out = set(), {}
+    for _g, _d, oid, _d0, lid, acct in cands:
         if oid in used or lid in out:
             continue
         used.add(oid)
-        out.add(lid)
+        out[lid] = acct
     return out
 
 
@@ -830,12 +996,16 @@ def compute_score(conn, today: dt.date, *,
                        .get("income") or 0.0)
     except Exception:                            # noqa: BLE001
         income = 0.0
-    return summarise(pairs, today, income=income,
-                     first_night=as_date(nights[0]["as_of"]), skips=skips,
-                     transfers=transfers, card_paid=card_paid,
-                     cards_out=cards_out,
-                     recorded=sum(1 for r in nights
-                                  if as_date(r["as_of"]) < today))
+    out = summarise(pairs, today, income=income,
+                    first_night=as_date(nights[0]["as_of"]), skips=skips,
+                    transfers=transfers, card_paid=card_paid,
+                    cards_out=cards_out,
+                    recorded=sum(1 for r in nights
+                                 if as_date(r["as_of"]) < today))
+    # the low the page quoted, against the lowest balance that arrived
+    lows, low_skips = graded_lows(nights, today)
+    out["low"] = summarise_lows(lows, today, skips=low_skips)
+    return out
 
 
 def store_score(conn, today: dt.date, *, cfg: dict | None = None) -> None:
@@ -1013,9 +1183,14 @@ def panel(conn, today: dt.date) -> dict:
         if last is not None and r["model"] != last:
             models.append(as_date(r["as_of"]).isoformat())
         last = r["model"]
+    low = sc.get("low")
     return {"history": hist, "coverage": cov, "coverage_text": cov_text,
             "card_paying_text": cp_text, "skips_text": skips_text,
             "model_changes": models,
+            # how close the quoted low landed (summarise_lows); a score
+            # stored before it carries none
+            "low": ({k: low.get(k) for k in LOW_FIELDS}
+                    if isinstance(low, dict) else None),
             "empty_text": (None if hist else
                            "No 30-day forecast has been graded yet.")}
 
@@ -1119,11 +1294,48 @@ def matched_owners(conn, since: dt.date, until: dt.date,
 
 PARTS = ("paychecks", "bills", "card_payments", "spending", "transfers",
          "other", "pending")
+# a part listed only on a night that expected one, or saw one arrive
+BONUS_PART = "bonus"
 PART_WORDS = {"paychecks": "Paychecks", "bills": "Bills from checking",
               "card_payments": "Card payments", "spending": "Spending",
               "transfers": "Money moved between accounts",
               "other": "Refunds, interest and other",
-              "pending": "Timing of pending charges"}
+              "pending": "Timing of pending charges", "bonus": "Bonus"}
+
+
+def _beyond_paycheck_parts(conn, account: str, since: dt.date,
+                           until: dt.date, payers: set[str],
+                           today: dt.date) -> dict[str, int]:
+    """{deposit id: cents of it beyond the paycheck} for `payers`' income
+    deposits into `account` dated in (since, until]: a whole deposit that
+    is not a regular check, or the part of a check that carried a bonus
+    inside it (forecast._beyond_paycheck). Read as the ledger stands
+    `today`, with today's income series and today's stopped ones: the
+    checks before `since` its check sizes need, and the checks after
+    `until` up to today, so a raise's first check is told by the next one
+    staying up even when that came after the graded day."""
+    lo = since - dt.timedelta(days=forecast.BONUS_ARRIVAL_CONTEXT_DAYS)
+    through = max(until, today)
+    rows = conn.execute(
+        f"""SELECT t.id, t.date, t.amount, t.name, t.merchant_name,
+                  t.merchant_id::text AS merchant_id,
+                  {budget.MATCH_PAYEE_SQL} AS payee
+             FROM transactions t
+            WHERE t.account_id = %s AND t.removed = 0 AND t.pending = 0
+              AND t.amount < 0
+              AND COALESCE(t.category_override, t.category_primary, '')
+                  = 'INCOME'
+              AND t.date > %s AND t.date <= %s
+            ORDER BY t.date, t.id""", (account, lo, through)).fetchall()
+    deps = [forecast._deposit(r) for r in rows
+            if forecast.payer_forms(r["merchant_name"], r["name"]) & payers]
+    stopped = frozenset(str(k) for k in forecast.stopped_paychecks(
+        conn, budget.load_config(conn), today))
+    extra, _o, _s = forecast._beyond_paycheck(
+        deps, budget._income_claimants(conn, []), lo, through,
+        stopped=stopped)
+    return {x["id"]: _c(x["amount"]) for xs in extra.values() for x in xs
+            if since < x["date"] <= until}
 
 
 def miss(conn, day: dt.date, horizon: int, today: dt.date) -> dict | None:
@@ -1152,11 +1364,14 @@ def miss(conn, day: dt.date, horizon: int, today: dt.date) -> dict | None:
     predicted, actual = _c(pair.predicted), _c(pair.actual)
     evs = [e for e in _kept_events(row["inputs"]) if 0 < e[0] <= horizon
            and e[3] != "card_bill"]
-    pred = {k: 0 for k in PARTS}
+    pred = {k: 0 for k in PARTS + (BONUS_PART,)}
     for _d, cents, _label, kind, _a in evs:
         pred[{"paycheck": "paychecks", "bill": "bills",
-              "on_way": "card_payments",
+              "on_way": "card_payments", "irregular": "paychecks",
+              "bonus": BONUS_PART,
               "sweep": "transfers"}.get(kind, "bills")] += cents
+    # the income no series claims the night walked at its slow pace
+    irregular = sum(e[1] for e in evs if e[3] == "irregular")
     pred["card_payments"] += -(kept_cents(row["walks"], "usual",
                                           "cards_out")[i] or 0)
     pred["spending"] = (predicted - start) - sum(pred.values())
@@ -1165,19 +1380,49 @@ def miss(conn, day: dt.date, horizon: int, today: dt.date) -> dict | None:
     labels = {k: [(_payee_of(e[2]), e[1]) for e in evs if e[3] == k]
               for k in ("paycheck", "bill")}
     owners = matched_owners(conn, as_of, day, today)
-    act = {k: 0 for k in PARTS}
+    # the payers of the bonus the night expected: their deposits are the
+    # bonus's, whoever else would claim them
+    bonus_payers = {_payee_of(e[2]) for e in evs if e[3] == "bonus"}
+    # ...except, for a bonus under the paycheck's own name, the regular
+    # checks: they stay the paycheck's, and of a check that carried the
+    # bonus inside it only the part above the check is the bonus's
+    # (forecast._beyond_paycheck)
+    beyond = _beyond_paycheck_parts(conn, row["checking_id"], as_of, day,
+                                    bonus_payers, today) \
+        if bonus_payers else {}
+    act = {k: 0 for k in PARTS + (BONUS_PART,)}
     by_label: dict[str, int] = {}
     singles: list[dict] = []
     for r in conn.execute(
             """SELECT id, date, amount, COALESCE(merchant_name, name) AS payee,
-                      name, category_primary, category_detailed
+                      merchant_name, name, category_primary, category_detailed
                  FROM transactions
                 WHERE account_id = %s AND removed = 0 AND pending = 0
                   AND date > %s AND date <= %s ORDER BY date, id""",
             (row["checking_id"], as_of, day)).fetchall():
         cents = -_c(r["amount"])          # positive = money in
         owner = owners.get(str(r["id"]))
-        if owner is not None:
+        part = beyond.get(str(r["id"]))
+        if cents > 0 and part is not None and 0 < part < cents:
+            # a check with the bonus inside it: the part above the check
+            # is the bonus's, the rest the paycheck's (or, with no series
+            # claiming the row, income the forecast did not expect)
+            act[BONUS_PART] += part
+            cents -= part
+            if owner is not None and owner[0] == "paychecks":
+                kind, payee = owner
+                by_label[payee] = by_label.get(payee, 0) + cents
+            else:
+                kind = "paychecks"
+                singles.append({"kind": "income", "cents": cents,
+                                "payee": r["payee"] or r["name"] or "",
+                                "date": as_date(r["date"])})
+        elif cents > 0 and bonus_payers and forecast.payer_forms(
+                r["merchant_name"], r["name"]) & bonus_payers and (
+                    owner is None or owner[0] != "paychecks"
+                    or str(r["id"]) in beyond):
+            kind = BONUS_PART
+        elif owner is not None:
             # the row the bill matcher gave a bill, or the deposit an
             # income series claims: that bill's, that paycheck's
             kind, payee = owner
@@ -1201,9 +1446,11 @@ def miss(conn, day: dt.date, horizon: int, today: dt.date) -> dict | None:
                             "payee": r["payee"] or r["name"] or "",
                             "date": as_date(r["date"])})
     act["pending"] = (actual - start) - sum(act.values())
+    shown = PARTS + ((BONUS_PART,) if pred[BONUS_PART] or act[BONUS_PART]
+                     else ())
     parts = [{"kind": k, "label": PART_WORDS[k], "predicted": pred[k] / 100,
               "actual": act[k] / 100, "diff": (act[k] - pred[k]) / 100}
-             for k in PARTS]
+             for k in shown]
     # the parts close by construction: the predicted spending and the
     # actual pending are each side's remainder
     items = []
@@ -1237,7 +1484,32 @@ def miss(conn, day: dt.date, horizon: int, today: dt.date) -> dict | None:
             f"{_money(abs(dc) / 100)} "
             f"{'less' if dc > 0 else 'more'} than the forecast assumed."),
             "amount": dc / 100, "date": None})
+    # a night that walked irregular income sets what arrived against it
+    if irregular:
+        got = sum(s["cents"] for s in singles if s["kind"] == "income")
+        di = got - irregular
+        if abs(di) >= 100:
+            items.append({"text": (
+                f"Irregular income: {_money(got / 100)} arrived by "
+                f"{_mmdd(day)}, {_money(abs(di) / 100)} "
+                f"{'more' if di > 0 else 'less'} than the forecast counted."),
+                "amount": di / 100, "date": None})
+    # a night that walked transfers of its own sets the real ones against
+    # them, as card payments are; one that walked none names each
+    dt_ = act["transfers"] - pred["transfers"]
+    if pred["transfers"] and abs(dt_) >= 100:
+        items.append({"text": (
+            f"Money moved between accounts: "
+            f"{_money(abs(act['transfers']) / 100)} "
+            f"{'out of' if act['transfers'] <= 0 else 'into'} checking by "
+            f"{_mmdd(day)}, {_money(abs(dt_) / 100)} "
+            f"{'less' if dt_ > 0 else 'more'} than the forecast assumed."),
+            "amount": dt_ / 100, "date": None})
     for s in singles:
+        if s["kind"] == "transfers" and pred["transfers"]:
+            continue
+        if s["kind"] == "income" and irregular:
+            continue
         if s["kind"] == "spending" and -s["cents"] >= 20000:
             items.append({"text": (
                 f"{s['payee']} {_money(-s['cents'] / 100)} on "

@@ -98,8 +98,7 @@ ONE function decides the figure: `retirement.ledger_saving`.
 How an existing household moves: one with an IRA→Roth conversion or a
 linked rollover in the last year sees its ledger saving fall by that
 amount ÷ 12; one that funds a retirement account from its brokerage sees
-those deposits counted again (the previous rule dropped them, and they
-were counted nowhere); one whose plan ledger is younger than a year sees it rise
+those deposits counted; one whose plan ledger is younger than a year sees it rise
 (up to a month's worth). A typed or saved saving is untouched.
 
 ### Which bucket an account is in

@@ -79,6 +79,15 @@ are listed:
 - an unanswered offer to add a bill lapses once its expected date is a
   full cycle past. Detection gives a standing offer its series' new date
   each night the series still charges, so only one that stopped lapses.
+- a cadence-change or fee offer the nightly finder no longer finds is
+  taken back on its next full pass, and comes back if the charges show it
+  again — so the list is what the finder sees today, not what it once saw.
+
+Two bills at one store (a plan paid on the 5th and another on the 19th,
+say) each keep their own payments: a payment counts for the bill whose
+due day and amount it is nearest, so the two are not read as one bill
+charged every two weeks. An offer you turned down stays turned down
+after you rename its bill.
 
 **Approve all N** approves exactly the N offers on your screen — an offer
 that a detection run filed after the page loaded waits for you to see it.
@@ -245,7 +254,10 @@ main charge it may land (3 by default). From then on:
   and its paid total, health and the Today/email figures include the fee;
 - the fee's ledger row keeps its own merchant, is marked "fee of <bill>",
   and — when the bill stamps a transaction category — takes that
-  category too;
+  category too; on the month lists (the Month lens's bills paid and
+  biggest transactions, Today's paid rows) it prints as "<bill> fee ·
+  <its own name>" ("City of Springfield fee · Portal Fee"), so a charge
+  that only happened to land beside the payment still shows what it is;
 - detection never proposes an attached fee as a bill of its own.
 
 Detection also **offers** the attachment: a small, fee-shaped charge
@@ -253,6 +265,23 @@ Detection also **offers** the attachment: a small, fee-shaped charge
 a bill's charge, on the same account, three cycles running, arrives as a
 proposal — "fee · Portal Fee — a fee of City of Springfield" —
 to approve or dismiss like any other.
+
+## A bill that pays a loan
+
+When a bill pays one of your loans — a car payment, a student loan, a
+mortgage — its editor offers **This bill pays down**, with your open
+loans to pick from. Once you pick one it asks **of each payment, how
+much goes to this loan itself** (not escrow, tax, insurance or another
+loan). Nothing in the bank data separates those, so the figure is
+yours; for a loan with no escrow that is your only loan of its kind,
+the box may start with the bill's amount. For a monthly mortgage bill
+whose servicer reports a payment above principal and interest, it may
+start with the bill less that difference (the escrow). Either way it is
+only a suggestion, kept only when you save. The Debt page then plans that loan at the bill's pace when it pays
+more than the minimum (see the debt guide). A link with no amount is
+not used, and the Debt page asks for it. When two bills name the same
+loan, only the larger counts until you tell the Debt page they are
+separate payments.
 
 ## Pin a bill to Today
 
@@ -277,14 +306,21 @@ cycle, with the answer written beside it: "in 12 days", "due today",
 "3 days late". Green while there is time, amber inside three days of the
 due date, red once it is late; the mobile app colours the same words under
 each bill the same way. A next due date of today or tomorrow reads **due today** or
-**due tomorrow** (**today** / **tomorrow** for income).
+**due tomorrow** (**today** / **tomorrow** for income). For a bill due
+on a weekend or a bank holiday, the **Due** column adds the day it
+posts, the business day after, which is the day the Today cash timeline
+takes it: "tomorrow · posts 11/30". It says so only for a date the
+forecast walks, and never once the bill is late.
 
 Each bill row edits inline: rename, amount, cadence (the standard cycles,
 or **Custom interval…** for every N months or years, up to about twenty
 years per cycle (240 months, 20 years) — a bill already on
 a custom interval keeps it listed in the picker, so editing something
 else never loses it), next due date, an occurrence cap (at most N per
-month), disable, archive, or delete. The enable/disable button sets the
+month), disable, archive, or delete. The ✎ edit form (the bill's own
+screen on the phone) has one **Save**, at the bottom right, for
+everything in it — the bill's fields and, with two or more people, whose
+it is; Save stays off until something changed. The enable/disable button sets the
 state it shows, so if someone else in the household changed the bill a
 moment earlier, clicking it does not flip it back. A renamed bill is
 still the same bill: past months, the Year and a restored backup all
@@ -385,8 +421,9 @@ to two event labels, plus a "+N more" count when a day is busier (the
 phone's opened day reads "+$2,400 in · $15 out"). A card's payments are
 the ones the Today page's cash timeline shows by default ("your usual"),
 on the same dates and for the same amounts, labelled with the card and
-how it is paid ("Harbor card — paid after payday", "Summit card —
-statement due"); a bill a card pays says so ("… — on Harbor card"), sits
+how it is paid ("Harbor card — projected balance, paid after payday",
+"Summit card — statement due"; a payday round pays what the card will
+hold by then, charges still to come included); a bill a card pays says so ("… — on Harbor card"), sits
 on the day the card is charged — the same day the Today timeline lists
 it — and is not counted in that day's out: the card payment that pays it
 is the money leaving checking, so checking money is counted once. On
@@ -412,6 +449,29 @@ pass retired itself (a one-time bill past its date, a subscription that
 stopped) declines nothing. If the charges should be tracked again,
 **Restore** it from the Archived table (or from its history page) rather
 than approving a new offer.
+
+## Bills by person
+
+With two or more people in the household (see [people.md](people.md)),
+the Bills page adds a **By person** card. Pick a person (or Shared) and it
+lists the month's bills with a payment or fee of theirs, each with that
+person's part of what the bill paid this month — "Sam's part $35.00 of
+$70.00" — and the sum of those parts. Whose each payment is comes from
+the same steps that decide every charge (your own choice on the charge,
+an Amazon account, a card user, a store or category rule, the account's
+person). Beside each bill's name the list shows whose its payments are —
+"Sam", "Shared", or "Sam + Shared" when mixed. To say whose a bill is,
+open its edit form and pick under **Whose bill is this?** — one person,
+Shared, or **Split…** for a bill two people share by percent: that saves
+a rule for the bill's store (for an envelope with no store, for its
+category), so every charge there follows, not only the bill's payments
+(details in [people.md](people.md)). The fees a bill counts are counted
+with it, including a fee that posted this month for last month's payment,
+so a month whose only payment is that fee shows the fee's person. Every
+bill's people and Shared add up to what it paid. A paycheck row is
+divided the same way — whose pay it is comes from the answer given on the
+Income page — and its parts are totalled apart from the bills'. A bill's history page
+shows each payment's people.
 
 ## Gotchas
 

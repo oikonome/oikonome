@@ -91,6 +91,16 @@ export function bizShownBucket(
   return t.effective_bucket ?? t.bucket ?? "";
 }
 
+/** Whether a Books row's bucket is the books' default rather than a
+ *  choice: a cost the server marks undecided (the rows the Overview
+ *  counts as unclassified) with no class stored. An older server sends
+ *  no mark, and the bucket reads as before. */
+export function bizUnchosen(
+  t: { bucket: string | null; undecided?: boolean },
+): boolean {
+  return !!t.undecided && !t.bucket;
+}
+
 /** Whether a Books row still needs a Schedule C line: a cost given an
  *  operating bucket and no line. The server keeps such a row in review,
  *  and the Books tab is where it was bucketed, so the line is offered
@@ -144,4 +154,60 @@ export function bizMemberDoorMissing(
 ): boolean {
   return status === 405
     || (status === 404 && (detail ?? "").trim() === "Not Found");
+}
+
+/** The words of the question a business asks when a movement recorded by
+ *  hand and an owner transfer of the same amount a few days apart are
+ *  taken to be the same money (the server decides the pair). `covers`:
+ *  the transfer has nothing recorded, asked on the transfer's row;
+ *  `repeats`: the transfer was already recorded (as `recordedKind`),
+ *  asked on the hand record's row. Dates are YYYY-MM-DD; when the two
+ *  fall in different years the question names both and says which year
+ *  the money counts in — the hand record's, before and after the answer.
+ *  The phone and the browser say exactly the same. */
+export function bizPairingQuestion(p: {
+  state: "covers" | "repeats"; kind: string; amount: number;
+  handDate: string; bankDate: string | null;
+  recordedKind?: string | null;
+}): string {
+  const md = (d: string) => `${d.slice(5, 7)}/${d.slice(8, 10)}`;
+  // the server's amount carries at most two decimals: its cents, exactly
+  const cents = Number((Math.abs(p.amount) * 100).toFixed(0));
+  const amt = "$" + (cents % 100 === 0
+    ? (cents / 100).toLocaleString("en-US")
+    : (cents / 100).toLocaleString("en-US",
+        { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+  const bank = p.bankDate ?? "";
+  const handY = p.handDate.slice(0, 4);
+  const bankY = bank.slice(0, 4);
+  const year = bank && bankY !== handY
+    ? ` The bank dated it ${md(bank)}, ${bankY < handY ? "last" : "next"}`
+      + ` year: it counts in ${handY}, the year of ${md(p.handDate)}.`
+    : "";
+  if (p.state === "covers")
+    return `Is this the ${p.kind} of ${amt} recorded for `
+      + `${md(p.handDate)}?${year}`;
+  return `Counted once: the transfer of ${bank ? md(bank) : "that day"} `
+    + `was also recorded as a ${amt} ${p.recordedKind ?? p.kind}.${year}`
+    + " Same money?";
+}
+
+/** The two answers' labels, in the order they are shown. When the
+ *  transfer's record is the person's own earlier answer, "same" removes
+ *  the row it is asked on rather than keeping it. */
+export function bizPairingAnswers(state: "covers" | "repeats",
+                                  recordConfirmed = false): [string, string] {
+  return state === "covers"
+    ? ["Yes, same money", "No, other money"]
+    : recordConfirmed
+    ? ["Same — remove this one", "No, other money"]
+    : ["Same — keep this one", "No, other money"];
+}
+
+/** What sits beside the capital figure while pairs wait: "· 1 question",
+ *  "· 2 questions"; nothing when none do (or an older server sent no
+ *  count). */
+export function bizQuestionsNote(n: number | null | undefined): string {
+  if (!n || n <= 0) return "";
+  return `· ${n} question${n === 1 ? "" : "s"}`;
 }

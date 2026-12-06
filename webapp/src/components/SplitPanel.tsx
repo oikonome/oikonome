@@ -49,11 +49,28 @@ export default function SplitPanel({ t, catGroups, known, onDone }:
                       "lens-month", "lens-year"] as const))
       qc.invalidateQueries({ queryKey: [k] });
   };
+  const body = () => parts.map((p) => ({
+    category: p.category, amount: sign * Number(p.amount) })).map((p) => ({
+    ...p, amount: cents(p.amount) / 100 }));
+  // the lines whose people the save would drop, as the server's dry run
+  // names them (the same rule the save keeps); null until asked
+  const [dropping, setDropping] = useState<
+    { category: string; words: string }[] | null>(null);
   const save = useMutation({
-    mutationFn: () => api.txnSplitSet(t.id, parts.map((p) => ({
-      category: p.category, amount: sign * Number(p.amount) })).map((p) => ({
-      ...p, amount: cents(p.amount) / 100 }))),
-    onSuccess: (r) => { patchRow(r.split); onDone(); },
+    mutationFn: async (anyway: boolean) => {
+      if (!anyway) {
+        const pre = await api.txnSplitPreview(t.id, body());
+        // older-server path: stands in for drops — a reply without them
+        // came from a server that ignores dry_run and has saved already
+        if (!("drops" in pre)) return pre;
+        if (pre.drops && pre.drops.length) {
+          setDropping(pre.drops);
+          return null;
+        }
+      }
+      return api.txnSplitSet(t.id, body());
+    },
+    onSuccess: (r) => { if (r) { patchRow(r.split); onDone(); } },
     onError: (e) => window.dispatchEvent(new CustomEvent("oiko-toast",
       { detail: `Couldn't save the split — ${errText(e)}` })),
   });
@@ -64,8 +81,11 @@ export default function SplitPanel({ t, catGroups, known, onDone }:
       { detail: `Couldn't remove the split — ${errText(e)}` })),
   });
   const busy = save.isPending || clear.isPending;
-  const set = (i: number, patch: Partial<Draft>) =>
+  // a change to the parts asks the server again
+  const set = (i: number, patch: Partial<Draft>) => {
+    setDropping(null);
     setParts((ps) => ps.map((p, j) => j === i ? { ...p, ...patch } : p));
+  };
   // the remainder lands on this line — one tap instead of arithmetic
   const fill = (i: number) => {
     const own = cents(Number(parts[i].amount) || 0);
@@ -116,14 +136,14 @@ export default function SplitPanel({ t, catGroups, known, onDone }:
           {parts.length > 2 && (
             <button type="button" className="chip-x" disabled={busy}
                     aria-label={`remove part ${i + 1}`}
-                    onClick={() => setParts((ps) => ps.filter((_, j) => j !== i))}>✕</button>
+                    onClick={() => { setDropping(null); setParts((ps) => ps.filter((_, j) => j !== i)); }}>✕</button>
           )}
         </div>
       ))}
       <div style={{ display: "flex", gap: ".5rem", alignItems: "center",
                     flexWrap: "wrap" }}>
         <button disabled={busy} onClick={() =>
-          setParts((ps) => [...ps, { category: "", amount: "" }])}>+ part</button>
+          { setDropping(null); setParts((ps) => [...ps, { category: "", amount: "" }]); }}>+ part</button>
         <span className="sub"
               style={left !== 0 ? { color: "var(--amber)" } : undefined}>
           {left === 0 ? "adds up" : left > 0
@@ -139,10 +159,17 @@ export default function SplitPanel({ t, catGroups, known, onDone }:
           ) : null}
           <button disabled={busy} onClick={onDone}>Cancel</button>
           <button className="pri" disabled={busy || !ready}
-                  onClick={() => save.mutate()}>
-            {save.isPending ? "saving…" : "Save split"}</button>
+                  onClick={() => save.mutate(!!dropping?.length)}>
+            {save.isPending ? "saving…"
+              : dropping?.length ? "Save anyway" : "Save split"}</button>
         </span>
       </div>
+      {!!dropping?.length && (
+        <div className="sub" style={{ color: "var(--amber)" }}>
+          Saving drops who these lines belong to:{" "}
+          {dropping.map((d) => `${catLabel(d.category)} (${d.words})`).join("; ")}
+        </div>
+      )}
     </div>
   );
 }

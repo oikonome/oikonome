@@ -313,7 +313,8 @@ class EveryDollarLeavesOnce(unittest.TestCase):
                                                   f["heavy"][key]["series"]):
                         self.assertLessEqual(b1, b0 + 0.005, (key, d0))
                 kinds = {p.rsplit(" — ", 1)[1] for _d, _a, p in w["card_rows"]}
-                seen["payday"] += "paid after payday" in kinds
+                seen["payday"] += ("projected balance, paid after payday"
+                                   in kinds)
                 seen["due"] += "statement due" in kinds
         # both decisions happen among the generated households
         self.assertTrue(seen["payday"] and seen["due"], seen)
@@ -356,9 +357,9 @@ class OnACardsDueDay(unittest.TestCase):
         tomorrow = (TODAY + dt.timedelta(days=1)).isoformat()
         self.assertIn("Test Card — statement due", by.get(TODAY.isoformat(),
                                                            []))
-        self.assertNotIn("Test Card — paid after payday",
+        self.assertNotIn("Test Card — projected balance, paid after payday",
                          by.get(TODAY.isoformat(), []))
-        self.assertIn("Test Card — paid after payday", by.get(tomorrow, []))
+        self.assertIn("Test Card — projected balance, paid after payday", by.get(tomorrow, []))
 
 
 if __name__ == "__main__":
