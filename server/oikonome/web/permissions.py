@@ -115,7 +115,8 @@ SELF_WRITE_OK = ("/api/logout", "/api/password/change", "/api/totp",
 #
 # Exact (METHOD, route path) pairs, never path families: a family admits
 # every door anyone later mounts under it, and the gate is not consulted.
-# "{name}" is one path segment. The inventory test
+# "{name}" is one path segment, "{name:path}" an id that may hold a "/",
+# as the route itself spells it. The inventory test
 # (test_read_only_household_keeps_its_exits) fails on a new door under the
 # old families that nobody has placed. An add-on's own billing namespace is
 # the add-on's to keep open (web.app.BILLING_WRITE_OK).
@@ -154,7 +155,10 @@ READ_ONLY_EXITS: frozenset[tuple[str, str]] = frozenset({
     ("DELETE", "/api/invites/{token_hash}"),
     ("POST", "/api/tokens/revoke"),
     ("POST", "/api/support-access/revoke"),
-    ("POST", "/api/connections/{item_id}/disconnect"),
+    ("POST", "/api/connections/{item_id:path}/disconnect"),
+    # the same unlinking from one account's panel; the door refuses its
+    # other modes itself while read-only
+    ("POST", "/api/accounts/{account_id:path}/remove"),
     ("POST", "/api/webhooks/{hook_id}/delete"),
     ("POST", "/api/alerts/dismiss"), ("POST", "/alerts/dismiss"),
 })
@@ -164,11 +168,21 @@ READ_ONLY_EXITS: frozenset[tuple[str, str]] = frozenset({
 # its own resolution doors, so the person can still leave or erase.
 LOCKOUT_EXITS = ("/api/account/delete", "/api/account/leave")
 
+# What passes EVERY lockout, whatever froze the household: seeing the
+# support access it granted and ending it. The grant stays usable for
+# whoever runs the instance until it expires, lockout or not. Exact
+# requests, not paths: a grant is made at the path that reads it. Kept out
+# of the lockout table, whose open doors say a state can be escaped from
+# inside the app; these two escape nothing.
+SUPPORT_ACCESS_EXITS = (("GET", "/api/support-access"),
+                        ("POST", "/api/support-access/revoke"))
+
 
 def _door_pattern(template: str) -> "re.Pattern":
     import re
     return re.compile("^" + "/".join(
-        "[^/]+" if seg.startswith("{") and seg.endswith("}")
+        "(?s:.+)" if seg.startswith("{") and seg.endswith(":path}")
+        else "[^/]+" if seg.startswith("{") and seg.endswith("}")
         else re.escape(seg) for seg in template.split("/")) + "$")
 
 
@@ -261,7 +275,7 @@ SHARED_LOGIN_CREDENTIAL_DOORS = (
 # disconnect modes are told apart by the body, so that door refuses them
 # itself.)
 SHARED_LOGIN_CREDENTIAL_PATTERNS = (
-    re.compile(r"^/api/connections/[^/]+/(?:disconnect|reconnect)$"),
+    re.compile(r"^/api/connections/(?s:.+)/(?:disconnect|reconnect|add-back)$"),
 )
 
 # Doors that act on the household's OTHER PEOPLE or reach them: who is in
@@ -288,7 +302,7 @@ SHARED_LOGIN_PEOPLE_DOORS = (
 OWNER_ONLY_PATTERNS = (
     # removing an account: 'hide' keeps history, but the same door
     # disconnects the institution and can purge its transactions
-    re.compile(r"^/api/accounts/[^/]+/remove$"),
+    re.compile(r"^/api/accounts/(?s:.+)/remove$"),
 )
 
 # Settings fields a member's save may not change. The settings door is one
@@ -329,6 +343,12 @@ OWNER_ONLY_SETTINGS = frozenset({
     # credentials point the whole household at an account's own Plaid/MX.
     "plaid_recurring", "plaid_enrich_cap",
     "plaid_client_id", "plaid_env", "mx_client_id", "mx_env",
+    # the household's theme: every device follows it and the emails are
+    # drawn in it, and both clients store a pick only when the owner makes
+    # it (a member's is kept on their own device). An app from before that
+    # rule still posts a member's pick, so it is dropped here rather than
+    # refused: the rest of that save is theirs to make.
+    "theme",
 })
 # NOTE: merchant_logos and feedback_enabled are NOT here on purpose — both
 # clients expose them to members (a logo / feedback preference), so gating
@@ -379,6 +399,13 @@ def path_within(path: str, prefixes) -> bool:
     or the prefix followed by "/".
     """
     return any(path == p or path.startswith(p + "/") for p in prefixes)
+
+
+def lockout_open(method: str, path: str, still_open) -> bool:
+    """Does a lockout that leaves the path families `still_open` let this
+    request through?"""
+    return (path_within(path, still_open)
+            or (method.upper(), path) in SUPPORT_ACCESS_EXITS)
 
 
 def owner_only(path: str) -> bool:

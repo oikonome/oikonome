@@ -12,6 +12,7 @@ import { Platform } from "react-native";
 import { MMKV } from "react-native-mmkv";
 
 import { bindEpochSignal } from "./api";
+import { forgetAsks } from "./assistant-ask";
 import { bindConnection, resetConnection } from "./connection";
 import { resetLaunch } from "./launch";
 import { householdDay, keptOffline, retryRead, retryReadDelay } from "./pure";
@@ -116,7 +117,7 @@ let frozen = true;
 // issued under the previous account could land after a sign-out and its
 // onSuccess would write that household's data into the cache the next
 // account is already reading. Every client fetch binds to the epoch's
-// AbortSignal; a wipe (and the biometric lock) aborts the epoch, so a
+// AbortSignal; a wipe (never the app lock) aborts the epoch, so a
 // stale response can never reach the cache.
 let epochController = new AbortController();
 
@@ -227,6 +228,7 @@ export async function wipeQueryCache(): Promise<void> {
   abortEpoch();
   resetLaunch();   // the next household on this launch gets its own home
   queryClient.clear();
+  forgetAsks();
   resetConnection();   // the next server starts with no verdict on its reach
   try { await persister.removeClient(); } catch { /* best effort */ }
   try { await AsyncStorage.removeItem(PERSIST_KEY); } catch { /* best effort */ }

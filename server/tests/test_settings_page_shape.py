@@ -28,7 +28,7 @@ class SettingsNavSummaryTests(unittest.TestCase):
             self.skipTest("webapp/ not present")
 
     def test_every_section_can_state_its_own_state(self):
-        for sec in ("household", "data", "system", "wizards", "security"):
+        for sec in ("household", "banks", "advanced", "display", "security"):
             self.assertRegex(self.src, rf"\n    {sec}: ",
                              f"{sec} showed a bare label")
 
@@ -68,7 +68,7 @@ class SettingsRowShapeTests(unittest.TestCase):
         self.assertIn('className="setrow"', self.src)
         self.assertIn('className="lab"', self.src)
         self.assertIn('className="val"', self.src)
-        self.assertIn('"change"', self.src)
+        self.assertIn('"Change"', self.src)
         self.assertIn(".setrow{", _src("index.css"))
 
     def test_the_checkbox_matrix_is_gone_but_every_channel_survives(self):
@@ -76,7 +76,7 @@ class SettingsRowShapeTests(unittest.TestCase):
         matrix was only its resting state."""
         self.assertNotIn("<th>Summary</th>", self.src)
         self.assertIn("const channels = (cad: Cad)", self.src)
-        for ch in ('"email"', '"SMS"', '"push"'):
+        for ch in ('"Email"', '"Text message"', '"Push"'):
             self.assertIn(ch, self.src)
 
     def test_smtp_collapses(self):
@@ -130,5 +130,5 @@ class RecipientDraftTests(unittest.TestCase):
 
     def test_add_still_validates_before_committing(self):
         add_body = self.src[self.src.index("const add = () => {"):
-                            self.src.index("const rows = [")]
+                            self.src.index("const list = mailList(recipients, people);")]
         self.assertIn("That doesn't look like an email address.", add_body)

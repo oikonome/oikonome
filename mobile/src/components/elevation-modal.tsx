@@ -44,8 +44,8 @@ function explain(e: unknown): string {
     return "This account confirms with its passkey or a recovery code.";
   if (/recovery/i.test(t))
     return "That recovery code didn't match.";
-  if (/too many/i.test(t))
-    return "Too many attempts — try again later.";
+  // everything else in the server's words: a lock's line names its real
+  // wait, which grows to hours
   return t;
 }
 

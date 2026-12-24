@@ -52,7 +52,9 @@ class BusinessFiguresTests(unittest.TestCase):
         self._txn(a, dt.date(2031, 4, 9), 80.0, "GENERAL_SERVICES")
         self.assertEqual(books.period_profit(self.conn, self.e["id"],
                                              "2031-05"),
-                         {"period": "2031-05", "net_operating": 750.0})
+                         {"period": "2031-05", "net_operating": 750.0,
+                          # no loan payment is counted whole in it
+                          "principal_unknown": None, "principal_note": None})
         whole = books.pnl(self.conn, self.e["id"], 2031)["net_operating"]
         april = books.period_profit(self.conn, self.e["id"],
                                     "2031-04")["net_operating"]

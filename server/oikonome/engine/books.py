@@ -13,6 +13,8 @@ figures are informational; the CPA decides. (Out-of-scope by design.)
 from __future__ import annotations
 
 import datetime as dt
+from bisect import bisect_right
+from typing import NamedTuple
 
 BUCKETS = ("organizational", "startup_195", "operating")
 
@@ -40,6 +42,7 @@ BUCKETS = ("organizational", "startup_195", "operating")
 # tenant_connect, empty when nothing is linked, so this is a no-op for the
 # overwhelming majority of tenants.
 from . import reporting  # noqa: E402
+from .categories import LOAN_PROCEEDS  # noqa: E402
 from . import merchant_dedup as _md
 
 #
@@ -228,6 +231,13 @@ def _is_vehicle_cost(t: dict, line: str | None) -> bool:
             and line == t.get("category"))
 
 
+def _vehicle_line(t: dict) -> str | None:
+    """What _is_vehicle_cost reads as the row's line: the line it counts
+    on, or its category when it has none."""
+    line = t.get("counted_line")
+    return line if line and line != UNLINED else t.get("category")
+
+
 # Money IN that is a merchant giving money BACK, not a customer paying. An
 # inflow still carrying a spending category is the return of a purchase
 # (a refunded chair keeps the store's GENERAL_MERCHANDISE), so the P&L nets
@@ -242,13 +252,61 @@ _REFUND_CATEGORIES = frozenset({
     "GENERAL_SERVICES", "GOVERNMENT_AND_NON_PROFIT", "HOME_IMPROVEMENT",
     "MEDICAL", "PERSONAL_CARE", "RENT_AND_UTILITIES", "TRANSPORTATION",
     "TRAVEL", "PROFESSIONAL_SERVICES", "INSURANCE",
+    # a payment on a loan that came back: the books count the payment as a
+    # cost, so its return reverses that cost
+    "LOAN_PAYMENTS",
 })
+
+
+# What the aggregator files a payment on a loan under.
+_LOAN_PAYMENTS = "LOAN_PAYMENTS"
+_CARD_PAYMENT = "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"
+INTEREST_LINE = "Interest"
+# A lease the bank calls a loan: all of it is a cost, so a payment the
+# person filed on this line is never said to include principal.
+_LEASE_LINE = "Rent or lease"
+
+
+def _in_loan_category(t: dict) -> bool:
+    """A row (either sign) filed as a payment on a loan: its category now,
+    or the bank's own when something other than the person's word on this
+    one row (a merchant-wide rule, a bill, a store's record) rewrote it.
+    A card payment and a row that is now a transfer are neither."""
+    if (t.get("cat_detailed") or "") == _CARD_PAYMENT:
+        return False
+    cat = (t.get("category") or "").upper()
+    if cat == _LOAN_PAYMENTS:
+        return True
+    return ("TRANSFER" not in cat and t.get("override_source") != "user"
+            and (t.get("cat_original") or "").upper() == _LOAN_PAYMENTS)
+
+
+def is_loan_payment(t: dict) -> bool:
+    """A cost that is a payment on a loan (specs/business-books.md, "A loan
+    payment: only the interest is a cost"): the person stated its
+    interest, or it is filed as one."""
+    return _is_cost(t) and (t.get("interest_amount") is not None
+                            or _in_loan_category(t))
+
+
+def _is_loan_in(t: dict) -> bool:
+    """Money in that the business borrowed: a deposit the aggregator calls
+    a loan's proceeds. Neither gross receipts nor the owner's money. A
+    merchant-wide rule that rewrote its category leaves it borrowed; the
+    owner's own word that it is income or a transfer wins."""
+    if (t["amount"] or 0) >= 0:
+        return False
+    cat = (t.get("category") or "").upper()
+    return cat == LOAN_PROCEEDS or (
+        (t.get("cat_original") or "").upper() == LOAN_PROCEEDS
+        and cat != "INCOME" and "TRANSFER" not in cat)
 
 
 def _inflow_role(t: dict) -> str:
     """How a row of money IN counts in the books: "revenue", "refund" (it
     reverses a cost in its own bucket) or "skip" (capital, a transfer, a
-    card payment or an owner's tax refund — neither revenue nor a cost).
+    loan's proceeds, a card payment or an owner's tax refund — neither
+    revenue nor a cost).
 
     The one rule for every place that reads inflows — the year-scoped P&L
     and the lifetime start-up scan both call it. A row whose ORIGINAL
@@ -272,8 +330,8 @@ def _inflow_role(t: dict) -> str:
     was_transfer = "TRANSFER" in (t.get("cat_original") or "").upper()
     is_cc_payment = (t.get("cat_detailed") or "") == \
         "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"
-    if "TRANSFER" in cat or is_cc_payment or _is_owner_tax(t) or (
-            was_transfer and cat != "INCOME"):
+    if "TRANSFER" in cat or is_cc_payment or _is_owner_tax(t) \
+            or _is_loan_in(t) or (was_transfer and cat != "INCOME"):
         return "skip"
     if cat in _REFUND_CATEGORIES:
         return "refund"
@@ -307,43 +365,305 @@ def _row_date(t: dict) -> dt.date | None:
     return dt.date.fromisoformat(d)
 
 
+def _loan_key(account_id) -> tuple:
+    """Where _cost_index lists one account's loan payments: a tuple, so it
+    can never be a payee's name."""
+    return ("loan payments on", account_id)
+
+
+def _exact_key(key, amount) -> tuple:
+    """Where _cost_index lists the costs under `key` of one amount."""
+    return ("exactly", key, amount)
+
+
+def _payment_key(txn_id) -> tuple:
+    """Where _cost_index holds one loan payment, by its row's id."""
+    return ("loan payment", txn_id)
+
+
+class _Cost(NamedTuple):
+    """A cost row as a refund searches for it. A list built elsewhere for
+    _reversed_cost needs only the first two, in this order."""
+    date: dt.date
+    gross: float
+    bucket: str
+    line: str | None
+    counted: float          # what the P&L counts of it
+    loan: bool              # a payment on a loan
+    stated: bool            # with its interest stated
+    unknown: bool           # counted whole, principal included
+    id: str | None
+    payee: str | None
+
+
+def _is_loan_row(t: dict) -> bool:
+    """is_loan_payment as _count_costs decided it; decided here for a row
+    built without it. A row entity_transactions returned no longer says
+    who chose its category, so it cannot be decided again."""
+    loan = t.get("loan_payment")
+    return is_loan_payment(t) if loan is None else loan
+
+
+def _list_cost(index: dict, key, c) -> None:
+    """List one cost under a payee (or a _loan_key), and by its amount."""
+    index.setdefault(key, []).append(c)
+    index.setdefault(_exact_key(key, c[1]), []).append(c)
+
+
 def _cost_index(rows, start) -> dict:
-    """payee -> [(date, gross amount, bucket, Schedule C line)] of every
-    cost row, oldest first — what a refund searches for the cost it
-    reverses. `rows` must be the entity's whole history: the cost can sit
-    in an earlier year than the refund."""
+    """payee -> [_Cost] of every cost row, oldest first — what a refund
+    searches for the cost it reverses (_list_cost). Each account's loan payments are
+    listed under _loan_key too, for a returned payment the bank names
+    something else, and each payment under _payment_key. `rows` must be
+    the entity's whole history with its costs counted (_count_costs): the
+    cost can sit in an earlier year than the refund."""
     out: dict = {}
     for t in rows:
-        if not t.get("payee") or not _is_cost(t):
+        if not _is_cost(t):
             continue
         d = _row_date(t)
-        out.setdefault(t["payee"], []).append(
-            (d or dt.date.min, round(float(t["amount"]), 2),
-             t["bucket"] or default_bucket(start, d), t["sched_c_line"]))
+        loan = _is_loan_row(t)
+        c = _Cost(d or dt.date.min, round(float(t["amount"]), 2),
+                  t["bucket"] or default_bucket(start, d), t["sched_c_line"],
+                  _counted(t), loan, t.get("interest_amount") is not None,
+                  bool(t.get("includes_principal")), t.get("id"),
+                  t.get("payee"))
+        if t.get("payee"):
+            _list_cost(out, t["payee"], c)
+        if loan:
+            _list_cost(out, _loan_key(t.get("account_id")), c)
+            out[_payment_key(c.id)] = [c]
     for v in out.values():
         v.sort(key=lambda c: c[0])
     return out
 
 
-def _reversed_cost(t: dict, index: dict):
-    """The cost row a refund reverses, as a _cost_index entry, or None.
+def _latest(costs, d: dt.date | None):
+    """The last of `costs` (oldest first) dated on or before `d` and within
+    _REFUND_LOOKBACK of it, or None. Found by halving: a payee can have
+    tens of thousands of charges, and every refund asks."""
+    if d is None or not costs:
+        return None
+    i = bisect_right(costs, d, key=lambda c: c[0])
+    return costs[i - 1] if i and costs[i - 1][0] >= d - _REFUND_LOOKBACK \
+        else None
 
-    The same merchant's charge dated on or before the refund and within
-    _REFUND_LOOKBACK: the exact amount if one matches (the most recent
-    such), else the most recent charge. A refund is not a cost of its own
+
+def _reversed_cost(t: dict, index: dict):
+    """The cost row a refund reverses, as an entry of `index`, or None.
+
+    The loan payment it returns, when it returns one (the first of
+    `returned_payments`, _match_returns). Else the same merchant's charge
+    dated on or before the refund and within _REFUND_LOOKBACK: the exact
+    amount if one matches (the most recent such), else the most recent
+    charge. A refund is not a cost of its own
     date — a pre-opening purchase returned after opening reverses the
     §195 total, and bucketing it by date instead would cut operating
     expenses while the start-up total kept a cost that came back."""
-    d = _row_date(t)
-    if d is None or not t.get("payee"):
+    if t.get("returned_payments"):
+        paid = index.get(_payment_key(t["returned_payments"][0]["txn_id"]))
+        if paid:
+            return paid[0]
+    if not t.get("payee"):
         return None
-    back = round(-float(t["amount"] or 0), 2)
-    cands = [c for c in index.get(t["payee"], ())
-             if d - _REFUND_LOOKBACK <= c[0] <= d]
-    if not cands:
+    d, back = _row_date(t), round(-float(t["amount"] or 0), 2)
+    return (_latest(index.get(_exact_key(t["payee"], back)), d)
+            or _latest(index.get(t["payee"]), d))
+
+
+class _Return(NamedTuple):
+    """What a refund gives back, as _match_returns decides it."""
+    parts: tuple = ()       # (the payment's _Cost, amount back, cost reversed)
+    unmatched: float = 0.0  # filed as a loan payment, but no payment for it
+    unfiled: bool = False   # may be a payment coming back: ask
+
+
+class _Pile:
+    """Costs under one key, the latest on top, as a pass over refunds in
+    date order meets them: each cost is laid on once and taken off at most
+    once, so the whole pass is one walk however many refunds there are."""
+
+    def __init__(self, costs):
+        self.costs, self.next, self.pile = costs or (), 0, []
+
+    def top(self, d: dt.date, usable):
+        """The latest cost a refund dated `d` could reverse that is still
+        `usable` (once it is not, it never is again), or None."""
+        while self.next < len(self.costs) and self.costs[self.next][0] <= d:
+            self.pile.append(self.costs[self.next])
+            self.next += 1
+        while self.pile and not usable(self.pile[-1]):
+            self.pile.pop()
+        if self.pile and self.pile[-1][0] >= d - _REFUND_LOOKBACK:
+            return self.pile[-1]
         return None
-    exact = [c for c in cands if c[1] == back]
-    return (exact or cands)[-1]
+
+
+def _match_returns(rows, index: dict) -> dict:
+    """refund id -> _Return, for every refund in `rows` (the entity's
+    whole history) that returns a loan payment, is filed as one, or may be
+    one. THE rule for which payment a return gives back
+    (specs/business-books.md, "Which payment a refund returns").
+
+    Oldest first, and a payment is given back once: each return uses up
+    its amount of a payment, carries the rest to the payee's payment
+    before that, and what no payment has room for is `unmatched`. So for
+    every return: its amount = the parts + the unmatched rest, and a
+    payment's returns never reverse more than it counted."""
+    left: dict = {}         # cost id -> [amount, counted cost] not back
+    piles: dict = {}
+
+    def room(c) -> float:
+        return left[c.id][0] if c.id in left else c.gross
+
+    def top(kind, key, d, usable):
+        if (kind, key) not in piles:
+            costs = index.get(key)
+            if kind == "loan" and costs:
+                costs = [c for c in costs if c.loan]
+            piles[kind, key] = _Pile(costs)
+        return piles[kind, key].top(d, usable)
+
+    def whole(c) -> bool:
+        return room(c) == c.gross
+
+    def take(c, back: float, kept: float) -> tuple:
+        """Use up to `back` of a cost; `kept` is the share of the refund no
+        linked reimbursement claims, the rest being no refund of a cost."""
+        have = left.setdefault(c.id, [c.gross, c.counted])
+        used = min(back, have[0])
+        cost = min(have[1], c.counted * used / c.gross * kept)
+        if used == have[0] and kept == 1.0:
+            cost = have[1]              # the last of it, to the cent
+        cost = round(cost, 2)
+        have[0], have[1] = round(have[0] - used, 2), round(have[1] - cost, 2)
+        return c, used, cost
+
+    out: dict = {}
+    refunds = [t for t in rows
+               if t["amount"] < 0 and _inflow_role(t) == "refund"
+               and _row_date(t) is not None]
+    for t in sorted(refunds, key=lambda t: (_row_date(t), t["id"])):
+        d, payee = _row_date(t), t.get("payee")
+        back = rest = round(-float(t["amount"]), 2)
+        if back <= 0:
+            continue                    # less than half a cent
+        kept = min(max(-_net(t) / back, 0.0), 1.0)
+        filed = _in_loan_category(t)
+        account = _exact_key(_loan_key(t.get("account_id")), back)
+        exact = _exact_key(payee, back) if payee else None
+        parts = []
+        c = None
+        if filed and exact:
+            c = top("loan", exact, d, whole)
+        if c is None and exact:
+            c = top("any", exact, d, whole)
+        if c is not None and (c.loan or filed):
+            parts.append(take(c, rest, kept))
+            if not c.loan:
+                continue                # an ordinary charge given back
+        elif filed:
+            while rest > 0 and payee:
+                c = top("loan", payee, d, lambda c: room(c) > 0)
+                if c is None:
+                    break
+                parts.append(take(c, rest, kept))
+                rest = round(rest - parts[-1][1], 2)
+            if not parts:
+                c = top("loan", account, d, whole)
+                if c is not None:
+                    parts.append(take(c, rest, kept))
+                    rest = 0.0
+            if rest > 0:
+                out[t["id"]] = _Return(tuple(parts), round(rest * kept, 2))
+                continue
+        elif c is None and t.get("override_source") != "user":
+            # Never matched by a guess, only asked about; the person's own
+            # category on the row is their answer
+            same = _latest(index.get(exact), d) if exact else None
+            if same is None or not same.loan or room(same) <= 0:
+                same = top("loan", account, d, whole)
+                if same is not None and not _may_be_lender(t, same):
+                    same = None
+            if same is not None:
+                out[t["id"]] = _Return(unfiled=True)
+            continue
+        if parts:
+            out[t["id"]] = _Return(tuple(parts))
+    return out
+
+
+def _may_be_lender(t: dict, paid: _Cost) -> bool:
+    """Whether a refund equal to a loan payment on its account looks like
+    the lender's or the bank's own row: filed as a bank fee, or one name
+    begins with the other. A client's payment of that amount does not."""
+    if (t.get("category") or "").upper() == "BANK_FEES":
+        return True
+    a, b = ((x or "").casefold().split() for x in (t.get("payee"), paid.payee))
+    n = min(len(a), len(b))
+    return n > 0 and a[:n] == b[:n]
+
+
+def cost_amount(t: dict, returned: float | None = None) -> float:
+    """THE rule for how much of a row counts as a cost
+    (specs/business-books.md, "A loan payment: only the interest is a
+    cost"). A cost counts its net amount, or no more than the interest the
+    person stated for it. A refund reverses its net amount; one that
+    returns loan payments reverses `returned`: its share of what they
+    counted, and in full what matched none (_match_returns)."""
+    net = _net(t)
+    if (t["amount"] or 0) < 0:
+        # + 0.0: a payment that was all principal reverses 0, never -0.00
+        return net if returned is None else -returned + 0.0
+    stated = t.get("interest_amount")
+    return net if stated is None else min(float(stated), net)
+
+
+def _counted(t: dict) -> float:
+    """A cost or refund row's `cost_amount` as entity_transactions set it;
+    decided here for a row built without it (a caller-supplied list)."""
+    c = t.get("cost_amount")
+    return cost_amount(t) if c is None else c
+
+
+def _count_costs(rows: list[dict]) -> None:
+    """Set what each row of money out counts as a cost: `cost_amount`, and
+    for a loan payment whether its split is unknown (`includes_principal`)
+    or how much of it was principal. Before _cost_index, which reads them;
+    a refund's own share is set after it (entity_transactions)."""
+    for t in rows:
+        cost, loan = _is_cost(t), is_loan_payment(t)
+        stated = t.get("interest_amount") is not None
+        t["cost_amount"] = cost_amount(t) if cost else None
+        t["loan_payment"] = loan
+        t["includes_principal"] = (
+            loan and not stated and t["cost_amount"] > 0
+            and t["sched_c_line"] != _LEASE_LINE)
+        t["principal_amount"] = (round(_net(t) - t["cost_amount"], 2)
+                                 if loan and stated else None)
+        t["returned_payments"] = t["unmatched_return"] = None
+        t["unfiled_return"] = False
+
+
+def _count_refund(t: dict, returns: dict) -> None:
+    """The same for a refund, from what _match_returns found for it
+    (`returns`): the payments it gives back, each with the cost it
+    reverses, and what matched none."""
+    r = returns.get(t["id"]) or _Return()
+    t["unfiled_return"] = r.unfiled
+    if not (r.parts or r.unmatched):
+        t["cost_amount"] = cost_amount(t)
+        return
+    t["cost_amount"] = cost_amount(
+        t, round(sum(cost for _, _, cost in r.parts) + r.unmatched, 2))
+    t["returned_payments"] = [
+        {"txn_id": c.id, "amount": used, "cost_amount": -cost + 0.0}
+        for c, used, cost in r.parts] or None
+    if r.unmatched and t["sched_c_line"] != _LEASE_LINE:
+        t["unmatched_return"] = r.unmatched
+    if any(c.stated for c, _, _ in r.parts):
+        t["principal_amount"] = -round(sum(
+            used - cost for c, used, cost in r.parts if c.stated), 2) + 0.0
 
 
 _CAPITALIZED = ("organizational", "startup_195")
@@ -380,6 +700,8 @@ def _last_capitalized(rows, start) -> dt.date | None:
     for t in rows:
         if not _is_cost(t):
             continue
+        if _is_loan_row(t) and _counted(t) == 0:
+            continue        # all principal: no cost, so nothing to date
         d = _row_date(t)
         if d and (t["bucket"] or default_bucket(start, d)) in _CAPITALIZED \
                 and (last is None or d > last):
@@ -557,14 +879,15 @@ KEEP = object()
 
 
 def classify(conn, txn_id: str, bucket: str, *, sched_c_line=KEEP,
-             note=None) -> None:
+             note=None, interest_amount=KEEP) -> None:
     """Upsert a business transaction's class.
 
     `sched_c_line` left at KEEP keeps whatever line is stored (the Books
     tab's bucket dropdown changes the bucket alone, and must not demote a
     confirmed row back to Unclassified on the P&L). A string sets or changes
     the line; None clears it — a line saved by mistake has to be removable,
-    and only a caller that names the line can remove it."""
+    and only a caller that names the line can remove it. `interest_amount`
+    follows the same rule: left at KEEP it stays, None forgets it."""
     if bucket not in BUCKETS:
         raise ValueError(f"bucket must be one of {BUCKETS}")
     # closed taxonomy: Schedule C Part II is a printed list of lines, so an
@@ -573,18 +896,36 @@ def classify(conn, txn_id: str, bucket: str, *, sched_c_line=KEEP,
     if not keep_line and sched_c_line is not None \
             and sched_c_line not in SCHED_C_LINES:
         raise ValueError(f"sched_c_line must be one of {SCHED_C_LINES}")
+    keep_interest = interest_amount is KEEP
     # `note` stays COALESCE: no client clears a note through this door
     conn.execute(
-        """INSERT INTO business_txn_class (txn_id, bucket, sched_c_line, note)
-           VALUES (%s,%s,%s,%s)
+        """INSERT INTO business_txn_class
+             (txn_id, bucket, sched_c_line, note, interest_amount)
+           VALUES (%s,%s,%s,%s,%s)
            ON CONFLICT (tenant_id, txn_id) DO UPDATE SET
              bucket = EXCLUDED.bucket,
              sched_c_line = CASE WHEN %s THEN business_txn_class.sched_c_line
                                  ELSE EXCLUDED.sched_c_line END,
              note = COALESCE(EXCLUDED.note, business_txn_class.note),
+             interest_amount = CASE WHEN %s
+                                    THEN business_txn_class.interest_amount
+                                    ELSE EXCLUDED.interest_amount END,
              updated_at = now()""",
         (txn_id, bucket, None if keep_line else sched_c_line, note,
-         keep_line))
+         None if keep_interest else interest_amount, keep_line,
+         keep_interest))
+
+
+def check_interest(conn, entity_id: str, txn_id: str, interest: float) -> None:
+    """Refuse (ValueError, in the person's words) an interest amount this
+    row cannot take. Read under the row's lock by the door that writes it:
+    the amount of a pending payment can change while the form is open."""
+    got = _select_rows(conn, entity_id, None, only=txn_id)
+    if not got or not is_loan_payment(got[0]):
+        raise ValueError("Only a loan payment has interest to enter.")
+    if not 0 <= interest <= got[0]["amount"]:
+        raise ValueError("The interest must be between $0 and the payment's "
+                         f"{_dollars(got[0]['amount'])}.")
 
 
 # The row's amount net of partial reimbursement links, keeping the ledger
@@ -595,9 +936,11 @@ def classify(conn, txn_id: str, bucket: str, *, sched_c_line=KEEP,
 # and once links use up the whole deposit (it turns TRANSFER_IN and leaves
 # revenue) a gross expense would understate net profit. `amount` stays
 # gross beside it, because the ledger shows what the bank recorded.
-_NET_SIGNED = (f"CASE WHEN t.amount > 0 THEN {reporting.NET_AMOUNT} "
-               f"WHEN t.amount < 0 THEN -({reporting.INCOME_NET}) "
-               "ELSE t.amount END")
+_NET_SIGNED = reporting.NET_SIGNED
+
+
+def _dollars(v: float) -> str:
+    return f"${v:,.2f}"
 
 
 def _net(t: dict) -> float:
@@ -619,22 +962,34 @@ def entity_transactions(conn, entity_id: str, year: int | None = None) -> list[d
     a recovery in its own year; None for money in that is not a refund
     and for an owner's tax payment (_is_owner_tax). A client
     that totals a period from these rows reads `effective_bucket` rather
-    than re-deriving it, so it cannot re-bucket a refund by its date."""
+    than re-deriving it, so it cannot re-bucket a refund by its date.
+
+    `cost_amount` is how much of a cost or refund row the P&L counts, set
+    here once for every reader (cost_amount); None on any other row."""
     rows = _select_rows(conn, entity_id, year)
+    _count_costs(rows)
     start = _entity_start(conn, entity_id)
     refunds = [r for r in rows if r["amount"] < 0
                and _inflow_role(r) == "refund"]
     index: dict = {}
+    returns: dict = {}
     cutoff = None
-    if any(not r["bucket"] for r in refunds):
+    history = rows if year is None else None
+    if refunds:
         # a year's refund may reverse last year's cost: search the whole
-        # history, read only when a refund actually needs it
-        history = rows if year is None else _select_rows(conn, entity_id, None)
+        # history, read only when there is a refund. One with its own
+        # bucket needs it too: how much it reverses depends on the payment
+        # it returns.
+        if history is None:
+            history = _select_rows(conn, entity_id, None)
+            _count_costs(history)
         index = _cost_index(history, start)
+        returns = _match_returns(history, index)
         cutoff = _deduction_year_end(start, history)
     refund_ids = {r["id"] for r in refunds}
     for r in rows:
         if r["id"] in refund_ids:
+            _count_refund(r, returns)       # first: which cost it reverses
             r["effective_bucket"] = _refund_bucket(r, start, index, cutoff)
         elif r["amount"] > 0 and not _is_owner_tax(r):
             r["effective_bucket"] = r["bucket"] or default_bucket(
@@ -642,13 +997,128 @@ def entity_transactions(conn, entity_id: str, year: int | None = None) -> list[d
         else:
             r["effective_bucket"] = None
     row_roles(rows)
+    if year is not None and _pairs_across_years(rows):
+        # the leg in the other year decides the role and nothing else: it
+        # is read here and never joins `rows`
+        if history is None:
+            history = _select_rows(conn, entity_id, None)
+        roles = {t["id"]: t["role"] for t in row_roles(history)}
+        for r in rows:
+            r["role"] = roles.get(r["id"], r["role"])
     _read_owner_cover(conn, entity_id, rows, year)
+    _count_lines(rows, index)
     for r in rows:
         # money that moved is in no bucket, whatever its sign
         if r["role"] not in ("cost", "refund"):
             r["effective_bucket"] = None
         r["ledger_line"] = ledger_line(r)
+        del r["override_source"]        # read above, no client's concern
     return rows
+
+
+# ---- loan payments whose split is unknown --------------------------------
+
+def principal_unknown(rows: list[dict], buckets=BUCKETS) -> dict | None:
+    """The loan payments counted whole, principal included, in a figure
+    that sums `rows` (entity_transactions') in `buckets`: {amount (in
+    operating expenses), count, capitalized_amount (in organizational and
+    start-up costs), unmatched_returns, unfiled_returns}, or None when
+    there is nothing to say.
+
+    Net of what came back, but only where the payment itself is in the
+    figure: a return of last year's payment takes nothing off what this
+    year's payments put in. `unmatched_returns` is what came off for
+    returned payments with no payment in the books to match, and
+    `unfiled_returns` for refunds that may be one, not filed so."""
+    def capitalized(t):
+        return t["effective_bucket"] in _CAPITALIZED
+    rows = [t for t in rows if t.get("effective_bucket") in buckets]
+    held = {t["id"]: [capitalized(t), t["cost_amount"]]
+            for t in rows if t.get("includes_principal")}
+    unmatched = unfiled = 0.0
+    for t in rows:
+        unmatched += t.get("unmatched_return") or 0.0
+        if t.get("unfiled_return"):
+            unfiled -= t["cost_amount"]
+        for part in t.get("returned_payments") or ():
+            paid = held.get(part["txn_id"])
+            if paid and paid[0] == capitalized(t):
+                paid[1] = round(paid[1] + part["cost_amount"], 2)
+    kept = [p for p in held.values() if p[1] > 0]
+    return merge_principal([{
+        "amount": sum(a for cap, a in kept if not cap), "count": len(kept),
+        "capitalized_amount": sum(a for cap, a in kept if cap),
+        "unmatched_returns": unmatched, "unfiled_returns": unfiled}])
+
+
+def merge_principal(parts) -> dict | None:
+    """Several figures' principal_unknown as one, or None when there is
+    nothing to say of any."""
+    out = {"amount": 0.0, "count": 0, "capitalized_amount": 0.0,
+           "unmatched_returns": 0.0, "unfiled_returns": 0.0}
+    for p in parts:
+        for k in out:
+            out[k] += p[k] if p else 0
+    for k in out:
+        if k != "count":
+            out[k] = round(out[k], 2)
+    return out if any(out.values()) else None
+
+
+def principal_note(unknown: dict | None, *, where: str = "",
+                   capital: bool = False) -> str | None:
+    """The sentence every surface prints beside a figure that counts loan
+    payments whole (`unknown`: principal_unknown), or None. `where` says
+    which of it to look for elsewhere (the estimate's other year or
+    business); `capital` words it for a balance that contains the profit."""
+    if not unknown:
+        return None
+    out = []
+    if unknown["amount"]:
+        paid = _dollars(unknown["amount"])
+        out.append(f"Net income counts {paid} of loan payments as costs, "
+                   "principal included." if capital else
+                   f"Includes {paid} of loan payments, principal included.")
+    if unknown["capitalized_amount"]:
+        out.append("Organizational and start-up costs include "
+                   f"{_dollars(unknown['capitalized_amount'])} of loan "
+                   "payments, principal included.")
+    if out:
+        if where:
+            out.append(where)
+        out.append("Only the interest is deductible: enter each payment's "
+                   "interest under Books.")
+    if unknown["unmatched_returns"]:
+        out.append(f"{_dollars(unknown['unmatched_returns'])} of returned "
+                   "loan payments matched no payment in the books. Costs "
+                   "are lower, and profit higher, by that amount.")
+    if unknown["unfiled_returns"]:
+        out.append(f"{_dollars(unknown['unfiled_returns'])} that came back "
+                   "equals a loan payment but is not filed as one, so "
+                   "costs are lower, and profit higher, by all of it. If "
+                   "it is that payment coming back, change its category "
+                   "to Loan Payments.")
+    return " ".join(out)
+
+
+def capital_principal_note(conn, entity_id: str, through_year: int, rows,
+                           lifetime) -> str | None:
+    """principal_note for the capital account, whose net income
+    (net_income_through, the same arguments) counts these payments: the
+    operating ones, and the capitalized ones once any of the start-up
+    allowance has been deducted."""
+    unknown = principal_unknown(rows)
+    if (unknown and unknown["capitalized_amount"]
+            and capitalized_deducted_through(conn, entity_id, through_year,
+                                             rows, lifetime) <= 0):
+        unknown = principal_unknown(rows, ("operating",))
+    return principal_note(unknown, capital=True)
+
+
+def known_principal(rows: list[dict]) -> float:
+    """The principal the books know was paid: money out that is no cost,
+    net of payments that came back."""
+    return round(sum(t.get("principal_amount") or 0.0 for t in rows), 2)
 
 
 # ---- what each row is -----------------------------------------------------
@@ -656,7 +1126,7 @@ def entity_transactions(conn, entity_id: str, year: int | None = None) -> list[d
 # Books list shows the costs, Owner equity offers the owner transfers, and
 # the ledgers in the CSV and the year-end package print each row's role.
 ROLES = ("cost", "revenue", "refund", "owner_in", "owner_out", "owner_side",
-         "internal", "card_payment", "owner_tax")
+         "internal", "card_payment", "owner_tax", "loan_in")
 
 # How close in time the two legs of a move between the business's own
 # accounts post: a same-bank transfer lands the same day, an ACH a few
@@ -682,6 +1152,8 @@ def _role(t: dict) -> str:
         inflow = _inflow_role(t)
         if inflow != "skip":
             return inflow
+        if _is_loan_in(t):
+            return "loan_in"
     elif not _is_transfer(t):
         return "cost"
     # money moved, not spent or earned: whose side of the move is it?
@@ -707,7 +1179,8 @@ def cover_owner_transfers(rows: list[dict], movements: list[dict],
     hand and the transfer it may be"). `rows` are one business's rows
     with `role` set (row_roles), its whole history; `movements` that
     business's movements with no transaction linked that may pair
-    ({id, kind, amount, date, stopped_at}); `settled` the transfers no one is asked
+    ({id, kind, amount, date, stopped_at, cover_lost_at}); `settled` the
+    transfers no one is asked
     about (a movement of another business sits on them); `confirmed` the
     linked movements the person already answered are their transfer's
     record. A movement pairs
@@ -721,7 +1194,11 @@ def cover_owner_transfers(rows: list[dict], movements: list[dict],
     the ones left over against the RECORDED ones (linked to a movement
     of a kind that records that direction). Only then the STOPPED
     movements (`stopped_at`: their withdrawn transfer left the ledger),
-    against the transfers still unpaired, open and then recorded. A hand
+    against the transfers still unpaired, open and then recorded. A
+    movement whose transfer was deleted (`cover_lost_at`: it was taken to
+    be an open transfer a delete removed) pairs only with an open one —
+    that transfer coming back — never as a repeat of a recorded one, so a
+    delete never leaves another transfer's record out. A hand
     record that is the record of an open transfer is never drawn to a
     recorded one beside it; and a stopped record, which counts nothing
     until the person answers, never takes a transfer from a record that
@@ -760,6 +1237,9 @@ def cover_owner_transfers(rows: list[dict], movements: list[dict],
         for n, m in enumerate(movements):
             if n in used_m or (m.get("stopped_at") is not None) != stopped:
                 continue
+            if pool is recorded and m.get("cover_lost_at") is not None:
+                # its transfer was deleted: it waits for that one
+                continue
             md = m["date"]
             for t in by_cents.get(round(abs(float(m["amount"])) * 100), ()):
                 td = _row_date(t)
@@ -792,13 +1272,17 @@ def pairable_movements(conn, entity_id: str) -> list[dict]:
     transaction linked, that the person has not answered about, and that
     is not the record of a cost paid personally whose charge is gone
     (that records the cost, never a transfer). A stopped one is among
-    them, with its `stopped_at`: it pairs after the others."""
+    them, with its `stopped_at`: it pairs after the others; and one whose
+    transfer was deleted, with its `cover_lost_at`: it pairs only with an
+    open transfer."""
     from .equity import FRONTED_NOTES
     return [{"id": str(m["id"]), "kind": m["kind"],
              "amount": float(m["amount"]), "date": m["date"],
-             "stopped_at": m["stopped_at"]}
+             "stopped_at": m["stopped_at"],
+             "cover_lost_at": m["cover_lost_at"]}
             for m in conn.execute(
-        """SELECT id, kind, amount, date, stopped_at FROM equity_movement
+        """SELECT id, kind, amount, date, stopped_at, cover_lost_at
+             FROM equity_movement
             WHERE entity_id = %s AND txn_id IS NULL AND NOT stands_alone
               AND kind IN ('contribution', 'draw', 'distribution')
               AND note IS DISTINCT FROM %s
@@ -1005,9 +1489,55 @@ _ROLE_LINES = {
     "internal": "Transfer between business accounts",
     "card_payment": "Card payment — the charges are the costs",
     "owner_tax": "Owner's income tax — not a business cost",
+    "loan_in": "Loan proceeds — borrowed, not income",
 }
 _RECORDED_LINES = {"contribution": "Owner contribution",
                    "draw": "Owner draw", "distribution": "Owner distribution"}
+
+
+def _pairs_across_years(rows: list[dict]) -> bool:
+    """Whether one year's `rows` (with their roles) may read differently
+    beside the years around it: a leg of a transfer within _PAIR_DAYS of
+    the year's first or last day can pair with one in the next year, and
+    any other pair can change only through such a leg."""
+    for t in rows:
+        d = _row_date(t)
+        if d and t["role"] in ("owner_in", "owner_out", "internal") and (
+                (d - dt.date(d.year, 1, 1)).days < _PAIR_DAYS
+                or (dt.date(d.year, 12, 31) - d).days < _PAIR_DAYS):
+            return True
+    return False
+
+
+def _count_lines(rows: list[dict], index: dict) -> None:
+    """Set `counted_line` on every operating cost and refund row: the one
+    decision of which Schedule C line it counts on, or UNLINED, read by the
+    P&L's lines and by the ledger's (specs/business-books.md, "Schedule C
+    lines in the P&L"); None on every other row. Needs `role` and
+    `effective_bucket`; `index` is _cost_index's.
+
+    The row's own line first. A refund with none takes the line of the
+    cost it reverses — unless the person gave the refund its own bucket —
+    else the newest line its merchant's charges of the same year were
+    filed under, so a returned purchase takes that line back down instead
+    of opening a negative one beside it. A category is never a line,
+    whatever it is called."""
+    payee_line: dict = {}
+    for t in rows:
+        if (t["amount"] or 0) > 0 and t["sched_c_line"] and t.get("payee"):
+            payee_line.setdefault((t["payee"], (t["date"] or "")[:4]),
+                                  t["sched_c_line"])
+    for t in rows:
+        t["counted_line"] = None
+        if t["role"] not in ("cost", "refund") \
+                or t["effective_bucket"] != "operating":
+            continue
+        line = t["sched_c_line"]
+        if not line and t["role"] == "refund":
+            cost = None if t["bucket"] else _reversed_cost(t, index)
+            line = ((cost.line if cost else None) or payee_line.get(
+                (t.get("payee"), (t["date"] or "")[:4])))
+        t["counted_line"] = line if line in SCHED_C_LINES else UNLINED
 
 
 def ledger_line(t: dict) -> str:
@@ -1015,7 +1545,14 @@ def ledger_line(t: dict) -> str:
     package: the Schedule C line of an operating cost, the capitalized
     bucket of an organizational or start-up cost (never its stored line as
     well, or a preparer deducts it twice), and the role's words for every
-    other row. Needs entity_transactions' `role` and `effective_bucket`."""
+    other row. A loan payment counted whole says so. Needs
+    entity_transactions' `role`, `effective_bucket` and `counted_line`."""
+    line = _ledger_words(t)
+    return line + " (includes principal)" if t.get("includes_principal") \
+        else line
+
+
+def _ledger_words(t: dict) -> str:
     role = t.get("role")
     if role in ("cost", "refund"):
         bucket = t.get("effective_bucket")
@@ -1023,7 +1560,7 @@ def ledger_line(t: dict) -> str:
             return "Organizational cost (§248)"
         if bucket == "startup_195":
             return "Start-up cost (§195)"
-        return t.get("sched_c_line") or UNLINED
+        return t.get("counted_line") or UNLINED
     if role in ("owner_in", "owner_out"):
         recorded = _RECORDED_LINES.get(
             t.get("owner_recorded")
@@ -1097,9 +1634,10 @@ def _select_rows(conn, entity_id: str, year: int | None,
                    COALESCE(t.category_override, t.category_primary) AS category,
                    t.category_detailed AS cat_detailed,
                    {reporting.ORIGINAL_CAT} AS cat_original,
+                   t.override_source,
                    {reporting.PARTLY_CLAIMED_DEPOSIT} AS partly_claimed,
                    tn.note AS note,
-                   c.bucket, c.sched_c_line,
+                   c.bucket, c.sched_c_line, c.interest_amount,
                    NOT EXISTS (SELECT 1 FROM accounts pa
                                 WHERE pa.id = t.account_id
                                   AND pa.entity_id = %(eid)s)
@@ -1122,9 +1660,12 @@ def _select_rows(conn, entity_id: str, year: int | None,
              "net_amount": float(r["net_amount"] or 0), "payee": r["payee"],
              "merchant_logo": r["merchant_logo"],
              "category": r["category"], "cat_detailed": r["cat_detailed"],
-             "cat_original": r["cat_original"], "note": r["note"],
+             "cat_original": r["cat_original"],
+             "override_source": r["override_source"], "note": r["note"],
              "partly_claimed": bool(r["partly_claimed"]),
              "bucket": r["bucket"], "sched_c_line": r["sched_c_line"],
+             "interest_amount": (None if r["interest_amount"] is None
+                                 else float(r["interest_amount"])),
              "paid_personally": bool(r["paid_personally"]),
              "owner_recorded": r["owner_recorded"],
              "owner_recorded_id": r["owner_recorded_id"],
@@ -1178,7 +1719,7 @@ def _lifetime_scan(conn, entity_id: str, rows=None) -> dict:
         kind = (_refund_bucket(t, start, index, cutoff) if amt < 0
                 else t["bucket"] or default_bucket(start, d))
         if kind in _CAPITALIZED:
-            out[kind] += _net(t)
+            out[kind] += _counted(t)
     out["organizational"] = round(out["organizational"], 2)
     out["startup_195"] = round(out["startup_195"], 2)
     return out
@@ -1236,8 +1777,19 @@ def deduction_for_year(ded: dict, year: int, begins: dt.date | None) -> dict:
     immediate = ded["immediate"] if year == begins.year else 0.0
     first = begins.year * 12 + begins.month - 1
     last = first + 179
-    months = max(0, min(last, year * 12 + 11) - max(first, year * 12) + 1)
-    amort = round(ded["monthly_amortization"] * months, 2)
+    # Cumulative, in whole cents: the share deducted through each year end
+    # is the exact amount for the months elapsed, rounded once, and a
+    # year's share is the difference. The 180 months then add up to the
+    # amortizable amount exactly, where a monthly figure rounded first and
+    # multiplied would deduct more or less than was spent.
+    cents = round(float(ded["amortizable"] or 0) * 100)
+
+    def through(month: int) -> int:
+        n = max(0, min(180, month - first + 1))
+        return (cents * n * 2 + 180) // 360          # half-up, integer only
+
+    amort = (through(min(last, year * 12 + 11))
+             - through(min(last, year * 12 - 1))) / 100
     out.update(immediate=round(immediate, 2), amortization_this_year=amort,
                deductible_this_year=round(immediate + amort, 2),
                begins=begins.isoformat())
@@ -1340,7 +1892,10 @@ def period_profit(conn, entity_id: str, period: str,
         lifetime = entity_transactions(conn, entity_id, None)
     rows = [t for t in lifetime if (t["date"] or "").startswith(period)]
     p = _pnl_core(conn, entity_id, int(period[:4]), rows, lifetime=lifetime)
-    return {"period": period, "net_operating": p["net_operating"]}
+    unknown = principal_unknown(rows, ("operating",))
+    return {"period": period, "net_operating": p["net_operating"],
+            "principal_unknown": unknown,
+            "principal_note": principal_note(unknown)}
 
 
 def entity_cash(conn, entity_id: str) -> dict:
@@ -1386,13 +1941,6 @@ def _pnl_core(conn, entity_id: str, year: int | None = None,
     startup_total = 0.0
     by_line: dict[str, float] = {}
     vehicle = 0.0          # the operating part that is actual car costs
-    # A refund with no Schedule C line of its own lands on the line its
-    # merchant's charges were filed under, so a returned purchase takes the
-    # line back to zero instead of opening a negative line beside it.
-    merchant_line: dict = {}
-    for t in txns:
-        if (t["amount"] or 0) > 0 and t["sched_c_line"] and t.get("payee"):
-            merchant_line.setdefault(t["payee"], t["sched_c_line"])
     for t in txns:
         amt = t["amount"]
         d = dt.date.fromisoformat(t["date"]) if t["date"] else None
@@ -1407,10 +1955,10 @@ def _pnl_core(conn, entity_id: str, year: int | None = None,
                 revenue += -_net(t)
             elif role == "refund":
                 # a vendor refund reverses an expense (see
-                # _REFUND_CATEGORIES); _net is negative here
+                # _REFUND_CATEGORIES); its cost is negative here
                 # it nets against the bucket (and line) of the cost it
                 # reverses, not the bucket of its own date
-                net = _net(t)
+                net = _counted(t)
                 bucket = _refund_bucket(t, start, index, cutoff)
                 if bucket == "organizational":
                     org_total += net
@@ -1418,15 +1966,11 @@ def _pnl_core(conn, entity_id: str, year: int | None = None,
                     startup_total += net
                 else:
                     operating += net
-                    cost = (None if t["bucket"]
-                            else _reversed_cost(t, index))
-                    line = (t["sched_c_line"]
-                            or (cost[3] if cost else None)
-                            or merchant_line.get(t.get("payee"))
-                            or (t["category"] or "Uncategorized"))
-                    key = line if line in SCHED_C_LINES else UNLINED
+                    # the line entity_transactions decided, the one the
+                    # ledger prints (_count_lines)
+                    key = t["counted_line"] or UNLINED
                     by_line[key] = round(by_line.get(key, 0.0) + net, 2)
-                    if _is_vehicle_cost(t, line):
+                    if _is_vehicle_cost(t, _vehicle_line(t)):
                         vehicle += net
             continue
         # expense: bucket = explicit class, else default from start date
@@ -1434,20 +1978,18 @@ def _pnl_core(conn, entity_id: str, year: int | None = None,
         if cat in ("TRANSFER_OUT", "TRANSFER_IN") or is_cc_payment \
                 or _is_owner_tax(t):
             continue
-        net = _net(t)
+        net = _counted(t)
         if bucket == "organizational":
             org_total += net
         elif bucket == "startup_195":
             startup_total += net
         elif net > 0:
-            # a charge paid back in full nets to nothing — no empty line
+            # a charge paid back in full, or a loan payment that was all
+            # principal, counts nothing — no empty line
             operating += net
-            line = t["sched_c_line"] or (t["category"] or "Uncategorized")
-            # a line the closed list does not hold (a raw category) is
-            # summed under UNLINED; `line` still decides the vehicle test
-            key = line if line in SCHED_C_LINES else UNLINED
+            key = t["counted_line"] or UNLINED
             by_line[key] = round(by_line.get(key, 0.0) + net, 2)
-            if _is_vehicle_cost(t, line):
+            if _is_vehicle_cost(t, _vehicle_line(t)):
                 vehicle += net
 
     # A refund and the charge it reverses net a line to zero whichever the
@@ -1469,8 +2011,13 @@ def _pnl_core(conn, entity_id: str, year: int | None = None,
         begins = business_begins(start, scan)
         org_ded = deduction_for_year(org_ded, year, begins)
         su_ded = deduction_for_year(su_ded, year, begins)
+    unknown = principal_unknown(txns)
     return {"year": year, "revenue": revenue,
             "operating_expenses": operating,
+            # the loan payments these figures count whole, and the
+            # sentence that says so
+            "principal_unknown": unknown,
+            "principal_note": principal_note(unknown),
             "operating_by_line": by_line,
             "net_operating": round(revenue - operating, 2),
             # the actual vehicle operating costs inside operating_expenses

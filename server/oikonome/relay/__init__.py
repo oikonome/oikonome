@@ -23,6 +23,10 @@ Configuration, all environment:
   carry one in ``X-Relay-Key`` or it is refused. Unset leaves the relay
   open (logged once at startup) — only right for a relay that serves
   your own instance and nobody else can reach.
+* ``OIKONOME_RELAY_KEYS_FILE`` — a file holding the same keys (commas or
+  newlines), for mounting them as a secret. When set it is the only
+  source: a missing, unreadable or blank file refuses every sender
+  rather than falling back to the inline value or to an open relay.
 * ``OIKONOME_TRUSTED_PROXIES`` — the TLS proxy in front, same meaning as
   on an instance; without it every push behind the proxy shares the
   proxy's address for rate limiting.

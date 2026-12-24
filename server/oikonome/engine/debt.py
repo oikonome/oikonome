@@ -181,7 +181,24 @@ def issuer_minimum(raw: dict | None) -> float | None:
     return None
 
 
-_TERM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(y|m)", re.I)
+# A term is a few words ("30 year"). The stored value can be any text at
+# all (a restored archive's), so it is read only when it is short, and a
+# number is read only from its first digit: tried from every digit of a
+# long run, the pattern takes quadratic time.
+_TERM_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*(y|m)", re.I)
+_TERM_MAX = 64
+
+
+def _term_months(raw: dict) -> float | None:
+    """The servicer's `loan_term` in months, or None when it sent none
+    that reads as a term."""
+    text = raw.get("loan_term")
+    if not isinstance(text, str) or len(text) > _TERM_MAX:
+        return None
+    m = _TERM_RE.search(text)
+    if m is None:
+        return None
+    return float(m.group(1)) * (12 if m.group(2).lower() == "y" else 1)
 
 
 def _iso_date(v) -> dt.date | None:
@@ -210,11 +227,8 @@ def _last_payment(raw: dict | None) -> tuple[int, int] | None:
     if end is not None:
         return end.year * 12 + end.month - 1, end.day
     start = _iso_date(raw.get("origination_date"))
-    m = _TERM_RE.search(str(raw.get("loan_term") or ""))
-    if start is None or m is None:
-        return None
-    n = float(m.group(1)) * (12 if m.group(2).lower() == "y" else 1)
-    if not 0 < n <= MAX_MONTHS:
+    n = _term_months(raw)
+    if start is None or n is None or not 0 < n <= MAX_MONTHS:
         return None
     return start.year * 12 + start.month - 1 + int(round(n)), start.day
 
@@ -1031,10 +1045,9 @@ def _contract_payment(raw: dict | None, apr: float) -> float | None:
     orig = _num(raw.get("origination_principal_amount"))
     if orig is None or not orig > 0:
         return None
-    m = _TERM_RE.search(str(raw.get("loan_term") or ""))
-    if m is not None:
-        n = int(round(float(m.group(1))
-                      * (12 if m.group(2).lower() == "y" else 1)))
+    term = _term_months(raw)
+    if term is not None:
+        n = int(round(term))
     else:
         start = _iso_date(raw.get("origination_date"))
         end = _iso_date(raw.get("maturity_date"))

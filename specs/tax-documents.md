@@ -43,43 +43,78 @@ The rules:
   ("Wage and Tax Statement"/box structure) → else 1040-via-LLM when text
   has 1040 markers; images always vision-LLM.
 
+**Consent to a remote model** (`taxdocs_allow_remote_llm`) is a yes to the
+endpoints in use when it was given: the one that reads the image (`vision`)
+and the one a check's payee and memo then go to (`categorize`).
+`sync/restore.documents_moved` decides whether a change sends them
+elsewhere. A settings save, a restore or a connections file that does so
+drops the stored yes (`drop_moved_consent`); a save may carry a new one,
+which needs the step-up. An older client that leaves the field out gets the
+drop, and the reply shows it. `taxdocs.offbox_consent` is what both gates
+ask before sending: it also answers no while the household's AI endpoint is
+paused (`notify/outbound_pause`), because the operator's endpoint answers
+then and nobody said yes to it. Resuming brings the yes back.
+
+The operator's endpoint is set outside the settings, so no save sees it
+move. A yes is therefore stored with a digest of the address it had
+(`taxdocs_consent_env`), and lapses for a household reading through it once
+that is another address off this machine and network
+(`taxdocs.consent_covers_operator`); the AI card then shows the box
+unticked. The worker's boot gives a yes stored before the digest the
+address in use, so an upgrade asks nobody again.
+
 ## A photo in a folder
 
 A picked folder (or several picked files) often holds pictures, and one of
-them may be a photographed W-2. The folder plan lists each photo; nothing
-reads one until the person asks for that photo.
+them may be a photographed W-2; it may also hold a tax PDF whose name says
+nothing ("scan.pdf"). Nothing reads either until the person asks for that
+file.
 
-- **Decided by** `web/bulk_import.analyze`, alone: a file whose extension
-  is `.jpg`, `.jpeg`, `.png`, `.webp`, `.gif` or `.heic` is a plan row of
-  kind `photo`, action `skip`, with a plain note. The extension is all it
-  looks at — no bytes are opened, no child process starts, no model is
-  asked. Any other unknown type stays `unsupported`. The plan never
-  answers `tax document` for a photo: both apps send a row of that kind
-  to the reader as soon as the plan arrives.
-- **Each app** (`webapp/src/pages/Import.tsx`, `mobile/src/app/imports.tsx`,
-  `PlanReview`) shows **Read as tax document** on a `photo` row and keeps
-  its import box shut. The press hands that one file to the Tax & income
-  document card, which reads it exactly as it reads a file added there
-  directly; the row then says where it went, so one press is one read. A
-  photo nobody pressed is skipped. The app decides nothing about the
-  photo itself: a HEIC file or one over the reader's size limit goes to
-  the reader when pressed and the card shows the reader's own refusal.
-- **A photo never changes what the rest of the plan does.** It is a
-  skipped row like an unsupported file, so an export ZIP picked beside a
-  photo is still shown in the plan with "restore it on its own", and a
-  ZIP or a statement picked alone behaves as it did.
-- **Older app.** It knows no `photo` kind: it draws the row greyed and
-  unticked with the server's note and no button, and sends nothing. Its
-  box can be ticked, and then Import waits for a destination as for any
-  unplaced row; a photo run that way is refused by the importer for that
-  file alone. A new kind was chosen over a flag beside `unsupported`
-  because the plan row's shape is exact (an undeclared field is refused)
-  and `kind` is already free text.
-- **Stale tab.** A tab loaded before this shows the row as the older app
-  does. The pressed rows are kept per plan and cleared when a new plan
-  arrives, so a second drop starts with every photo unread.
-- **Older server.** It answers `unsupported` for a photo, so no button is
-  drawn.
+- **A drop is one object.** Each app (`webapp/src/lib/importDrop.ts`, and
+  its byte-for-byte twin `mobile/src/lib/importDrop.ts`) turns a drop into
+  `{id, uploaded, photos, nameTax}`: a file named like a tax document goes
+  straight to the Tax & income document card (`nameTax`), a photo (by
+  extension: `.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.heic`) is kept
+  back (`photos`), and only the rest are sent to the plan door
+  (`uploaded`). A drop of photos alone sends nothing. The plan's rows
+  index into `uploaded`, never into a later drop's files.
+- **Only the latest drop acts.** The plan door's answer, its refusal, a
+  press on a row and the Import run each name the drop they were made for
+  and do nothing unless it is still the latest: a replaced folder's slow
+  answer neither takes the screen, nor says its error, nor clears the new
+  drop's presses, nor hands any file on. The run sends the plan as it
+  stood at the press, with the files its rows index into.
+- **Read as tax document** is offered on every photo row (drawn by the
+  app from `photos`, greyed and unticked, with the server's photo note)
+  and on every PDF row of the plan. A press hands that one file to a new
+  Tax & income document card, which reads it exactly as it reads a file
+  added there directly; the row then says where it went, so one press is
+  one read. A PDF row pressed becomes a skip whose box stays shut, so the
+  run does not also import it. The app decides nothing about the file
+  itself: a HEIC file, an unreadable PDF or one over the reader's size
+  limit goes to the reader when pressed, and the card shows the reader's
+  own refusal. Each card is keyed by its hand-off, so two files of one
+  name and size are two cards.
+- **No automatic hand-off.** Neither app sends a plan row to the reader
+  because of its kind; the server never answers `tax document` for a row.
+- **A photo never changes what the rest of the plan does.** An export ZIP
+  picked beside a photo is still shown in the plan with "restore it on its
+  own"; a ZIP picked alone goes to the restore door as before.
+- **The plan door (decided by `web/bulk_import.analyze`, alone)** still
+  lists a photo it is sent as a row of kind `photo`, action `skip`, with a
+  plain note, looking at the extension only — no bytes opened, no child
+  process, no model. Any other unknown type stays `unsupported`. Current
+  apps never send it a photo; the row is for older apps.
+- **Older app.** It uploads photos with the folder and knows no `photo`
+  kind: it draws the row greyed and unticked with the server's note and no
+  button, and sends nothing. Its box can be ticked, and then Import waits
+  for a destination as for any unplaced row; a photo run that way is
+  refused by the importer for that file alone. It offers no reader on a
+  PDF row.
+- **Stale tab.** A tab loaded before this behaves as the older app does.
+- **Older server.** It answers `unsupported` for a photo it is sent, which
+  current apps never do; their photo rows and PDF buttons need nothing
+  from it beyond the tax reader every server has.
 
 ## Stored documents and what each one wrote
 
@@ -94,7 +129,13 @@ ssa / transcript / 1040 / w2 / document / legacy_ssa / legacy_return,
 `filename` with card numbers, SSNs and EINs cut to their last four (read back through the same cut, so a name an earlier build kept whole is shown cut), `stored_at`, `stored_by`, `removed_at`,
 `removed_by`, `held_documents`), `income_upload_values` (per upload and
 year, `fields`: the columns it wrote and their values) and
-`income_documents.upload_id` (the upload a form came in).
+`income_documents.upload_id` (the upload a form came in). A W-2's
+`amounts` are its money boxes: the reader keeps boxes 1 to 6 and nothing
+else, so box a or b, the SSN and the EIN, is not stored. Older builds kept
+any numeric box under the name the model gave it, so for an archive's rows,
+a put-back form and the rows stored before (migration 254)
+`taxdocs.w2_without_ids` takes the two out by the names one is likely to
+have; a name it does not know would stay.
 
 **The one deciding function** — `taxdocs.resolve_year(conn, year)`. Each
 `income_annual` column an upload ever wrote for the year is the value the

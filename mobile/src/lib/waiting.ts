@@ -6,11 +6,13 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient }
   from "@tanstack/react-query";
 
-import { discardPicked } from "./api";
+import { useRef } from "react";
+
 import type { TodayFull, Txn, TxnPage, WaitingReceipts } from "./api";
 import { patchQueries } from "./cache";
-import { receiptTooLarge } from "./pure";
+import { sendReceipt } from "./send-receipt";
 import { useSession } from "./session";
+import type { Picked } from "./unsent";
 
 export const WAITING_KEY = ["receipts-waiting"] as const;
 
@@ -145,27 +147,50 @@ function markRow(qc: QueryClient, txnId: string, has: boolean) {
   qc.invalidateQueries({ queryKey: ["receipts", txnId] });
 }
 
+function landSnap(qc: QueryClient,
+                  r: WaitingReceipts & { id: string; txn_id?: string | null }) {
+  const { id: _id, txn_id, ...list } = r;
+  seedWaiting(qc, list);
+  if (txn_id) markRow(qc, txn_id, true);
+}
+
 /** Snap a receipt with no transaction. */
 export function useSnapReceipt() {
   const { client } = useSession();
+  // a second try may come after a lock, which replaces the client
+  const clientNow = useRef(client);
+  clientNow.current = client;
   const qc = useQueryClient();
   return useMutation({
-    // a file past the server's cap is refused here, in the cap's words,
-    // rather than sent whole to be refused (onSettled still discards it)
-    mutationFn: async ({ uri, name, type, size }: {
-        uri: string; name?: string; type?: string; size?: number }) => {
-      const big = receiptTooLarge(size);
-      if (big) throw new Error(big);
-      return client!.receiptSnap(uri, name, type);
-    },
+    mutationFn: async (p: Picked) => (await sendReceipt(
+      { ...p, door: "snap" }, clientNow, "Couldn't save the receipt"))!,
     // the door answers with the whole waiting list — seed it, so the new
     // receipt (and its "reading…" state) is on screen now
-    onSuccess: (r) => {
-      const { id: _id, ...list } = r;
-      seedWaiting(qc, list);
+    onSuccess: (r) => landSnap(qc, r),
+  });
+}
+
+/** Attach a receipt or a check to a transaction. What the open screen
+ *  shows is its own to refresh. */
+export function useAttachReceipt(onError?: (e: unknown) => void) {
+  const { client } = useSession();
+  // a second try may come after a lock, which replaces the client
+  const clientNow = useRef(client);
+  clientNow.current = client;
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ txnId, kind, ...p }: Picked & {
+        txnId: string; kind: "receipt" | "check" }) =>
+      sendReceipt({ ...p, door: "attach", txnId, kind }, clientNow,
+        "Couldn't attach it"),
+    onError,
+    onSuccess: (snapped, { txnId }) => {
+      // its transaction was gone, and the person kept it as a receipt
+      if (snapped) landSnap(qc, snapped);
+      qc.invalidateQueries({ queryKey: ["receipts", txnId] });
+      qc.invalidateQueries({ queryKey: ["transactions"], refetchType: "none" });
+      qc.invalidateQueries({ queryKey: ["today"], refetchType: "none" });
     },
-    // the picker's copy does not stay in the cache once sent or refused
-    onSettled: (_d, _e, v) => { void discardPicked(v.uri); },
   });
 }
 
@@ -278,7 +303,9 @@ export function rankWaiting<W extends { total: number | null;
   const key = (w: W): [number, number, number] => {
     const d = dayNo(w.date);
     return [w.candidates.some((c) => c.txn_id === txn.id) ? 0 : 1,
-            w.total != null ? Math.abs(w.total - amt) : Infinity,
+            // a return slip (negative) is close to a refund only
+            w.total == null ? Infinity
+              : Math.abs(w.total - (w.total < 0 ? txn.amount : amt)),
             d != null && day != null ? Math.abs(d - day) : Infinity];
   };
   return list.map((w, i) => ({ w, i, k: key(w) }))

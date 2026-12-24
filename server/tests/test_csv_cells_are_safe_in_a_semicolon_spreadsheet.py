@@ -161,7 +161,7 @@ class TransactionsDownloadTests(unittest.TestCase):
         cls.client.post("/api/signup", data={
             "email": f"csvsemi-{uuid.uuid4().hex[:8]}@example.dev",
             "password": "correct-horse-battery"})
-        tid = cls.client.get("/api/me").json()["tenant_id"]
+        cls.tid = tid = cls.client.get("/api/me").json()["tenant_id"]
         conn = tenancy.tenant_connect(tid)
         try:
             seed_accounts(conn)
@@ -171,6 +171,30 @@ class TransactionsDownloadTests(unittest.TestCase):
             data.set_note(conn, tx, NOTE)
         finally:
             conn.close()
+
+    def test_a_charges_id_opens_no_formula_in_the_expense_file(self):
+        """A restored charge keeps the id its archive gave it, and the
+        expense file goes to whoever prepares the taxes."""
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            tid = add_txn(conn, TODAY, 14.0, "INVENTED SHOP", account="chk",
+                          txn_id='=HYPERLINK("http://example.invalid","x")')
+            rid = conn.execute(
+                "INSERT INTO receipts (txn_id, image, mime, status)"
+                " VALUES (%s, 'x', 'image/png', 'parsed') RETURNING id",
+                (tid,)).fetchone()["id"]
+            conn.execute(
+                "INSERT INTO receipt_items (receipt_id, line, description,"
+                " qty, amount, tag) VALUES (%s, 1, 'Ink', 1, 14.0,"
+                " 'invented')", (rid,))
+        finally:
+            conn.close()
+        r = self.client.get("/api/receipts/report?format=csv&tag=invented"
+                            f"&y={TODAY.year}&m={TODAY.month}")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("HYPERLINK", r.text)
+        for delimiter in ",;":
+            self.assertEqual(_formula_cells(r.text, delimiter), [])
 
     def test_the_transactions_csv_has_no_formula_in_a_semicolon_reader(self):
         now = dt.datetime.combine(TODAY, dt.time(9, 0))

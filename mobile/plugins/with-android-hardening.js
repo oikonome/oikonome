@@ -19,8 +19,7 @@
 //    stop a device-to-device transfer. The home-screen widget renders the
 //    household's day into plain PNGs under files/widget_images/, so those
 //    are excluded from transfer as well: the numbers never leave the phone.
-const { AndroidConfig, withAndroidManifest,
-        withDangerousMod } = require("expo/config-plugins");
+const { withAndroidManifest, withDangerousMod } = require("expo/config-plugins");
 const fs = require("fs");
 const path = require("path");
 

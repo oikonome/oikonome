@@ -5,8 +5,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
-import { api, errText, mmdd, money as money$, type BillsData, type BillsHistoryData,
-         catLabel, PICKER_ROWS, promptCategoryName, proposalSuperseded, toast } from "../api/client";
+import { api, billHintShown, errText, mmdd, money as money$, type BillsData, type BillsHistoryData,
+         cardPaymentsNote, catLabel, PICKER_ROWS, promptCategoryName, proposalSuperseded, toast } from "../api/client";
 import { invalidateRollups, patchQueries, patchQuery,
          removeFromList } from "../api/cache";
 import { RANGES, RangePicker, rangeCaption, type Range } from "../components/RangePicker";
@@ -16,7 +16,7 @@ import { SIMPLE_CADENCES } from "./Bills";
 import { canEdit } from "../role";
 import { CUSTOM_UNITS, cadenceChoices, cadenceWords, customCadence, customMax }
   from "../cadence";
-import { TWICE_A_MONTH, cadenceFields, cadencePick, onSeveralDays, severalDaysWords,
+import { TWICE_A_MONTH, cadenceFields, cadencePick, fitDaysFor, onSeveralDays, severalDaysWords,
          withSeveralDays } from "../monthdays";
 import PageSkeleton from "../components/PageSkeleton";
 import { FailedLine } from "../components/Loaded";
@@ -50,6 +50,10 @@ export default function RecurringHistory() {
   const linked = sp.get("window") as Range | null;
   const [span, setSpan] = useState<Range>(
     linked && RANGES.includes(linked) ? linked : "all");
+  // ledger rows render in pages, the phone's steps: the server returns
+  // every match, and a category pool or a daily merchant is thousands
+  const [shownTxns, setShownTxns] = useState(60);
+  useEffect(() => setShownTxns(60), [payee]);
   const histKey = ["bills-history", payee, span];
   const q = useQuery({
     queryKey: histKey,
@@ -89,7 +93,15 @@ export default function RecurringHistory() {
     invalidateRollups(qc);
   };
   const hint = useMutation({
-    mutationFn: (action: "dismiss" | "restore") => api.billsHint(payee, action),
+    // the 💡 hint this button hides is the Bills list's fit, which the
+    // page holds as health.fit: a dismissal sends it as read, so the one
+    // kept is the one on screen when the button was pressed
+    mutationFn: (action: "dismiss" | "restore") => api.billsHint(
+      payee, action, "fit", action === "dismiss"
+        ? billHintShown((q.data ?? (lastGood?.payee === payee
+                                     ? lastGood.d : undefined))?.health,
+                        "fit")
+        : undefined),
     onSuccess: (r) => {
       // the flag is the whole change: write it into the history payload
       // rather than refetching it, and refresh only the Bills list (where
@@ -211,7 +223,7 @@ export default function RecurringHistory() {
                       to={`/bills?edit=${encodeURIComponent(d.payee)}` +
                           `&pamt=${fit.amount}&pcad=${encodeURIComponent(fit.cadence)}` +
                           `&pdue=${fit.next_due || ""}` +
-                          (onSeveralDays(fit.by_month_day)
+                          (fit.by_month_day?.length
                             ? `&pdays=${fit.by_month_day.join(",")}` : "")}>
                   edit with these values</Link>}
                 {d.hint_dismissed ? (
@@ -309,7 +321,14 @@ export default function RecurringHistory() {
               rangeCaption(span)})`} />
           : <div style={q.isPlaceholderData ? { opacity: 0.55 } : undefined}>
               {d.txns.length > 0
-                ? <TxnTable rows={d.txns} />
+                ? <>
+                    <TxnTable rows={d.txns.slice(0, shownTxns)} />
+                    {d.txns.length > shownTxns && (
+                      <button type="button" className="show-more"
+                              onClick={() => setShownTxns((n) => n + 120)}>
+                        show more — {d.txns.length - shownTxns} older rows
+                      </button>)}
+                  </>
                 // a narrow range with nothing in it is the range's
                 // emptiness, not the bill's
                 : <p className="mut">{span === "all"
@@ -515,7 +534,9 @@ function AddAsBill({ d, onDone }: { d: BillsHistoryData; onDone: () => void }) {
   const add = useMutation({
     mutationFn: () => api.billsSave({
       payee: d.payee, merchant: d.payee, amount,
-      ...cadenceFields(effCadence, null, fitDays, nextDue), next_due: nextDue,
+      ...cadenceFields(effCadence, null,
+                       fitDaysFor(fitDays, d.fit?.next_due, nextDue), nextDue),
+      next_due: nextDue,
       // a mostly-inflow merchant (a paycheck) is recurring income; saved
       // as a bill it would wait on a charge that never comes
       income: !!d.inflow,
@@ -627,7 +648,7 @@ function MerchantCategory({ payee, current, onDone }: {
     let c = picked.trim();
     if (c === "__customcat__") {
       // the ledger row's prompt, so a name typed here is bounded the same way
-      const name = promptCategoryName();
+      const name = promptCategoryName(custom);
       if (!name) return;
       c = name;
     }
@@ -714,7 +735,8 @@ function MerchantCategory({ payee, current, onDone }: {
               outranks the aggregator's transfer label — Venmo-to-a-person
               rows stayed transfers forever otherwise). Staying silent about
               either is what makes "apply to all" look broken. */}
-          {!!(confirm.flow_rows || confirm.skipped_override) && (
+          {!!(confirm.flow_rows || confirm.skipped_override
+              || confirm.card_payments) && (
             <div className="note" style={{ marginTop: ".5rem", display: "block" }}>
               {!!confirm.flow_rows && (
                 <div><b>{confirm.flow_rows}</b> of these row
@@ -724,8 +746,13 @@ function MerchantCategory({ payee, current, onDone }: {
                   payment to a person is a transfer to the bank and whatever you
                   say it is to you). They start counting as spending.</div>
               )}
-              {!!confirm.skipped_override && (
+              {!!confirm.card_payments && (
                 <div style={{ marginTop: confirm.flow_rows ? ".3rem" : 0 }}>
+                  {cardPaymentsNote(confirm.card_payments)}</div>
+              )}
+              {!!confirm.skipped_override && (
+                <div style={{ marginTop: confirm.flow_rows
+                              || confirm.card_payments ? ".3rem" : 0 }}>
                   <b>{confirm.skipped_override}</b> row
                   {confirm.skipped_override === 1 ? " has" : "s have"} a
                   category you set by hand and will be left alone.</div>

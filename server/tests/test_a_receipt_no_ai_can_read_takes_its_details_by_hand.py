@@ -21,7 +21,7 @@ import httpx
 from oikonome.db import tenancy
 from oikonome.engine import budget, receipt_match, receipts
 
-from .test_waiting_receipt_doors import PNG, _app, _claim, _signup
+from .test_waiting_receipt_doors import _app, _claim, _signup, png
 from .util import add_txn, make_db, write_config
 
 TODAY = dt.date.today()
@@ -56,7 +56,7 @@ class NoAiDetailsByHandTests(unittest.TestCase):
         cls._env.stop()
 
     def _snap(self):
-        r = self.owner.post("/api/receipts", files={"file": PNG})
+        r = self.owner.post("/api/receipts", files={"file": png()})
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()["id"], r.json()
 
@@ -129,7 +129,6 @@ class NoAiDetailsByHandTests(unittest.TestCase):
         rid, _ = self._snap()
         for body in ({"date": TODAY.isoformat()},
                      {"total": 0, "date": TODAY.isoformat()},
-                     {"total": -4, "date": TODAY.isoformat()},
                      {"total": "nan", "date": TODAY.isoformat()},
                      {"total": 4, "date": "yesterday"},
                      {"total": 4, "date": (TODAY + dt.timedelta(days=5))
@@ -184,7 +183,7 @@ class DemoRefusesDetailsTests(unittest.TestCase):
     def test_a_demo_household_cannot_enter_details(self):
         app = _app()
         client, tid = _signup(app, "naid")
-        rid = client.post("/api/receipts", files={"file": PNG}).json()["id"]
+        rid = client.post("/api/receipts", files={"file": png()}).json()["id"]
         from oikonome.web import demoguard
         conn = tenancy.tenant_connect(tid)
         try:

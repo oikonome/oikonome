@@ -1,4 +1,3 @@
-import type { Glance } from "./glance-pure";
 import type { AnswerBlock, HistoryCursor } from "./answer-pure";
 
 /** where one AI task's data goes, judged by the server from the endpoint
@@ -17,7 +16,10 @@ import { downloadsToSweep, isPickerScratch, isReauthReply, isSharedDownload,
          PICKER_SCRATCH, busyText, failCause, readFinished,
          restartingText } from "./pure.ts";
 import type { MintGrant } from "./pure.ts";
-import { fetchStamped } from "./connection.ts";
+import { fetchStamped, fetchUpload } from "./connection.ts";
+import { downloadForSession, shareForSession } from "./session-files.ts";
+import { forgetUnsent, unsentFiles } from "./unsent.ts";
+import type { PayeeVerdict } from "./payee-check.ts";
 // the server's documented shapes (api.generated.ts, specs/api-types.md)
 type S = components["schemas"];
 /** `T` with the named fields optional: what an older self-hosted
@@ -52,12 +54,40 @@ async function filePart(uri: string, name?: string, type?: string): Promise<Blob
 // The ledger row is ONE shape across server, web and mobile: the server's
 // Txn model (web/schemas/ledger.py), generated like every other shape.
 export type Txn = S["Txn"];
+
+// What a dismissed pill showed, as the hint door keeps it: the bill's
+// health and its suggestion's action for a health pill, its ledger fit
+// for a fit hint. The door keeps THIS rather than re-reading the finding
+// at the press, so a finding that changed since the page was read shows
+// again. Nothing of that kind on the row sends nothing (the door then
+// reads the finding, as for an older client). `row` is a Bills list row
+// or a history page's `health`: both carry health, suggestion and fit.
+export type BillHintShown = {
+  health?: string | null; action?: string | null;
+  kind?: string | null; cadence?: string | null;
+  by_month_day?: number[] | null; amount?: number | null;
+};
+export function billHintShown(
+  row: { health?: string | null; suggestion?: { action?: string | null } | null;
+         fit?: { kind?: string | null; cadence?: string | null;
+                 by_month_day?: number[] | null; amount?: number | null }
+           | null } | null | undefined,
+  target: "fit" | "health"): BillHintShown | undefined {
+  if (!row) return undefined;
+  if (target === "health")
+    return row.health ? { health: row.health,
+                          action: row.suggestion?.action ?? null } : undefined;
+  const f = row.fit;
+  return f ? { kind: f.kind ?? null, cadence: f.cadence ?? null,
+               by_month_day: f.by_month_day ?? null,
+               amount: f.amount ?? null } : undefined;
+}
 export type ForecastScorePanel = S["ForecastScorePanel"];
 export type ForecastMiss = S["ForecastMiss"];
 
 // ---- cache-epoch abort hook ----
 // query.ts binds this at startup so every request carries the CURRENT
-// cache epoch's AbortSignal: a sign-out or the biometric lock aborts the
+// cache epoch's AbortSignal: a sign-out (never the app lock) aborts the
 // epoch, and a response issued under the previous account/session can
 // never land in the cache. A late-bound hook (not an import) keeps this
 // module loadable in plain Node for scripts/pure-logic-tests.mjs.
@@ -403,7 +433,8 @@ export type CashCostYear =
   OlderServer<S["CashCostYear"], "shown" | "biggest_text">;
 export type CashCostsReport =
   Omit<OlderServer<S["CashCostsReport"],
-    "vs_earned_ytd" | "_built_at" | "paid_ytd" | "shown">, "by_year" | "ytd">
+    "vs_earned_ytd" | "_built_at" | "paid_ytd" | "shown" | "year">,
+    "by_year" | "ytd">
   & { by_year: CashCostYear[]; ytd: CashCostYear | null };
 export type CashflowReport =
   Omit<OlderServer<S["CashflowReport"],
@@ -935,7 +966,9 @@ export function releasedHoldDays(): number {
  *  by the reason it was removed. A removal whose reason the server did
  *  not send names no cause rather than guessing one. */
 export function removedConnectionNote(
-    c: { archived_reason?: string | null }): string {
+    c: { archived_reason?: string | null; status?: string | null }): string {
+  // an export brought it back without its bank sign-in
+  if (c.status === "restored") return "restored from an export";
   switch (c.archived_reason) {
     case "plaid-gone": return "connection no longer exists at Plaid";
     case "sub-ended": return "connection removed when the subscription ended";
@@ -1071,6 +1104,12 @@ export function takeBillPrefill(payee: string | undefined):
   const h = billPrefill;
   billPrefill = null;
   return payee && h && h.payee === payee ? h.values : null;
+}
+
+/** Both hand-offs dropped: they belong to the session that made them. */
+export function forgetHandOffs(): void {
+  handedOffTxn = null;
+  billPrefill = null;
 }
 
 /** What a person is told when a 2xx did not carry an answer. */
@@ -1229,8 +1268,8 @@ export function makeClient(baseUrl: string, token: string,
     }
   };
   const send = async <T>(path: string, init?: RequestInit): Promise<T> => {
-    // every request binds to the CURRENT cache epoch: a sign-out or the
-    // biometric lock aborts the epoch, so a response issued under the
+    // every request binds to the CURRENT cache epoch: a sign-out
+    // (never the app lock) aborts the epoch, so a response issued under the
     // previous account/session can never land in the cache (see query.ts).
     // no-store keeps the reply out of the platform's own HTTP disk cache
     // (OkHttp's on Android, URLCache on iOS), which nothing here can
@@ -1354,6 +1393,7 @@ export function makeClient(baseUrl: string, token: string,
     // authenticated file download → the OS share sheet (a browser tab
     // can't carry the bearer token)
     download: async (path: string, filename: string) => {
+      const signal = epochSignal();
       const FileSystem = await import("expo-file-system/legacy");
       const Sharing = await import("expo-sharing");
       // The export is the household's whole ledger, gated behind fresh
@@ -1368,8 +1408,8 @@ export function makeClient(baseUrl: string, token: string,
       const dir = FileSystem.cacheDirectory!;
       await sweepDownloads(SHARE_GRACE_S);
       const dest = dir + filename;
-      const r = await FileSystem.downloadAsync(baseUrl + path, dest,
-        { headers: { Authorization: `Bearer ${token}` } });
+      const r = await downloadForSession(FileSystem, baseUrl + path, dest,
+        { Authorization: `Bearer ${token}` }, signal);
       if (r.status !== 200) {
         // downloadAsync writes the refusal's body to dest like any other
         // body; read the server's sentence from it (a multi-tenant
@@ -1386,7 +1426,7 @@ export function makeClient(baseUrl: string, token: string,
       // header; header-name case differs between platforms
       const h = Object.entries(r.headers ?? {}).find(
         ([k]) => k.toLowerCase() === "x-oikonome-export-warnings");
-      await Sharing.shareAsync(r.uri);
+      await shareForSession(FileSystem, Sharing, r.uri, signal);
       return { warnings: exportWarnings(h ? String(h[1]) : null) };
     },
     me: () => req<Me>("/api/me").then((m) => {
@@ -1652,7 +1692,7 @@ export function makeClient(baseUrl: string, token: string,
         body: JSON.stringify({ kind, on }) }),
     // wants FRESH elevation: the sheet shows even inside a live window
     accountDelete: () =>
-      req<S["Ok"]>("/api/account/delete", {
+      req<S["AccountDeleted"]>("/api/account/delete", {
         method: "POST",
         headers: { "Content-Type":
                      "application/x-www-form-urlencoded" },
@@ -1683,7 +1723,7 @@ export function makeClient(baseUrl: string, token: string,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name, scope }),
         }),
-    // ---- outbound webhooks (Settings → Integrations on the web) ----
+    // ---- outbound webhooks (Settings → Advanced → Webhooks on the web) ----
     webhooks: () =>
       req<S["Webhooks"]>("/api/webhooks"),
     webhookCreate: (body: { url: string; events: string[]; name: string }) =>
@@ -1724,9 +1764,13 @@ export function makeClient(baseUrl: string, token: string,
     // this door wants FRESH proof: every credential the instance holds
     // leaves in one file.
     connectionsExport: async (passphrase: string) => {
+      // the session of the attempt that is answered: the app may lock and
+      // open again while the person fetches a one-time code
+      let signal: AbortSignal | undefined;
       const r = await withElevation(async () => {
+        signal = epochSignal();
         const r0 = await fetchStamped(baseUrl + "/api/connections/export", {
-          method: "POST", signal: epochSignal(),
+          method: "POST", signal,
           headers: { Authorization: `Bearer ${token}`,
                      "Content-Type": "application/json" },
           body: JSON.stringify({ passphrase }),
@@ -1753,7 +1797,7 @@ export function makeClient(baseUrl: string, token: string,
         + (m0?.[1] ?? "oikonome-config.oikx");
       await FileSystem.writeAsStringAsync(dest, b64,
         { encoding: "base64" });
-      await Sharing.shareAsync(dest);
+      await shareForSession(FileSystem, Sharing, dest, signal);
     },
     connectionsImport: async (file: PickedFile, passphrase: string) => {
       const fd = new FormData();
@@ -2009,17 +2053,23 @@ export function makeClient(baseUrl: string, token: string,
         }),
     // every pending proposal in one click (the wizard's bills step)
     // `pids` are the offers on screen: one a scan files after the list
-    // loaded is never approved unseen
+    // loaded is never approved unseen. `reads_left_out` says this
+    // client keeps the reply's `left_out` offers on screen (the
+    // everyday-shopping ones the server skipped); without it the server
+    // reports them as failed too
     billsApproveAll: (pids: string[]) =>
       req<{ ok: boolean; approved: number; payees: string[];
             // superseded: withdrawn as already tracked (an older server
             // sends no flag)
             failed: { pid: string; error: string; superseded?: boolean }[];
-            notes?: { payee: string; note: string }[] }>(
+            notes?: { payee: string; note: string }[];
+            // the everyday-shopping offers the server left pending (an
+            // older server sends none)
+            left_out?: string[] }>(
         "/api/bills/proposals/approve-all", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pids }),
+          body: JSON.stringify({ pids, reads_left_out: true }),
         }),
     // `note` is present when the approve changed something the person set
     // (a pinned amount cleared) and must be shown to them
@@ -2079,6 +2129,10 @@ export function makeClient(baseUrl: string, token: string,
     budgetBackfill: () =>
       req<S["SnapshotsBackfilled"]>("/api/budget/snapshots/backfill",
                                   { method: "POST" }),
+    // "Looks right": keep the starting budget as the household's own
+    budgetStartingAccept: () =>
+      req<S["StartingBudgetAccepted"]>("/api/budget/starting/accept",
+                                     { method: "POST" }),
     reimbPending: () =>
       req<ReimbPending>("/api/reimburse/pending"),
     reimbCandidates: (id: string, q = "") =>
@@ -2299,7 +2353,10 @@ export function makeClient(baseUrl: string, token: string,
             capital_gap?: number;
             /** owner transfers waiting for an answer (absent from an
              *  older server) */
-            questions?: number }>(
+            questions?: number;
+            /** the server's sentence while capital counts loan payments
+             *  whole (absent from an older server) */
+            principal_note?: string | null }>(
         `/api/business/entities/${encodeURIComponent(id)}/balance-sheet`),
     entityEquity: (id: string) =>
       req<{ movements: { id: string; kind: string; amount: number;
@@ -2363,7 +2420,7 @@ export function makeClient(baseUrl: string, token: string,
     // the door stores the TIN it is sent and an omitted one clears it, so
     // a caller toggling `reportable` sends the TIN already on file back
     vendorMark: (id: string, body: { merchant: string;
-                   reportable: boolean; tin_last4?: string | null }) =>
+                   reportable?: boolean; tin_last4?: string | null }) =>
       req<{ ok: boolean }>(
         `/api/business/entities/${encodeURIComponent(id)}/vendors`, {
           method: "POST",
@@ -2404,9 +2461,12 @@ export function makeClient(baseUrl: string, token: string,
         suggested_line: string | null;
         suggested_bucket: string }[]; total?: number }>(
         `/api/business/entities/${encodeURIComponent(id)}/suggestions`),
-    // `sched_c_line` null clears the line; leaving it out keeps the stored one
+    // `sched_c_line` null clears the line; leaving it out keeps the stored
+    // one. `interest_amount` goes as typed (the server reads it): ""
+    // clears it, leaving it out keeps it.
     bizClassify: (id: string, txnId: string,
-                  body: { bucket: string; sched_c_line?: string | null }) =>
+                  body: { bucket: string; sched_c_line?: string | null;
+                          interest_amount?: string }) =>
       req<{ ok: boolean }>(
         `/api/business/entities/${encodeURIComponent(id)}/transactions/${
           encodeURIComponent(txnId)}/class`, {
@@ -2606,7 +2666,7 @@ export function makeClient(baseUrl: string, token: string,
         }),
     syncStatus: () => req<SyncStatus>("/api/jobs/sync/status"),
     connections: () =>
-      req<S["Connections"]>(
+      req<OlderServer<S["Connections"], "kept_out">>(
         "/api/connections"),
     holdings: () => req<S["Holdings"]>("/api/holdings"),
     // `forceKept`: the owner's "delete anyway" after the server asked
@@ -2639,6 +2699,17 @@ export function makeClient(baseUrl: string, token: string,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: "{}",
+        }),
+    // bring in again a SimpleFIN bank deleted here that the bridge still
+    // sends; it arrives as a new connection with the next sync.
+    // `secondCopy`: the owner's yes after the server asked about a bank
+    // that is also connected another way
+    connectionAddBack: (id: string, secondCopy = false) =>
+      req<S["ConnectionAddedBack"]>(
+        `/api/connections/${encodeURIComponent(id)}/add-back`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(secondCopy ? { second_copy: true } : {}),
         }),
     // per-institution sync. A failed or refused pull comes back as an
     // error status, so it lands in the caller's onError as an error notice
@@ -2673,8 +2744,10 @@ export function makeClient(baseUrl: string, token: string,
     // relinkItemId: a linked bank to link afresh with the household's
     // (wider) history window; it stays live until the new link of the
     // same bank is saved (409 while a relink of it is already open)
+    // replaceItemId: the removed connection a reconnect stands on; the new
+    // link takes over the place it may still hold under the allowance
     plaidLinkStart: (itemId = "", manageAccounts = false,
-                     relinkItemId = "") =>
+                     relinkItemId = "", replaceItemId = "") =>
       req<{ link_token: string; hosted_link_url: string;
             kind: "add" | "update"; institution: string | null }>(
         "/accounts/plaid/link", {
@@ -2685,6 +2758,7 @@ export function makeClient(baseUrl: string, token: string,
             ...(itemId ? { item_id: itemId } : {}),
             ...(manageAccounts ? { manage_accounts: "1" } : {}),
             ...(relinkItemId && !itemId ? { relink_item_id: relinkItemId } : {}),
+            ...(replaceItemId && !itemId ? { replace_item_id: replaceItemId } : {}),
           }).toString(),
         }),
     plaidLinkStatus: (linkToken: string) =>
@@ -2828,7 +2902,9 @@ export function makeClient(baseUrl: string, token: string,
     billsBill: (payee: string) =>
       req<BillDetail>(`/api/bills/bill?payee=${encodeURIComponent(payee)}`),
     billsSave: (body: {
-      payee: string; amount: string | number; cadence?: string;
+      // on an edit (orig_payee), amount and cadence left out keep the
+      // stored ones
+      payee: string; amount?: string | number; cadence?: string;
       by_month_day?: number[];
       next_due?: string; income?: boolean; orig_payee?: string;
       cap?: string | number | null; category?: string | null;
@@ -2899,11 +2975,12 @@ export function makeClient(baseUrl: string, token: string,
       req<BillsHistoryData>(
         `/api/bills/history?payee=${encodeURIComponent(payee)}&window=${encodeURIComponent(window)}`),
     billsHint: (payee: string, action: "dismiss" | "restore" = "dismiss",
-                target: "fit" | "health" = "fit") =>
+                target: "fit" | "health" = "fit", shown?: BillHintShown) =>
       req<{ ok: boolean; dismissed: boolean }>("/api/bills/hint", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ payee, action, target }),
+        body: JSON.stringify({ payee, action, target,
+                               ...(shown ? { shown } : {}) }),
       }),
     // bulk category override for a whole (canonical) merchant —
     // preview → confirm-with-count → apply → undo, like the web.
@@ -2916,7 +2993,8 @@ export function makeClient(baseUrl: string, token: string,
     merchantCategoryPreview: (payee: string, category: string,
                               opts?: { family?: boolean }) =>
       req<{ merchant: string; count: number; variants?: string[];
-            flow_rows?: number; skipped_override?: number }>(
+            flow_rows?: number; skipped_override?: number;
+            card_payments?: number }>(
         "/api/bills/merchant-category/preview"
         + (opts?.family === false ? "?canon_only=1" : ""), {
           method: "POST",
@@ -2945,6 +3023,16 @@ export function makeClient(baseUrl: string, token: string,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ payee }),
+        }),
+    // "Which payee is this?" answered (the web's payeeAnswer): `fp` is
+    // the one the charge's payee_check carried; a charge that changed
+    // since is refused 409 with its current payee_check in the body
+    payeeAnswer: (id: string, verdict: PayeeVerdict, fp: string) =>
+      req<S["PayeeAnswered"]>(
+        `/api/transactions/${encodeURIComponent(id)}/payee-answer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ verdict, fp }),
         }),
     setTxnNote: (id: string, note: string) =>
       req<S["TxnNoteSaved"]>(
@@ -2999,19 +3087,24 @@ export function makeClient(baseUrl: string, token: string,
         `/api/transactions/${encodeURIComponent(txnId)}/receipts`),
     receiptUpload: async (txnId: string, uri: string,
                           kind: "receipt" | "check" = "receipt",
-                          name = "receipt.jpg", type = "image/jpeg") => {
+                          name = "receipt.jpg", type = "image/jpeg",
+                          sendId?: string) => {
       const fd = new FormData();
       // React Native's FormData takes a file descriptor object; name/type
       // default to the camera JPEG and carry a picked PDF's real identity
       fd.append("file", await filePart(uri, name, type));
       fd.append("kind", kind);
-      const r = await fetchStamped(
+      if (sendId) fd.append("send_id", sendId);
+      const r = await fetchUpload(
         `${baseUrl}/api/transactions/${encodeURIComponent(txnId)}/receipt`,
         { method: "POST", body: fd, signal: epochSignal(),
           headers: { Authorization: `Bearer ${token}` } });
-      if (!r.ok) throw await parseError(r);
-      return parseOkBody<{ id: string; receipts: Receipt[] }>(
-        r.status, r.headers.get("content-type"), await r.text());
+      try {
+        await checkAuth(r, "POST");
+        if (!r.ok) throw await parseError(r);
+        return parseOkBody<{ id: string; receipts: Receipt[] }>(
+          r.status, r.headers.get("content-type"), await r.text());
+      } finally { readFinished(r); }
     },
     receiptItems: (q = "", group = "item") =>
       req<{ rows: { receipt_id: string; line: number; description: string;
@@ -3052,15 +3145,21 @@ export function makeClient(baseUrl: string, token: string,
     // a receipt snapped before its transaction: stored waiting, parsed in
     // the background, paired with its charge when the charge lands
     receiptSnap: async (uri: string, name = "receipt.jpg",
-                        type = "image/jpeg") => {
+                        type = "image/jpeg", sendId?: string) => {
       const fd = new FormData();
       fd.append("file", await filePart(uri, name, type));
-      const r = await fetchStamped(`${baseUrl}/api/receipts`,
+      if (sendId) fd.append("send_id", sendId);
+      const r = await fetchUpload(`${baseUrl}/api/receipts`,
         { method: "POST", body: fd, signal: epochSignal(),
           headers: { Authorization: `Bearer ${token}` } });
-      if (!r.ok) throw await parseError(r);
-      return parseOkBody<WaitingReceipts & { id: string }>(
-        r.status, r.headers.get("content-type"), await r.text());
+      try {
+        await checkAuth(r, "POST");
+        if (!r.ok) throw await parseError(r);
+        // an older server sends no txn_id: it only ever stores a waiting one
+        return parseOkBody<WaitingReceipts & { id: string;
+                                               txn_id?: string | null }>(
+          r.status, r.headers.get("content-type"), await r.text());
+      } finally { readFinished(r); }
     },
     receiptsWaiting: (offset = 0) => req<WaitingReceipts>(
       "/api/receipts/waiting" + (offset > 0 ? `?offset=${offset}` : "")),
@@ -3101,12 +3200,15 @@ export function makeClient(baseUrl: string, token: string,
     // one charge, several categories: the parts a person wrote for a row
     // (stored category keys + cent-exact amounts summing to the charge).
     // PUT replaces the whole split; a 400 carries the reason in words.
-    txnSplitSet: (txnId: string, parts: SplitPart[]) =>
+    // `check` is the one the dry run returned: the server refuses the
+    // save (409) when the split's lines changed since. An older server
+    // returns none, and none is sent.
+    txnSplitSet: (txnId: string, parts: SplitPart[], check?: string | null) =>
       req<S["SplitSaved"]>(
         `/api/transactions/${encodeURIComponent(txnId)}/split`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ parts }),
+          body: JSON.stringify(check ? { parts, check } : { parts }),
         }),
     // the same door with dry_run: the server checks the parts and names
     // the lines whose people the save would drop, saving nothing
@@ -3171,13 +3273,14 @@ export function makeClient(baseUrl: string, token: string,
         "/api/testing"),
     testingFeedback: async (message: string, shot: PickedFile | null,
                             kind: "feedback" | "bug" = "feedback") => {
+      const signal = epochSignal();
       const fd = new FormData();
       fd.append("message", message);
       fd.append("kind", kind);
       if (shot)
         fd.append("screenshot", await filePart(shot.uri, shot.name, shot.mime || "image/jpeg"));
       const r = await fetchStamped(baseUrl + "/api/testing/feedback",
-        { method: "POST", body: fd, signal: epochSignal(),
+        { method: "POST", body: fd, signal,
           headers: { Authorization: `Bearer ${token}` } });
       await checkAuth(r, "POST");
       if (!r.ok) throw await parseError(r);
@@ -3203,7 +3306,7 @@ export function makeClient(baseUrl: string, token: string,
             + `oikonome-feedback-${number || "report"}.zip`;
           await FileSystem.writeAsStringAsync(dest, b64,
             { encoding: FileSystem.EncodingType.Base64 });
-          await Sharing.shareAsync(dest);
+          await shareForSession(FileSystem, Sharing, dest, signal);
         } catch {
           // saving is best-effort; the caller still reports the number
         }
@@ -3376,8 +3479,9 @@ export function makeClient(baseUrl: string, token: string,
     // alone instead of refusing with "nothing to report".
     assistantReport: async (turns: { question: string; blocks: AnswerBlock[] }[],
                             partial = false) => {
+      const signal = epochSignal();
       const r = await fetchStamped(baseUrl + "/api/assistant/report", {
-        method: "POST", signal: epochSignal(),
+        method: "POST", signal,
         headers: { Authorization: `Bearer ${token}`,
                    "Content-Type": "application/json" },
         body: JSON.stringify({ turns, partial, question: turns[0]?.question ?? "",
@@ -3392,7 +3496,8 @@ export function makeClient(baseUrl: string, token: string,
       await sweepDownloads(SHARE_GRACE_S);
       const dest = FileSystem.cacheDirectory + (m0?.[1] ?? "oikonome-conversation.html");
       await FileSystem.writeAsStringAsync(dest, page);
-      await Sharing.shareAsync(dest, { mimeType: "text/html", UTI: "public.html" });
+      await shareForSession(FileSystem, Sharing, dest, signal,
+                            { mimeType: "text/html", UTI: "public.html" });
     },
   };
 }
@@ -3578,7 +3683,8 @@ export const SHARE_GRACE_S = 600;
  *  sign-out sweeps everything, so a household's ledger never sits
  *  unencrypted in the cache after the person is done with it. Never
  *  throws: a cache that cannot be listed is not a reason to refuse. */
-export async function sweepDownloads(maxAgeS: number): Promise<void> {
+export async function sweepDownloads(maxAgeS: number, pickAgeS?: number):
+    Promise<void> {
   try {
     const FileSystem = await import("expo-file-system/legacy");
     const dir = FileSystem.cacheDirectory;
@@ -3593,15 +3699,19 @@ export async function sweepDownloads(maxAgeS: number): Promise<void> {
     }
     for (const name of downloadsToSweep(files, Date.now() / 1000, maxAgeS))
       await FileSystem.deleteAsync(dir + name, { idempotent: true });
-    // what the pickers copied in and an upload did not clear (the app
-    // was closed mid-upload, or the file was picked and never sent). An
-    // hour at least, short of a sign-out: the import screen holds its
-    // picked files across analyze and run.
-    const pickAge = maxAgeS <= 0 ? 0 : Math.max(maxAgeS, 3600);
+    // what the pickers copied in and an upload did not clear (the file
+    // was picked and never sent). An hour at least, short of a sign-out:
+    // the import screen holds its picked files across analyze and run. A
+    // launch passes 0: nothing in a new process is still using one. A
+    // receipt written down as unsent stays until it is sent or let go
+    // (unsent.ts); a list that cannot be read spares them all, this time.
+    const kept = maxAgeS <= 0 ? new Set<string>() : await unsentFiles();
+    const pickAge = pickAgeS ?? (maxAgeS <= 0 ? 0 : Math.max(maxAgeS, 3600));
     for (const sub of PICKER_SCRATCH) {
       const info = await FileSystem.getInfoAsync(dir + sub);
       if (!info.exists || !info.isDirectory) continue;
       for (const name of await FileSystem.readDirectoryAsync(dir + sub)) {
+        if (kept.has(sub + name)) continue;
         const f = await FileSystem.getInfoAsync(dir + sub + name);
         if (pickAge <= 0 || (f.exists && (f.modificationTime ?? 0)
                                < Date.now() / 1000 - pickAge))
@@ -3612,11 +3722,13 @@ export async function sweepDownloads(maxAgeS: number): Promise<void> {
 }
 
 /** Delete a picked file's copy in the picker's cache folder once its
- *  upload has settled. Anything outside those folders (a file the app
+ *  upload has settled, and the note that it was unsent before it: a file
+ *  the server stored must not be offered again. Anything outside those folders (a file the app
  *  does not own) is left alone. Never throws. */
 export async function discardPicked(uri: string | null | undefined):
     Promise<void> {
   if (!uri) return;
+  await forgetUnsent(uri);
   try {
     const FileSystem = await import("expo-file-system/legacy");
     if (isPickerScratch(uri, FileSystem.cacheDirectory))

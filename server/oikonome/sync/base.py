@@ -15,6 +15,7 @@ Normalized conventions (= the engine's contract):
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import datetime as dt
 import hashlib
@@ -72,25 +73,24 @@ def institution_count(conn) -> int:
 # How long a released Item keeps holding its place under the cap.
 RELEASED_HOLD_DAYS = 30
 
+# The reasons an Item is released for that the household did not choose: the
+# reaper gave up on it, it vanished at Plaid, or the household's access
+# lapsed. The app then asks for that bank to be connected again
+# (engine.alerts.reaped_connections), so these do not hold a place the way
+# a disconnect does.
+INSTANCE_RELEASE_REASONS = ("auto-reap", "plaid-gone", "sub-ended")
 
-def released_count(conn) -> int:
-    """Items on the instance's own aggregator keys that this tenant created
-    and released within the last RELEASED_HOLD_DAYS. The aggregator bills an
-    Item for the month it existed in, and removing it refunds nothing, so a
-    cap on live Items alone lets link, disconnect, link again mint a new
-    billed Item every pass while the live count never moves. A release
-    whose stamp never landed counts from the day the Item was created.
-    Live Items are left out — institution_count already has them — and an
-    Item on the household's own keys is their bill, not the instance's.
-    So is an Item handed back as a repeat of a login the household already
-    holds (sync.plaid.REPEAT_LEDGER_REASON): the household reached for no
-    new institution, and the repeats are bounded by their own limit. And so
-    is an Item released to link the same bank again for a wider history
-    window (RELINK_LEDGER_REASON), for the same reason. And so is a bank
-    handed back because a several-bank session went past the cap
-    (OVERSHOOT_LEDGER_REASON), bounded per day by its own allowance."""
+
+def _released(conn) -> tuple[int, int]:
+    """(Items the household released, Items the instance released) inside
+    the hold window, by the rules released_count gives."""
     row = conn.execute(
-        """SELECT COUNT(*) AS n FROM plaid_item_ledger l
+        """SELECT COUNT(*) FILTER (WHERE NOT r.by_instance) AS n,
+                  COUNT(*) FILTER (WHERE r.by_instance) AS by_instance
+           FROM (SELECT COALESCE(l.removed_reason, (
+                     SELECT i.archived_reason FROM items i
+                      WHERE i.id = l.item_id), '') = ANY(%s) AS by_instance
+           FROM plaid_item_ledger l
            WHERE l.tenant = current_setting('app.tenant_id', true)
              AND l.credential_source = 'platform'
              AND l.removed_reason IS DISTINCT FROM 'repeat'
@@ -101,9 +101,44 @@ def released_count(conn) -> int:
              AND NOT EXISTS (
                  SELECT 1 FROM items i WHERE i.id = l.item_id
                     AND COALESCE(i.status, 'ok')
-                        NOT IN ('archived', 'restored'))""",
-        (RELEASED_HOLD_DAYS,)).fetchone()
-    return int(row["n"])
+                        NOT IN ('archived', 'restored'))) r""",
+        (list(INSTANCE_RELEASE_REASONS), RELEASED_HOLD_DAYS)).fetchone()
+    return int(row["n"]), int(row["by_instance"])
+
+
+def released_count(conn) -> int:
+    """Items on the instance's own aggregator keys that this tenant created
+    and released within the last RELEASED_HOLD_DAYS. A cap on live
+    Items alone would be passed by link, disconnect, link again, since the
+    live count never moves. A release
+    whose stamp never landed counts from the day the Item was created.
+    Live Items are left out — institution_count already has them — and an
+    Item on the household's own keys is their bill, not the instance's.
+    So is an Item handed back as a repeat of a login the household already
+    holds (sync.plaid.REPEAT_LEDGER_REASON): the household reached for no
+    new institution, and the repeats are bounded by their own limit. And so
+    is an Item released to link the same bank again for a wider history
+    window (RELINK_LEDGER_REASON), for the same reason. And so is a bank
+    handed back because a several-bank session went past the cap
+    (OVERSHOOT_LEDGER_REASON), bounded over the hold window by its own
+    allowance.
+
+    An Item the instance itself released (INSTANCE_RELEASE_REASONS) is left
+    out too, up to the cap: every bank a household may hold can be linked
+    once more after a lapse. Past that many in the window they hold their
+    places like any other."""
+    n, by_instance = _released(conn)
+    if by_instance:
+        cap = institution_cap(conn)
+        by_instance = 0 if cap is None else max(0, by_instance - max(0, cap))
+    return n + by_instance
+
+
+def instance_release_is_free(conn) -> bool:
+    """True while one more Item released by the instance would hold no
+    place under the cap (released_count)."""
+    cap = institution_cap(conn)
+    return cap is None or _released(conn)[1] < cap
 
 
 def institutions_held(conn) -> int:
@@ -219,6 +254,10 @@ def get_access_token(conn, item_id: str) -> str | None:
 BRIDGE_DISCONNECT = "bridge-disconnect"
 
 
+# items.raw of a SimpleFIN bank: the ids of its accounts the owner deleted
+DELETED_ACCOUNTS_KEY = "deleted_accounts"
+
+
 # Aggregators whose access_token is a non-secret marker the importer reads
 # back, not a credential: a disconnect leaves it in place. Keep in step with
 # migration 158.
@@ -229,6 +268,11 @@ DISCONNECT_KEEPS_TOKEN = ("plan_csv",)
 # linked again with a wider history window (the window is fixed when an
 # Item is created). Not counted under the institution cap.
 RELINK_LEDGER_REASON = "relink"
+
+# The Plaid ledger reason of an Item found gone at Plaid, whoever finds it:
+# the nightly pass, or the reconnect that replaces it. One of
+# INSTANCE_RELEASE_REASONS.
+GONE_LEDGER_REASON = "plaid-gone"
 
 
 def disconnect_item(conn, item_id: str, *,
@@ -244,7 +288,8 @@ def disconnect_item(conn, item_id: str, *,
     "disconnect" (the default) holds the slot under the institution cap
     for the hold window; RELINK_LEDGER_REASON does not — the household is
     about to link the same bank again for a wider history window, and
-    reaches for no new institution.
+    reaches for no new institution. A "disconnect" of an Item already known
+    to be gone at Plaid is recorded as "plaid-gone".
     """
     it = conn.execute(
         "SELECT id, aggregator, status FROM items WHERE id=%s",
@@ -271,6 +316,14 @@ def disconnect_item(conn, item_id: str, *,
                 # genuinely gone and leave a dead access_token in the row.
                 if e.code == "ITEM_NOT_FOUND":
                     plaid_released = True
+                    # The last sync already found it gone, so the owner is
+                    # clearing away a bank Plaid lost, not giving one up:
+                    # recorded as the nightly reconcile would have, so
+                    # linking the bank again is not refused for a slot
+                    # this disconnect holds.
+                    if (reason == "disconnect" and
+                            plaid_mod.status_kind(it["status"]) == "gone"):
+                        reason = "plaid-gone"
                 else:
                     release_failed = True
                     note = (f"Plaid didn't confirm the release "
@@ -338,8 +391,8 @@ def disconnect_item(conn, item_id: str, *,
             "archived_reason=CASE WHEN COALESCE(status,'') != 'archived' "
             "THEN %s ELSE archived_reason END, "
             "archived_at=COALESCE(archived_at, now()) "
-            "WHERE aggregator='simplefin-org' AND id LIKE %s",
-            (BRIDGE_DISCONNECT, item_id + ":%"))
+            "WHERE aggregator='simplefin-org' AND starts_with(id, %s)",
+            (BRIDGE_DISCONNECT, item_id + ":"))
     return {"ok": True, "plaid_released": plaid_released,
             "release_failed": release_failed, "note": note,
             "aggregator": agg}
@@ -387,6 +440,13 @@ def release_fronted_movements(conn, txn_ids: list[str], actor: str) -> int:
     caller's pairing lock. Neither half is stopped on a business no
     longer active.
 
+    And a hand record taken to be an OPEN transfer among these rows
+    (nothing recorded on it) is told its transfer was deleted
+    (`cover_lost_at`): it goes on counting, and pairs only with an open
+    transfer — that one coming back, which is asked about — never as a
+    repeat of another transfer's record, which would leave that record
+    out. A delete moves no capital figure.
+
     FOR SHARE on the business orders this look against an archive
     committing at the same moment. Each removal is written to the activity
     log with what it was, so it is never silent (as
@@ -419,17 +479,26 @@ def release_fronted_movements(conn, txn_ids: list[str], actor: str) -> int:
     # here, before its live row goes
     kept = conn.execute(
         """SELECT m.*, e.name AS entity_name, t.removed AS row_removed,
-                  e.status AS entity_status
+                  e.status AS entity_status, t.amount AS txn_amount,
+                  t.date AS txn_date
              FROM equity_movement m
              JOIN transactions t ON t.id = m.txn_id
              JOIN business_entity e ON e.id = m.entity_id
             WHERE m.txn_id = ANY(%s)
             ORDER BY m.created_at, m.id
               FOR UPDATE OF m FOR SHARE OF e""", (ids,)).fetchall()
-    left_out = _left_out_of_a_waiting_pair(conn, [
+    left_out, lost_cover = _pairs_a_delete_ends(conn, [
         r for r in kept if not r["row_removed"]
         and r["entity_status"] == "active"
-        and r["kind"] in ("contribution", "draw", "distribution")])
+        and r["kind"] in ("contribution", "draw", "distribution")],
+        _open_owner_rows(conn, ids))
+    if lost_cover:
+        # a hand record taken to be one of these open transfers waits for
+        # it: it never reads as a repeat of another transfer's record
+        conn.execute(
+            "UPDATE equity_movement SET cover_lost_at = now()"
+            " WHERE id::text = ANY(%s) AND txn_id IS NULL",
+            (sorted(lost_cover),))
     stopped_here = conn.execute(
         """UPDATE equity_movement m
               SET txn_id = NULL, stopped_at = now()
@@ -449,29 +518,93 @@ def release_fronted_movements(conn, txn_ids: list[str], actor: str) -> int:
     return len(rows)
 
 
-def _left_out_of_a_waiting_pair(conn, linked: list[dict]) -> dict[str, str]:
-    """For `linked` (movements on live rows about to be deleted): {id:
-    the transfer's id} of the half capital leaves out in each repeats pair nobody has
-    answered whose transfer's record is one of them — that record, or
-    the hand record when that record is a confirmed answer. A pair whose
-    hand record is already stopped gives none. A business's history is
-    read only when it holds a hand record, not stopped, that could be
-    the other half."""
+def _open_owner_rows(conn, ids: list[str]) -> list[dict]:
+    """The live rows among `ids` with no movement linked, each with the
+    active business whose books hold it (`entity_id`) and its
+    `txn_amount` and `txn_date`: the transfers a hand record may be taken
+    to be (books.cover_owner_transfers). Which of them are owner transfers
+    the pairing itself decides."""
+    return conn.execute(
+        """SELECT t.id AS txn_id, t.amount AS txn_amount,
+                  t.date AS txn_date, e.id AS entity_id
+             FROM transactions t
+             LEFT JOIN accounts a ON a.id = t.account_id
+             JOIN business_entity e
+               ON e.id = COALESCE(t.entity_id, a.entity_id)
+            WHERE t.id = ANY(%s) AND t.removed = 0 AND t.amount <> 0
+              AND e.status = 'active'
+              AND NOT EXISTS (SELECT 1 FROM equity_movement m
+                               WHERE m.txn_id = t.id)""",
+        (ids,)).fetchall()
+
+
+def _pairs_a_delete_ends(conn, linked: list[dict], open_rows: list[dict]
+                         ) -> tuple[dict[str, str], set[str]]:
+    """What a delete of these rows ends in the pairing, read before they
+    go: (left_out, lost_cover).
+
+    `linked` are movements on live rows about to be deleted. left_out is
+    {id: the transfer's id} of the half capital leaves out in each
+    repeats pair nobody has answered whose transfer's record is one of
+    them — that record, or the hand record when that record is a
+    confirmed answer. A pair whose hand record is already stopped gives
+    none.
+
+    `open_rows` are the live rows about to be deleted that no movement
+    sits on (_open_owner_rows). lost_cover is the ids of the hand
+    records, not stopped and not already waiting, taken to be one of
+    them: each waits for its transfer to return
+    (equity_movement.cover_lost_at), so it never reads as a repeat of
+    another transfer's record and leaves that one out.
+
+    A business's history is read once, and only when it holds a hand
+    record that could be the other half of one of these: of the amount
+    of one of these transfers to the cent, dated within
+    books.OWNER_COVER_DAYS of it — the pairing's own conditions, so no
+    pair is missed. The read runs under the pairing lock every
+    owner-transfer writer waits on; most deletes skip it."""
     from ..engine import books
-    out: dict[str, str] = {}
-    for ent in sorted({str(r["entity_id"]) for r in linked}):
-        counting = {m["id"] for m in books.pairable_movements(conn, ent)
-                    if m["stopped_at"] is None}
-        if not counting:
+    left_out: dict[str, str] = {}
+    lost: set[str] = set()
+    for ent in sorted({str(r["entity_id"]) for r in linked}
+                      | {str(r["entity_id"]) for r in open_rows}):
+        mine = [r for r in linked if str(r["entity_id"]) == ent]
+        gone = [r for r in open_rows if str(r["entity_id"]) == ent]
+        hands = [m for m in books.pairable_movements(conn, ent)
+                 if m["stopped_at"] is None]
+        counting = {m["id"] for m in hands
+                    if any(_may_repeat(m, r) for r in mine)}
+        covering = {m["id"] for m in hands if m["cover_lost_at"] is None
+                    and any(_may_repeat(m, r) for r in gone)}
+        if not counting and not covering:
             continue
-        here = {str(r["id"]) for r in linked if str(r["entity_id"]) == ent}
+        here = {str(r["id"]) for r in mine}
+        doomed = {r["txn_id"] for r in gone}
         rows = books.entity_transactions(conn, ent, None)
         for hand, p in books.owner_pairing(rows).items():
             if (p["state"] == "repeats" and hand in counting
                     and p["recorded_id"] in here):
-                out[hand if p["recorded_confirmed"]
-                    else p["recorded_id"]] = p["txn_id"]
-    return out
+                left_out[hand if p["recorded_confirmed"]
+                         else p["recorded_id"]] = p["txn_id"]
+            elif (p["state"] == "covers" and hand in covering
+                    and p["txn_id"] in doomed):
+                lost.add(hand)
+    return left_out, lost
+
+
+def _may_repeat(hand: dict, linked: dict) -> bool:
+    """Could hand record `hand` be paired with the transfer `linked` (a
+    movement read with its row's `txn_amount` and `txn_date`) sits on?
+    The pairing's amount and date conditions (books.cover_owner_transfers);
+    the direction is left to the pairing itself."""
+    from ..engine import books
+    if linked.get("txn_amount") is None or linked.get("txn_date") is None:
+        return True
+    if (round(abs(float(hand["amount"])) * 100)
+            != round(abs(float(linked["txn_amount"])) * 100)):
+        return False
+    return (abs((linked["txn_date"] - hand["date"]).days)
+            <= books.OWNER_COVER_DAYS)
 
 
 def release_matched_receipts(conn, txn_ids: list[str]) -> int:
@@ -621,6 +754,17 @@ def _purge_account_data_locked(conn, account_id: str,
                 "crypto_holdings": n_crypto, "kept_transactions": len(keep),
                 "kept_archived": len(archived),
                 "note": note + " The account stays to hold them."}
+    # The bridge may go on sending an account deleted here, and may one day
+    # name its bank differently, so the disconnected bank's row, which is
+    # what keeps it out, remembers the account by its id (see
+    # simplefin._children).
+    conn.execute(
+        "UPDATE items i SET raw = CASE WHEN jsonb_typeof(i.raw) = 'object' "
+        "THEN i.raw ELSE '{}'::jsonb END || jsonb_build_object(%s::text, "
+        "CASE WHEN jsonb_typeof(i.raw->%s) = 'array' THEN i.raw->%s "
+        "ELSE '[]'::jsonb END || to_jsonb(a.id)) FROM accounts a "
+        "WHERE a.id=%s AND i.id=a.item_id AND i.aggregator='simplefin-org'",
+        (DELETED_ACCOUNTS_KEY,) * 3 + (account_id,))
     conn.execute("DELETE FROM account_links WHERE account_id=%s", (account_id,))
     # budget excluded list may name this account — scrub it. Under the row
     # lock: this is a load-modify-save on the settings blob, and a
@@ -732,10 +876,14 @@ def purge_item_accounts(conn, item_id: str,
 
 def item_account_ids(conn, item_id: str) -> list[str]:
     """Every account under an item, a SimpleFIN bridge's children
-    included."""
+    included. The id is matched as text, never as a LIKE pattern, here and
+    at every other place that looks for a bridge's children: an archive
+    brings item ids as they were written, and one holding a wildcard would
+    otherwise name other banks' accounts for deletion."""
     return [r["id"] for r in conn.execute(
-        "SELECT id FROM accounts WHERE item_id=%s OR item_id LIKE %s",
-        (item_id, item_id + ":%")).fetchall()]
+        "SELECT id FROM accounts WHERE item_id=%s "
+        "OR starts_with(item_id, %s)",
+        (item_id, item_id + ":")).fetchall()]
 
 
 def _purge_item_accounts_locked(conn, item_id: str,
@@ -757,9 +905,10 @@ def _purge_item_accounts_locked(conn, item_id: str,
             totals["kept_archived"]) + " The accounts holding them stay.")
     # drop empty child items (bridge itself stays archived for audit)
     conn.execute(
-        "DELETE FROM items WHERE aggregator='simplefin-org' AND id LIKE %s "
+        "DELETE FROM items WHERE aggregator='simplefin-org' "
+        "AND starts_with(id, %s) "
         "AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.item_id=items.id)",
-        (item_id + ":%",))
+        (item_id + ":",))
     # A purged SimpleFIN bank keeps its archived row: it is the tombstone
     # every pull skips, and without it the bridge, which still carries the
     # bank, would bring it back as new and deep-pull the history the owner
@@ -804,6 +953,20 @@ def _finite_or_none(v, account_id: str) -> float | None:
     return n
 
 
+# The fields of an account's raw record that hold a name a bank wrote
+RAW_NAME_KEYS = ("name", "official_name", "nickname")
+
+
+def _cut_raw_names(raw, least: int = 8):
+    """An account's raw record with a full number in one of its names cut
+    as the account's own name is (card_number.cut_bank_name)."""
+    if not isinstance(raw, dict):
+        return raw
+    return {k: card_number.cut_bank_name(v, least) if k in RAW_NAME_KEYS
+            else v
+            for k, v in raw.items()}
+
+
 def upsert_accounts(conn, item_id: str, accounts: list[Account]) -> None:
     # Every aggregator's accounts arrive here, and accounts.id refuses a
     # comma: an id holding one is stored under the name the rename
@@ -813,6 +976,11 @@ def upsert_accounts(conn, item_id: str, accounts: list[Account]) -> None:
     renamed: dict[str, str] = {}
     for a in accounts:
         a = _without_nul(a)
+        # A bank puts the account number in the name ("Checking
+        # (000123456789)"). The name is on every page and in every export,
+        # so it keeps the last four; the adapter has read its mask from the
+        # whole name already.
+        name = card_number.cut_bank_name(a.name)
         aid = stored_account_id(conn, a.id, renamed)
         # a balance is a finite number or unknown: NaN or infinity from a
         # feed would be stored, and then every reply carrying the account
@@ -842,8 +1010,8 @@ def upsert_accounts(conn, item_id: str, accounts: list[Account]) -> None:
                                           ELSE EXCLUDED.balance_available END,
                    currency=EXCLUDED.currency, updated_at=now(),
                    raw=EXCLUDED.raw""",
-            (aid, item_id, a.name, a.type, a.subtype, a.mask,
-             cur_bal, avail_bal, a.currency, jsonb(a.raw)))
+            (aid, item_id, name, a.type, a.subtype, a.mask,
+             cur_bal, avail_bal, a.currency, jsonb(_cut_raw_names(a.raw))))
         # display_name deliberately untouched: a hand override is sync-proof
         # type/subtype untouched when type_user_set: the classification a
         # person set is sacred (same rule as category_override on
@@ -1173,7 +1341,8 @@ def enrichment_from_raw(raw: dict | None) -> dict:
     out["check_number"] = _s(raw.get("check_number"))
     out["payment_channel"] = _s(raw.get("payment_channel"))
     out["mcc"] = _s(raw.get("merchant_category_code"))
-    for c in raw.get("counterparties") or []:
+    cps = raw.get("counterparties")
+    for c in cps if isinstance(cps, list) else []:
         if isinstance(c, dict) and c.get("type") in ("payment_app", "payment_terminal"):
             out["payment_processor"] = _s(c.get("name"))
             break
@@ -1184,11 +1353,17 @@ def enrichment_from_raw(raw: dict | None) -> dict:
         out["location_address"] = _s(loc.get("address"))
         out["location_postal"] = _s(loc.get("postal_code"))
         out["location_store"] = _s(loc.get("store_number"))
-        for k in ("lat", "lon"):
+        for k, bound in (("lat", 90.0), ("lon", 180.0)):
             try:
-                out[f"location_{k}"] = float(loc[k]) if loc.get(k) is not None else None
+                v = float(loc[k]) if loc.get(k) is not None else None
             except (TypeError, ValueError, OverflowError):
-                out[f"location_{k}"] = None
+                v = None
+            # "nan" and "1e999" are floats too, and no reply can carry one:
+            # a stored one fails every ledger page that lists the row. A
+            # figure off the globe is no coordinate either (the comparison
+            # is false for nan).
+            if v is not None and abs(v) <= bound:
+                out[f"location_{k}"] = v
     ad = _s(raw.get("authorized_date"))
     if ad:
         try:
@@ -1227,8 +1402,12 @@ _SET_ASIDE_REPEATED = """transactions.merchant_name_set_aside IS NOT NULL
          AND EXCLUDED.merchant_name IS NOT DISTINCT FROM
              transactions.merchant_name_set_aside"""
 MERCHANT_NAME_ASSIGNMENTS = (
+    # the stored value, not NULL: for a name the resolver set aside it IS
+    # NULL already, and for a row a person pinned to another payee
+    # (merchant_sql.PINNED) it is that payee's key, which a feed repeating
+    # itself must not take back
     ("merchant_name", "CASE WHEN " + _SET_ASIDE_REPEATED +
-     " THEN NULL ELSE EXCLUDED.merchant_name END"),
+     " THEN transactions.merchant_name ELSE EXCLUDED.merchant_name END"),
     ("merchant_name_set_aside", "CASE WHEN " + _SET_ASIDE_REPEATED +
      " THEN transactions.merchant_name_set_aside ELSE NULL END"),
     ("merchant_id", "CASE WHEN transactions.merchant_name_set_aside IS NOT NULL"
@@ -2073,11 +2252,19 @@ _UPSERT_ASSIGNMENTS = (
     # re-stamps who decided it; one that brings none keeps both
     ("category_source", "CASE WHEN EXCLUDED.category_primary IS NULL"
      " THEN transactions.category_source ELSE EXCLUDED.category_source END"),
+    # and so does the detail, which readers judge on its own (a card
+    # payment's keeps the row out of spending): one that belonged to
+    # another primary goes with it, even when the source names none now
+    ("category_detailed", "CASE WHEN EXCLUDED.category_primary"
+     " <> COALESCE(transactions.category_primary, '')"
+     " THEN EXCLUDED.category_detailed ELSE"
+     " COALESCE(EXCLUDED.category_detailed, transactions.category_detailed)"
+     " END"),
     *(_coalesced(c) for c in (
         "check_number", "payment_channel", "payment_processor",
         "location_city", "location_region", "location_address",
         "location_postal", "location_lat", "location_lon", "location_store",
-        "mcc", "authorized_date", "category_detailed", "category_plaid",
+        "mcc", "authorized_date", "category_plaid",
         "category_plaid_detailed", "category_plaid_confidence")),
     # a known card user stays when a re-sent row says nobody
     _coalesced("card_user"),
@@ -2137,7 +2324,10 @@ _UPSERT_SET = set_when_changed("transactions", _UPSERT_ASSIGNMENTS)
 
 def _write_rows(conn, txns: list[Transaction], hidden: set,
                 cards: set) -> int:
-    """Insert or refresh each row of a sync page; the count written."""
+    """Insert or refresh each row of a sync page; the count written. Each
+    is written under the shared merchant-identity lock, taken by its own
+    statement: no charge changes its name while a rename runs."""
+    from ..engine import merchant_identity
     n = 0
     seen: set[tuple[str, str]] = set()
     for t in txns:
@@ -2253,7 +2443,10 @@ def _write_rows(conn, txns: list[Transaction], hidden: set,
                    location_address, location_postal, location_lat,
                    location_lon, location_store, mcc, authorized_date,
                    card_user)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                       -- 0 (live), once the lock is held
+                       CASE WHEN """ + merchant_identity.SHARED_IDENTITY_LOCK
+            + """ IS NULL THEN 0 ELSE 0 END,%s,
                        %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (tenant_id, id) DO UPDATE """ + _UPSERT_SET,
             (t.id, t.account_id, t.date, t.amount, line, merchant, outlet,
@@ -2550,6 +2743,17 @@ def _settle_pendings(conn, links: list[tuple[str, str]]) -> None:
             except Exception:                                # noqa: BLE001
                 log.warning("pending→posted unmatch carry failed for %s",
                             list(zip(c_old, c_new)), exc_info=True)
+            # What the posted row took is its own now. A copy left on the
+            # hold would be read as not yet carried — by the nightly sweep,
+            # and by this settlement when the feed sends the charge again —
+            # and would undo what a person clears on the posted row.
+            try:
+                with conn.transaction():
+                    from .reanchor import let_go_of_taken
+                    let_go_of_taken(conn, c_new, c_old)
+            except Exception:                                # noqa: BLE001
+                log.warning("pending→posted copies not cleared for %s",
+                            list(zip(c_old, c_new)), exc_info=True)
 
 
 # On a file-import row a script token pushed: the overlap guard lets it
@@ -2620,7 +2824,42 @@ class FileRowCount:
         return len(added), len(self.before.keys() - added)
 
 
+class FileReading:
+    """The rows a file importer hands to the write while one of these is
+    open (reading_file). With `keep` false nothing is written: the import
+    is run only to be read."""
+
+    def __init__(self, keep: bool):
+        self.keep = keep
+        self.rows: list[Transaction] = []
+
+
+_READING: contextvars.ContextVar[FileReading | None] = contextvars.ContextVar(
+    "oikonome_file_reading", default=None)
+
+
+@contextlib.contextmanager
+def reading_file(*, keep: bool):
+    reading = FileReading(keep)
+    token = _READING.set(reading)
+    try:
+        yield reading
+    finally:
+        _READING.reset(token)
+
+
+def only_reading() -> bool:
+    """Whether an importer is being run for its rows alone."""
+    reading = _READING.get()
+    return reading is not None and not reading.keep
+
+
 def upsert_transactions(conn, txns: list[Transaction]) -> int:
+    reading = _READING.get()
+    if reading is not None:
+        reading.rows += txns
+        if not reading.keep:
+            return 0
     # every aggregator (plaid per page, mx and simplefin whole-pull) and
     # every importer funnels through here — the one place a generous
     # ceiling covers a hostile provider payload (a tenant-supplied
@@ -2648,6 +2887,11 @@ def upsert_transactions(conn, txns: list[Transaction]) -> int:
     # room its charge has left (web.data.settle_pairs)
     from ..web.data import returning_paired
     was_off = returning_paired(conn, [t.id for t in txns])
+    # the bank line and name each stored charge has now, before this write
+    # may correct them; in a caller's transaction, also what the resolver
+    # locks beyond the rows (merchant_identity.before_feed)
+    from ..engine import merchant_identity
+    before = merchant_identity.before_feed(conn, [t.id for t in txns])
     hidden = hidden_account_ids(conn)
     cards = credit_account_ids(conn)
     links = [(t.id, t.raw.get("pending_transaction_id")) for t in txns
@@ -2673,11 +2917,16 @@ def upsert_transactions(conn, txns: list[Transaction]) -> int:
         # take them mid-page, after transaction rows, the reverse of the
         # classify doors), then the rows themselves.
         from ..web.data import _settle_pairs_locked
-        from .reanchor import hold_pairing_and_people_locks
+        from .reanchor import (hold_pairing_and_people_locks,
+                               hold_pairing_lock)
         with conn.transaction():
             # the people lock straight after pairing, before any row: the
             # settlement below carries holds' people onto their posted
             # rows, and a person's door holding the lock writes those rows
+            # (and between the two the shared identity lock the rows are
+            # written under, in its place in the order)
+            hold_pairing_lock(conn)
+            conn.execute("SELECT " + merchant_identity.SHARED_IDENTITY_LOCK)
             hold_pairing_and_people_locks(conn)
             conn.execute(
                 "SELECT 1 FROM accounts WHERE id = ANY(%s)"
@@ -2701,10 +2950,20 @@ def upsert_transactions(conn, txns: list[Transaction]) -> int:
     # resolver failure must never fail the sync (the nightly resolve is
     # the backstop).
     if txns:
+        # A person's answer about a charge's payee (specs/payee-answers.md)
+        # first: a feed that restated a name un-pinned the row in the
+        # upsert above, and one that has just restored the old name finds
+        # the answer holding again, so this same sync pins the row again,
+        # before the resolver reads it. One indexed lookup on the answers'
+        # key; best-effort for the resolver's reason.
         try:
-            from ..engine import merchant_identity
-            merchant_identity.resolve(conn, txn_ids=[t.id for t in txns],
-                                      only_unresolved=False)
+            from ..engine import payee_check
+            payee_check.apply(conn, txn_ids=[t.id for t in txns])
+        except Exception:                                # noqa: BLE001
+            log.warning("payee answers not applied", exc_info=True)
+        try:
+            merchant_identity.resolve_again(conn, [t.id for t in txns],
+                                            before)
         except Exception:                                # noqa: BLE001
             log.warning("merchant resolve skipped", exc_info=True)
         # a merchant this sync minted that looks like one the ledger already
@@ -3503,6 +3762,63 @@ def mask_manual_account_names(conn) -> int:
                               {"p": NUMBERED_NAME_PATTERN})
 
 
+# What a bank's own account name may still spell, for PostgreSQL: a number
+# of nine digits or more unbroken, or a card's layout in groups, in the
+# account's names or in those of its raw record (RAW_NAME_KEYS). Wider than
+# the cut (card_number.cut_bank_name), which decides. Eight digits are left
+# to the next pull: in a name already stored they are as likely a date, and
+# what this pass cuts nothing can bring back. An account whose connection is
+# gone (item_id NULL) was a bank's; a hand-made one is always on 'manual'.
+# A restore makes the same cut to what it lands (cut_archived_feed_names).
+_FEED_NAME_FIELDS = {"name": "name", "official_name": "official_name",
+                     **{f"raw.{k}": f"raw->>'{k}'" for k in RAW_NAME_KEYS}}
+FEED_NAMES_WHERE = "(item_id IS DISTINCT FROM 'manual' AND (" + " OR ".join(
+    f"({e}) ~ %(p)s" for e in _FEED_NAME_FIELDS.values()) + "))"
+FEED_NAME_PATTERN = card_number.BANK_NAME_SELECTOR
+
+
+def cut_archived_feed_names(name, official, raw) -> tuple:
+    """(name, official name, raw record) of a bank's account as a restore
+    lands them: cut as cut_feed_account_names cuts stored ones."""
+    return (card_number.cut_bank_name(name, least=9),
+            card_number.cut_bank_name(official, least=9),
+            _cut_raw_names(raw, least=9))
+
+
+def cut_feed_account_names(conn) -> int:
+    """Cut the numbers from the account names bank feeds stored before
+    upsert_accounts cut them: a feed's next pull cuts its own, but a
+    disconnected bank has no next pull. Runs from `oikonome migrate`.
+    Returns the names written.
+
+    One statement a field, however many accounts. Each name is written only
+    where it still is what was read, so a pull or a rename landing in
+    between is never overwritten. The raw record is changed inside the
+    database, one key at a time: read here and written back, a figure too
+    long for a double would come back as another figure."""
+    rows = conn.execute(
+        "SELECT id, " + ", ".join(f'{e} AS "{f}"' for f, e
+                                  in _FEED_NAME_FIELDS.items())
+        + " FROM accounts WHERE " + FEED_NAMES_WHERE,
+        {"p": FEED_NAME_PATTERN}).fetchall()
+    done = 0
+    for field, expr in _FEED_NAME_FIELDS.items():
+        cuts = [(r["id"], r[field], cut) for r in rows
+                if (cut := card_number.cut_bank_name(r[field], least=9))
+                != r[field]]
+        if not cuts:
+            continue
+        what = (f"raw = jsonb_set(a.raw, ARRAY['{field[4:]}'], "
+                "to_jsonb(v.new))" if field.startswith("raw.")
+                else f"{field} = v.new")
+        done += conn.execute(
+            f"UPDATE accounts a SET {what} FROM "
+            "unnest(%s::text[], %s::text[], %s::text[]) AS v(id, old, new) "
+            f"WHERE a.id = v.id AND a.{expr} = v.old",
+            [list(c) for c in zip(*cuts)]).rowcount
+    return done
+
+
 def _live_end(conn, account_id: str) -> str | None:
     """`account_id` if it is an account, else the account later moves
     took it to (the first in id order where a move branched); None when
@@ -4291,15 +4607,15 @@ SAME_EQUITY_ANSWER = (
 
 IMPORT_ID_PREFIXES = ("csv:", "ofx:", "qif:", "mint:", "ynab:",
                       "monarch:", "copilot:", "simplifi:", "pdf:")
-IMPORT_DEDUP_WINDOW_DAYS = 3
 
 
 # token/conflict rules shared with the import-side matcher (sync.dedup):
 # substantive tokens only (stopwords/digits filtered), and a same-day
 # no-overlap match is refused when both sides carry conflicting merchant
 # tokens (two different $4.50 purchases on one day are not dupes)
-from .dedup import _distinct_names as _name_conflict  # noqa: E402
 from .dedup import _tokens as _name_tokens  # noqa: E402
+from .dedup import (LONE_DAYS, SCAN_CEILING, Cover, is_lone,  # noqa: E402
+                    may_drift, pair_rows, read_cover)
 
 
 class ImportOverlapGuard:
@@ -4311,13 +4627,17 @@ class ImportOverlapGuard:
     same-day matching from eating rows whose names conflict outright).
     Matches are CONSUMED — one
     import row suppresses at most one aggregator row per sync run, so two
-    genuine same-amount charges survive.
+    genuine same-amount charges survive. A page is matched as a whole, a
+    row's own day first, and a match on another day needs the file to
+    cover the feed row's day or the charge to stand alone
+    (`dedup.may_drift`): the feed never sends a
+    row set aside again, so a new charge taken for a copy is lost.
 
     Only per run. A later sync offers every file row again, which is what
     lets a feed that re-sends its window, or settles a pending row under a
     new id, keep finding the file row that already represents the charge.
     The price is that a genuine same-amount charge at the same shop inside
-    the import window, arriving on a later sync, is also taken as covered."""
+    the file's days, arriving on a later sync, is also taken as covered."""
 
     def __init__(self, conn):
         # NB: matching is deliberately
@@ -4337,7 +4657,10 @@ class ImportOverlapGuard:
         # every pull of every feed item — hourly, for each — to match a few
         # days of new charges. Nothing is read until a page brings rows.
         self._conn = conn
-        self._by_cents: dict[int, list[dict]] = defaultdict(list)
+        self._by_cell: dict[tuple[int, dt.date], list[dict]] = (
+            defaultdict(list))
+        # what each file account's imports cover, read when first asked
+        self._covers: dict[str, Cover] = {}
         # the one contiguous date span already read; a later page only
         # reads what lies outside it, so a row consumed on an earlier page
         # is never offered again by a re-read
@@ -4348,14 +4671,14 @@ class ImportOverlapGuard:
 
     def load_for(self, txns) -> None:
         """Make sure every file row that could match one of `txns` (the
-        same amount within ±IMPORT_DEDUP_WINDOW_DAYS of its date) is
-        indexed. Called before matching a page; `match` calls it for a
+        same amount within ±dedup.WINDOW_DAYS of its date), or tell
+        whether it is one of a run (LONE_DAYS), is indexed. Called before matching a page; `match` calls it for a
         single row too, so a caller that never does still gets the right
         answer."""
         dates = [t.date for t in txns if getattr(t, "date", None) is not None]
         if not dates:
             return
-        slack = dt.timedelta(days=IMPORT_DEDUP_WINDOW_DAYS)
+        slack = dt.timedelta(days=LONE_DAYS)
         lo, hi = min(dates) - slack, max(dates) + slack
         if self._lo is None:
             self._read(lo, hi)
@@ -4371,7 +4694,7 @@ class ImportOverlapGuard:
     def _read(self, lo: dt.date, hi: dt.date) -> None:
         clauses = " OR ".join("t.id LIKE %s" for _ in IMPORT_ID_PREFIXES)
         rows = self._conn.execute(
-            "SELECT t.id, t.date, t.amount, t.name, t.merchant_name,"
+            "SELECT t.id, t.account_id, t.date, t.amount, t.name, t.merchant_name,"
             # read type-safely: a row restored or mirrored from elsewhere
             # may still carry a text value under the key, and a cast error
             # here would fail every feed sync whose window covers it
@@ -4391,8 +4714,8 @@ class ImportOverlapGuard:
             # a token-pushed row with no link group can stand in for nothing
             if r["pushed"] and r["group_id"] is None:
                 continue
-            self._by_cents[round(r["amount"] * 100)].append(
-                {"id": r["id"], "date": r["date"],
+            self._by_cell[(round(r["amount"] * 100), r["date"])].append(
+                {"id": r["id"], "account": r["account_id"], "used": False,
                  "group": r["group_id"] if r["pushed"] else None,
                  "tokens": _name_tokens(r["name"], r["merchant_name"])})
 
@@ -4408,7 +4731,7 @@ class ImportOverlapGuard:
     @property
     def empty(self) -> bool:
         """No file row inside what has been read so far."""
-        return not any(self._by_cents.values())
+        return not self._by_cell
 
     def covers(self, t: Transaction) -> bool:
         """True (and the matched import row is consumed) when a file-import
@@ -4418,42 +4741,58 @@ class ImportOverlapGuard:
     def match(self, t: Transaction) -> str | None:
         """The id of the file-import row that represents this incoming
         aggregator transaction (consumed for this run), or None."""
-        if t.date is None or t.amount is None:
-            return None
-        self.load_for([t])
+        return self.match_all([t])[0]
+
+    def match_all(self, txns) -> list[str | None]:
+        """`match` for one page of rows, decided together."""
+        out: list[str | None] = [None] * len(txns)
+        self.load_for(txns)
         if self.empty:
-            return None
-        # an amount that is not a real sum matches nothing here; the
-        # upsert after this refuses the row with a logged reason
-        try:
-            cents = round(float(t.amount) * 100)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        cands = self._by_cents.get(cents)
-        if not cands:
-            return None
-        toks = _name_tokens(t.name, t.merchant_name)
-        best = None                      # (rank, candidate); lower rank wins
-        for c in cands:
-            gap = abs((c["date"] - t.date).days)
-            if gap > IMPORT_DEDUP_WINDOW_DAYS:
+            return out
+        at, rows = [], []
+        batch: dict[tuple, list[int]] = defaultdict(list)
+        for i, t in enumerate(txns):
+            if t.date is None or t.amount is None:
                 continue
+            # an amount that is not a real sum matches nothing here; the
+            # upsert after this refuses the row with a logged reason
+            try:
+                cents = round(float(t.amount) * 100)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            batch[(t.account_id, cents, t.date)].append(len(rows))
+            at.append(i)
+            rows.append((cents, t.date,
+                         _name_tokens(t.name, t.merchant_name)))
+
+        def allowed(i, c):
             # see TOKEN_PUSHED_KEY: only beside an account linked to it
-            if c.get("group") is not None and (
-                    self._group_of(t.account_id) != c["group"]):
-                continue
-            if toks & c["tokens"]:
-                rank = (0, gap)          # name overlap: best, nearest date
-            elif gap == 0 and not _name_conflict(toks, c["tokens"]):
-                rank = (1, 0)            # same-day exact amount, no evidence
-            else:
-                continue
-            if best is None or rank < best[0]:
-                best = (rank, c)
-        if best is None:
-            return None
-        cands.remove(best[1])            # one-to-one: consume the import row
-        return best[1]["id"]
+            return c["group"] is None or (
+                self._group_of(txns[at[i]].account_id) == c["group"])
+
+        def drift_ok(i, c, _day):
+            cents, day, toks = rows[i]
+            acct = txns[at[i]].account_id
+            if c["account"] not in self._covers:
+                self._covers[c["account"]] = read_cover(
+                    self._conn, c["account"], files_only=True)
+            return may_drift(
+                self._covers[c["account"]], day,
+                lambda: is_lone(day, lambda d: (
+                    x["account"] == c["account"] and toks & x["tokens"]
+                    for x in self._by_cell.get((cents, d), ())),
+                    SCAN_CEILING),
+                lambda: is_lone(day, lambda d: (
+                    toks & rows[j][2]
+                    for j in batch.get((acct, cents, d), ())),
+                    SCAN_CEILING))
+
+        for i, c in zip(at, pair_rows(
+                rows, lambda cents, d: self._by_cell.get((cents, d), ()),
+                drift_ok, SCAN_CEILING, allowed)):
+            if c is not None:
+                out[i] = c["id"]
+        return out
 
 
 # On a file-import row: the note that a bank feed set one of its own rows
@@ -4728,8 +5067,10 @@ def filter_import_duplicates(conn, txns: list[Transaction],
         ([t.id for t in txns],)).fetchall()}
     kept, dropped = [], []
     by_file_row: dict[str, list[str]] = defaultdict(list)
+    new = [t for t in txns if t.id not in existing]
+    stands_in = {id(t): fid for t, fid in zip(new, guard.match_all(new))}
     for t in txns:
-        stand_in = guard.match(t) if t.id not in existing else None
+        stand_in = stands_in.get(id(t))
         if stand_in is not None:
             dropped.append(t)
             by_file_row[stand_in].append(t.account_id)

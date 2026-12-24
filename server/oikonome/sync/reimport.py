@@ -12,12 +12,17 @@ way, or once in each year.
 The repair here is deliberately narrow. The earlier id is recomputed
 exactly (never guessed from content), the stored row must be proved to be
 the same printed line, and the row is then RE-KEYED to the new id
-(adopt._rewrite_txn_id: the row and everything pointing at it move, the
+(adopt.rewrite_txn_ids: the row and everything pointing at it move, the
 old id stops existing). Keeping the old id instead would leave it on a
 corrected row while it is also the new-rule id of a real, different line
 — a refund and a purchase of one amount on one day, or last year's
 January line — and a later file holding that line would upsert onto the
 corrected row and overwrite it.
+
+One reading is not repaired by a re-key: a statement name an earlier PDF
+library spaced differently (pdfimport._adopt_respelled) leaves the stored
+row where it is, name and id together, unless the spacing had also
+changed its sign.
 
 Where an earlier re-import already added the corrected row beside the old
 one, the old one is retired onto it (adopt._retire_twin), carrying every
@@ -27,8 +32,10 @@ note, receipt and override across.
 from __future__ import annotations
 
 import json
+from collections import deque
 
-from .base import STOOD_IN_KEY, held_forms, mask_file_raw
+from .base import (STOOD_IN_KEY, file_id_pattern, held_forms,
+                   mask_file_raw)
 
 
 def _cents(x) -> int | None:
@@ -109,6 +116,52 @@ def stored(conn, account_id: str, ids) -> dict[str, dict]:
             for asked, real in held.items() if real in rows}
 
 
+# How many of a file's lines have their stored rows in memory at once while
+# the two are compared (see _stored_by_line)
+COMPARED_AT_ONCE = 25
+
+
+def _stored_by_line(conn, account_id: str, lines):
+    """Yield (line, stored rows) for each (line, earlier ids, its own ids)
+    of `lines`, in order, passing over a line none of whose earlier ids is
+    stored. The rows are what `stored` gives for both kinds of id.
+
+    They are read a few lines at a time and let go of before the next ones:
+    a stored row carries its whole source row, and all of a wide file's rows
+    decoded at once weigh several times the file, on top of the file being
+    imported. Which ids are stored at all is asked first, for ids only, so a
+    file no earlier reading touched reads no row."""
+    lines = list(lines)
+    held = held_forms(conn, [i for _, earlier, _ in lines for i in earlier],
+                      account_id)
+    lines = [(line, [i for i in earlier if i in held], own)
+             for line, earlier, own in lines
+             if any(i in held for i in earlier)]
+    for at in range(0, len(lines), COMPARED_AT_ONCE):
+        part = lines[at:at + COMPARED_AT_ONCE]
+        have = stored(conn, account_id,
+                      [i for _, earlier, own in part
+                       for i in (*earlier, *own)])
+        for line, _, _ in part:
+            yield line, have
+
+
+def file_rows_on(conn, account_id: str, prefix: str, dates) -> list[dict]:
+    """Every row importer `prefix` holds on `account_id` on any of `dates`,
+    live rows first: what a line whose id finds nothing can be compared
+    with by content."""
+    dates = sorted(set(dates))
+    if not dates:
+        return []
+    return [dict(r) for r in conn.execute(
+        "SELECT id, date, amount, name, raw->>'line' AS line"
+        "  FROM transactions"
+        " WHERE account_id = %s AND id ~ %s AND date = ANY(%s)"
+        " ORDER BY removed, id",
+        (account_id, file_id_pattern(prefix, plain=True),
+         dates)).fetchall()]
+
+
 def same_file_batches(conn, account_id: str, source: str,
                       unchanged_ids) -> set[str]:
     """The batches that imported this same file before: every `source`
@@ -148,6 +201,58 @@ def retirable(row) -> bool:
             and not (isinstance(raw, dict) and STOOD_IN_KEY in raw))
 
 
+def _landable(conn, moves: list[tuple[str, str]]
+              ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """The moves that can land, as (onto a free id, onto an id another of
+    them leaves). Every place a move can use is found by walking back from
+    the free ids: the row leaving `o` for a free place frees `o`, which lets
+    the row bound for `o` move, and so on. A move whose target is held by a
+    row that stays, and rows that only wait on each other, are in neither."""
+    ids = sorted({x for m in moves for x in m})
+    stored_ids = {r["id"] for r in conn.execute(
+        "SELECT id FROM transactions WHERE id = ANY(%s)", (ids,)).fetchall()}
+    old_for: dict[str, str] = {}            # new id -> the row bound for it
+    seen: set[str] = set()
+    for o, n in moves:
+        if o in stored_ids and o not in seen and n not in old_for:
+            seen.add(o)
+            old_for[n] = o
+    first = [(o, n) for n, o in old_for.items() if n not in stored_ids]
+    after = []
+    freed = deque(o for o, _ in first)
+    while freed:
+        n = freed.popleft()
+        o = old_for.get(n)
+        if o is not None:
+            after.append((o, n))
+            freed.append(o)
+    return first, after
+
+
+def _rekey(conn, moves: list[tuple[str, str]]) -> int:
+    """Move every row of `moves` whose new id is or becomes free; how many.
+
+    A move costs a pass over the ledger, so they go in batches
+    (adopt.rewrite_txn_ids), which can only hold moves that do not touch
+    each other's ids. Identical lines numbered one later make a chain, each
+    bound for the id the next is leaving; the rows of a chain step aside
+    onto ids of their own first, so it is three batches however long it is.
+    One transaction: no reader and no failed import sees a row aside."""
+    from .adopt import rewrite_txn_ids
+    first, after = _landable(conn, moves)
+    if not after:
+        return sum(rewrite_txn_ids(conn, first))
+    with conn.transaction():
+        aside = [(o, n, f"moving:{n}") for o, n in after]
+        went = rewrite_txn_ids(conn, [(o, via) for o, _, via in aside])
+        done = sum(rewrite_txn_ids(conn, first))
+        back = [(via, n) for (_, n, via), ok in zip(aside, went) if ok]
+        if not all(rewrite_txn_ids(conn, back)):
+            raise RuntimeError("a re-imported row's new id was taken while "
+                               "the rows were being moved")
+    return done + len(back)
+
+
 def land(conn, moves: list[tuple[str, str]],
          retires: list[tuple[str, str]]) -> int:
     """Carry out re-keys (old id -> new id) and twin retirements (keep,
@@ -155,10 +260,9 @@ def land(conn, moves: list[tuple[str, str]],
 
     A re-key lands only on a free id, and one row's new id can be the id
     another row of the same file is moving off (two same-day lines of one
-    amount numbered differently by the two readings), so the moves are
-    repeated until none makes progress. A move whose target never frees
-    up is left undone, which is the state before this repair."""
-    from .adopt import _retire_twin, _rewrite_txn_id
+    amount numbered differently by the two readings). A move whose target
+    never frees up is left undone, which is the state before this repair."""
+    from .adopt import _retire_twin
     if not moves and not retires:
         return 0
     # the callers name a row by the id they recomputed for it; one re-id'd
@@ -167,14 +271,7 @@ def land(conn, moves: list[tuple[str, str]],
                       + [x for pair in retires for x in pair])
     moves = [(held.get(o, o), n) for o, n in moves]
     retires = [(held.get(k, k), held.get(x, x)) for k, x in retires]
-    done = 0
-    pending = list(moves)
-    while pending:
-        left = [(o, n) for o, n in pending if not _rewrite_txn_id(conn, o, n)]
-        done += len(pending) - len(left)
-        if len(left) == len(pending):
-            break
-        pending = left
+    done = _rekey(conn, moves) if moves else 0
     for keep, lose in retires:
         _retire_twin(conn, keep, lose)
         done += 1
@@ -235,13 +332,12 @@ def retire_absorbed(conn, account_id: str, prefix: str,
     every note, receipt and override across. An id in `taken` (a row of
     this file stands under it now) is never retired."""
     taken = set(taken)
-    ids = [c for *_, cands, _ in absorbed for c, _ in cands if c not in taken]
-    if not ids:
-        return 0
-    have = stored(conn, account_id, ids)
     used: set[str] = set()
     retires: list[tuple[str, str]] = []
-    for date, amount, names, cands, accept in absorbed:
+    for (date, amount, names, cands, accept), have in _stored_by_line(
+            conn, account_id,
+            ((entry, [c for c, _ in entry[3] if c not in taken], ())
+             for entry in absorbed)):
         for c, amt in cands:
             r = have.get(c)
             if (r is None or c in used or c in taken or not retirable(r)
@@ -296,17 +392,18 @@ def adopt_rule_change(conn, account_id: str, txns: list, old_of: list,
         cands.append(row)
     if not any(cands):
         return 0
-    have = stored(conn, account_id,
-                  [c for row in cands for c, _ in row]
-                  + [t.id for t in txns])
     new_of = {}
     for i, t in enumerate(txns):
         new_of.setdefault(t.id, i)
     claimed: set[str] = set()
     moves: list[tuple[str, str]] = []
     retires: list[tuple[str, str]] = []
-    for i, t in enumerate(txns):
-        for oid, amt in cands[i] if i < len(cands) else ():
+    for i, have in _stored_by_line(
+            conn, account_id,
+            ((i, [c for c, _ in row if c != t.id], (t.id,))
+             for i, (t, row) in enumerate(zip(txns, cands)))):
+        t = txns[i]
+        for oid, amt in cands[i]:
             r = have.get(oid)
             if r is None or oid == t.id or oid in claimed:
                 continue

@@ -33,9 +33,9 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from oikonome.auth import (device_tokens, email_revert, factor_reset,
-                           invites, posture, recovery, sessions,
-                           signup_reclaim)
+from oikonome.auth import (device_tokens, email_change, email_revert,
+                           factor_reset, invites, posture, recovery,
+                           sessions, signup_reclaim)
 from oikonome.auth import reset as reset_mod
 from oikonome.db import crypto, tenancy
 from oikonome.engine import budget
@@ -54,6 +54,7 @@ FOOTHOLD = {
     "factor_reset": P.RECOVERIES, "token": P.SCRIPT_TOKENS,
     "webhook": P.WEBHOOKS, "outbound": P.OUTBOUND, "sms": P.SMS,
     "invite": P.INVITES, "member": P.INVITES, "support": P.SUPPORT,
+    "email_request": P.EMAIL_REQUESTS,
 }
 
 # door -> (level, sheet closed, footholds closed beyond the level)
@@ -221,6 +222,15 @@ class EveryDoorClosesExactlyItsLevel(unittest.TestCase):
                     "endpoint, p256dh, auth, session_id) VALUES "
                     "(%s, %s, %s, 'k', 'a', %s)",
                     (uid, tid, p["own_push"], sid))
+            # a login-address change waiting for its new mailbox, asked for
+            # from the caller's own session: the one foothold a sweep of
+            # the OTHER sessions cannot reach
+            asked_by = sid or admin.execute(
+                "SELECT id FROM sessions WHERE token_hash=%s",
+                (p["session"],)).fetchone()["id"]
+            p["email_request"] = email_change.request(
+                admin, uid, email, f"to-{uuid.uuid4().hex[:8]}@example.dev",
+                session_id=asked_by)
             admin.commit()
             p["reset_link"] = reset_mod.create_reset(admin, uid)
             factor_reset.request(admin, uid)
@@ -279,6 +289,8 @@ class EveryDoorClosesExactlyItsLevel(unittest.TestCase):
                 "reset_link": reset_mod.lookup_reset(
                     admin, p["reset_link"]) is None,
                 "factor_reset": factor_reset.pending(admin, uid) is None,
+                "email_request": email_change.lookup(
+                    admin, p["email_request"]) is None,
                 "invite": one("SELECT 1 FROM invites WHERE token_hash=%s",
                               invites._h(p["invite"])) is None,
                 "sheet": one("SELECT 1 FROM recovery_codes WHERE user_id=%s "
@@ -552,7 +564,8 @@ class EveryLevelIsATableRow(unittest.TestCase):
     def test_routine_sheet_is_sign_in_only(self):
         # a routine regenerate stops at sign-in
         self.assertEqual(P.LEVELS[P.SHEET], {
-            P.SESSIONS, P.DEVICES, P.MINT_TICKETS, P.PUSH, P.RECOVERIES})
+            P.SESSIONS, P.DEVICES, P.MINT_TICKETS, P.PUSH, P.RECOVERIES,
+            P.EMAIL_REQUESTS})
 
     def test_a_level_that_touches_the_sheet_needs_a_batch(self):
         # Without a batch a CREDENTIAL rotation could neither void the

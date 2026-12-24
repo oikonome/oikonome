@@ -58,19 +58,46 @@ class RestoredDescriptorsAreClampedTests(unittest.TestCase):
 
     def test_a_crafted_cell_lands_cut_to_length_and_the_row_still_lands(self):
         huge = "juniper " * 40_000
+        # The feed's name sits in one of two cells, never both: both filled
+        # is a charge a person's answer pinned to another payee, and with
+        # no answer in the archive the restore puts the feed's name back
+        # (specs/payee-answers.md). So each cell is crafted on its own row.
         restore.restore_zip(self.conn, _zip([
             {"id": "crafted", "account_id": "chk", "date": str(TODAY),
              "amount": "12.00", "name": huge, "merchant_name": huge,
-             "merchant_outlet": huge, "merchant_name_set_aside": huge,
-             "location_city": huge, "check_number": huge}]))
+             "merchant_outlet": huge,
+             "location_city": huge, "check_number": huge},
+            {"id": "crafted-aside", "account_id": "chk", "date": str(TODAY),
+             "amount": "13.00", "name": "JUNIPERS MKT",
+             "merchant_name_set_aside": huge}]))
         row = self.conn.execute(
             "SELECT name, merchant_name, merchant_outlet, location_city, "
-            "       check_number, merchant_name_set_aside AS aside "
+            "       check_number"
             "  FROM transactions WHERE id='crafted'").fetchone()
         self.assertIsNotNone(row, "the transaction was dropped, not clamped")
         for col in ("name", "merchant_name", "merchant_outlet",
-                    "location_city", "check_number", "aside"):
+                    "location_city", "check_number"):
             self.assertEqual(len(row[col]), restore.MAX_DESCRIPTOR, col)
+        aside = self.conn.execute(
+            "SELECT merchant_name_set_aside AS aside FROM transactions"
+            " WHERE id='crafted-aside'").fetchone()
+        self.assertIsNotNone(aside, "the transaction was dropped, not clamped")
+        self.assertEqual(len(aside["aside"]), restore.MAX_DESCRIPTOR)
+
+    def test_both_name_cells_crafted_on_one_row_still_land_cut(self):
+        huge = "juniper " * 40_000
+        restore.restore_zip(self.conn, _zip([
+            {"id": "crafted", "account_id": "chk", "date": str(TODAY),
+             "amount": "12.00", "name": "JUNIPERS MKT", "merchant_name": huge,
+             "merchant_name_set_aside": huge}]))
+        row = self.conn.execute(
+            "SELECT merchant_name, merchant_name_set_aside AS aside"
+            "  FROM transactions WHERE id='crafted'").fetchone()
+        self.assertIsNotNone(row, "the transaction was dropped, not clamped")
+        # no answer came with it: one cell holds the name, cut to length
+        self.assertEqual(
+            sorted(len(v) for v in (row["merchant_name"], row["aside"]) if v),
+            [restore.MAX_DESCRIPTOR])
 
     def test_an_honest_descriptor_is_returned_exactly(self):
         line = "JUNIPERS MKT 0917 RIVERTON"
@@ -142,6 +169,65 @@ class RestoredDescriptorsAreClampedTests(unittest.TestCase):
             got = self.conn.execute(
                 f"SELECT {col} AS v FROM {table}").fetchone()["v"]
             self.assertEqual(len(got), restore.MAX_DESCRIPTOR, table)
+
+    def test_a_crafted_summary_or_category_never_holds_the_daily_mail(self):
+        """The daily mail prints a store order's summary and the row's
+        category on the charge's line."""
+        import time
+
+        from oikonome.web import report
+
+        from .util import write_config
+        write_config(self.conn)
+        blank = "a" + " " * 1_000_000 + "b"
+
+        def member(rows):
+            s = io.StringIO()
+            w = csv.DictWriter(s, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+            return s.getvalue()
+        day = str(TODAY)
+        stores = {
+            "costco_receipts": [{"dedup_key": "cr-1", "date": day,
+                                 "amount": "12", "summary": blank}],
+            "costco_matches": [{"transaction_id": "t-c",
+                                "dedup_key": "cr-1"}],
+            "amazon_orders": [{"dedup_key": "az-1", "date": day,
+                               "amount": "13"}],
+            "amazon_matches": [{"transaction_id": "t-a",
+                                "dedup_key": "az-1"}],
+            "amazon_summaries": [{"dedup_key": "az-1", "summary": blank}]}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("accounts.csv", member([ACCT_ROW]))
+            z.writestr("transactions.csv", member([
+                {"id": i, "account_id": "chk", "date": day, "amount": amt,
+                 "name": name, "category_primary": blank,
+                 "category_detailed": blank, "category_plaid": blank,
+                 "category_plaid_detailed": blank}
+                for i, amt, name in (("t-c", "12", "WAREHOUSE STORE"),
+                                     ("t-a", "13", "ONLINE STORE"))]))
+            for name, rows in stores.items():
+                z.writestr(f"{name}.csv", member(rows))
+        restore.restore_zip(self.conn, buf.getvalue())
+        for table in ("costco_receipts", "amazon_summaries"):
+            got = self.conn.execute(
+                f"SELECT summary FROM {table}").fetchall()
+            self.assertEqual([len(r["summary"]) for r in got], [300], table)
+        for r in self.conn.execute(
+                "SELECT category_primary AS p, category_detailed AS d,"
+                " category_plaid AS a, category_plaid_detailed AS b,"
+                " category_source AS source FROM transactions").fetchall():
+            self.assertEqual([len(r[c]) for c in "pdab"],
+                             [restore.MAX_DESCRIPTOR] * 4)
+            self.assertEqual(r["source"], "plaid")
+        status = report.gather(self.conn, TODAY)
+        self.assertEqual(set(status["amazon_summaries"]), {"t-c", "t-a"})
+        at = time.thread_time()
+        _subject, plain, _html = report.build(status)
+        self.assertLess(time.thread_time() - at, 5.0)
+        self.assertEqual(plain.count("Store — a "), 2)
 
 
 if __name__ == "__main__":

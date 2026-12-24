@@ -24,6 +24,10 @@
     {
       "problem": "POST /api/business/paycheck-series reply.answer: now sends \"joint\" outside the set the old client knows",
       "reason": "installed web clients print the server's answer list; an older Android phone shows the first three answers (the two people and 'not wages'), which stay true, and every client passes the chosen value back as it is"
+    },
+    {
+      "problem": "GET /api/business/entities/{entity_id}/transactions reply.transactions[].role: now sends \"loan_in\" outside the set the old client knows",
+      "reason": "installed web clients ask only whether a row is a cost or money the owner put in, and phone clients do not read the role; a loan's proceeds are neither, so the row lists like any other money in"
     }
   ]
 }

@@ -71,8 +71,8 @@ export function savedAmount(text: string, what: string): number {
 
 /** A receipt's total, date and store as typed on a waiting receipt, ready
  *  for POST /api/receipts/{id}/details — or the reason it is not yet.
- *  The total is money in: positive, rounded to the cent ("$27.35",
- *  "1,204.5"). The date is a real calendar day, YYYY-MM-DD. The store is
+ *  The total is rounded to the cent ("$27.35", "1,204.5"), and negative
+ *  on a return slip ("-27.35", money back); never zero. The date is a real calendar day, YYYY-MM-DD. The store is
  *  optional, trimmed, 80 characters at most; blank sends "" (clears the
  *  store read off the slip), and none passed — or the `stored` one,
  *  untouched — sends none (keeps it). */
@@ -88,7 +88,7 @@ export function receiptDetailsDraft(total: string, date: string,
   // half the wrong way, so the product is squared up to four decimals
   // before the half is judged
   const cents = pyround(Number((n * 100).toFixed(4)));
-  if (cents <= 0) return { ok: false, error: "The total must be more than zero" };
+  if (cents === 0) return { ok: false, error: "The total can't be zero" };
   const d = (date ?? "").trim();
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d);
   const real = m && (() => {
@@ -546,7 +546,7 @@ export function rebaseNamedSave<T extends { name: string }>(
 export const WHOLE_LIST_KEYS = ["savings_goals", "custom_buckets",
                                 "income_scenarios", "email_schedule",
                                 "llm_backends", "llm_roles",
-                                "manual_assets"] as const;
+                                "manual_assets", "ss_estimates"] as const;
 
 /** What a second refusal tells the person: the screen now holds the
  *  stored copy, and their change did not land. */
@@ -591,7 +591,8 @@ const keyedRows = <T>(rows: unknown, key: (r: T) => string) => {
  *  everything the other device changed or added stands. Goals and buckets
  *  are identified by name, and so are hand-valued assets; scenarios by
  *  name compared as the server compares them (trimmed, any case); AI
- *  backends by id, and the AI routing per task; the email schedule per
+ *  backends by id, and the AI routing per task; the Social Security
+ *  estimates per claim age; the email schedule per
  *  cadence, and only the cadences this save names are sent, since the
  *  server keeps the ones a body leaves out. */
 export function remergeWholeList(
@@ -608,11 +609,11 @@ export function remergeWholeList(
     return Object.values(rebaseKeyed(keyedRows(mine, k), keyedRows(base, k),
                                      keyedRows(theirs, k)));
   }
-  if (key === "llm_roles") {
+  if (key === "llm_roles" || key === "ss_estimates") {
     const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v)
       ? v : {}) as Record<string, unknown>;
-    // one task's route is one field: a task re-routed or unrouted here
-    // moves, every other task keeps what is stored
+    // one task's route (one age's estimate) is one field: a task
+    // re-routed or unrouted here moves, every other keeps what is stored
     return mine && typeof mine === "object"
       ? rebaseFields(obj(mine), obj(base), obj(theirs)) : mine;
   }
@@ -837,6 +838,51 @@ export function noAnswer(e: unknown): boolean {
   return e instanceof Error && e.name === "Error"
     && e.message.startsWith("fetch failed: ")
     && !FETCH_ERROR_ANSWERED.test(e.message);
+}
+
+/** Whether a request may have been carried out although no answer came
+ *  back: the connection dropped, or the server restarted under it. A
+ *  refusal (a wrong code) is an answer, and so is the app's own 503: it
+ *  was too busy to begin and wrote nothing. The proxy's 503 for a server
+ *  that went away is marked `restarting` and is a lost one. */
+export function answerLost(e: unknown): boolean {
+  const status = failureStatus(e);
+  if (status === 503
+      && (e as { restarting?: unknown }).restarting !== true) return false;
+  return noAnswer(e) || (status ?? 0) >= 500;
+}
+
+/** What a door that replaces the recovery codes says when its answer was
+ *  lost: the codes are shown once, in that answer, so a plain failure would
+ *  leave someone keeping a sheet that no longer works. */
+export const SHEET_ANSWER_LOST =
+  "The server's answer didn't arrive, so this may have gone through. If it "
+  + "did, the recovery codes you saved no longer work and the new ones were "
+  + "never shown. Look at what this page says now, then press regenerate "
+  + "beside Recovery codes to get a set you can save.";
+
+/** The same for an account with no sheet yet, whose first factor this was:
+ *  nothing saved has stopped working, and the first codes went unseen. */
+export const FIRST_SHEET_ANSWER_LOST =
+  "The server's answer didn't arrive, so your second factor may already be "
+  + "set up without your recovery codes having been shown. If this page now "
+  + "says it is on, press regenerate beside Recovery codes to get a set to "
+  + "keep.";
+
+/** Whether the account has a recovery sheet a change would replace: codes
+ *  left on it, or a second factor (which had one, now used up). The server
+ *  sends the count as 0 for an account that never had any. */
+export function holdsSheet(
+  me: { totp_enabled?: boolean; recovery_codes_left?: number } | undefined,
+): boolean {
+  return !!me?.totp_enabled || (me?.recovery_codes_left ?? 0) > 0;
+}
+
+/** Which of the two fits the account as it was before the change. */
+export function sheetAnswerLost(
+  me: { totp_enabled?: boolean; recovery_codes_left?: number } | undefined,
+): string {
+  return holdsSheet(me) ? SHEET_ANSWER_LOST : FIRST_SHEET_ANSWER_LOST;
 }
 
 /** The server's own sentence in a refusal, or "" when it sent none: the
@@ -1327,14 +1373,17 @@ export function localDayOf(ts: string): string {
  *  Not while the account still has to enrol a second factor either: the
  *  server refuses every settings write until it has one, so an attempt
  *  then is spent on a certain refusal. Answering false keeps the attempt
- *  unspent, and the /api/me that follows enrolment says yes. */
+ *  unspent, and the /api/me that follows enrolment says yes.
+ *
+ *  Never once the owner chose "follow the instance" by hand either
+ *  (`timezone_declined`): that is a choice, not a zone still missing. */
 export function adoptsDeviceZone(m: {
   role: string; demo?: boolean; hosted?: boolean; needs_2fa?: boolean;
-  timezone?: string; timezone_source?: string;
+  timezone?: string; timezone_source?: string; timezone_declined?: boolean;
 } | undefined, device: string): boolean {
   if (!m || m.role !== "owner" || m.demo || !m.hosted) return false;
   if (m.needs_2fa) return false;
-  if (m.timezone_source !== "instance") return false;
+  if (m.timezone_source !== "instance" || m.timezone_declined) return false;
   if (!device || device === m.timezone) return false;
   return !/^(Etc\/|UTC$|GMT$|Universal$|Zulu$)/.test(device);
 }
@@ -1405,12 +1454,20 @@ export const isPlanOnlySavingsGoal = (r: {
   isPlanSavingsGoal(r.name) && !r.account_id && !(Number(r.target) > 0)
   && !r.target_date && !r.tokens.split(",").some((t) => t.trim() !== "");
 
+/** What each budget style does, one line each, by the same words on the
+ *  phone and the web: printed under the style switch. (mobile: pure.BUDGET_STYLE_LINES) */
+export const BUDGET_STYLE_LINES = {
+  one_number: "Income less bills and savings is the one figure to stay "
+    + "under.",
+  categories: "A budget for each kind of spending.",
+} as const;
+
 /** The planner's line under suggestions taken from under a month of
  *  history: how many days the figures come from, and that they were
  *  scaled to a month. Under the server's settled threshold
  *  (min_rate_days) the rate is a few days' own, so the line says to
  *  expect it to move.
- *  With no finished day of ledger at all it says to come back tomorrow.
+ *  With no finished day of ledger at all it says to type figures in.
  *  null when complete months stand behind the suggestions. Twin:
  *  historyBasisNote in mobile/src/lib/pure.ts. */
 export function historyBasisNote(s: {
@@ -1419,7 +1476,7 @@ export function historyBasisNote(s: {
 } | null | undefined): string | null {
   // not one finished day of ledger: the server offers no suggestion
   if (s?.not_enough_history)
-    return "Not enough history yet — come back tomorrow.";
+    return "No history yet — type your own figures.";
   if (!s || !s.history_scaled || !s.history_days) return null;
   const n = s.history_days;
   const head = `Based on ${n} day${n === 1 ? "" : "s"} of history — scaled to a month`;
@@ -1455,9 +1512,12 @@ export function droppedCredentialsNote(dropped: unknown): string | null {
   if (!Array.isArray(dropped)) return null;
   const says: [string, string][] = [
     ["ai_key", "The AI service's address changed, so its key was not "
-      + "kept. Enter it again under Settings → AI."],
+      + "kept. Enter it again under Settings → Advanced → AI."],
+    ["document_consent", "The AI service's address changed, so sending tax "
+      + "documents and checks to it is off. Allow it again under "
+      + "Settings → Advanced → AI."],
     ["mail_password", "The mail server changed, so its password was not "
-      + "kept. Enter it again under Settings → Email & Push."]];
+      + "kept. Enter it again under Settings → Advanced → Email server."]];
   const out = says.filter(([k]) => dropped.includes(k)).map(([, t]) => t);
   return out.length ? out.join(" ") : null;
 }
@@ -1706,3 +1766,212 @@ export function bizViewWithout<V extends {
            unflagged: [...done, row.id] };
 }
 // ---- end of the flagged-business unflag patch twin block ----
+
+// ---- budgets say what they count; food words in the category picker;
+// everyday shopping among the bill offers. Phone twin: the same names in mobile/src/lib/pure.ts; one test runs every case on both. ----
+
+/** The planner's button that adds a budget row, and what a new row asks. */
+export const BUDGET_ADD = "+ Add a budget";
+export const BUDGET_ASKS_PURCHASES = "Which purchases count here?";
+/** The card that edits what each budget counts, and its empty states. */
+export const BUDGET_COUNTS_TITLE = "What each budget counts";
+export const BUDGET_COUNTS_NONE = "No purchases count here yet";
+export const BUDGET_COUNTS_CHOOSE = "No purchases count here yet — choose ✎";
+
+/** Asked before the Food row is removed. With no Food figure, food
+ *  purchases are still counted — against a budget of nothing — so they
+ *  read as over, and the question says so. */
+export const FOOD_REMOVE_CONFIRM = "Remove the Food budget? Food and Drink "
+  + "purchases will then have no budget of their own and will show as "
+  + "over budget.";
+
+/** Why a save is refused: a budget ADDED here that names no purchases —
+ *  no category and no merchant — would collect nothing while its money
+ *  left Everything else. A budget already stored that way is kept as it
+ *  is (an older app or a restore made it) and is never refused here; its
+ *  row carries the warning instead (budgetCountsLine). null: nothing to
+ *  refuse. */
+export function newBudgetRefusal(rows: readonly {
+  name: string; isNew: boolean; purchases: number;
+}[]): string | null {
+  for (const r of rows) {
+    const name = r.name.trim();
+    if (r.isNew && name && r.purchases === 0)
+      return `Choose which purchases count in "${name}".`;
+  }
+  return null;
+}
+
+/** The line under a budget's row: the server's words after "Counts:",
+ *  or — for a stored budget of the household's own with no category and
+ *  no merchant — the warning that it counts nothing yet. Never a list
+ *  composed here; with no words and nothing known to be empty, no line. */
+export function budgetCountsLine(
+  words: string | null | undefined,
+  stored: { purchases: number } | null,
+): { text: string; warn: boolean } | null {
+  if (words) return { text: `Counts: ${words}`, warn: false };
+  if (stored && stored.purchases === 0)
+    return { text: BUDGET_COUNTS_CHOOSE, warn: true };
+  return null;
+}
+
+/** The category food spending is counted by. */
+export const FOOD_CATEGORY = "FOOD_AND_DRINK";
+/** Words people type when they mean food. Typing one into a category
+ *  picker offers Food and Drink first: a new category of that name would
+ *  take the purchase OUT of the Food budget, the opposite of what was
+ *  meant. */
+export const FOOD_WORDS = ["grocery", "groceries", "supermarket", "food",
+  "restaurant", "dining", "eat", "takeout", "take-out", "coffee", "cafe",
+  "fast food", "lunch", "dinner"] as const;
+/** …unless the text is about an animal's food. */
+export const NOT_FOOD_WORDS = ["pet", "pets", "dog", "dogs", "cat",
+  "cats"] as const;
+
+/** The categories a picker lists first for the typed text, above its
+ *  "Create" row: Food and Drink when the text is, or holds as a whole
+ *  word, one of FOOD_WORDS and names no animal; before it, a category of
+ *  the household's own whose name is exactly the typed text (ignoring
+ *  case), which stays first. Empty when the text is not about food —
+ *  the picker is then as it always was. Create stays available. */
+export function foodFirstCategories(typed: string,
+                                    own: readonly string[] = []): string[] {
+  const t = typed.trim().toLowerCase().replace(/[\s_]+/g, " ");
+  if (!t) return [];
+  const padded = ` ${t.replace(/[^a-z0-9-]+/g, " ")} `;
+  const holds = (w: string) => padded.includes(` ${w} `);
+  if (NOT_FOOD_WORDS.some(holds)) return [];
+  if (!FOOD_WORDS.some((w) => t === w || holds(w))) return [];
+  const exact = own.filter((c) => c !== FOOD_CATEGORY
+    && c.trim().toLowerCase().replace(/[\s_]+/g, " ") === t);
+  return [...exact.slice(0, 1), FOOD_CATEGORY];
+}
+
+/** The offers "Approve all N" counts: an everyday-shopping envelope is
+ *  left for the person to decide one at a time (the server leaves it out
+ *  of every bulk approve), so the button does not count it. */
+export function bulkApprovable<T extends { everyday_shopping?: boolean }>(
+  offers: readonly T[]): T[] {
+  return offers.filter((p) => !p.everyday_shopping);
+}
+
+/** Approve-all's words once the server has said which offers it left
+ *  out as everyday shopping; with none left out, approveAllWords as it
+ *  was. */
+export function approveAllLeftWords(r: {
+  approved: number;
+  failed: { pid: string; error: string; superseded?: boolean }[];
+  left_out?: string[];
+}): string {
+  const m = r.left_out?.length ?? 0;
+  const base = approveAllWords({ approved: r.approved,
+    failed: r.failed.map((f) => ({ ...f, superseded: !!f.superseded })) });
+  if (!m) return base;
+  const left = `${m} everyday-shopping offer${m === 1 ? " was" : "s were"} `
+    + "left for you to decide.";
+  return r.failed.length ? `${base}. ${left}`
+    : `Approved ${r.approved}. ${left}`;
+}
+
+/** Shown when an envelope's category is Food and Drink. */
+export const ENVELOPE_FOOD_WARNING = "All food spending would then count "
+  + "as this bill instead of your Food budget.";
+
+const catNorm = (c: string | null | undefined) =>
+  (c ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+export function envelopeCategoryIsFood(c: string | null | undefined): boolean {
+  return catNorm(c) === "food and drink";
+}
+
+/** An envelope's category choices: "none", then each known category by
+ *  its stored key (the value the server matches on), printed by `label`.
+ *  A stored value that is not in the list — typed in an earlier version —
+ *  is kept as its own choice, "Custom: …", so opening and saving the bill
+ *  never loses it. */
+export function envelopeCategoryChoices(
+  known: readonly string[], stored: string | null | undefined,
+  label: (c: string) => string,
+): { value: string; label: string }[] {
+  const out = [{ value: "", label: "none" }];
+  const seen = new Set<string>([""]);
+  for (const c of known) {
+    if (seen.has(c)) continue;
+    seen.add(c);
+    out.push({ value: c, label: label(c) });
+  }
+  const kept = (stored ?? "").trim();
+  if (kept && !seen.has(kept))
+    out.push({ value: kept, label: `Custom: ${kept}` });
+  return out;
+}
+
+/** What an envelope edit sends about its category: nothing when neither
+ *  the category nor its "count all … spending" switch was changed, so a
+ *  save of something else never re-sends (and re-normalises) the stored
+ *  value. */
+export function envelopeCategoryBody(
+  stored: { category?: string | null; match_category?: boolean },
+  draft: { category: string; matchCat: boolean },
+): { category?: string | null; match_category?: boolean } {
+  const was = (stored.category ?? "").trim();
+  const now = draft.category.trim();
+  const want = draft.matchCat && !!now;
+  const out: { category?: string | null; match_category?: boolean } = {};
+  if (now !== was) out.category = now || null;
+  if (now !== was || want !== !!stored.match_category)
+    out.match_category = want;
+  return out;
+}
+
+/** Under the budget on the Monthly budget screen: the money that moves
+ *  without being spent, and how to count one that was. */
+export const TRANSFERS_NOT_COUNTED = "Money sent by Venmo or Zelle and "
+  + "cash withdrawals are usually not counted as spending. To count one, "
+  + "open it and give it a spending category.";
+
+// ---- plain words on rows (specs/plain-words.md). A row's `label` is what
+// readers have always switched on and keeps its values; the server sends
+// `title` (what a person reads) and `key` (what to switch on) beside it,
+// and a server from before them sends neither. (mobile: pure.ts) ----
+
+/** What a plan row is called: the server's `title`, else its `label`. */
+export function planRowTitle(
+  r: { label: string; title?: string | null }): string {
+  return r.title || r.label;
+}
+
+/** Is this the row for the money the plan leaves unassigned? By `key`
+ *  when the server sent one, by the old label when it did not. */
+export function isSpareRow(
+  r: { label: string; rowKey?: string | null }): boolean {
+  return r.rowKey ? r.rowKey === "row:spare" : r.label === "Excess cash";
+}
+
+/** The figure and the words that close the plan line — "$900 spare",
+ *  "$200 short" — as the server wrote them (`plan_excess_words`): the
+ *  unsigned `figure` and its `word`. `text` is kept for a reader that
+ *  prints the SIGNED figure before it, so it never follows the unsigned
+ *  one when `word` is there. An older server sends no `word` (its
+ *  `text` then goes with its `figure`), no `figure` (the line's own
+ *  signed figure stands in), or no words at all (the word this build
+ *  printed before). */
+export function planSpare(
+  words: { text: string; figure?: string | null; word?: string | null }
+    | null | undefined,
+  signedFigure: string,
+): { figure: string; text: string } {
+  return { figure: words?.figure || signedFigure,
+           text: words?.word || words?.text || "excess" };
+}
+
+/** The sentence for a month whose budgets were shrunk: the server's,
+ *  else (an older server) the words this build printed before. */
+export function tightMonthLine(
+  scale: { text?: string | null } | null | undefined,
+  oldWords: string,
+): string | null {
+  if (!scale) return null;
+  return scale.text || oldWords;
+}

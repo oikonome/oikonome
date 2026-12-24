@@ -32,6 +32,19 @@ export function windowNarrower(linked: HistoryMonths | null | undefined,
   return household === null || household === undefined || linked < household;
 }
 
+/** A linked bank a wider choice does not reach, which its row can relink:
+ *  a removed link, or one an export brought back without its bank sign-in,
+ *  has nothing to relink (the server refuses it) and is linked afresh.
+ *  Mobile's wizard-logic.ts keeps the same rule. */
+export function shortOfHistory(c: {
+  aggregator?: string | null; status?: string | null;
+  status_kind?: string; history_months?: HistoryMonths | null;
+}, household: HistoryMonths | null | undefined): boolean {
+  return c.aggregator === "plaid" && c.status_kind !== "gone"
+    && (c.status || "") !== "reaped"
+    && windowNarrower(c.history_months, household);
+}
+
 /** The row's words for a bank's own window ("history: last month"). */
 export function historyRowNote(m: HistoryMonths | null | undefined): string {
   return `history: ${historyLabel(m ?? null)}`;
@@ -114,8 +127,7 @@ export default function HistoryChoice({ title = true, footnote = true }: {
   // ones narrower than the choice shown are named, with the way out
   const conns = useQuery({ queryKey: ["connections"], queryFn: api.connections });
   const narrower = (conns.data?.connections ?? []).filter((c: Connection) =>
-    c.aggregator === "plaid" && (c.status || "") !== "reaped"
-    && windowNarrower(c.history_months, current));
+    shortOfHistory(c, current));
   // The reach is the owner's: it is what the owner's next bank link asks
   // the aggregator for, and the server refuses anyone else a change. A
   // member or viewer reads where it stands rather than tapping pills that

@@ -95,8 +95,8 @@ class CapitalizedPreOpeningCostTests(unittest.TestCase):
             ded, 2025, begins)["deductible_this_year"]
         y2026 = books.deduction_for_year(
             ded, 2026, begins)["deductible_this_year"]
-        self.assertEqual(y2025, 5100.02)           # 5000 + 6 × 16.67
-        self.assertEqual(y2026, 200.04)            # 12 × 16.67
+        self.assertEqual(y2025, 5100.0)            # 5000 + 6/180 of 3000
+        self.assertEqual(y2026, 200.0)             # 12/180 of 3000
         cap = equity.capital_summary(self.conn, ent,
                                      today=dt.date(2026, 7, 15))
         self.assertEqual(cap["capital_balance"],

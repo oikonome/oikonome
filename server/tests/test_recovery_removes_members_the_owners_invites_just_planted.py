@@ -21,7 +21,7 @@ import uuid
 import psycopg
 from psycopg.rows import dict_row
 
-from oikonome.auth import invites, reset as reset_mod
+from oikonome.auth import factor_reset, invites, reset as reset_mod
 from oikonome.db import tenancy
 from oikonome.notify import outbound_pause
 
@@ -182,6 +182,111 @@ class RecoveryRemovesRecentInviteesTests(unittest.TestCase):
         self._recover(self.owner)
         self.assertTrue(self._exists(older))
 
+    def _days_pass(self, days):
+        """The clock moves on: everything stamped so far is older."""
+        admin = tenancy.admin_connect()
+        try:
+            for sql in (
+                    "UPDATE users SET created_at = created_at - "
+                    "make_interval(days => %s) WHERE tenant_id = %s",
+                    "UPDATE invites SET used_at = used_at - "
+                    "make_interval(days => %s) WHERE tenant_id = %s",
+                    "UPDATE factor_resets SET requested_at = requested_at - "
+                    "make_interval(days => %s), lands_at = lands_at - "
+                    "make_interval(days => %s), cancelled_at = cancelled_at "
+                    "- make_interval(days => %s) WHERE user_id IN "
+                    "(SELECT id FROM users WHERE tenant_id = %s)"):
+                n = sql.count("days => %s")
+                admin.execute(sql, (*[days] * n, self.tid))
+            admin.commit()
+        finally:
+            admin.close()
+
+    def _reset_on_the_landed_request(self):
+        token = reset_mod.create_reset(self.cc, self.owner)
+        row = reset_mod.lookup_reset(self.cc, token)
+        self.assertTrue(reset_mod.consume(
+            self.cc, row["id"], self.owner, "new-hash",
+            gate=lambda tx: factor_reset.claim_matured(tx, self.owner)))
+
+    def test_a_cooling_off_recovery_removes_who_joined_before_it_began(self):
+        # the wait is as long as the window: measured from the landing, the
+        # member planted just before the request would always have aged out
+        older = self._join(self.owner)
+        self._days_pass(9)
+        planted = self._join(self.owner)
+        self._days_pass(1)
+        factor_reset.request(self.cc, self.owner)
+        during = self._join(self.owner)
+        self._days_pass(factor_reset.COOLING_OFF.days + 1)
+        self._reset_on_the_landed_request()
+        self.assertFalse(self._exists(planted))
+        self.assertFalse(self._exists(during))
+        self.assertTrue(self._exists(older))
+
+    def test_the_operators_clear_and_its_preview_reach_back_as_far(self):
+        import contextlib
+        import io
+
+        from oikonome import cli
+        planted = self._join(self.owner)
+        email = self._email(planted)
+        self._days_pass(1)
+        factor_reset.request(self.cc, self.owner)
+        self._days_pass(factor_reset.COOLING_OFF.days + 1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.clear_2fa_preview(self._email(self.owner))
+        self.assertIn(email, out.getvalue())
+        self._recover(self.owner)
+        self.assertFalse(self._exists(planted))
+
+    def test_a_cancelled_or_stale_request_does_not_widen_the_window(self):
+        for how in ("cancelled", "stale"):
+            with self.subTest(how):
+                member = self._join(self.owner)
+                self._days_pass(1)
+                factor_reset.request(self.cc, self.owner)
+                if how == "cancelled":
+                    factor_reset.cancel_for_user(self.cc, self.owner)
+                    self._days_pass(8)
+                else:
+                    self._days_pass(factor_reset.COOLING_OFF.days
+                                    + factor_reset.LANDED_TTL.days + 1)
+                self._recover(self.owner)
+                self.assertTrue(self._exists(member))
+
+    def test_asking_again_keeps_the_window_of_the_first_request(self):
+        planted = self._join(self.owner)
+        self._days_pass(3)
+        for _ in range(2):
+            factor_reset.request(self.cc, self.owner)
+            self._days_pass(5)
+        factor_reset.request(self.cc, self.owner)
+        self._days_pass(factor_reset.COOLING_OFF.days + 1)
+        self._reset_on_the_landed_request()
+        self.assertFalse(self._exists(planted))
+
+    def test_a_request_the_new_one_does_not_continue_widens_nothing(self):
+        # one long stale when the new one replaced it, and one stopped
+        # before the new one was asked for
+        for how in ("stale", "stopped"):
+            with self.subTest(how):
+                member = self._join(self.owner)
+                self._days_pass(1)
+                factor_reset.request(self.cc, self.owner)
+                if how == "stopped":
+                    factor_reset.request(self.cc, self.owner)
+                    factor_reset.cancel_for_user(self.cc, self.owner)
+                    self._days_pass(8)
+                else:
+                    self._days_pass(factor_reset.COOLING_OFF.days
+                                    + factor_reset.LANDED_TTL.days + 1)
+                factor_reset.request(self.cc, self.owner)
+                self._days_pass(factor_reset.COOLING_OFF.days + 1)
+                self._reset_on_the_landed_request()
+                self.assertTrue(self._exists(member))
+
     def test_a_member_someone_else_invited_stays(self):
         inviter = self._join(self.owner)
         # the window would catch the inviter; age them out so only the
@@ -203,6 +308,13 @@ class RecoveryRemovesRecentInviteesTests(unittest.TestCase):
         planted = self._join(self.owner)
         self._recover(self.owner)
         self.assertTrue(self._exists(planted))
+
+    def test_a_window_of_for_ever_still_lets_a_recovery_through(self):
+        os.environ["OIKONOME_RECOVERY_MEMBER_WINDOW_DAYS"] = "999999"
+        planted = self._join(self.owner)
+        self._age(planted)
+        self._recover(self.owner)
+        self.assertFalse(self._exists(planted))
 
 
 class TheSharedLoginNeverSeesWhoWasRemoved(unittest.TestCase):

@@ -5,7 +5,9 @@ for which is which, a household read two figures for one thing and a
 spendable amount under a month already spent. The server words each: the
 month figure names the month, the label under a spent month says the
 amount is from the budgets not yet over. The email renders the same
-words as the page. Figures are invented."""
+words as the page: the plain text the month line, the HTML the one
+sentence that took its place (specs/today-layout.md). Figures are
+invented."""
 
 import datetime as dt
 import os
@@ -62,9 +64,15 @@ class OverrunHeroWords(unittest.TestCase):
             _subject, plain, html = report.build(st)[:3]
         finally:
             conn.close()
-        self.assertIn(d["month_words"], plain)
+        # the plain text says the month in the same one sentence
+        self.assertIn(d["headline"]["text"], plain)
         self.assertIn(d["left_label"].upper(), plain)
-        self.assertIn(d["month_words"].replace("'", "&#39;"), html)
+        # the HTML mail says the month in the hero's one sentence, as the
+        # page does: the month named, and spent
+        self.assertIn("this month&#39;s $", html)
+        self.assertIn(d["headline"]["text"].replace("'", "&#39;"), html)
+        self.assertTrue(d["headline"]["text"].startswith(
+            "Over budget — this month's $"), d["headline"])
         self.assertIn(d["left_label"], html)
 
 

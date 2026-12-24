@@ -244,6 +244,51 @@ class PlanCsvImportTests(unittest.TestCase):
         self.assertEqual(row["raw"]["symbol"], "VFIAX")
         self.assertEqual(row["raw"]["shares"], 10.0)
 
+    def test_a_name_the_app_uses_itself_is_no_provider(self):
+        for name in ("manual", "sfin-main", "coinbase", "coinbase-main"):
+            with self.subTest(provider=name):
+                with self.assertRaises(ValueError):
+                    plan_csv.import_csv(self.conn, "401K", CSV,
+                                        balance=9000.0, provider=name)
+                self.assertIsNone(self.conn.execute(
+                    "SELECT 1 FROM items WHERE id=%s", (name,)).fetchone())
+
+    def test_a_push_never_writes_into_another_sources_connection(self):
+        from oikonome.sync import base
+        base.upsert_item(self.conn, "bankfeed", "plaid", "Demo Bank", "tok")
+        base.upsert_item(self.conn, "other", "plaid", "Other Bank", "tok")
+        base.upsert_accounts(self.conn, "other", [base.Account(
+            id="mine-401k", name="Plan", type="investment",
+            balance_current=70.0)])
+        for provider in ("bankfeed", "mine"):
+            with self.subTest(provider=provider):
+                with self.assertRaises(ValueError):
+                    plan_csv.import_csv(self.conn, "401K", CSV,
+                                        balance=9000.0, provider=provider)
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM accounts WHERE id='bankfeed-401k'").fetchone())
+        self.assertEqual(self.conn.execute(
+            "SELECT balance_current AS b FROM accounts WHERE id='mine-401k'"
+        ).fetchone()["b"], 70.0)
+
+    def test_a_restored_row_whose_fund_is_no_text_stops_no_import(self):
+        from oikonome.engine.compat import jsonb
+        plan_csv.import_csv(self.conn, "401A", CSV)
+        for i, raw in enumerate((
+                {"symbol": ["VFIAX"], "fund": "x", "shares": 1, "price": 2},
+                {"symbol": "", "fund": {"a": 1}, "shares": 1, "price": 2},
+                {"symbol": "VFIAX", "fund": [1], "shares": 0, "price": None},
+                {"symbol": "Z" * 9000, "shares": 1, "price": 2})):
+            self.conn.execute(
+                "INSERT INTO transactions (id, account_id, date, amount, name,"
+                " pending, removed, raw) VALUES (%s,'plan-401a','2025-05-01',"
+                "0,'x',0,0,%s)", (f"plan:restored{i}", jsonb(raw)))
+        res = plan_csv.import_csv(self.conn, "401A", CSV)
+        self.assertEqual(res["holdings_value"], 1495.0)
+        self.assertEqual([r["symbol"] for r in self.conn.execute(
+            "SELECT symbol FROM holdings WHERE account_id='plan-401a'")],
+            ["VFIAX"])
+
 
 if __name__ == "__main__":
     unittest.main()

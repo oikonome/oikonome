@@ -24,6 +24,8 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
+from oikonome import erasure
+from oikonome.db import tenancy
 from oikonome.engine import budget
 from oikonome.jobs import worker
 from oikonome.notify import unsubscribe as unsub
@@ -68,20 +70,30 @@ class TokenTests(unittest.TestCase):
         tid = str(uuid.uuid4())
         with mock.patch.dict(os.environ,
                              {"OIKONOME_BASE_URL": "http://192.168.1.50:8042"}):
-            plain, html, url = unsub.footer(tid, "a@example.dev")
+            plain, parts, url = unsub.footer(tid, "a@example.dev")
+            _, html, _ = unsub.decorate("body", "<p>body</p>", tid,
+                                        "a@example.dev")
         self.assertEqual(url, "")
         self.assertNotIn("http", html)
+        self.assertNotIn("href", html)
+        self.assertIn("ask the household owner to mute this address", html)
         self.assertIn("Settings", plain)
 
     def test_decorate_keeps_the_footer_inside_the_mail_wrapper(self):
         tid = str(uuid.uuid4())
         with mock.patch.dict(os.environ,
                              {"OIKONOME_BASE_URL": "https://app.example.dev"}):
+            from oikonome.notify import mailkit
             plain, html, url = unsub.decorate(
-                "body", '<div><div>body</div></div>', tid, "a@example.dev")
+                "body", mailkit.shell("Heading", "<p>body</p>", "dark"), tid,
+                "a@example.dev")
         self.assertTrue(url.startswith("https://app.example.dev/unsubscribe?"
                                        "token="))
-        self.assertTrue(html.endswith("</p></div></div>"), html)
+        # the footer is the last thing inside the wrapper, after the body
+        self.assertTrue(html.endswith("</div></div>"), html)
+        inner = html[:-len("</div></div>")]
+        self.assertLess(inner.index("<p>body</p>"), inner.index("Unsubscribe"))
+        self.assertEqual(inner.count("</div>"), 0)
         self.assertIn(url, html)
         self.assertIn(url, plain)
         self.assertIn("daily, monthly and yearly", plain)
@@ -98,6 +110,51 @@ class MuteTests(unittest.TestCase):
 
     def tearDown(self):
         self.conn.close()
+
+    def _stored(self):
+        admin = tenancy.admin_connect()
+        try:
+            return admin.execute(
+                "SELECT config FROM tenant_settings WHERE tenant_id = %s",
+                (self.tid,)).fetchone()
+        finally:
+            admin.close()
+
+    def test_a_link_from_an_erased_households_mail_stores_nothing(self):
+        """The mail stops with the household, so the answer is still yes;
+        a row written now would hold the person's address under a household
+        no erasure will ever visit again."""
+        admin = tenancy.admin_connect()
+        try:
+            tenancy.delete_tenant_rows(admin, self.tid)
+        finally:
+            admin.close()
+        self.assertTrue(unsub.apply(self.tid, "a@example.dev"))
+        self.assertIsNone(self._stored())
+
+    def test_a_link_pressed_during_the_erasure_stores_nothing(self):
+        write_config(self.conn, email_muted=[])
+        admin = tenancy.admin_connect()
+        try:
+            erasure.hold_writers(admin, self.tid)
+            self.assertTrue(unsub.apply(self.tid, "a@example.dev"))
+        finally:
+            erasure.release_writers(admin, self.tid)
+            admin.close()
+        self.assertEqual(self._stored()["config"]["email_muted"], [])
+
+    def test_a_household_waiting_out_its_grace_keeps_the_answer(self):
+        """It may still be restored, and its mail with it."""
+        write_config(self.conn, email_muted=[])
+        admin = tenancy.admin_connect()
+        try:
+            admin.execute("UPDATE tenants SET status = 'pending_delete' "
+                          "WHERE id = %s", (self.tid,))
+        finally:
+            admin.close()
+        self.assertTrue(unsub.apply(self.tid, "a@example.dev"))
+        self.assertEqual(self._stored()["config"]["email_muted"],
+                         ["a@example.dev"])
 
     def _muted(self):
         return [m.lower() for m in

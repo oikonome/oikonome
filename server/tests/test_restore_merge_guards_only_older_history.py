@@ -466,5 +466,54 @@ class WhatAnEarlierGuardNotedDoesNotComeBack(_Merged):
         self.assertEqual(stats.get("carried_plaid_ids"), 1)
 
 
+class AFileImportedAfterTheOldFeedDiedIsNotItsCeiling(_Merged):
+    """The restored feed stopped in January and a statement for April was
+    imported since; the link began in May. February and March are in no
+    copy, so the replay's charges there are kept."""
+    archive_rows = [("old-rent", D(2025, 11, 1), 500.0, "LANDLORD RENT"),
+                    ("old-last", D(2026, 1, 20), 9.0, "STREAMCO"),
+                    ("csv:april", D(2026, 4, 20), 60.0, "FUEL STOP")]
+
+    def live_rows(self):
+        _txn(self.b, "live-first", "new-acct", D(2026, 5, 28), 42.5,
+             "Grocerymart")
+
+    def test_the_months_between_are_kept(self):
+        def t(i, d, a, n):
+            return {"id": i, "date": d, "amount": a, "name": n,
+                    "merchant_name": None}
+        kept, _ = adopt.filter_incoming(self.b, "new-acct", [
+            t("p-rent", D(2025, 11, 1), 500.0, "Landlord Rent"),
+            t("p-roof", D(2026, 2, 25), 800.0, "Roof Repair"),
+            t("p-april", D(2026, 4, 20), 60.0, "Fuel Stop")])
+        self.assertEqual([k["id"] for k in kept], ["p-roof"])
+
+
+class ASettlementRetriedIsStillTheSettlement(_Merged):
+    """The page is delivered again when the run died after the guard noted
+    a hold's settlement and before the charge was stored. A restored
+    same-price charge nearby must not absorb it then: the cursor moves on
+    and the bank never offers it again."""
+    archive_rows = [("old-rent", D(2024, 3, 1), 500.0, "LANDLORD RENT"),
+                    ("old-coffee", D(2026, 5, 17), 4.0, "BEANHOUSE 0042"),
+                    ("old-hold", D(2026, 5, 18), 4.0, "BEANHOUSE 0042"),
+                    ("old-gas", D(2026, 5, 21), 31.0, "FUEL STOP")]
+    archive_pending = ("old-hold",)
+
+    def live_rows(self):
+        _txn(self.b, "live-first", "new-acct", D(2026, 5, 28), 42.5,
+             "Grocerymart")
+
+    def test_the_retried_page_keeps_it(self):
+        page = [_coffee("p-settle", D(2026, 5, 19))]
+        for _ in range(2):
+            kept, _stats = adopt.filter_incoming(self.b, "new-acct", page)
+            self.assertEqual(kept, page)
+        # and the older coffee's own re-delivery is still its copy
+        kept, _stats = adopt.filter_incoming(
+            self.b, "new-acct", [_coffee("p-coffee", D(2026, 5, 17))])
+        self.assertEqual(kept, [])
+
+
 if __name__ == "__main__":
     unittest.main()

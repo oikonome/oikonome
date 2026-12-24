@@ -22,9 +22,11 @@ dependencies = [
     "h2>=4.1",
     "cryptography>=42",
     "ofxtools>=0.9",
-    # 6.11 is the first release with LimitReachedError and every decoder
-    # output limit the PDF importer lowers (sync/pdfimport.py)
-    "pypdf>=6.19,<7",
+    # 7.2 is the first release that sizes a font's character map before
+    # splitting it up; before that a crafted map could take any amount of
+    # memory. The ceiling holds back a major that may rename the decoder
+    # limits the PDF importer lowers (sync/pdf_sandbox.py)
+    "pypdf>=7.2,<8",
     "pypdfium2>=4",
     # the continuity packet (Settings → Data) is a PDF a survivor reads
     # cold; reportlab is pure Python, so the image grows by no system libs

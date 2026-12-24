@@ -34,7 +34,8 @@ real connections, and hostile request bodies at every door.
   `reanchor.hold_pairing_lock`, `merchant_identity._lock_identity` and
   `budget.config_txn`. Single-flight doors use session try-locks through
   `tenancy.take_lock` / `tenancy.release_lock`. Request doors wait at most
-  `reanchor.REQUEST_LOCK_WAIT_MS` and then answer 409.
+  `reanchor.REQUEST_LOCK_WAIT_MS` and then answer 503, but a receipt's
+  upload waits with no limit (receipts.md).
 
 Hypothesis (§5) drives the property tests; the seeded round trip is the
 other generator they build on.
@@ -135,7 +136,7 @@ populated household, and the fixed point, per table. Added:
   long mode: every era the archive's shape changed in (61) for every
   seeded household.
 - **R8 Restore beside writers.** Handled by the harness (§3): an edit
-  behind a restore answers 409 within the bounded wait, and after both
+  behind a restore answers 503 within the bounded wait, and after both
   finish the M-invariants hold.
 
 R1, R2 and R5 reuse `roundtrip_builders` households and its seeds. R3 and
@@ -165,8 +166,11 @@ cells. The long mode runs every member and cell class.
   computes every serial order's outcome on clones. No update is lost.
   Two writes to the same field may end in either order. Writes to
   different fields must both land.
-- **L4 Busy, never broken.** A request door that loses a race answers 409
-  "busy" within `REQUEST_LOCK_WAIT_MS` plus a small margin, never a 5xx.
+- **L4 Busy, never broken.** A request door that loses a race answers 503
+  "busy" with `Retry-After` within `REQUEST_LOCK_WAIT_MS` plus a small
+  margin, never a 500. A 409 is only a route's own word that the record it
+  read has changed: clients take one as final, and a phone that gets one
+  drops the photo it was sending.
   A worker or restore that loses waits and then succeeds.
 - **L5 Single flight.** Exactly one of N callers runs a single-flight door
   (sync, snapshot, nightly, email, restore) at once. The others report
@@ -330,7 +334,8 @@ ids, which A sends in paths and bodies.
 
 - **F1** Status < 500. A 503 is allowed only with a detail from a short,
   reviewed list (for example "the assistant needs a local LLM
-  configured", or a starved pool).
+  configured", or a starved pool). A change whose database connection
+  broke under it is a 504 that says to check whether it went through.
 - **F2** A 4xx writes nothing. The test database gets a row-level AFTER
   INSERT/UPDATE/DELETE trigger on every tenant table. The trigger counts
   writes per (tenant, table) in an unlogged side table. The fuzz module

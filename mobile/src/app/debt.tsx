@@ -16,7 +16,7 @@ import { Card, H, HelpLink, KV, Pill, Skeleton, Note } from "../components/ui";
 import { errText, whatIfRefusal, type DebtMethod, type DebtPlan, type DebtPlanSave,
          type DebtRow } from "../lib/api";
 import { moneyParam, monthYear, parseMoneyDraft, rebaseFields, rebaseKeyed,
-         failLine, span } from "../lib/pure";
+         failLine, savedPercent, span } from "../lib/pure";
 import { useSession } from "../lib/session";
 import { useViewer } from "../lib/viewer";
 import { C, money } from "../lib/theme";
@@ -92,6 +92,8 @@ export default function Debt() {
                             mine: Draft; base: Draft }) => {
       const fresh: WithOverrides = await client!.debtPlan({});
       const plan = rebaseFields(v.plan, v.planBase, fresh.saved);
+      const nameOf = (id: string) =>
+        fresh.debts.find((x) => x.id === id)?.name ?? "Debt";
       const debts = rebaseKeyed(v.mine, v.base, draftOf(fresh.debts));
       const body: DebtPlanSave = {
         method: plan.method, extra_monthly: plan.extra_monthly,
@@ -99,7 +101,8 @@ export default function Debt() {
         // of one off it (paid to zero, excluded) rides along untouched, or
         // this save would erase it
         debts: { ...keptOverrides(fresh.overrides, debts), ...Object.fromEntries(Object.entries(debts).map(([id, x]) => [id, {
-          apr: x.apr === "" ? null : x.apr,
+          // refused here by the debt's name; blank is "back to the default"
+          apr: savedPercent(x.apr, `${nameOf(id)} APR`),
           min_payment: x.min_payment === "" ? null : x.min_payment,
           skip: x.skip,
         }])) },

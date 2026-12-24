@@ -9,7 +9,8 @@ gap is what the person wants to know."""
 import datetime as dt
 import unittest
 
-from oikonome.engine import anomalies, reporting, splits
+from oikonome.engine import anomalies, entities, reporting, splits
+from oikonome.web import data
 
 from .util import TODAY, add_txn, make_db, write_config
 
@@ -115,6 +116,64 @@ class InterestAndFeesPaidTests(unittest.TestCase):
         rows = reporting.cash_cost_rows(self.conn)
         self.assertEqual(sorted(r["amount"] for r in rows), [5, 8])
 
+    def _business(self):
+        return entities.create_entity(
+            self.conn, name="Example Works LLC", structure="sole_prop",
+            business_start_date="2020-01-01")["id"]
+
+    def test_interest_tagged_to_a_business_is_the_businesss_cost(self):
+        """A charge on a personal card assigned to a business leaves
+        Spending and enters the business's books, so the household did not
+        pay it; with the businesses combined it is back in both."""
+        mine = _fee(self.conn, dt.date(2026, 2, 20), 30, "INTEREST CHARGE",
+                    account="card", detailed="BANK_FEES_INTEREST_CHARGE")
+        theirs = _fee(self.conn, dt.date(2026, 3, 20), 45, "INTEREST CHARGE",
+                      account="card", detailed="BANK_FEES_INTEREST_CHARGE")
+        entities.assign_transaction(self.conn, theirs, self._business())
+        self.assertEqual([r["id"] for r in
+                          reporting.cash_cost_rows(self.conn)], [mine])
+        self.assertEqual(self.report()["interest_ever"], 30)
+        self.conn.execute(
+            "SELECT set_config('app.combine_entities', 'true', false)")
+        self.assertEqual(self.report()["interest_ever"], 75)
+
+    def test_a_partly_repaid_fee_counts_what_was_not_repaid(self):
+        fee = _fee(self.conn, dt.date(2026, 3, 26), 30, "WIRE FEE")
+        back = add_txn(self.conn, dt.date(2026, 3, 29), -12, "TRANSFER FROM PAT",
+                       primary="INCOME", account="chk")
+        data.link_reimbursements(self.conn, fee, [back], partial=True)
+        y = self.report()["by_year"][0]
+        self.assertEqual((y["fees"], y["refunds"], y["net"]), (18, 0, 18))
+        self.assertEqual(y["biggest"][1], 18)
+
+    def test_a_bank_credit_used_on_a_fee_comes_off_once(self):
+        """The credit is itself a bank-fee row: the part a link claims is
+        already off the fee, and only the rest still counts as money
+        back."""
+        fee = _fee(self.conn, dt.date(2026, 3, 26), 30, "WIRE FEE")
+        back = _fee(self.conn, dt.date(2026, 3, 29), -40, "SERVICE FEE CREDIT")
+        data.link_reimbursements(self.conn, fee, [back], partial=True)
+        self.assertEqual(self.report()["by_year"][0]["net"], -10)
+
+    def test_a_fee_repaid_in_parts_is_nothing_paid(self):
+        fee = _fee(self.conn, dt.date(2026, 3, 26), 30, "WIRE FEE")
+        for n in (1, 2):
+            back = add_txn(self.conn, dt.date(2026, 3, 27 + n), -15,
+                           f"TRANSFER FROM PAT {n}", primary="INCOME",
+                           account="chk")
+            data.link_reimbursements(self.conn, fee, [back], partial=True)
+        self.assertEqual(self.report()["by_year"], [])
+
+    def test_a_custodian_fee_tagged_to_a_business_leaves_the_fee_drag(self):
+        self.conn.execute(
+            "INSERT INTO accounts (id,item_id,name,type,subtype,balance_current)"
+            " VALUES ('ira','it1','Test IRA','investment','ira',10000)")
+        for amt in (5, 9):
+            tid = add_txn(self.conn, dt.date(2026, 1, 7), amt, "CUSTODY FEE",
+                          primary="BANK_FEES", account="ira")
+        entities.assign_transaction(self.conn, tid, self._business())
+        self.assertEqual(reporting.compute_fees(self.conn, TODAY)["total"], 5)
+
     def test_nothing_paid_means_nothing_to_show(self):
         add_txn(self.conn, TODAY, 42, "GROCER")
         r = self.report()
@@ -144,6 +203,18 @@ class NewChargeNoticeTests(unittest.TestCase):
         self.assertEqual(self.notices(),
                          ["Fee charged: OVERDRAFT FEE $35 on "
                           f"{TODAY - dt.timedelta(days=1):%m/%d/%y} (Test Checking)"])
+
+    def test_a_charge_partly_repaid_is_told_as_it_was_charged(self):
+        """An alert is known by its words: a repayment linked the same day
+        must not change the figure and tell the charge a second time."""
+        fee = _fee(self.conn, TODAY, 35, "OVERDRAFT FEE",
+                   detailed="BANK_FEES_OVERDRAFT_FEES")
+        before = self.notices()
+        self.assertEqual(len(before), 1)
+        back = add_txn(self.conn, TODAY, -10, "TRANSFER FROM PAT",
+                       primary="INCOME", account="chk")
+        data.link_reimbursements(self.conn, fee, [back], partial=True)
+        self.assertEqual(self.notices(), before)
 
     def test_interest_names_the_gap_since_the_card_last_charged_it(self):
         _fee(self.conn, dt.date(2026, 3, 20), 18, "PURCHASE INTEREST CHARGE",

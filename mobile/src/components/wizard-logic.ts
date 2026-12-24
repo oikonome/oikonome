@@ -3,7 +3,7 @@
 // lines. Kept free of React Native so plain node can test them
 // (scripts/pure-logic-tests.mjs) — the words here are the web wizard's,
 // and a test pins each one.
-import { cadencePick, TWICE_A_MONTH } from "../lib/monthdays.ts";
+import { cadencePick, keptDay, TWICE_A_MONTH } from "../lib/monthdays.ts";
 import { cadenceWords, money, numv, parseMoneyDraft,
          PLANNER_BILLS_FAILED } from "../lib/pure.ts";
 
@@ -84,6 +84,19 @@ export function windowNarrower(linked: HistoryMonths | undefined,
   return household === null || household === undefined || linked < household;
 }
 
+/** A linked bank a wider choice does not reach, which its row can relink:
+ *  a removed link, or one an export brought back without its bank sign-in,
+ *  has nothing to relink (the server refuses it) and is linked afresh.
+ *  The web's HistoryChoice.tsx keeps the same rule. */
+export function shortOfHistory(c: {
+  aggregator?: string | null; status?: string | null;
+  status_kind?: string; history_months?: HistoryMonths | null;
+}, household: HistoryMonths | null | undefined): boolean {
+  return c.aggregator === "plaid" && c.status_kind !== "gone"
+    && (c.status || "") !== "reaped"
+    && windowNarrower(c.history_months, household);
+}
+
 /** The row's words for a bank's own window ("history: last month"). */
 export function historyRowNote(m: HistoryMonths | undefined): string {
   return `history: ${historyPhrase(m ?? null)}`;
@@ -134,6 +147,16 @@ export function nextDueForDay(day: number, todayIso: string): string {
     yy = m === 12 ? y + 1 : y;
   }
   return `${yy}-${pad(mm)}-${pad(Math.min(day, last(yy, mm)))}`;
+}
+
+/** What the hand-entry form sends for a due day: the next date it falls on
+ *  and, for a monthly cadence, the day itself. The date alone would lose it:
+ *  the 31st asked for in February is dated the 28th, and the server would
+ *  read the bill as due on the 28th of every month. */
+export function dueDayFields(cadence: string, day: number, todayIso: string):
+    { next_due: string; by_month_day?: number[] } {
+  return { next_due: nextDueForDay(day, todayIso),
+           ...(cadence.startsWith("MONTHLY:") ? { by_month_day: [day] } : {}) };
 }
 
 /** A proposal's cadence as the select value the bill forms use, or null
@@ -244,7 +267,7 @@ export function adjustOf(
   }
   // leaving the offer's two days for one is the explicit ask to drop one
   if (proposalCadenceValue(p) === TWICE_A_MONTH && f.cadence === "MONTHLY:1")
-    out.by_month_day = [out.due_day ?? dueDayOf(p.next_due) ?? 1];
+    out.by_month_day = [keptDay(p.by_month_day, p.next_due, out.due_day)];
   return { adjust: out };
 }
 
@@ -301,15 +324,60 @@ export function reachLine(r: DailyReach | null | undefined): string | null {
 /** The Done step's blurb: when the first message arrives, named for the
  *  channel that reaches someone — a push-only household gets a
  *  notification, not an email, and a schedule that is off or reaches
- *  nobody is promised nothing. */
+ *  nobody is promised nothing. `open` is how many Today-checklist steps
+ *  are still open (null while the setup state is unread): "That's
+ *  everything" is said only when none is, and with some left the
+ *  sentence says where they wait. The web's words (src/checklist.ts). */
 export function finishBlurb(reach: DailyReach | null | undefined,
-                            hour: number): string {
+                            hour: number, open: number | null = 0): string {
   const first = firstMessage(reach);
-  return "That's everything. The Today page carries your daily verdict "
-    + "from here on"
+  return (open === 0 ? "That's everything. " : "")
+    + "The Today page carries your daily verdict from here on"
+    + (open ? " and keeps the list of what is left" : "")
     + (first === null ? ""
       : `; the first ${first} arrives tomorrow at ${clockHour(hour)}`)
     + ".";
+}
+
+/** The Done step's heading: "Done" only when nothing on the Today
+ *  checklist is open; with steps left it counts them, so the heading
+ *  never contradicts the list under it. Unread setup state claims
+ *  nothing either way. */
+export function finishTitle(open: number | null): string {
+  if (open === null) return "Last step";
+  if (open === 0) return "Done";
+  return `Almost there — ${open} ${open === 1 ? "thing" : "things"} left`;
+}
+
+/** How many Today-checklist steps are still open; null while the setup
+ *  state is unread. */
+export function checklistLeft(ob: ChecklistInput | null | undefined):
+    number | null {
+  return ob ? checklistSteps(ob).filter((s) => !s.done).length : null;
+}
+
+/** A progress dot's state: the step on screen, one finished, one walked
+ *  past with "Skip this step" (drawn hollow, never as finished), or one
+ *  not reached. `mark` is the server's wizard_steps value. */
+export type WizardDot = "current" | "done" | "skipped" | "todo";
+export function wizardDot(mark: unknown, current: boolean): WizardDot {
+  if (current) return "current";
+  return mark === "skipped" ? "skipped" : mark ? "done" : "todo";
+}
+
+/** The bills step's opening sentence. "Your history is in" is said only
+ *  when transactions arrived; a household that skipped connecting is told
+ *  there is nothing to read yet instead. The web's words. */
+export function billsQuestionBlurb(transactions: number | null | undefined):
+    string {
+  return (transactions ?? 0) > 0
+    ? "Your history is in. Oikonome can read it and propose your "
+      + "recurring bills, paychecks and a starting budget — or you can "
+      + "enter them yourself."
+    : "No transactions are in yet, so there is nothing to find bills "
+      + "from. You can enter your bills and paychecks yourself now, or "
+      + "have them found later, once an account is connected or a file "
+      + "is imported.";
 }
 
 /** The Today screen's first-run checklist — ONE definition, read by the
@@ -338,10 +406,12 @@ export function checklistSteps(ob: ChecklistInput): ChecklistStep[] {
     { key: "budgets", done: ob.budgets_set, label: "Set your budgets",
       href: "/budget" },
     // a household with no checking account has nothing to pin, and the
-    // step must not hold the checklist (and the wizard) open forever
+    // step must not hold the checklist (and the wizard) open forever —
+    // but with no account at all nothing was picked or ruled out, so the
+    // step is not ticked before one exists
     { key: "checking",
       done: ob.primary_checking_set
-        || (Array.isArray(ob.checking_candidates)
+        || (ob.accounts > 0 && Array.isArray(ob.checking_candidates)
             && ob.checking_candidates.length === 0),
       label: "Pick your primary checking", href: "/accounts" },
   ];
@@ -463,9 +533,10 @@ export function manualBudgetsPrefill(
 const draftNum = (v: string) => parseMoneyDraft(v) ?? 0;
 
 /** What a box left blank (or at zero) resolves to: the stored figure
- *  when there is a budget to protect, else nothing. Without a stored
- *  budget the settings view can carry the app's provisional seed, which
- *  is not the household's and must not be counted as kept. */
+ *  when there is a budget to protect, else nothing. `protect` is the
+ *  server's budgets_set — figures are stored, whoever chose them; under
+ *  a month of history the settings view carries a provisional seed that
+ *  is stored nowhere, and that is not counted as kept. */
 export function keptBudget(stored: number | null | undefined,
                            protect: boolean): number {
   return protect && stored && stored > 0 ? stored : 0;
@@ -481,34 +552,193 @@ export function manualBudgetsRefusal(food: string, other: string):
     : null;
 }
 
+/** The three boxes of the manual budgets step, as typed. */
+export type ManualDraft = { income: string; food: string; other: string };
+
+/** Which boxes the person changed since the step opened: a box that
+ *  still holds what it opened with was only looked at. */
+export function manualTouched(draft: ManualDraft, opened: ManualDraft):
+    { income: boolean; food: boolean; other: boolean } {
+  return { income: draft.income.trim() !== opened.income.trim(),
+           food: draft.food.trim() !== opened.food.trim(),
+           other: draft.other.trim() !== opened.other.trim() };
+}
+
 /** The fields the manual budgets save sends, and the Savings goal's
  *  monthly plan computed from the figures that will actually stand.
- *  `hasBudget` is planSaved over onboarding, read fresh at save time.
- *  Over a stored budget a blank or zero food/everything-else box is left
- *  out of the body so the server keeps that figure; with nothing stored
- *  there is nothing to protect and the empty one is written as none.
- *  Income at zero means "not set" to the server either way, so a blank
- *  one is always left out and a stored figure stands. `bills` null: the
- *  read it comes from has not answered, and a Savings plan worked out
- *  without it is refused rather than saved as if bills were $0. */
+ *  `hasBudget` is the server's budgets_set, read fresh at save time:
+ *  figures are stored. Over stored figures only the boxes the person
+ *  changed are sent — a box that opened with the stored figure and was
+ *  left alone is not re-sent, and a blank or zero one is left out so the
+ *  server keeps that figure. With nothing stored there is nothing to
+ *  protect: every figure is written, a blank as none, so a typed Food
+ *  never leaves Everything else to be filled in unseen. Income at zero
+ *  means "not set" to the server either way, so a blank one is always
+ *  left out and a stored figure stands. The Savings plan counts, for
+ *  every box that is not sent, the stored figure in `stored` (read fresh
+ *  at save time), never what the box happened to open with. `touched`
+ *  left out reads every box as changed. `bills` null: the read it comes from has not
+ *  answered, and a Savings plan worked out without it is refused rather
+ *  than saved as if bills were $0. The web keeps the same rule in
+ *  src/checklist.ts. */
 export function manualBudgetsBody(
-  draft: { income: string; food: string; other: string },
-  stored: StoredBudgets, hasBudget: boolean, bills: number | null,
+  draft: ManualDraft, stored: StoredBudgets, hasBudget: boolean,
+  bills: number | null,
+  touched: { income: boolean; food: boolean; other: boolean } =
+    { income: true, food: true, other: true },
 ): { body: Record<string, number>; monthlyPlan: number } {
   if (bills === null) throw new Error(PLANNER_BILLS_FAILED);
   const body: Record<string, number> = {};
-  const put = (key: string, v: string, s: number | null | undefined) => {
-    if (draftNum(v) > 0) { body[key] = draftNum(v); return draftNum(v); }
+  const put = (key: string, v: string, s: number | null | undefined,
+               changed: boolean) => {
+    if (draftNum(v) > 0) {
+      if (changed || !hasBudget) {
+        body[key] = draftNum(v);
+        return draftNum(v);
+      }
+      // left alone over stored figures: it is not sent, so the figure
+      // that stands is the stored one as read now, which another save
+      // may have moved since the box opened
+      return keptBudget(s, true) || draftNum(v);
+    }
     if (!hasBudget) body[key] = 0;
     return keptBudget(s, hasBudget);
   };
-  const inc = draftNum(draft.income) > 0 ? draftNum(draft.income)
-    : keptBudget(stored.budgeted_income_monthly, true);
-  if (draftNum(draft.income) > 0)
-    body.budgeted_income_monthly = draftNum(draft.income);
-  const f = put("food_monthly", draft.food, stored.food_monthly);
-  const ot = put("other_monthly", draft.other, stored.other_monthly);
+  const sendsIncome = draftNum(draft.income) > 0
+    && (touched.income || !hasBudget);
+  if (sendsIncome) body.budgeted_income_monthly = draftNum(draft.income);
+  // an income left alone is not sent either: the stored one stands
+  const inc = sendsIncome ? draftNum(draft.income)
+    : keptBudget(stored.budgeted_income_monthly, true)
+      || draftNum(draft.income);
+  const f = put("food_monthly", draft.food, stored.food_monthly,
+                touched.food);
+  const ot = put("other_monthly", draft.other, stored.other_monthly,
+                 touched.other);
   return { body, monthlyPlan: Math.max(0, Math.round(inc - bills - f - ot)) };
+}
+
+/** Why Continue waits on the budgets step with nothing to keep. */
+export const BUDGETS_NEED_FIGURE = "Type a figure, or skip this step.";
+
+/** What the budgets step's Continue does. "advance" leaves the step
+ *  with nothing written; "save" writes first and leaves only when the
+ *  write stored a budget. */
+export type BudgetsContinue = { action: "advance" | "save";
+                                disabled: boolean; hint?: string };
+
+/** Continue on the manual form. Figures already stored (`stored`, the
+ *  server's budgets_set) and no box changed: it leaves and saves
+ *  nothing. A changed box: it saves the changed boxes, then leaves.
+ *  Nothing stored: it saves what was typed, and waits only while food
+ *  and everything else are both blank or zero. `waits` is the form's own
+ *  reason a save cannot run yet (its bills figure has not loaded). */
+export function manualContinue(o: {
+  stored: boolean; draft: ManualDraft; opened: ManualDraft;
+  waits?: string | null;
+}): BudgetsContinue {
+  const t = manualTouched(o.draft, o.opened);
+  const changed = t.income || t.food || t.other;
+  if (o.stored && !changed) return { action: "advance", disabled: false };
+  if (!o.stored && manualBudgetsRefusal(o.draft.food, o.draft.other))
+    return { action: "save", disabled: true, hint: BUDGETS_NEED_FIGURE };
+  if (o.waits) return { action: "save", disabled: true, hint: o.waits };
+  return { action: "save", disabled: false };
+}
+
+/** Continue on the planner. A kept plan (budgetsStepKept) with nothing
+ *  changed on screen: it leaves and saves nothing. Otherwise it runs the
+ *  planner's own whole save — the figures the screen opened with are the
+ *  suggestion a first run accepts, so they never hold it shut. It waits
+ *  only while the planner cannot save (`waits`: a figure still loading)
+ *  or holds no food or everything-else figure above zero. */
+export function plannerContinue(o: {
+  kept: boolean; dirty: boolean; hasFigure: boolean; waits?: string | null;
+}): BudgetsContinue {
+  if (o.kept && !o.dirty) return { action: "advance", disabled: false };
+  if (o.waits) return { action: "save", disabled: true, hint: o.waits };
+  if (!o.hasFigure)
+    return { action: "save", disabled: true, hint: BUDGETS_NEED_FIGURE };
+  return { action: "save", disabled: false };
+}
+
+/** Continue's save on the planner, decided at the tap. The screen said
+ *  "save" from what it last read; `keptNow` is budgetsStepKept of
+ *  /api/onboarding read again at that moment. Nothing changed on screen
+ *  and a plan kept now: someone else in the household saved one since
+ *  the screen opened, and the figures here are only the suggestion — it
+ *  writes nothing and the stored plan stands. Figures the person changed
+ *  are saved as always. The web keeps the same rule in
+ *  src/checklist.ts. */
+export function plannerContinueWrites(o: {
+  dirty: boolean; keptNow: boolean;
+}): boolean {
+  return o.dirty || !o.keptNow;
+}
+
+/** The line that closes the budgets step's opening words. */
+export const BUDGETS_CLOSING =
+  "Your daily number counts everyday spending, not bills.";
+
+/** The budgets step's opening words, from what the server says is
+ *  there. Nothing connected (no bank, no imported rows): type two
+ *  figures. A bank linked with under a month of history: the figures on
+ *  screen are early ones. Only when whole months stand behind the
+ *  figures, and the planner filled them in, are they called pre-filled
+ *  from real data. `history` is the suggestion read
+ *  (not_enough_history, history_scaled); null while it has not answered.
+ *  `kept` is a plan the household saved: the screen shows that, not
+ *  history. The web keeps the same words in src/checklist.ts. */
+export function budgetsStepBlurb(o: {
+  mode: "auto" | "manual" | null;
+  connected: boolean | null;
+  kept: boolean;
+  history: { not_enough_history?: boolean; history_scaled?: boolean }
+    | null | undefined;
+}): string {
+  const plain = "Your monthly plan: income and bills from the last step, "
+    + "a figure for each kind of spending, and what's left as savings. ";
+  if (o.kept) return plain + BUDGETS_CLOSING;
+  if (o.connected === false)
+    return "Type what you spend each month on food and on everything "
+      + "else, or skip this until a bank is linked.";
+  if (o.connected === null || !o.history) return plain + BUDGETS_CLOSING;
+  if (o.history.not_enough_history)
+    return "Your bank's history is still arriving. Type what you spend "
+      + "each month on food and on everything else, or skip this step.";
+  if (o.history.history_scaled)
+    return "Your bank's history is still arriving. These are early "
+      + "figures — change them or type your own.";
+  if (o.mode === "manual")
+    return plain + "The figures start blank — tap a suggestion from your "
+      + "history to use it. " + BUDGETS_CLOSING;
+  return "Your monthly plan, pre-filled from your real data: income and "
+    + "bills from the last step, a figure for each kind of spending from "
+    + "your history, and what's left as savings. " + BUDGETS_CLOSING;
+}
+
+/** The bills step's name and its two answers, by the same words on the
+ *  phone and the web: each answer says what it decides. */
+export const BILLS_STEP_LABEL = "Bills & paychecks";
+export const BILLS_STEP_QUESTION =
+  "Bills & paychecks — how do you want to set them up?";
+export const SETUP_CHOICE_TITLES = {
+  auto: "Find them for me, I'll adjust",
+  manual: "I'll enter them myself — bills and budget start blank",
+} as const;
+
+/** The manual budgets form's labels. */
+export const MANUAL_BUDGET_WORDS = {
+  income: "Take-home pay per month",
+  savings: "Left for savings",
+  savingsHelp: "Saved as your Savings goal.",
+} as const;
+
+/** "The plan is $X over income", only once income has a figure: before
+ *  one is typed every plan is "over" an income of nothing. */
+export function manualOverIncome(income: number, savings: number | null):
+    number | null {
+  return income > 0 && savings !== null && savings < 0 ? -savings : null;
 }
 
 export const DELIVERY_WORDS: Record<Delivery, string> = {

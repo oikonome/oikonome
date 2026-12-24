@@ -15,12 +15,26 @@ send it.
   the response carries `attention` (int, how many need attention).
 - `needs_attention` is true when `status_kind` is `reauth`, `gone` or
   `attention`, and the connection is not `replaced`. A bank that is merely
-  down (`retrying`) never counts.
+  down (`retrying`) never counts. A Plaid bank an export brought back
+  (status `restored`, no credential) is `gone`: only a fresh link brings
+  it back.
+- SimpleFIN, MX and Coinbase store the class of the error, not a code, so
+  no answer, a server error and a rate limit all read `retrying`. With no
+  good sync for three days (`FEED_OUTAGE_DAYS`) the connection reads
+  `attention`: a feed that stopped serving the household for good looks
+  the same at first.
+- `repair_text` says what brings a connection back when its row has no
+  button for it: any feed but Plaid that needs attention, or that an export
+  brought back. The words are the alert mail's (`link_alert.way_back`), and
+  every list of connections shows them as sent.
+- A Coinbase connection is listed only where an API key is stored. One a
+  script feeds has no connection here; it reports its own runs.
 - `replaced` is true for a `gone` connection when a live (not gone)
   connection to the same institution exists. Same institution: same
   `institution_id` when both carry one, otherwise the same name ignoring
   case and spacing. A removed link that was linked again is history, not
-  work: it no longer counts, and it is listed once as `removed_text`
+  work (except a restored one that still holds accounts: they wait for
+  their own login): it no longer counts, and it is listed once as `removed_text`
   ("removed by the bank feed on 06/03/26 — replaced") with a **forget**
   button.
 - **Forget** is the existing owner-only disconnect door

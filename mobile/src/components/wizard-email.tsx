@@ -311,7 +311,8 @@ export function EmailPane({ hosted }: { hosted: boolean }) {
       </View>
 
       {!hosted && (
-        <Pressable accessibilityRole="button" onPress={() => router.push("/notifications" as never)}
+        <Pressable accessibilityRole="button" onPress={() => router.push(
+          "/settings-advanced?card=smtp" as never)}
                    style={{ minHeight: TAP, justifyContent: "center" }}>
           <Text style={ws.mut}>
             Outbound mail account — {smtpSet ? "set up" : "not set up yet"}

@@ -3,9 +3,11 @@
 The home page is one page with three timeframe lenses — **Today**,
 **Month**, **Year** — that answer the same question at three scopes:
 **was this period on budget?** Same engine, same verdict rules,
-different window.
+different window. The switch between them sits at the top of the home
+page on the web, and in the header of the phone app's **Today** tab;
+Month and Year are reached from there, not from More.
 
-It doesn't have to be where you land, though: **Settings → Preferences → Home page**
+It doesn't have to be where you land, though: **Settings → App & display → Opens on**
 lets the household pick where each client opens — a web route (Today,
 Transactions, Bills, Accounts, Net worth, Budget, Cash flow,
 Reimburse, Business) and a mobile tab — applied once per launch.
@@ -16,10 +18,14 @@ Tapping the logo still goes to Today.
 Every lens applies the same judgment (see the Today guide for the full
 derivation):
 
-- variance = actual variable spending − expected-so-far
+- variance = actual everyday spending − expected-so-far
 - tolerance = the larger of $50 or 5% of expected
-- within tolerance → **ON PLAN** (the emails write it "On budget");
-  past it → **OVER BUDGET** or **UNDER BUDGET**
+- within tolerance → **On plan**; past it → **Over plan so far** or
+  **Under plan so far** while the month is under way, **Over budget**
+  or **Under budget** once it is finished. A month whose money is gone
+  reads **Over budget** at once, and a month still under way that is
+  heading past its budget reads **Heading over budget**
+  (see [What the words mean](words.md))
 
 Expected-so-far is prorated to the days that have elapsed: for the
 month in progress that is (day − 1) ÷ days in month, since today has
@@ -32,10 +38,10 @@ judged on the days the app actually saw.
 A lens judges only a budget you saved, or the frozen snapshot of a
 closed month. Before you save one, a provisional figure seeded from your
 history may fill the Budget page, but the Month lens shows a **no budget
-set** pill and the month's variable spend instead of a verdict, and the
+set** pill and the month's everyday spending instead of a verdict, and the
 Year lens gives that month a **net** cell.
 
-**Only variable spending is judged** — Food and Everything else (custom
+**Only everyday spending is judged** — Food and Everything else (custom
 budget categories are carved out of those two for display, so their
 spending counts inside them). Fixed bills never make a period "over";
 they appear in each lens's Bills row instead. A bill you track by hand
@@ -55,9 +61,12 @@ the phone alike. The clustered Amazon row stays plain text.
 Every lens has **‹ ›** stepper buttons next to the title:
 
 - **Today** steps a day at a time. Stepping back shows that day's page
-  as of that date — verdict, daily numbers, map — under a "Viewing a
-  past day" banner; the cash forecast, alerts and cash notice are
-  hidden, since they describe now, not that day. The banner's
+  as of that date — the number, its sentence in the past tense, the
+  daily rows — under a "Viewing a past day" banner; the cash forecast,
+  alerts and the next-thing row are hidden, since
+  they describe now, not that day. The **Savings goals**, **Monthly
+  budget** and **Cash timeline** rows open that day's cards (the cash
+  card shows that day's recent activity). The banner's
   "‹ back to today" link returns to the live view, as does stepping
   forward onto the real today. The **‹** button stops at your ledger's
   first date.
@@ -93,7 +102,7 @@ month's share of it) with the month-end tolerance. In the first week of
 a new ledger the projection is the plan itself, unless even the plan's
 pace is over.
 
-The card shows: the money map for the month, **bills paid vs planned**
+The card shows: the Monthly budget bars for the month, **bills paid vs planned**
 (each posted payment, under the bill's name as the Bills page lists it, anything due but not posted, the plan's set-aside
 for the envelopes apart from the bills plan, and each pool as what it
 paid out this month of what it held, with any spill past it; once the month has ended nothing is "due" any more — the card
@@ -101,8 +110,9 @@ names a bill only when no payment for it was found that month, *not
 paid: NAME $X*, and the Bills row's table says what the plan had left), **spending by category** (Amazon subcategories clustered
 under one parent), the ten **biggest transactions** (a bill's payment
 under the bill's name, as the Bills page lists it), and **income vs
-spend** with the net. In a heavy-bill month the header notes that
-variable budgets were auto-scaled (see the Budget guide).
+spend** with the net. In a month whose income cannot cover the budgets after its
+bills, the header says so: "Tight month: after bills, income covers
+$1,520 of your $1,800 budgets." (see the Budget guide).
 
 Every row of the Monthly budget map — Food, Everything else, a carve-out,
 and Bills — opens the transactions it counted for that month; on the
@@ -170,7 +180,7 @@ verdict and its margin** in dollars, the current month marked **proj.**
 with its projection, future months blank. A finished month with no
 budget snapshot gets no verdict: its cell carries a muted **net** pill
 with the month's income − spending, a footnote under the grid explains it, and
-the month is left out of the year's money map, since nothing was
+the month is left out of the year's budget bars, since nothing was
 budgeted. A month your bank feed does not cover has no income figure,
 so its cell is greyed, reads **spent** with what went out, and is marked
 *income incomplete* — never a net; a month with no transactions at all
@@ -178,7 +188,7 @@ so its cell is greyed, reads **spent** with what went out, and is marked
 says the same: *income incomplete* in place of the income and the net,
 or *No data for this month.*
 
-Below the grid: a money map summing the **elapsed months only** (a July
+Below the grid: the budget bars summing the **elapsed months only** (a July
 view shows seven months of plan, not a phantom full year; the month in
 progress counts there to date, while its cell above is projected to
 month end, and the card's caption says so) — each of its
@@ -249,10 +259,14 @@ the send hour on each of the next three days until it goes out, and its
 text or push goes out once.
 
 Every summary is built from the exact same computation the lens fetches,
-so the email and the page cannot disagree. Each cadence is switched on
+so the email and the page cannot disagree. The monthly and yearly emails
+wear the household's theme like the daily one — light under **Light**,
+dark under **Dark** or **Auto**, the ring and bars included — and a
+person who ticked **Plain-text email** gets the same report as text
+alone, with no charts. Each cadence is switched on
 and scheduled independently — and each can also go out as a **short SMS**
 or a **push notification** to any browser you enable and any phone
-registered through the mobile app, from Settings → Email & Push
+registered through the mobile app, from Settings → Notifications
 (Scheduled summaries).
 Signing out of a browser stops its push notifications; enable them again
 there after the next sign-in. Each person can have push on in up to ten

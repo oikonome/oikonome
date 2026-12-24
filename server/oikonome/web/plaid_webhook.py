@@ -64,9 +64,13 @@ router = APIRouter()
 # endpoint must not read request.body() unbounded.
 _MAX_BODY = 256 * 1024
 
-# verified JWKs by kid. Plaid rotates keys rarely; a cached key is reused
-# until Plaid marks it expired (expired_at set), then refetched once.
+# verified JWKs by kid. Plaid rotates keys rarely, and says a key has expired
+# (expired_at set) only when asked for it, so a cached key is asked about
+# again once it is _KEY_TTL old. A recheck that fails keeps it until it is
+# _KEY_GRACE old: a short outage at Plaid refuses no webhook.
 _KEY_CACHE: dict[str, dict] = {}
+_KEY_TTL = 3600.0
+_KEY_GRACE = 6 * 3600.0
 # Both caches are keyed by a kid the REQUEST names, before any signature is
 # checked — so an unauthenticated sender could grow them without bound.
 # Plaid rotates keys rarely: a handful of live kids is the whole world, and
@@ -136,30 +140,34 @@ async def _fetch_key(kid: str) -> dict | None:
 
 async def _key_for(kid: str) -> dict | None:
     jwk = _KEY_CACHE.get(kid)
+    known = None             # what stands if it cannot be asked about now
     if jwk is not None and not jwk.get("expired_at"):
-        return jwk
+        age = time.monotonic() - jwk["fetched"]
+        if age < _KEY_TTL:
+            return jwk
+        known = jwk if age < _KEY_GRACE else None
     # negative cache: a kid we recently failed to resolve costs no fetch
     exp = _NEG_CACHE.get(kid)
     if exp is not None:
         if exp > time.monotonic():
-            return None
+            return known
         _NEG_CACHE.pop(kid, None)
     # global ceiling: a concurrency burst must not pile authenticated fetches
     # onto Plaid. Exhaustion is transient (don't poison a legit kid) — fail
     # this one verification (401); the hourly poll remains the reconcile floor.
     if _FETCH_SEM.locked():
-        return None
+        return known
     async with _FETCH_SEM:
         jwk = await _fetch_key(kid)
     if jwk:
         if len(_KEY_CACHE) >= _CACHE_MAX:
             _KEY_CACHE.clear()
-        _KEY_CACHE[kid] = jwk
+        jwk = _KEY_CACHE[kid] = {**jwk, "fetched": time.monotonic()}
         return jwk
     if len(_NEG_CACHE) >= _CACHE_MAX:
         _NEG_CACHE.clear()
     _NEG_CACHE[kid] = time.monotonic() + _NEG_TTL
-    return None
+    return known
 
 
 def _b64url(part: str) -> bytes:

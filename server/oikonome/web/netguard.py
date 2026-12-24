@@ -195,12 +195,14 @@ def _resolved_ips(host: str) -> list[str]:
                 ips = _DNS_POOL.submit(_getaddrinfo, host).result(
                     timeout=timeout)
                 ttl = _DNS_TTL_OK
-            except (socket.gaierror, _FTimeout, OSError, UnicodeError):
+            except (socket.gaierror, _FTimeout, OSError, ValueError):
                 # unresolvable or too slow: on hosted, refuse (can't prove
                 # it's public); on self-host, let the real request surface
-                # the error. A name the resolver cannot encode (an empty or
-                # over-long label) raises UnicodeError from the same call
-                # and resolves to nothing.
+                # the error. A name the resolver cannot take at all raises
+                # ValueError from the same call and resolves to nothing: an
+                # empty or over-long label (UnicodeError, a ValueError), or
+                # a NUL in the name, which newer interpreters refuse outright
+                # where older ones answered "not found".
                 ips, ttl = [], _DNS_TTL_FAIL
             _cache_put(host, (time.monotonic() + ttl, ips))
             return ips

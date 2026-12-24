@@ -232,9 +232,10 @@ EMAIL_TEXT = (
     ("the plan's bills", lambda e: _line(e, "bills", "avg_bills"), "{} bills"),
     ("planned spending", lambda e: _line(e, "to_spend", "plan_variable"),
      "{} to spend"),
-    # the plan line's excess in the Budget summary's words
+    # what the plan leaves, in the Budget summary's words: "$900 spare",
+    # or "$200 short" for a plan that assigns more than comes in
     ("the month's excess", lambda e: _line(e, "excess", "plan_surplus"),
-     "{} planned excess"),
+     lambda v: f"{report._money(abs(v))} {'short' if v < 0 else 'spare'}"),
 )
 
 
@@ -286,7 +287,9 @@ class AFigureReadsTheSameOnEverySurface(unittest.TestCase):
                 if v is None:
                     continue
                 with self.subTest(figure=name, seed=s.seed):
-                    self.assertIn(fmt.format(report._money(v)), s.email_text)
+                    self.assertIn(fmt(v) if callable(fmt)
+                                  else fmt.format(report._money(v)),
+                                  s.email_text)
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@ class TaxdocBackendFailures(_Client):
     def test_an_unreachable_backend_is_a_503(self):
         r = self._analyze_raising(httpx.ConnectError("refused"))
         self.assertEqual(r.status_code, 503, r.text)
-        self.assertIn("Settings → AI", r.json()["detail"])
+        self.assertIn("Settings → Advanced → AI", r.json()["detail"])
         self.assertIn("ConnectError", r.json()["detail"])
 
     def test_a_backend_error_or_unusable_reply_is_a_502(self):
@@ -59,7 +59,7 @@ class TaxdocBackendFailures(_Client):
                 (KeyError("choices"), "KeyError")):
             r = self._analyze_raising(exc)
             self.assertEqual(r.status_code, 502, r.text)
-            self.assertIn("Settings → AI", r.json()["detail"])
+            self.assertIn("Settings → Advanced → AI", r.json()["detail"])
             self.assertIn(cause, r.json()["detail"])
 
 

@@ -184,6 +184,105 @@ def ends_in_number(text: str) -> bool:
     return bool(_ENDS_IN_NUMBER_RE.search(text or ""))
 
 
+# A bank's own name for an account. What stands between two groups is any
+# one to three characters that are no letter, digit or cut mark.
+_BANK_SEP = rf"[^0-9A-Za-z{MARK}]{{1,3}}"
+_BANK_DIGITS_RE = re.compile(rf"{MARK}?[0-9]+(?:{_BANK_SEP}[0-9]+)*")
+_GROUP_RE = re.compile(r"[0-9]+")
+
+# A pattern for `~` that every name cut_bank_name(least=9) changes matches.
+BANK_NAME_SELECTOR = (
+    rf"[0-9]{{9}}|[0-9]{{4}}{_BANK_SEP}(?:[0-9]{{4}}{_BANK_SEP}[0-9]{{4}}"
+    rf"{_BANK_SEP}[0-9]{{4}}|[0-9]{{6}}{_BANK_SEP}[0-9]{{5}})")
+
+
+def _is_year(g: str) -> bool:
+    return len(g) == 4 and g[:2] in ("19", "20")
+
+
+def _is_day(month: str, day: str) -> bool:
+    return 1 <= int(month) <= 12 and 1 <= int(day) <= 31
+
+
+def _is_date(g: str) -> bool:
+    """Eight digits that are a date (year first or last, day or month
+    first) or two years, or two such dates run together."""
+    if len(g) == 16:
+        return _is_date(g[:8]) and _is_date(g[8:])
+    if len(g) != 8:
+        return False
+    a, b, c, d = g[:2], g[2:4], g[4:6], g[6:]
+    return (_is_year(a + b) and (_is_year(c + d) or _is_day(c, d))
+            or _is_year(c + d) and (_is_day(a, b) or _is_day(b, a)))
+
+
+def _all_dates(groups: list[str]) -> bool:
+    """Whether groups of four are all years, or dates of a day and a year
+    in either order."""
+    i = 0
+    while i < len(groups):
+        if i + 1 < len(groups) and _is_date(groups[i] + groups[i + 1]):
+            i += 2
+        elif _is_year(groups[i]):
+            i += 1
+        else:
+            return False
+    return True
+
+
+def _cut_bank_digits(text: str, least: int) -> str:
+    """One run of digit groups and their separators, its numbers cut."""
+    found = [(m.start(), m.end()) for m in _GROUP_RE.finditer(text)]
+    g = [text[a:b] for a, b in found]
+    cuts: list[tuple[int, int]] = []         # first and last group of each
+    i = 0
+    while i < len(g):
+        if len(g[i]) == 4:
+            j = i
+            while j < len(g) and len(g[j]) == 4:
+                j += 1
+            lo, hi = i, j
+            if not _all_dates(g[lo:hi]):
+                # no card starts as a year does; one may well end as one,
+                # so a year after it is told by there being a group too many
+                while lo < hi and _is_year(g[lo]):
+                    lo += 1
+                while hi - lo > 4 and _is_year(g[hi - 1]):
+                    hi -= 1
+                if hi - lo >= 4:
+                    cuts.append((lo, hi - 1))
+                    i = j
+                    continue
+            if (j + 1 < len(g) and len(g[j]) == 6 and len(g[j + 1]) == 5
+                    and not _is_year(g[j - 1])):
+                cuts.append((j - 1, j + 1))
+                j += 2
+            i = j
+            continue
+        if len(g[i]) >= least and not _is_date(g[i]):
+            cuts.append((i, i))
+        i += 1
+    for lo, hi in reversed(cuts):
+        a, b = found[lo][0], found[hi][1]
+        if text[a - 1:a] == MARK:
+            a -= 1
+        text = text[:a] + MARK + text[b - 4:b] + text[b:]
+    return text
+
+
+def cut_bank_name(text, least: int = 8):
+    """A bank's own name for an account with every number in it cut to "…"
+    and its last four: `least` digits or more unbroken, or a card's layout
+    in groups. A date, a year or a range of years is never cut, and is what
+    a certificate or a savings pot is told apart by ("Savings 20240115",
+    "CD 2024-2025 2026-2027"). Names a person or a file typed keep `cut`,
+    which the ids of their accounts were made with."""
+    if not isinstance(text, str):
+        return text
+    return _BANK_DIGITS_RE.sub(lambda m: _cut_bank_digits(m.group(), least),
+                               text)
+
+
 def cut_as_slug_reads(text):
     """`cut` of `text` read the way an account id's slug reads it: any run
     of punctuation between two digits counts as one separator, as the
@@ -195,6 +294,68 @@ def cut_as_slug_reads(text):
     read = _DIGITS_BETWEEN_RE.sub(" ", text)
     done = cut(read)
     return done if done != read else cut(text)
+
+
+# The identifiers a file's name spells when a bank, payroll or tax software
+# names it after the person or the business: an SSN, 3-2-4 digits with the
+# same single separator twice, and an EIN, 2-7 digits around a dash (or the
+# underscore a download turns it into). Only what has that shape: a bank names
+# its files after dates, statement numbers and an account's last digits, and
+# cutting those leaves a year of statements under one name. So a month
+# and a year in the last two groups ("123_01_2024", an account's ending and
+# the statement's month) are a date, a month in front of a year or of an
+# underscore is one too, and groups of zeros are no tax id. A real id that
+# reads as such a date is left whole. Nine digits in one run are the card
+# grammar's, above. Only file names are read for these: ledger names are not
+# expected to hold them.
+_DASH = r"\-\u2010-\u2015\u2212"
+_MONTH = r"(?:0[1-9]|1[0-2])"
+_YEAR = r"(?:19|20)[0-9]{2}(?![0-9])"
+TAX_ID_RE = re.compile(
+    rf"(?<![0-9])(?:"
+    rf"(?!000|666)[0-9]{{3}}(?P<sep>[\s._{_DASH}])"
+    rf"(?!00|{_MONTH}(?P=sep){_YEAR})[0-9]{{2}}(?P=sep)"
+    rf"(?!0000)(?P<ssn>[0-9]{{4}})"
+    rf"|(?!00|{_MONTH}(?:_|[{_DASH}](?:19|20)))[0-9]{{2}}[_{_DASH}]"
+    rf"[0-9]{{3}}(?P<ein>[0-9]{{4}}))(?![0-9])")
+
+
+def cut_tax_ids(text):
+    """`text`, a file's name, with every SSN or EIN it spells cut to "…"
+    and its last four."""
+    if not isinstance(text, str):
+        return text
+    return TAX_ID_RE.sub(lambda m: MARK + (m["ssn"] or m["ein"]), text)
+
+
+# The same two on a tax document's name, which says whose document it is and
+# never which account's: anything that may be an id is cut, its groups run
+# together or parted by a short run of spaces (any Unicode space), dots,
+# underscores or dashes. Bounded runs, so the match stays linear.
+_TAX_SEP = rf"(?:[\s._{_DASH}]{{0,3}})"
+_TAX_DOCUMENT_ID_RE = re.compile(
+    rf"(?<![0-9])(?:[0-9]{{3}}{_TAX_SEP}[0-9]{{2}}{_TAX_SEP}"
+    rf"|[0-9]{{2}}{_TAX_SEP}[0-9]{{3}})([0-9]{{4}})(?![0-9])")
+
+
+def cut_tax_document_ids(text):
+    """`text`, a tax document's file name, with everything that may be an
+    SSN or EIN cut to "…" and its last four."""
+    if not isinstance(text, str):
+        return text
+    return _TAX_DOCUMENT_ID_RE.sub(MARK + r"\1", text)
+
+
+def tax_ids(text) -> str:
+    """The digits of every SSN or EIN a file's name spells, or ""."""
+    return " ".join(re.sub(r"\D", "", m.group())
+                    for m in TAX_ID_RE.finditer(str(text or "")))
+
+
+def cut_file_name(text):
+    """An imported file's name as its record keeps it: numbers cut as an
+    account id's slug reads them, and a tax id likewise."""
+    return cut_tax_ids(cut_as_slug_reads(text))
 
 
 def cut_slug(slug: str, width: int | None = None) -> str:

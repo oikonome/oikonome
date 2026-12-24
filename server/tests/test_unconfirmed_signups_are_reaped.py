@@ -11,6 +11,7 @@ first_verified_at), households with money attached, and every self-host
 instance are never touched; the freeze itself waits for the notice.
 """
 
+import smtplib
 import datetime as dt
 import os
 import re
@@ -202,7 +203,9 @@ class UnconfirmedSignupTests(unittest.TestCase):
         email, _ = self._signup()
         _age(email, 40)
         delivery.record_send_failure(
-            email, "550 5.1.1 recipient rejected: unknown user")
+            email, smtplib.SMTPRecipientsRefused(
+                {"x@y.com": (
+                    550, b"5.1.1 recipient rejected: unknown user")}))
         try:
             unverified.sweep()
         finally:

@@ -3,7 +3,8 @@
    one cash timeline, top-categories footer.
    This template IS the daily email's HTML body and mirrors the SPA's
    Today.tsx. The email renders it via todayview.render_email, which bakes
-   the dark-theme styles into style= attributes. Edit here and Today.tsx
+   the stylesheet into style= attributes in the colours of the mail's face
+   (dark or light), so a colour here is a var(--…), never a hex. Edit here and Today.tsx
    together — same change, same commit. `email` is true for the mail
    render; the interactive SVG chart is web-only (mail clients strip SVG) —
    the email carries it as an inline PNG instead.
@@ -95,7 +96,7 @@
     <table cellpadding="0" cellspacing="0" width="100%" role="presentation"
            style="border-collapse:collapse;table-layout:fixed;">
       <tr><td style="width:{{ row.pace_pct }}%;padding:0;font-size:0;line-height:0;border:none;">&nbsp;</td>
-          <td class="sub" style="padding:0;font-size:10px;line-height:12px;border:none;white-space:nowrap;">today's pace</td></tr>
+          <td class="sub" style="padding:0;font-size:10px;line-height:12px;border:none;white-space:nowrap;">planned by today</td></tr>
     </table>
     {% endif %}
     {% endif %}
@@ -163,29 +164,48 @@
      MIRRORS Today.tsx. #}
   {% set one = day.one_number %}
   <div>
-    <span class="{{ 'neg' if over else 'pos' }}" style="font-size:21px;font-weight:800;letter-spacing:-.01em;">{{ one.headline }}</span>
+    {# with no income to judge against the sentence is an ask, not a
+       verdict: it takes no verdict's colour (the subject's mark is
+       neutral for the same reason) #}
+    <span class="{{ '' if one.state == 'no_income' else ('neg' if (day.headline.tone == 'over' if day.headline else over) else 'pos') }}" style="font-size:21px;font-weight:800;letter-spacing:-.01em;">{{ one.headline }}</span>
   </div>
   {% if one.day_line %}<div class="sub" style="font-size:15px;margin-top:.2rem;">{{ one.day_line }}</div>{% endif %}
   {% if one.note %}<div class="sub" style="margin-top:.2rem;">{{ one.note }}</div>{% endif %}
+  {% elif day.headline %}
+  {# how the month is going in ONE sentence, the server's
+     (todayview.headline): its lead is the verdict word and its colour
+     the verdict's. MIRRORS Today.tsx. #}
+  {% set hl = day.headline %}
+  <div>
+    {# a starting budget is named, not judged: its sentence takes no
+       verdict colour (todayview.verdict_words' neutral tone) #}
+    <span class="{{ '' if day.verdict_tone == 'neutral' else ('neg' if hl.tone == 'over' else 'pos') }}" style="{{ 'color:var(--ink);' if day.verdict_tone == 'neutral' else '' }}font-size:17px;font-weight:700;letter-spacing:-.01em;line-height:1.35;">{{ hl.text }}</span>
+  </div>
   {% else %}
   <div>
     <span class="sub" style="float:right;margin-left:.65rem;">
       <b class="{{ 'neg' if remaining < 0 else '' }}" style="{{ '' if remaining < 0 else 'color:var(--ink)' }};font-weight:600;">{{ money(remaining|abs) }}</b>
       {{ day.month_words }}</span>
     <span class="{{ 'neg' if over else 'pos' }}" style="font-size:21px;font-weight:800;letter-spacing:-.01em;">
-      {{ 'Over budget' if over else ('Under budget' if under else 'On budget') }}</span>
+      {{ day.verdict_label or ('Over budget' if over else ('Under budget' if under else 'On budget')) }}</span>
     {# pace carries the same good/bad color as the verdict word — it is
        the same signal, said in dollars. MIRRORS Today.tsx. #}
     {% if day.pace_line %}<span class="{{ 'neg' if over else 'pos' }}" style="font-size:15px;">{{ day.pace_line }}</span>{% endif %}
   </div>
   {% endif %}
   <div style="clear:both;"></div>
+  {# a budget the app guessed says so, directly under the headline
+     (budget.starting_budget). MIRRORS Today.tsx, which adds the two
+     links a mail cannot carry. #}
+  {% if day.starting_budget %}<div class="sub" style="margin-top:.35rem;">{{ day.starting_budget.email }}</div>{% endif %}
   {# (a one-number month has no per-bucket day tiles: its two sentences
      above are the whole hero, as on the page) #}
   {% if not day.one_number %}
   {# LEFT TO SPEND TODAY — the star: the only number that changes what
      you do today. Meter = today's allowance, table cells for mail. #}
   <div class="sub" style="letter-spacing:.08em;text-transform:uppercase;font-size:11.5px;margin:1rem 0 .45rem;">{{ day.left_label }}</div>
+  {# what the number covers, once — the page's and the phone's sentence #}
+  {% if day.left_covers %}<div class="sub" style="font-size:12px;margin:0 0 .45rem;">{{ day.left_covers }}</div>{% endif %}
   {# stacked full-width tiles: mail tables don't reflow, and three-across
      is exactly the phone squeeze test_grid_cards_stack_single_column
      exists to prevent #}
@@ -252,7 +272,7 @@
      the Pinned bills tiles on Today.tsx; sentences come composed from
      build_context (bill_cards), so the two surfaces cannot drift. #}
   {% if day.bill_cards %}
-  <div class="sub" style="letter-spacing:.08em;text-transform:uppercase;font-size:11.5px;margin:1rem 0 .45rem;">Pinned</div>
+  <div class="sub" style="letter-spacing:.08em;text-transform:uppercase;font-size:11.5px;margin:1rem 0 .45rem;">Pinned bills</div>
   {% for c in day.bill_cards %}
   {# map-style row; number under the label, left — the pane's one
      anatomy #}
@@ -271,20 +291,20 @@
   {% endfor %}
   {% endif %}
   {% if st.variable_scale %}
-  <div class="sub" style="margin-top:.4rem;color:var(--amber);">Variable budgets auto-scaled from {{ money(st.variable_scale.static_total) }} to fit this month's bills.</div>
+  <div class="sub" style="margin-top:.4rem;color:var(--amber);">{{ day.tight_month }}</div>
   {% endif %}
   {% if st.runway and st.runway.balance_unreliable %}
   <div style="margin-top:.6rem;border-top:1px solid var(--line);padding-top:.5rem;font-size:.85rem;">
     <b>Cash forecast is waiting on your balance</b> — imported accounts start
     at $0, so the cash numbers can't be trusted yet.
-    {% if email %}Set today's checking balance on the Accounts page and everything comes alive.
+    {% if email %}{% if app_base %}<a href="{{ app_base }}/app/accounts" style="color:inherit;text-decoration:underline;">Set today's checking balance on the Accounts page</a>{% else %}Set today's checking balance on the Accounts page{% endif %} and everything comes alive.
     {% else %}<a href="/accounts">Set today's checking balance on Accounts</a> and everything comes alive.{% endif %}
   </div>
   {% elif st.runway and st.runway.no_checking %}
   <div style="margin-top:.6rem;border-top:1px solid var(--line);padding-top:.5rem;font-size:.85rem;">
     <b>No checking account linked</b> — cash ahead starts from your checking
     balance, so there is nothing to forecast yet.
-    {% if email %}Link your checking account on the Accounts page to see cash ahead.
+    {% if email %}{% if app_base %}<a href="{{ app_base }}/app/accounts" style="color:inherit;text-decoration:underline;">Link your checking account on the Accounts page</a>{% else %}Link your checking account on the Accounts page{% endif %} to see cash ahead.
     {% else %}<a href="/accounts">Link your checking account on Accounts</a> to see cash ahead.{% endif %}
   </div>
   {% elif cash and cash.state == 'ask' %}
@@ -318,14 +338,14 @@
        off the right edge of the phone. Inline-block wraps in every
        client. #}
     <div>
-      <span class="neg" style="font-weight:700;font-size:13px;white-space:nowrap;">Driving it:</span>
+      <span class="neg" style="font-weight:700;font-size:13px;white-space:nowrap;">Biggest spends:</span>
       {% for c in day.why_chips %}
       <span style="display:inline-block;background:var(--hover);border:1px solid var(--line);border-radius:999px;padding:.12rem .6rem;font-size:12.5px;white-space:nowrap;margin:0 .25rem .3rem 0;">{{ c.payee | truncate(26, True) }} <b class="neg">{{ money(c.amount) }}</b>{% if c.count > 1 %} <span class="sub">{{ c.count }}×</span>{% endif %}</span>
       {% endfor %}
     </div>
     {% for e in (st.why.entries if st.why else []) %}
     {# the line's bucket opens the same door as its tile above #}
-    <div style="margin-top:.35rem;"><strong>{% if e.to and (not email or app_base) %}<a href="{{ (app_base ~ '/app' ~ e.to) if email else ('/app' ~ e.to) }}" style="color:inherit;text-decoration:none;">{{ e.name }}</a>{% else %}{{ e.name }}{% endif %}</strong>
+    <div style="margin-top:.35rem;"><strong>{% if e.to and (not email or app_base) %}<a href="{{ (app_base ~ '/app' ~ e.to) if email else ('/app' ~ e.to) }}" style="color:inherit;text-decoration:none;">{{ e.title or e.name }}</a>{% else %}{{ e.title or e.name }}{% endif %}</strong>
       <span class="{{ 'neg' if e.tone == 'over' else 'pos' if e.tone == 'under' else 'sub' }}">{{ e.text }}</span></div>
     {% endfor %}
     {# the over-budget way back, composed server-side with the rest of
@@ -364,7 +384,7 @@
     {% endif %}
     {# the excess in the Budget summary's words and tone (plan_excess_words) #}
     {% set exw = day.plan_excess_words %}
-    <span class="sub"><span style="color:var(--line);">&#8594;&nbsp;</span><b class="{{ exw.tone if exw else ('pos' if pl.excess >= 0 else 'neg') }}">{{ money(pl.excess) }}</b> {{ exw.text if exw else 'excess' }}</span>
+    <span class="sub"><span style="color:var(--line);">&#8594;&nbsp;</span><b class="{{ exw.tone if exw else ('pos' if pl.excess >= 0 else 'neg') }}">{{ exw.figure if exw else money(pl.excess) }}</b> {{ (exw.word or exw.text) if exw else 'spare' }}</span>
     {# sweep goals sit beside the chain, not inside it — the sentence is
        composed once in build_context so no surface can drift #}
     {% if day.sweep_line %}<span class="sub">· {{ day.sweep_line }}</span>{% endif %}
@@ -402,8 +422,8 @@
       <span class="mut" style="font-size:13px;margin-left:auto;">
         {%- if not g.target %}{% if (g.saved_90d or 0) > 0 %}{{ money(g.saved_90d) }} in the last 3 months{% elif g.contributed_90d %}no net saving in the last 3 months{% else %}no contributions in 3 months{% endif %}
         {%- elif g.pct is not none and g.pct >= 100 %}funded ✓
-        {%- elif g.on_pace is false %}<b class="neg">off pace for {{ g.target_date|d }}</b>
-        {%- elif g.on_pace %}on pace for {{ g.target_date|d }}
+        {%- elif g.on_pace is false %}<b class="neg">behind schedule for {{ g.target_date|d }}</b>
+        {%- elif g.on_pace %}on track for {{ g.target_date|d }}
         {%- elif g.eta %}~{{ g.eta|d }} at the current rate
         {%- elif g.contributed_90d %}no net saving in the last 3 months
         {%- else %}no contributions in 3 months{% endif %}</span>
@@ -433,7 +453,7 @@
   {% for row in map.rows %}
   <div style="margin:.55rem 0;">
     <div style="font-size:13px{% if row.indent %};padding-left:1.5rem{% endif %};">
-      {% if row.to and (not email or app_base) %}<a href="{{ (app_base ~ '/app' ~ row.to) if email else ('/app' ~ row.to) }}" style="color:inherit;text-decoration:none;">{{ row.label }}</a>{% else %}<span>{{ row.label }}</span>{% endif %}
+      {% if row.to and (not email or app_base) %}<a href="{{ (app_base ~ '/app' ~ row.to) if email else ('/app' ~ row.to) }}" style="color:inherit;text-decoration:none;">{{ row.title or row.label }}</a>{% else %}<span>{{ row.title or row.label }}</span>{% endif %}
       <span class="sub">{{ row.actual_label or money(row.actual) }} / {{ '—' if row.unbudgeted else money(row.budget) }}{% if row.delta %} <span style="color:{{ row.delta.color }};font-weight:600;">{{ row.delta.text }}</span>{% endif %}</span></div>
     <div{% if row.indent %} style="padding-left:1.5rem;"{% endif %}>
     {{ mapbar(row) }}

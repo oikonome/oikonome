@@ -110,7 +110,7 @@ def _lock(conn) -> None:
 def lock_for_request(conn) -> None:
     """The people lock for a person's request, inside its transaction:
     waited on at most the request bound, then LockNotAvailable, which the
-    app answers 409 "busy, try again" — so a door never pins a pooled
+    app answers 503 "busy, try again" — so a door never pins a pooled
     connection for a restore's minutes."""
     from ..sync import reanchor
     with reanchor.bounded_lock_wait(conn):

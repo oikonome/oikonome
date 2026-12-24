@@ -462,6 +462,25 @@ class ThreadRouteTests(unittest.TestCase):
         self.assertEqual(d.json()["deleted"], 2)
         self.assertEqual(self.owner.get("/api/assistant/history").json()["turns"], [])
 
+    def test_a_question_reaches_the_model_whole_or_is_refused(self):
+        # the ask itself is often the last line of what was pasted: cut
+        # off, the model answers something nobody asked
+        fits = ("background " * 100)[:assistant.QUESTION_MAX - 20] + " which is twice?"
+        seen = []
+        r = self._ask(self.owner, fits, seen=seen)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(seen[-1][-1]["content"], fits)
+        kept = self.owner.get("/api/assistant/history").json()["turns"][0]
+        self.assertEqual(kept["question"], fits)
+        self.owner.delete(f"/api/assistant/threads/{r.json()['id']}")
+        seen = []
+        r = self._ask(self.owner, "x" * (assistant.QUESTION_MAX + 1), seen=seen)
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("1,000 characters", r.json()["detail"])
+        self.assertEqual(seen, [])
+        self.assertEqual(
+            self.owner.get("/api/assistant/history").json()["turns"], [])
+
     def test_the_history_door_removes_one_turn_by_its_id(self):
         root = self._ask(self.owner, "coffee?").json()["id"]
         f1 = self._ask(self.owner, "and tea?", thread=root).json()["id"]

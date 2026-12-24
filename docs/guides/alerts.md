@@ -86,14 +86,20 @@ the list always sorts worst first.
   reached the model backend and got nothing back: the model was removed
   from the server, the endpoint is unreachable, or every call timed out.
   It names the date and the error, counts the merchants and store orders
-  waiting on it, and points at the System health page (Doctor in the app; its **Smart
-  categorization → last run** row carries the same verdict). Nothing else
+  waiting on it, and points at the System health page (its **Smart
+  categorization → last run** row carries the same verdict); on a hosted
+  instance, which has no health checks to open, it points at Settings →
+  Advanced → AI. Nothing else
   would tell you — the work simply stops — so this alert exists to make a
   silent backend loud. It clears on the next run that produces answers.
 - **Bills housekeeping** (info) — a nudge to run the recurring-bill
   finder when transactions exist but no bills are tracked, a count of
   proposals awaiting review, and a note when a bill's amount drifted
   and was auto-updated (see the Bills guide).
+- **1099 mark to place** (warn) — payments you marked for a 1099 turned
+  out to come from differently named payees, and the mark was not moved to
+  any of them. Mark the right payee on the Business page and the alert
+  clears.
 - **Merchant pairs** (info) — "N new merchant pairs look like one merchant"
   when the nightly pass finds names it would offer to merge. The count is
   the pairs that pass found, not every offer still waiting (the Merchants
@@ -119,18 +125,24 @@ Alerts are built to say a thing once, not every morning:
 Separately from the alert list, a broken bank connection sends an
 **immediate email** — fired only on the healthy → broken transition
 (and again on recovery), so a multi-day outage emails exactly once, not
-every sync. It links to the Accounts page to re-link. Break and
+every sync. For a Plaid bank it links to the Accounts page to re-link;
+for an MX, SimpleFIN or Coinbase connection it says what to do instead,
+since those rows have no fix button. Break and
 recovery notices — along with source-failover and stale-collector
 alerts — also go to any push channels you've enabled, except the devices
 of a person who turned household push off for themselves. The **Alerts** box
-under *Who gets which email* (Settings → Email & Push) turns these
+under *Who gets which email* (Settings → Notifications) turns these
 emails off for one person without touching their daily or report mail.
+It is about email only: with it off for everyone, the alert still lands on
+the Alerts page and still goes to your push channels.
 
 A community-script collector whose **script token was revoked** after its
 last push (a password change or reset revokes every token) gets its own
 alert on the Alerts page, in the daily email and on the System health page, naming the
-source and pointing at Settings → Connections → Script tokens to mint a replacement — a
-collector in that state is not stale, it is locked out until you do.
+source and pointing at Settings → Advanced → Script tokens to mint a replacement — a
+collector in that state is not stale, it is locked out until you do. If you
+retired the script instead, follow the Script tokens card's link to the list
+of data collectors and set its expected hours to 0: the alert goes away.
 
 ## Acting from the email
 

@@ -185,6 +185,8 @@ class ConnectionsBundleTests(unittest.TestCase):
                 {"items": [{"id": "x", "aggregator": {"a": 1}}]},
                 {"items": [dict(good_item, access_token=5)]},
                 {"items": [dict(good_item, raw=[1])]},
+                {"items": [dict(good_item, raw={"n": float("inf")})]},
+                {"items": [dict(good_item, raw={"n": [float("nan")]})]},
                 {"secrets": {"llm_api_key": 5}},
                 {"secrets": ["llm_api_key"]},
                 {"config": {"llm_model": {"x": 1}}},
@@ -383,6 +385,23 @@ class BundleDoorStepUpTests(unittest.TestCase):
         finally:
             os.environ.pop("OIKONOME_MASTER_KEY", None)
 
+    def test_a_request_refused_for_elevation_spends_no_attempt(self):
+        """The client posts, is asked for the password and posts again: only
+        the request that passed the step-up counts against the hour."""
+        from oikonome.web import security
+        security._limiter._hits.clear()
+        self.addCleanup(security._limiter._hits.clear)
+
+        def export(**kw):
+            return self.client.post("/api/connections/export", json={
+                "passphrase": "hunter2hunter2", **kw}).status_code
+        with mock.patch.dict(os.environ, {
+                "OIKONOME_MASTER_KEY": Fernet.generate_key().decode()}):
+            self.assertEqual(
+                [(export(), export(password=self.PW)) for _ in range(5)],
+                [(403, 200)] * 5)
+            self.assertEqual(export(password=self.PW), 429)
+
     def test_import_without_password_is_refused(self):
         r = self.client.post(
             "/api/connections/import",
@@ -409,8 +428,11 @@ class KdfEnvelopeBoundsTests(unittest.TestCase):
     def test_corner_params_rejected_before_any_key_derivation(self):
         # each dimension is individually in range; the products are not
         for n, r, p in ((2 ** 20, 32, 16),   # n*r ⇒ ~4.3 GiB
-                        (2 ** 18, 32, 1),    # n*r just past the cap
-                        (2 ** 17, 16, 16)):  # n*r ok, n*r*p is not
+                        (2 ** 20, 2, 1),     # ~256 MiB for one file
+                        (2 ** 17, 8, 1),     # n*r just past the cap
+                        (2 ** 16, 1, 1),     # more than scrypt takes at r=1
+                        (2 ** 19, 1, 1),
+                        (2 ** 16, 8, 4)):    # n*r ok, n*r*p is not
             with self.subTest(n=n, r=r, p=p):
                 with mock.patch.object(
                         cb, "_derive",
@@ -429,6 +451,39 @@ class KdfEnvelopeBoundsTests(unittest.TestCase):
             "salt": base64.b64encode(salt).decode(),
             "blob": token.decode()}).encode()
         self.assertEqual(cb._open(env, "pw"), b"hello")
+
+    def test_key_derivations_run_one_at_a_time_and_a_busy_door_says_so(self):
+        """The cost is spent before the passphrase is checked, so files
+        sent together must wait their turn, and one that waits too long is
+        told to try again rather than being run beside the others."""
+        import threading
+        import time
+        from oikonome.auth import passwords
+        running, peak, lock = [0], [0], threading.Lock()
+
+        class SlowKdf:
+            def __init__(self, **_k):
+                pass
+
+            def derive(self, _passphrase):
+                with lock:
+                    running[0] += 1
+                    peak[0] = max(peak[0], running[0])
+                time.sleep(0.05)
+                with lock:
+                    running[0] -= 1
+                return b"k" * 32
+        with mock.patch.object(cb, "Scrypt", SlowKdf):
+            threads = [threading.Thread(target=cb._derive, args=(
+                "pw", b"s" * 16, 2 ** 15, 8, 1)) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(peak[0], 1)
+            with cb._KDF_GATE, mock.patch.object(cb, "_KDF_WAIT", 0.01), \
+                    self.assertRaises(passwords.HasherBusy):
+                cb._open(self._envelope(2 ** 15, 8, 1), "pw")
 
     def test_default_seal_still_roundtrips(self):
         self.assertEqual(cb._open(cb._seal(b"payload", "pw"), "pw"),
@@ -466,6 +521,14 @@ class MalformedItemsFieldTests(unittest.TestCase):
         out = cb.apply_payload(self.conn, {
             "oikonome_config": cb.FORMAT, "items": ["x", 3, None, []]})
         self.assertEqual(out["items"], 0)
+
+    def test_a_file_no_reader_can_follow_is_refused_as_a_bad_file(self):
+        for data in (b'{"oikx":1,"n":1e999,"salt":"","blob":""}',
+                     b"[" * 200_000,
+                     cb._seal(b"[" * 200_000, "correct horse battery")):
+            with self.subTest(data=data[:12]):
+                with self.assertRaises(ValueError):
+                    cb.import_bytes(self.conn, data, "correct horse battery")
 
 
 if __name__ == "__main__":

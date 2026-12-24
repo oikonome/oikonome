@@ -38,15 +38,15 @@ class SettingsRostersWait(unittest.TestCase):
         self.assertNotIn("(passkeyQ.data?.passkeys ?? []).length", web)
         self.assertIn("const nKeys = passkeyQ.data ? passkeyQ.data.passkeys"
                       ".length : null;", web)
-        self.assertIn('nKeys === 0 ? { text: "no 2FA or passkey", warn: true }',
+        self.assertIn('nKeys === 0 ? { text: "no two-step sign-in or passkey",',
                       web)
 
     def test_web_rosters_say_a_failed_read(self):
         web = _src(self, _WEB / "pages" / "Settings.tsx")
         for head, what in (
                 ("function PasskeysCard(", "the passkeys"),
-                ("function SessionsCard(", "the sessions"),
-                ("function SessionsCard(", "the mobile devices"),
+                ("function SessionsCard(", "the browsers you are signed in on"),
+                ("function SessionsCard(", "the phones you are signed in on"),
                 ("function FamilyCard(", "the household's people"),
                 ("function FamilyCard(", "the invitations"),
                 ("function WebhooksCard(", "the webhooks"),
@@ -89,9 +89,12 @@ class SettingsRostersWait(unittest.TestCase):
         self.assertIn("<StaleLine query={query} />", mob)
 
     def test_phone_rosters_say_a_failed_read_in_the_same_words(self):
-        sec = _src(self, _MOB / "app" / "security.tsx")
-        for q, what in (("sessions", "the sessions"),
-                        ("devices", "the mobile devices"),
+        # the person's own sign-ins are on Your account, the roster on
+        # Household
+        sec = (_src(self, _MOB / "app" / "security.tsx")
+               + _src(self, _MOB / "app" / "settings-household.tsx"))
+        for q, what in (("sessions", "the browsers you are signed in on"),
+                        ("devices", "the phones you are signed in on"),
                         ("members", "the household's people"),
                         ("invites", "the invitations")):
             self.assertIn(f'<FailedLine q={{{q}}} what="{what}" />', sec)
@@ -101,7 +104,8 @@ class SettingsRostersWait(unittest.TestCase):
         self.assertIn('<FailedLine q={q} what="the tokens" />', st)
         self.assertIn('<FailedLine q={q} what="the webhooks" />', st)
         self.assertIn("{!hooks.length && q.data !== undefined ? (", st)
-        self.assertIn('<FailedLine q={devices} what="the devices" />', st)
+        # the signed-in phones are listed once, on Your account (above)
+        self.assertNotIn("what=\"the devices\"", st)
         self.assertIn("<StaleLine query={me} />", st)
 
 

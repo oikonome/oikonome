@@ -110,8 +110,13 @@ export default function Login({ onDone }: { onDone: () => void }) {
         setError(err.restarting ? errText(err) : busyText(err.retryAfter));
       // a throttle or a server fault is not a wrong password: saying so
       // would send someone with the right one off to reset it
-      else if (/^Error: 429:/.test(msg))
-        setError("Too many failed attempts — try again in a few minutes.");
+      // and the server's own line carries the real wait (an account lock
+      // grows to hours) and the way out of it
+      else if (/^Error: 429:/.test(msg)) {
+        const said = errText(err);
+        setError(said.charAt(0).toUpperCase() + said.slice(1)
+          + (/[.!?]$/.test(said) ? "" : "."));
+      }
       else if (/^Error: 5\d\d:/.test(msg) || err instanceof TypeError)
         setError("Couldn't reach the server — try again.");
       else setError("Wrong email or password" + (needTotp ? " or code" : ""));

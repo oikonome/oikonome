@@ -65,7 +65,7 @@ EVENTS: dict[str, str] = {
     "connection.changed":
         "A bank connection broke or recovered",
     "report.daily":
-        "The daily verdict — left today, month pace, bills due, at the "
+        "The daily email's figures — left today, month pace, bills due, at the "
         "household's report hour",
     "networth.snapshot":
         "The nightly net-worth snapshot was recorded",

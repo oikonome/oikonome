@@ -34,11 +34,15 @@ export function SnapReceiptButton({ label = "📷 Receipt" }:
     // the door answers with the whole waiting list — seed it, so the new
     // receipt (and its "reading…" state) is on screen now
     onSuccess: (r) => {
-      const { id: _id, ...list } = r;
+      const { id: _id, txn_id, ...list } = r;
       seedWaiting(qc, list);
       // the waiting list lives on the Receipts page; from anywhere else the
       // only sign of success would be a badge count, so say it
-      if (!window.location.pathname.endsWith("/items"))
+      if (txn_id)
+        // sent before, and it has met its charge since: it is not waiting
+        window.dispatchEvent(new CustomEvent("oiko-toast", { detail:
+          "This receipt was saved before and is already on its charge" }));
+      else if (!window.location.pathname.endsWith("/items"))
         window.dispatchEvent(new CustomEvent("oiko-toast", { detail: {
           text: "Receipt saved — it's being read and waits on the Receipts page until its charge arrives",
           to: "/items" } }));
@@ -133,8 +137,9 @@ function DetailsForm({ r, onDone }: { r: WaitingReceipt; onDone?: () => void }) 
     <form onSubmit={submit} style={{ marginTop: ".35rem", display: "flex",
             gap: ".4rem", alignItems: "center", flexWrap: "wrap", fontSize: 13 }}>
       <span className="mut" style={{ fontSize: 12, flexBasis: "100%" }}>
-        Enter the total and date</span>
-      <input aria-label="total" inputMode="decimal" placeholder="total"
+        Enter the total and date (a return slip: a minus before the
+        total)</span>
+      <input aria-label="total" placeholder="total"
         value={total} onChange={(e) => setTotal(e.target.value)}
         style={{ width: "6.5rem" }} />
       <input aria-label="date" type="date" value={date}
@@ -210,7 +215,7 @@ export default function WaitingReceipts() {
         <p className="mut" style={{ fontSize: 12, margin: ".35rem 0 0" }}>
           This instance has no AI endpoint to read receipts — enter the total
           and date yourself, or add one in{" "}
-          <Link to="/settings/ai">Settings → AI</Link>.</p>)}
+          <Link to="/settings/advanced?card=ai">Settings → Advanced → AI</Link>.</p>)}
       {match.isError && <p style={{ color: "var(--red)" }}>{errText(match.error)}</p>}
       {unmatch.isError && <p style={{ color: "var(--red)" }}>{errText(unmatch.error)}</p>}
       {parse.isError && <p style={{ color: "var(--red)" }}>{errText(parse.error)}</p>}

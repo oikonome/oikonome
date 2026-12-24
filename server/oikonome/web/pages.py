@@ -89,10 +89,11 @@ def _connections(conn):
     # (archived, no reason) stay hidden.
     rows = conn.execute(
         """SELECT i.id, i.aggregator, i.institution_name, i.archived_reason,
-                  i.institution_id, i.archived_at,
+                  i.institution_id, i.archived_at, i.linked_at,
                   CASE WHEN COALESCE(i.status,'') = 'archived' THEN 'reaped'
                        ELSE COALESCE(NULLIF(i.status, 'ok'),
                                      i.webhook_status, 'ok') END AS status,
+                  COALESCE(i.access_token, '') = '' AS no_token,
                   -- newest successful pull, one descent of the per-item
                   -- index (the log keeps years of rows, so a join over it
                   -- grew with every sync this household ever ran)
@@ -129,7 +130,11 @@ def _connections(conn):
            -- OWN the accounts (the 'simplefin' bridge holds only the token,
            -- no accounts). Without these the SPA couldn't match an account
            -- to its connection and mislabeled SimpleFIN accounts "Import".
-           WHERE i.aggregator IN ('plaid','simplefin','simplefin-org','mx')
+           -- Coinbase only where a key is stored and pulled with: a
+           -- script feeds the others, and says its own health
+           WHERE (i.aggregator IN ('plaid','simplefin','simplefin-org','mx')
+                  OR (i.aggregator = 'coinbase'
+                      AND COALESCE(i.access_token, '') != ''))
              AND (COALESCE(i.status,'') != 'archived'
                   OR i.archived_reason IN ('auto-reap','plaid-gone','sub-ended'))
            ORDER BY i.institution_name, i.id""").fetchall()
@@ -139,10 +144,26 @@ def _connections(conn):
     # for an institution outage: update mode cannot fix a bank that is
     # down, so the button looks like it works and teaches people the
     # warning is noise.
+    # A product this instance or plan does not ask for is not missing: its
+    # grant session would not ask for it either, so the button beside the
+    # note could never clear it. The stored reason waits on the item for
+    # the day the product is asked for again.
+    asked = set(plaid.extra_products(conn)) if any(
+        r["product_issues"] for r in rows) else set()
     out = []
     for r in rows:
         d = dict(r)
-        d["status_kind"] = plaid.status_kind(d.get("status"))
+        if isinstance(d["product_issues"], dict):
+            d["product_issues"] = {k: v for k, v in d["product_issues"].items()
+                                   if k in asked} or None
+        d["status_kind"] = _feed_status_kind(d)
+        # A bank an export brought back has no credential here: no poll
+        # clears that and update mode has nothing to sign in with, so it is
+        # answered like a removed one, by a fresh link, which takes its
+        # accounts over. Only for Plaid: that link is a Plaid one.
+        if d.pop("no_token") and d["status"] == "restored" \
+                and d["aggregator"] == "plaid":
+            d["status_kind"] = "gone"
         # the window as the choice it came from (1/3/6/12 months, None for
         # everything); only a Plaid Item carries one
         days = d.pop("history_days", None)
@@ -150,7 +171,74 @@ def _connections(conn):
                                if d.get("aggregator") == "plaid" else None)
         out.append(d)
     _mark_attention(out)
+    from ..sync import adopt
+    lost = adopt.lost_changes(conn)
+    for d in out:
+        d["repair_text"] = _repair_text(d) or (
+            _lost_text(lost[d["id"]]) if d["id"] in lost
+            and d["status_kind"] != "gone" else None)
+        d.pop("linked_at", None)
     return out
+
+
+# How long a feed other than Plaid may go unanswered and still be called a
+# passing outage.
+FEED_OUTAGE_DAYS = 3
+
+
+def _feed_status_kind(d: dict) -> str:
+    """plaid.status_kind, for every feed. SimpleFIN, MX and Coinbase store
+    only the class of the error, which cannot tell a bridge that is down
+    from one that has stopped serving this household for good (a lapsed
+    SimpleFIN subscription answers with an error too). So an outage with no
+    good pull for FEED_OUTAGE_DAYS stops being called one."""
+    status = d.get("status") or ""
+    kind = plaid.status_kind(status)
+    if d["aggregator"] == "plaid" or not status.startswith("error:"):
+        return kind
+    if d["aggregator"] == "coinbase" and status == "error:RuntimeError":
+        # its retries ran out, or a price was missing
+        kind = "retrying"
+    if kind == "retrying":
+        since = d.get("last_ok") or d["linked_at"]
+        if _dt.datetime.now(_dt.timezone.utc) - since \
+                > _dt.timedelta(days=FEED_OUTAGE_DAYS):
+            return "attention"
+    return kind
+
+
+def _repair_text(d: dict) -> str | None:
+    """What the owner does about a connection whose row has no button for
+    it. A Plaid bank has one; the others are repaired where their keys are,
+    in the words the alert mail uses (link_alert.way_back)."""
+    agg = d["aggregator"]
+    if agg == "plaid":
+        return None
+    from ..jobs import link_alert
+    if d["status"] == "restored":
+        if env_flag("OIKONOME_HOSTED"):
+            return ("Its history came with the export; its connection did "
+                    "not. Link the bank again from Connect a bank, and its "
+                    "accounts carry over.")
+        if agg == "mx":
+            return ("Its history came with the export; its sign-in did not. "
+                    "Save your MX client_id and API key under "
+                    f"{link_alert.SOURCES} → MX if they are not there, then "
+                    "link the bank again.")
+        return ("Its history came with the export; its access token did "
+                "not. " + link_alert.way_back("restored", agg))
+    return (link_alert.way_back(d["status"], agg)
+            if d["needs_attention"] else None)
+
+
+def _lost_text(n: int) -> str:
+    """What the owner of a bank connected again is told when the bank
+    changed charges that nothing here could be matched to."""
+    changes, they = (("1 change", "it was") if n == 1
+                     else (f"{n} changes", "they were"))
+    return (f"This bank made {changes} to older charges that match nothing "
+            f"in your restored history, so {they} not applied. Compare the "
+            "older months with your bank's statements.")
 
 
 def _same_bank(a: dict, b: dict) -> bool:
@@ -163,6 +251,47 @@ def _same_bank(a: dict, b: dict) -> bool:
     return bool(na) and na == nb
 
 
+_FEED_NAMES = {"plaid": "Plaid", "simplefin-org": "SimpleFIN", "mx": "MX"}
+
+
+def _kept_out_banks(conn) -> list[dict]:
+    """simplefin.kept_out_banks, each with the sentence that has to be
+    answered first when the same bank is connected another way: added back
+    beside it, every account of the bank would be held twice."""
+    banks = simplefin.kept_out_banks(conn)
+    if not banks:
+        return []
+    live = conn.execute(
+        "SELECT aggregator, institution_name FROM items "
+        "WHERE aggregator = ANY(%s) "
+        "AND COALESCE(status,'') NOT IN ('archived', 'restored') "
+        "ORDER BY id", (list(_FEED_NAMES),)).fetchall()
+    for b in banks:
+        twin = next((r for r in live if _same_bank(b, r)), None)
+        b["already_connected"] = twin and (
+            f"{b['institution_name']} is also connected through "
+            f"{_FEED_NAMES[twin['aggregator']]}. Added back, its accounts "
+            "would be here twice and their balances counted twice.")
+        if twin:
+            continue
+        # SimpleFIN sends no institution id and names a bank its own way
+        # ("Acme" for "Acme Bank, N.A."), so no match proves nothing: with
+        # any bank connected another way, the owner is asked to look
+        others = list(dict.fromkeys(
+            r["institution_name"] for r in live
+            if r["aggregator"] != "simplefin-org" and r["institution_name"]))
+        if others:
+            more = len(others) - 3
+            names = ", ".join(others[:3]) + (
+                f" and {more} more" if more > 0 else "")
+            b["already_connected"] = (
+                f"Check that {b['institution_name']} is not already "
+                f"connected under another name ({names}). If it is, its "
+                "accounts would be here twice and their balances counted "
+                "twice.")
+    return banks
+
+
 def _mark_attention(rows: list[dict]) -> None:
     """Which connections need a person's hand — decided here, once, for
     the header chip, the Settings row and the phone alike
@@ -171,11 +300,16 @@ def _mark_attention(rows: list[dict]) -> None:
     A connection the bank feed removed is work only until the household
     links that bank again: once a live link to the same institution
     exists, the old one is history. It stops counting and says what
-    happened to it, once, beside a forget button."""
+    happened to it, once, beside a forget button. One restored from an
+    export is not history while accounts are still under it: another login
+    at that bank being linked again did not take those over (the link that
+    does moves them, sync/adopt)."""
     live = [r for r in rows if r["status_kind"] != "gone"]
     for r in rows:
         gone = r["status_kind"] == "gone"
-        r["replaced"] = gone and any(_same_bank(r, o) for o in live)
+        restored = r["status"] == "restored"
+        r["replaced"] = (gone and not (restored and r["accounts"])
+                         and any(_same_bank(r, o) for o in live))
         r["needs_attention"] = (r["status_kind"] in ("reauth", "gone",
                                                      "attention")
                                 and not r["replaced"])
@@ -184,7 +318,9 @@ def _mark_attention(rows: list[dict]) -> None:
             when = r.get("archived_at") or r.get("last_ok")
             day = (f" on {when.strftime('%m/%d/%y')}"
                    if isinstance(when, _dt.datetime) else "")
-            r["removed_text"] = f"removed by the bank feed{day} — replaced"
+            r["removed_text"] = ("restored from an export — replaced"
+                                 if restored else
+                                 f"removed by the bank feed{day} — replaced")
         r.pop("institution_id", None)
         r.pop("archived_at", None)
 
@@ -214,7 +350,7 @@ def classify(user: dict = Depends(_user()), account_id: str = Form(...),
         # the legacy form door, same rules as /api/accounts/classify: one
         # transaction, the account row locked, and forecast.pin_refusal
         # read on the type this save writes
-        with budget.config_txn(conn) as cfg:
+        with budget.account_config_txn(conn) as cfg:
             row = conn.execute(
                 "SELECT entity_id FROM accounts WHERE id=%s FOR UPDATE",
                 (account_id,)).fetchone()
@@ -680,7 +816,8 @@ _EXPORT_ORDER = ["items", "accounts", "transactions", "bills",
                  "amazon_orders", "amazon_matches", "amazon_summaries",
                  "business_entity", "entity_membership", "equity_movement",
                  "business_txn_class", "compliance_obligation", "mileage_log",
-                 "vendor_1099", "transaction_notes", "transaction_splits",
+                 "vendor_1099", "transaction_notes", "payee_answers",
+                 "transaction_splits",
                  "activity_log",
                  "account_links",
                  "receipts", "receipt_items",
@@ -1145,19 +1282,24 @@ def _refuse_add_over_cap(cap, held: int, pending: int) -> None:
 def plaid_completion_redirect() -> str | None:
     """Where Plaid sends the bank tab once Hosted Link finishes, or None
     (Plaid's own "you can close this window" page). Opt-in by env:
-    OIKONOME_PLAID_COMPLETION_REDIRECT = an https URL, or `1` for this
+    OIKONOME_PLAID_COMPLETION_REDIRECT = an https URL, or on for this
     install's /app/plaid/done under OIKONOME_BASE_URL. Off by default because
     Plaid may require the URL on the dashboard's allowed list, and a
     link token refused for an unlisted URL would close every link door;
     the page the SPA serves there only wakes the tab that started the
     link, which also wakes by itself when it regains focus."""
-    raw = (os.environ.get("OIKONOME_PLAID_COMPLETION_REDIRECT") or "").strip()
-    if not raw:
-        return None
-    if raw.lower() in ("1", "true", "yes"):
+    name = "OIKONOME_PLAID_COMPLETION_REDIRECT"
+    url = (os.environ.get(name) or "").strip()
+    if env_flag(name):
         base = (os.environ.get("OIKONOME_BASE_URL") or "").strip().rstrip("/")
-        raw = f"{base}/app/plaid/done" if base else ""
-    return raw if raw.lower().startswith("https://") else None
+        url = f"{base}/app/plaid/done"
+    if url.lower().startswith("https://"):
+        return url
+    if url and url.lower() not in ("0", "false", "no", "off"):
+        logging.getLogger("oikonome.plaid").warning(
+            "%s is set but gives no https address (it takes on, with an "
+            "https OIKONOME_BASE_URL, or a full https URL) — ignored", name)
+    return None
 
 
 def link_offer(user: dict, conn, *, relink: bool = False) -> dict:
@@ -1290,7 +1432,8 @@ def _start_plaid_session(user: dict, item_id: str = "",
             # allowed. A relink keeps the Item it replaces live until the
             # new one is in, so that one place counts as free here (and
             # again at the exchange, for the same bank only)
-            spare = 1 if relink_of else 0
+            spare = (plaid.place_freed(conn, relink_of["item_id"])
+                     if relink_of else 0)
             sync_base.check_institution_cap(conn, spare=spare)
             cap = sync_base.institution_cap(conn)
             held = (max(0, sync_base.institutions_held(conn) - spare)
@@ -1347,7 +1490,7 @@ def _start_plaid_session(user: dict, item_id: str = "",
     from ..jobs import plaid_links
     with _PLAID_LINK_GUARD:
         now = time.time()
-        if relink_of and any(
+        if relink_of and "have_months" in relink_of and any(
                 v["tenant_id"] == tid and _add_session_live(v, now)
                 and v.get("relink_of") == relink_of["item_id"]
                 for v in _PLAID_LINK.values()):
@@ -1427,7 +1570,8 @@ def _start_plaid_session(user: dict, item_id: str = "",
 def plaid_link_start(request: Request, user: dict = Depends(_user()),
                      item_id: str = Form(""),
                      manage_accounts: str = Form(""),
-                     relink_item_id: str = Form("")):
+                     relink_item_id: str = Form(""),
+                     replace_item_id: str = Form("")):
     """Start a Hosted Link session: add mode (no item_id) or update/re-auth.
 
     ``relink_item_id`` (add mode): the Item of a bank already linked, to be
@@ -1437,6 +1581,13 @@ def plaid_link_start(request: Request, user: dict = Depends(_user()),
     released under RELINK_LEDGER_REASON, which holds no place under the
     institution cap; a sign-in at another bank from this door is an
     ordinary, counted add.
+
+    ``replace_item_id`` (add mode): the removed connection a reconnect
+    button stands on. One Plaid no longer knows, but this household still
+    lists as live, holds a place under the cap that its own replacement
+    needs, so the fresh link takes that place over the way a relink does,
+    as often as the cap allows free replacements (sync.plaid.place_freed).
+    Any other id is an ordinary add.
 
     SPA (Accept: application/json): returns the hosted URL so the client can
     open **only** Plaid and poll /status while staying on Welcome/Accounts —
@@ -1448,7 +1599,9 @@ def plaid_link_start(request: Request, user: dict = Depends(_user()),
     want_json = "application/json" in (request.headers.get("accept") or "")
     try:
         relink = (_relink_binding(user, relink_item_id)
-                  if relink_item_id and not item_id else None)
+                  if relink_item_id and not item_id else
+                  _gone_binding(user, replace_item_id)
+                  if replace_item_id and not item_id else None)
         created = _start_plaid_session(
             user, item_id, manage_accounts=manage_accounts == "1",
             relink_of=relink,
@@ -1520,6 +1673,27 @@ def _relink_binding(user: dict, item_id: str) -> dict:
         conn.close()
 
 
+def _gone_binding(user: dict, item_id: str) -> dict | None:
+    """The connection a reconnect replaces, when it still holds a place
+    under the institution cap: gone at Plaid, not yet archived here. None
+    for any other id, and the link is then an ordinary add. It carries no
+    window, so none of the checks of a relink for more history apply, and
+    a second start takes the binding over from an abandoned first."""
+    conn = tenancy.tenant_connect(user["tenant_id"])
+    try:
+        it = conn.execute(
+            "SELECT institution_id, COALESCE(NULLIF(status, 'ok'), "
+            "webhook_status) AS status FROM items WHERE id=%s "
+            "AND aggregator='plaid' "
+            "AND COALESCE(status,'') NOT IN ('archived', 'restored')",
+            (item_id,)).fetchone()
+    finally:
+        conn.close()
+    if it is None or plaid.status_kind(it["status"]) != "gone":
+        return None
+    return {"item_id": item_id, "institution_id": it["institution_id"]}
+
+
 def _plaid_session(link_token: str, user: dict) -> dict | None:
     # The POST that starts a session is owner-only via the global write
     # gate (bank connections are the owner's, members included); these
@@ -1584,6 +1758,12 @@ def plaid_link_set_aside(link_token: str, user: dict = Depends(_user())):
         raise HTTPException(404, "unknown link session")
     plaid_links.set_aside(link_token, user["tenant_id"])
     return {"ok": True}
+
+
+# The flags Plaid's webhooks leave on a bank that still works
+# (plaid_webhook._ITEM_STATUS): only a finished sign-in answers them.
+_STANDING_FLAGS = ("pending_expiration", "pending_disconnect",
+                   "new_accounts")
 
 
 @router.get("/accounts/plaid/link/{link_token}/status")
@@ -1711,6 +1891,34 @@ def plaid_link_status(link_token: str, user: dict = Depends(_user()),
             # connection healthy; a false 'ok' here flips the dot green,
             # then the next hourly sync flips it back and the link alert
             # emails a bogus break notification.
+            #
+            # The Item alone cannot say it either when it was never broken:
+            # a consent about to expire, a disconnect to come and new
+            # accounts to share are all flagged on a bank that works. What
+            # clears those is the person finishing, which Plaid says apart.
+            finished = plaid_links.update_finished(sess, sessions)
+            if finished is None:
+                return {"done": False}
+            was = conn.execute(
+                "SELECT status, webhook_status FROM items WHERE id=%s",
+                (sess["item_id"],)).fetchone()
+            if was is None or was["status"] == "archived":
+                # disconnected while the window was open. Asked first: a
+                # clean disconnect clears the token, and Plaid would only
+                # refuse a question that carries none
+                return plaid_links.mark_done(
+                    sess, link_token,
+                    {"done": True, "kind": "update_failed",
+                     "institution": sess.get("institution"),
+                     "error": "archived"})
+            broken = ((was.get("status") or "ok") != "ok"
+                      or (was.get("webhook_status") or "ok")
+                      not in ("ok", *_STANDING_FLAGS))
+            if not finished and not broken:
+                return plaid_links.mark_done(
+                    sess, link_token,
+                    {"done": True, "kind": "exited",
+                     "institution": sess.get("institution")})
             token = sync_base.get_access_token(conn, sess["item_id"])
             try:
                 item_err = client.get_item(token)["item"].get("error")
@@ -1738,18 +1946,28 @@ def plaid_link_status(link_token: str, user: dict = Depends(_user()),
                 # could have shared them — one with the checklist. Plaid
                 # does not send that webhook again, so clearing it after a
                 # plain re-auth would drop the only offer of those accounts.
-                keep_new = not sess.get("manage_accounts")
+                # A bank that answers again after the person left the
+                # window is repaired, but nothing else was answered.
+                keep = (list(_STANDING_FLAGS) if not finished
+                        else [] if sess.get("manage_accounts")
+                        else ["new_accounts"])
                 revived = conn.execute(
                     "UPDATE items SET status='ok', "
-                    "webhook_status = CASE WHEN %s AND "
-                    "webhook_status='new_accounts' THEN webhook_status END, "
-                    "webhook_status_at = CASE WHEN %s AND "
-                    "webhook_status='new_accounts' THEN webhook_status_at END "
+                    "webhook_status = CASE WHEN webhook_status = ANY(%s) "
+                    "THEN webhook_status END, "
+                    "webhook_status_at = CASE WHEN webhook_status = ANY(%s) "
+                    "THEN webhook_status_at END "
                     "WHERE id=%s AND COALESCE(status,'') != 'archived'",
-                    (keep_new, keep_new, sess["item_id"])).rowcount
+                    (keep, keep, sess["item_id"])).rowcount
                 if not revived:
-                    item_err = {"error_code": "archived"}
-                if sess.get("manage_accounts") and item_err is None:
+                    # disconnected while Plaid was being asked: the sign-in
+                    # brought nothing back, and only a new link does
+                    return plaid_links.mark_done(
+                        sess, link_token,
+                        {"done": True, "kind": "update_failed",
+                         "institution": sess.get("institution"),
+                         "error": "archived"})
+                if finished and sess.get("manage_accounts"):
                     plaid_links.apply_account_selection(
                         conn, client,
                         sync_base.get_access_token(conn, sess["item_id"]),
@@ -1845,11 +2063,12 @@ def _account_sync(user: dict, item_id: str) -> tuple[str, str]:
         if not got:
             # the holder answers this request with one more pass before it
             # lets go, instead of the tenant waiting for the hourly catch-up
-            from ..jobs.worker import _nudge_sync
-            _nudge_sync(conn)
+            from ..jobs.worker import ask_running_sync
+            ask_running_sync(conn, user["tenant_id"])
             return "busy", "A sync is already running — give it a moment."
         row = conn.execute(
-            "SELECT id, aggregator, institution_name, status FROM items "
+            "SELECT id, aggregator, institution_name, status, "
+            "COALESCE(access_token, '') != '' AS has_token FROM items "
             "WHERE id=%s", (item_id,)).fetchone()
         if not row:
             outcome, msg = "unknown", "unknown connection"
@@ -1902,7 +2121,8 @@ def _account_sync(user: dict, item_id: str) -> tuple[str, str]:
             agg = row["aggregator"]
             pull_id = (_simplefin_bridge_id(item_id)
                        if agg == "simplefin-org" else item_id)
-            pulls = agg in ("plaid", "simplefin", "simplefin-org", "mx")
+            pulls = (agg in ("plaid", "simplefin", "simplefin-org", "mx")
+                     or (agg == "coinbase" and row["has_token"]))
             before_ids = _worker._recent_txn_ids(conn) if pulls else None
             try:
                 if row["aggregator"] == "plaid":
@@ -1958,6 +2178,15 @@ def _account_sync(user: dict, item_id: str) -> tuple[str, str]:
                     _categorize_after_pull_async(user["tenant_id"])
                     _worker._webhooks_after_sync(
                         conn, {pull_id: f"ok:{r['transactions']}"},
+                        before_ids, user["tenant_id"])
+                    msg = (f"{name} synced — {r['transactions']} "
+                           "transactions pulled.")
+                elif pulls:
+                    from ..sync import coinbase as _cb
+                    r = _cb.sync(conn, item_id)
+                    _categorize_after_pull_async(user["tenant_id"])
+                    _worker._webhooks_after_sync(
+                        conn, {item_id: f"ok:{r['transactions']}"},
                         before_ids, user["tenant_id"])
                     msg = (f"{name} synced — {r['transactions']} "
                            "transactions pulled.")

@@ -5,6 +5,8 @@
 // nothing here ever evens a split out. The phone twin:
 // mobile/src/lib/person-rules.ts — same words.
 
+import { percentDraft } from "./bizmath.ts";
+
 /** One part as the form holds it: a person's id (or "shared") and the
  *  percent as typed. */
 export type RulePart = { member: string; pct: string };
@@ -16,11 +18,10 @@ export const RULE_SHARED = "shared";
  *  number with at most two decimals. Whole hundredths, so 33.33 + 33.33 +
  *  33.34 is exactly 100 with no float left over. */
 export function pctHundredths(typed: string): number | null {
-  const t = typed.trim();
-  if (!/^\d+(\.\d{1,2})?$|^\.\d{1,2}$/.test(t)) return null;
-  const [whole, frac = ""] = t.split(".");
-  const n = Number(whole || "0") * 100 + Number((frac + "00").slice(0, 2));
-  return n > 0 ? n : null;
+  const pct = percentDraft(typed);
+  if (pct == null) return null;
+  const n = Math.round(pct * 100);
+  return n > 0 && Math.abs(pct * 100 - n) < 1e-6 ? n : null;
 }
 
 /** What the typed parts add to, in percent (unreadable parts count 0). */

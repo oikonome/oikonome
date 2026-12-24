@@ -7,6 +7,7 @@ email_delivery_state row — the provider's verbatim bounce text — after
 the account was deleted.
 """
 
+import smtplib
 import unittest
 import uuid
 
@@ -38,7 +39,9 @@ class InvitedAddressErasureTests(unittest.TestCase):
             recipient_invites.invite(tid, gone)
             for e in (owner, gone):
                 delivery.record_send_failure(
-                    e, "550 5.1.1 recipient rejected: unknown user")
+                    e, smtplib.SMTPRecipientsRefused(
+                {"x@y.com": (
+                    550, b"5.1.1 recipient rejected: unknown user")}))
                 self.assertIsNotNone(delivery.state_for(e))
             tenancy.delete_tenant_rows(admin, tid)
             self.assertIsNone(delivery.state_for(owner))

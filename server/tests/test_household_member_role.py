@@ -226,6 +226,28 @@ class MemberRoleTests(unittest.TestCase):
         self.assertEqual(after.get("email_recipients"),
                          before.get("email_recipients"))
 
+    def test_only_the_owners_theme_pick_is_the_households(self):
+        """The household's theme is followed by every device and by the
+        emails, and both clients store a pick only when the owner makes it.
+        A member's save that carries one — an app from before that rule, or
+        a post made by hand — keeps the rest of the save and leaves the
+        theme as the owner set it."""
+        self.owner.post("/api/settings", json={"theme": "dark"})
+        self.assertEqual(self._config().get("theme"), "dark")
+        r = self.member.post("/api/settings",
+                             json={"food_monthly": 431, "theme": "light"})
+        self.assertEqual(r.status_code, 200, r.text)
+        after = self._config()
+        self.assertEqual(after["food_monthly"], 431)       # their edit landed
+        self.assertEqual(after.get("theme"), "dark")
+        # a save that carries nothing else is still not refused
+        r = self.member.post("/api/settings", json={"theme": "auto"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self._config().get("theme"), "dark")
+        # the owner's own pick still lands
+        self.owner.post("/api/settings", json={"theme": "light"})
+        self.assertEqual(self._config().get("theme"), "light")
+
     def test_only_the_owner_changes_how_far_back_the_history_reaches(self):
         """The window sets what the next bank link asks the aggregator for,
         and a Plaid link's backfill cannot be widened after it is made, so

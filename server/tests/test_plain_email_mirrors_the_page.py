@@ -51,7 +51,7 @@ class PlainMirrorTests(unittest.TestCase):
             line = next(l for l in self.plain.splitlines()
                         if l.strip().startswith(r["label"] + " $"))
             self.assertTrue(line.endswith(" — " + r["delta"]["text"]), line)
-        self.assertIn("over pace", self.plain)
+        self.assertIn("over plan so far", self.plain)
         self.assertIn("$690 still due", self.plain)
         self.assertNotIn("awaiting)", self.plain)
         for gone in ("Fixed bills (info)", "month cash", "expected "):
@@ -71,7 +71,7 @@ class PlainMirrorTests(unittest.TestCase):
         chips = self.ctx["day"]["why_chips"]
         self.assertTrue(any(c["count"] > 1 for c in chips))
         drive = next(l for l in self.plain.splitlines()
-                     if l.startswith("Driving it:"))
+                     if l.startswith("Biggest spends:"))
         self.assertIn("×)", drive)
         self.assertNotIn("x)", drive)
         self.assertIn("Non-monthly bills this month: NORTHWIND INSURANCE",

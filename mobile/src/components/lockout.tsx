@@ -1,15 +1,19 @@
+import type { ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 
 import { C } from "../lib/theme";
 
 // the account-state lockouts the web shell renders when /api/me 403s —
-// the account is frozen, data intact; only sign-out works
-export function Lockout({ title, body, action, onOut }: {
+// the account is frozen, data intact; sign-out works, and ending the
+// support access the household granted
+export function Lockout({ title, body, action, exit, onOut }: {
   title: string; body: string;
   // the one way out that isn't signing out — an add-on's lockout screen
   // may offer one, which is the whole point of the screen existing
   // rather than being a dead end
   action?: { label: string; onPress: () => void };
+  // what else the server leaves open in this state, under Sign out
+  exit?: ReactNode;
   onOut: () => void;
 }) {
   return (
@@ -35,6 +39,7 @@ export function Lockout({ title, body, action, onOut }: {
                           paddingVertical: 10, alignItems: "center" }}>
         <Text style={{ color: C.mut, fontWeight: "600" }}>Sign out</Text>
       </Pressable>
+      {exit}
     </View>
   );
 }

@@ -38,13 +38,22 @@ services:
       # timezone; install.sh seeds OIKONOME_TZ from the host (UTC fallback)
       TZ: ${OIKONOME_TZ:-Etc/UTC}
       OIKONOME_TZ: ${OIKONOME_TZ:-Etc/UTC}
-      OIKONOME_DSN: postgresql://oikonome_app:${OIKONOME_APP_PASSWORD:?set OIKONOME_APP_PASSWORD in docker/.env (copy .env.example)}@postgres:5432/oikonome
+      # The URLs carry no password: each travels in its own variable and
+      # the app puts it into its URL encoded (oikonome/envurls.py), so a
+      # password may hold any character. A URL that does carry one is
+      # used as given.
+      OIKONOME_DSN: postgresql://oikonome_app@postgres:5432/oikonome
+      OIKONOME_APP_PASSWORD: ${OIKONOME_APP_PASSWORD:?set OIKONOME_APP_PASSWORD in docker/.env (copy .env.example)}
       # The RUNTIME admin DSN — oikonome_admin (BYPASSRLS + DML,
       # no DDL, no role powers), NOT the postgres superuser. The superuser
       # DSN exists only in the one-shot `migrate` service below.
-      OIKONOME_ADMIN_DSN: postgresql://oikonome_admin:${OIKONOME_ADMIN_PASSWORD:?set OIKONOME_ADMIN_PASSWORD in docker/.env (install.sh generates it)}@postgres:5432/oikonome
-      OIKONOME_APP_PASSWORD: ${OIKONOME_APP_PASSWORD:?set OIKONOME_APP_PASSWORD in docker/.env (copy .env.example)}
-      REDIS_URL: redis://:${REDIS_PASSWORD:-}@redis:6379/0
+      OIKONOME_ADMIN_DSN: postgresql://oikonome_admin@postgres:5432/oikonome
+      OIKONOME_ADMIN_PASSWORD: ${OIKONOME_ADMIN_PASSWORD:?set OIKONOME_ADMIN_PASSWORD in docker/.env (install.sh generates it)}
+      # psql / pg_dump run inside this container on "$OIKONOME_ADMIN_DSN"
+      # sign in with it
+      PGPASSWORD: ${OIKONOME_ADMIN_PASSWORD:?set OIKONOME_ADMIN_PASSWORD in docker/.env (install.sh generates it)}
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       # required like the passwords: without it, aggregator tokens and TOTP
       # seeds would be stored PLAINTEXT (install.sh always generates one;
       # manual installs must too — see .env.example)
@@ -250,8 +259,9 @@ services:
       # optional local categorizer artifact (engine/model_categorize.py);
       # empty dir = feature off, nothing else changes
       - ../models:/models:ro,z
+    # not postgres: migrate waits until it is healthy, and with an external
+    # database (compose.external-db.yaml) there is no such container
     depends_on:
-      postgres: { condition: service_healthy }
       redis: { condition: service_started }
       migrate: { condition: service_completed_successfully }
     healthcheck:
@@ -273,12 +283,17 @@ services:
       # webhooks go out from here: their User-Agent and the daily payload's
       # version field read this, so without it receivers are told "dev"
       OIKONOME_VERSION: ${OIKONOME_VERSION:-dev}
-      OIKONOME_DSN: postgresql://oikonome_app:${OIKONOME_APP_PASSWORD:?set OIKONOME_APP_PASSWORD in docker/.env (copy .env.example)}@postgres:5432/oikonome
+      # password-free URLs, the passwords beside them — as in app above
+      OIKONOME_DSN: postgresql://oikonome_app@postgres:5432/oikonome
+      OIKONOME_APP_PASSWORD: ${OIKONOME_APP_PASSWORD:?set OIKONOME_APP_PASSWORD in docker/.env (copy .env.example)}
       # The RUNTIME admin DSN — oikonome_admin (BYPASSRLS + DML,
       # no DDL, no role powers), NOT the postgres superuser. The superuser
       # DSN exists only in the one-shot `migrate` service below.
-      OIKONOME_ADMIN_DSN: postgresql://oikonome_admin:${OIKONOME_ADMIN_PASSWORD:?set OIKONOME_ADMIN_PASSWORD in docker/.env (install.sh generates it)}@postgres:5432/oikonome
-      REDIS_URL: redis://:${REDIS_PASSWORD:-}@redis:6379/0
+      OIKONOME_ADMIN_DSN: postgresql://oikonome_admin@postgres:5432/oikonome
+      OIKONOME_ADMIN_PASSWORD: ${OIKONOME_ADMIN_PASSWORD:?set OIKONOME_ADMIN_PASSWORD in docker/.env (install.sh generates it)}
+      PGPASSWORD: ${OIKONOME_ADMIN_PASSWORD:?set OIKONOME_ADMIN_PASSWORD in docker/.env (install.sh generates it)}
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       OIKONOME_MASTER_KEY: ${OIKONOME_MASTER_KEY:?set OIKONOME_MASTER_KEY in docker/.env — generate one with `openssl rand -base64 32 | tr '+/' '-_'` (see .env.example)}
       OIKONOME_BASE_URL: ${OIKONOME_BASE_URL:-}
       # Hosted mode (invite-gated signup, email verify)
@@ -402,7 +417,6 @@ services:
       - ../ops-cmd:/state/cmd:z
       - ../models:/models:ro,z
     depends_on:
-      postgres: { condition: service_healthy }
       redis: { condition: service_started }
       migrate: { condition: service_completed_successfully }
 
@@ -421,7 +435,15 @@ services:
       # …plus a one-line "what changed" (tip commit subject from install.sh)
       OIKONOME_VERSION_NOTE: ${OIKONOME_VERSION_NOTE:-}
       OIKONOME_VERSION_NOTE_FOR: ${OIKONOME_VERSION_NOTE_FOR:-}
-      OIKONOME_ADMIN_DSN: postgresql://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in docker/.env (copy .env.example)}@postgres:5432/oikonome
+      # how long the schema step waits its turn behind long reads
+      # (.env.example); only this container applies the schema
+      OIKONOME_MIGRATE_LOCK_TIMEOUT_MS: ${OIKONOME_MIGRATE_LOCK_TIMEOUT_MS:-}
+      OIKONOME_MIGRATE_LOCK_ATTEMPTS: ${OIKONOME_MIGRATE_LOCK_ATTEMPTS:-}
+      # the superuser's password travels as PGPASSWORD (libpq, psql and
+      # pg_dump read it), never inside the URL, so it may hold any
+      # character; the role passwords below are set from these variables
+      OIKONOME_ADMIN_DSN: postgresql://postgres@postgres:5432/oikonome
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in docker/.env (copy .env.example)}
       OIKONOME_APP_PASSWORD: ${OIKONOME_APP_PASSWORD:?set OIKONOME_APP_PASSWORD in docker/.env (copy .env.example)}
       OIKONOME_ADMIN_PASSWORD: ${OIKONOME_ADMIN_PASSWORD:?set OIKONOME_ADMIN_PASSWORD in docker/.env (install.sh generates it)}
       OIKONOME_MASTER_KEY: ${OIKONOME_MASTER_KEY:?set OIKONOME_MASTER_KEY in docker/.env — generate one with `openssl rand -base64 32 | tr '+/' '-_'` (see .env.example)}
@@ -438,8 +460,12 @@ services:
       context: postgres
       args:
         base_image: docker.io/library/postgres:18-alpine
-    image: oikonome-postgres:${COMPOSE_PROJECT_NAME:-local}
-    restart: unless-stopped
+    # (OIKONOME_DB_TAG and OIKONOME_DB_RESTART are for
+    # scripts/pg-major-migrate.sh alone: the server it fills a new folder
+    # with has an image of its own until the folder is in place, and must
+    # not be started by a reboot)
+    image: oikonome-postgres:${COMPOSE_PROJECT_NAME:-local}${OIKONOME_DB_TAG:-}
+    restart: "${OIKONOME_DB_RESTART:-unless-stopped}"
     mem_limit: 512m
     pids_limit: 256
     environment:

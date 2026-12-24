@@ -6,6 +6,7 @@
 // estimate multiplies by; people read and type percentages (0.25), so the
 // form converts at its edge and nowhere else.
 
+import { percentDraft } from "./bizmath.ts";
 import { parseMoneyDraft } from "./moneymath.ts";
 
 export type FeeRow = { inst: string; pct: string };
@@ -51,13 +52,13 @@ export function investBody(f: InvestForm,
   const advisory_fees: Record<string, number> = {};
   for (const r of f.fees) {
     const inst = r.inst.trim().toLowerCase();
-    const pct = r.pct.trim().replace(/%$/, "").trim();
+    const pct = r.pct.trim();
     if (!inst && !pct) continue;
     // a blank name would match every institution and charge the fee on
     // the whole portfolio
     if (!inst) return { ok: false, error: "Each fee needs an institution name." };
-    const n = Number(pct);
-    if (pct === "" || !Number.isFinite(n) || n < 0 || n > 100)
+    const n = percentDraft(pct) ?? NaN;
+    if (!Number.isFinite(n) || n < 0 || n > 100)
       return { ok: false,
                error: `The fee for ${inst} must be a percentage from 0 to 100.` };
     advisory_fees[inst] = Math.round(n * 1e6) / 1e8;

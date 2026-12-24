@@ -107,9 +107,9 @@ class BackupDumpPermissionTests(unittest.TestCase):
 # The manager only ever shells out to `docker compose`, so one stub covers
 # the whole restore run. pg_dump streams, pauses, then streams again, which
 # gives the test a window to look at the half-written snapshot; the
-# maintenance psql (`-d postgres`) refuses, which ends the run right after
-# the snapshot instead of marching on into a health check that would sit
-# there for a minute waiting for an app that does not exist.
+# DROP DATABASE refuses, which ends the run right after the snapshot instead
+# of marching on into a health check that would sit there for a minute
+# waiting for an app that does not exist.
 _FAKE_ENGINE = """#!/bin/sh
 [ "$1" = compose ] || exit 1
 shift
@@ -127,7 +127,7 @@ case $prog in
     head -c 40000 /dev/urandom | base64
     ;;
   psql)
-    case " $* " in *" -d postgres "*) exit 1 ;; esac
+    case " $* " in *"DROP DATABASE"*) exit 1 ;; esac
     case " $* " in *" -c "*) : ;; *) cat >/dev/null ;; esac
     case " $* " in *"FROM users"*) echo 3 ;; esac
     ;;
@@ -198,7 +198,7 @@ class RestoreSnapshotPermissionTests(unittest.TestCase):
         # still streaming. A post-hoc chmod cannot pass this.
         seen, deadline = [], time.monotonic() + 60
         while time.monotonic() < deadline:
-            snaps = list(backups.glob("oikonome-pre-restore-*.sql.gz")) \
+            snaps = list(backups.glob("*oikonome-pre-restore-*.sql.gz*")) \
                 if backups.is_dir() else []
             if snaps:
                 try:

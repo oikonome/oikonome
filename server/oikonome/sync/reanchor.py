@@ -25,6 +25,8 @@ import contextlib
 import logging
 import re
 
+from ..engine.categories import OVERRIDE_RANK
+
 log = logging.getLogger(__name__)
 
 # the tables that anchor a person's work to a transaction id
@@ -39,6 +41,8 @@ CHILD_TABLES = (
     ("costco_matches", "transaction_id"),
     ("equity_movement", "txn_id"),
     ("transaction_splits", "txn_id"),
+    # what a person said about the charge's payee (specs/payee-answers.md)
+    ("payee_answers", "txn_id"),
 )
 
 # One row per transaction, with the columns that make two of them the SAME
@@ -47,13 +51,20 @@ CHILD_TABLES = (
 # person's differing answer to a hidden row is not a tidy-up, it is a
 # deletion.
 ONE_PER_TXN = (
-    ("manual_categories", "transaction_id", ("category", "bill_id")),
+    ("manual_categories", "transaction_id",
+     ("category", "bill_id", "link_prior")),
     ("business_flags", "txn_id", ()),
-    ("business_txn_class", "txn_id", ("bucket", "sched_c_line", "note")),
+    ("business_txn_class", "txn_id",
+     ("bucket", "sched_c_line", "note", "interest_amount")),
     ("reimburse_flags", "txn_id", ("partial", "expected")),
     ("amazon_matches", "transaction_id", ("dedup_key",)),
     ("costco_matches", "transaction_id", ("dedup_key",)),
+    ("payee_answers", "txn_id",
+     ("verdict", "payee_key", "bank_line", "feed_name")),
 )
+
+# The kinds of override a person's own outranks (categories.OVERRIDE_RANK)
+_MACHINE_KINDS = [k for k in OVERRIDE_RANK if k != "user"]
 
 # Letters and digits of any script: a household's merchants are not all
 # spelled in ASCII, and a name that tokenises to nothing can never match.
@@ -134,6 +145,17 @@ def _looks_like(row: dict, cand: dict) -> bool:
                for x in _names(row) for y in _names(cand))
 
 
+# A row (alias t) that carries a child or an override of its own.
+WORKED_ON_SQL = (
+    "(t.category_override IS NOT NULL OR t.override_source IS NOT NULL"
+    " OR t.owner_override IS NOT NULL OR t.people_override IS NOT NULL"
+    " OR t.entity_id IS NOT NULL"
+    + "".join(f" OR EXISTS (SELECT 1 FROM {t} c WHERE c.{col} = t.id)"
+              for t, col in CHILD_TABLES)
+    + " OR EXISTS (SELECT 1 FROM reimbursements r"
+      " WHERE r.expense_id = t.id OR r.reimburse_id = t.id))")
+
+
 def stranded(conn, ids: list[str] | None = None) -> list[dict]:
     """Removed rows that still carry a child or an override of their own.
 
@@ -152,11 +174,6 @@ def stranded(conn, ids: list[str] | None = None) -> list[dict]:
     this module's own move onto the survivor it chose: what that left
     behind is an answer the survivor refused, which no twin hunt can place
     either."""
-    refs = " OR ".join(
-        f"EXISTS (SELECT 1 FROM {t} c WHERE c.{col} = t.id)"
-        for t, col in CHILD_TABLES)
-    refs += (" OR EXISTS (SELECT 1 FROM reimbursements r"
-             " WHERE r.expense_id = t.id OR r.reimburse_id = t.id)")
     # A receipt a person took off this row is NOT a reason on its own: the
     # twin search guesses by amount and name, and a guess can land on a
     # different same-cents purchase and rewrite the refusal onto a charge
@@ -170,14 +187,11 @@ def stranded(conn, ids: list[str] | None = None) -> list[dict]:
                    COALESCE(t.merchant_name, t.name) AS mname,
                    t.merchant_name_set_aside AS aside,
                    t.category_override, t.owner_override, t.entity_id,
-                   t.people_override
+                   t.people_override, t.pending,
+                   t.raw->>'transacted_at' AS transacted_at
               FROM transactions t
              WHERE t.removed <> 0 AND t.retired_at IS NULL {scope}
-               AND (t.category_override IS NOT NULL
-                    OR t.override_source IS NOT NULL
-                    OR t.owner_override IS NOT NULL
-                    OR t.people_override IS NOT NULL
-                    OR t.entity_id IS NOT NULL OR {refs})""",
+               AND {WORKED_ON_SQL}""",
         ((ids,) if ids is not None else ())).fetchall()
 
 
@@ -195,6 +209,16 @@ def find_twin(conn, row: dict) -> tuple[str | None, str]:
     lone same-amount stranger is a different purchase that happened to cost
     the same. Either would take the person's note and receipts onto a
     charge they never wrote them about.
+
+    A retired HOLD looks forward only. Its own charge posts on its day or
+    after, so a row dated before it is an earlier purchase, most often
+    yesterday's of the same thing; matched, a hold that was cancelled, or
+    dropped a sync before it posts, would leave its note there for good.
+    The one feed that can date a charge before its hold is the one that
+    dates a hold by the clock, on the UTC calendar: an evening purchase's
+    hold reads a day late. Both rows then carry the same instant, and a
+    row a day earlier counts only with that. A hold with nothing after it
+    keeps its work and is looked at again.
 
     A posted row that names the retired one as its pending authorization
     is its twin whatever it settled at: a tip, a fuel pre-auth posting at
@@ -220,9 +244,12 @@ def find_twin(conn, row: dict) -> tuple[str | None, str]:
             WHERE removed = 0 AND id <> %s AND account_id = %s
               AND abs(amount - %s) < 0.005
               AND date > %s - 7 AND date < %s + 7
+              AND (NOT %s OR date >= %s
+                   OR (date = %s - 1 AND raw->>'transacted_at' = %s))
             ORDER BY abs(date - %s), id""",
         (row["id"], row["account_id"], row["amount"], row["date"],
-         row["date"], row["date"])).fetchall()
+         row["date"], bool(row["pending"]), row["date"], row["date"],
+         row["transacted_at"], row["date"])).fetchall()
     if not cands:
         return None, "no_twin"
     if len(cands) > 1:
@@ -308,7 +335,7 @@ REQUEST_LOCK_WAIT_MS = 5 * 1000
 def bounded_lock_wait(conn, ms: int = REQUEST_LOCK_WAIT_MS):
     """Inside the caller's transaction: every lock asked for in the body
     waits at most `ms`, then fails with LockNotAvailable — which the web
-    layer answers 409 "busy, try again" — instead of waiting as long as
+    layer answers 503 "busy, try again" — instead of waiting as long as
     the holder runs.
 
     For request doors only. A restore holds the household's locks for
@@ -341,6 +368,75 @@ def hold_pairing_lock_for_request(conn) -> None:
         hold_pairing_lock(conn)
 
 
+def let_go_of_taken(conn, new_ids: list[str], old_ids: list[str]) -> None:
+    """Each retired row (`old_ids`, beside the live row that carries its
+    charge on) lets go of exactly what the live row took from it: its own
+    overrides, and a note whose words are on the live row.
+
+    Left behind, a copy reads as an answer the live row has yet to be given,
+    and what a person later clears there comes back. An answer the live row
+    refused stays: nulling that one would destroy it, not tidy up. A row
+    that is not retired is not touched."""
+    pairs = "unnest(%s::text[], %s::text[]) AS v(new_id, old_id)"
+    conn.execute(
+        f"""DELETE FROM transaction_notes l
+             USING {pairs}, transaction_notes k, transactions t
+            WHERE l.txn_id = v.old_id AND k.txn_id = v.new_id
+              AND t.id = v.old_id AND t.removed <> 0
+              AND position(l.note in k.note) > 0""", (new_ids, old_ids))
+    gone = ("k.category_override IS NOT DISTINCT FROM l.category_override"
+            " AND k.override_source IS NOT DISTINCT FROM l.override_source")
+    conn.execute(
+        f"""UPDATE transactions l SET
+               category_override = CASE WHEN {gone}
+                    THEN NULL ELSE l.category_override END,
+               override_source   = CASE WHEN {gone}
+                    THEN NULL ELSE l.override_source END,
+               owner_override = CASE
+                    WHEN k.owner_override IS NOT DISTINCT FROM l.owner_override
+                    THEN NULL ELSE l.owner_override END,
+               people_override = CASE
+                    WHEN k.people_override IS NOT DISTINCT FROM l.people_override
+                    THEN NULL ELSE l.people_override END,
+               entity_id = CASE
+                    WHEN k.entity_id IS NOT DISTINCT FROM l.entity_id
+                    THEN NULL ELSE l.entity_id END
+           FROM {pairs}
+           JOIN transactions k ON k.id = v.new_id
+          WHERE l.id = v.old_id AND l.removed <> 0""", (new_ids, old_ids))
+
+
+def _yield_to_the_persons_category(conn, old_id: str, new_id: str) -> None:
+    """A bill's or a store's stamp on the live row gives way when the
+    retired row carries a person's own category (or their "use automatic"),
+    so the move that follows finds the place free.
+
+    Those passes run hourly and reach a renumbered charge before the
+    re-anchor does; their stamp is no answer the live row has been given.
+    The rank is `categories.override_outranks`: only the kinds a person
+    outranks yield, and an override of no recorded kind is kept, since a
+    person may have set it. What goes with the stamp is what goes when a
+    person picks a category on the row itself (web.data.set_category): the
+    bill's mark and the store's split parts. The item match stays, as it
+    does there."""
+    gives_way = conn.execute(
+        """UPDATE transactions k
+              SET category_override = NULL, override_source = NULL
+             FROM transactions l
+            WHERE k.id = %s AND l.id = %s
+              AND l.override_source = 'user'
+              AND k.override_source = ANY(%s)
+              AND NOT EXISTS (SELECT 1 FROM manual_categories m
+                               WHERE m.transaction_id = k.id
+                                 AND m.bill_id IS NULL)""",
+        (new_id, old_id, _MACHINE_KINDS)).rowcount
+    if gives_way:
+        conn.execute("DELETE FROM manual_categories WHERE transaction_id = %s",
+                     (new_id,))
+        conn.execute("DELETE FROM transaction_splits"
+                     " WHERE txn_id = %s AND source <> 'user'", (new_id,))
+
+
 def _move(conn, old_id: str, new_id: str) -> dict | None:
     """The move itself; `carry` holds the transaction around it."""
     # before the row locks below, in the one order every pairing writer
@@ -352,6 +448,7 @@ def _move(conn, old_id: str, new_id: str) -> dict | None:
     if not state.get(old_id) or state.get(new_id) != 0:
         return None
     moved: dict[str, int] = {}
+    _yield_to_the_persons_category(conn, old_id, new_id)
     # The row's own overrides: the live row keeps its own answer if it has
     # one, and the pin travels WITH the kind that wrote it. A carried pin
     # whose kind was left behind reads as one nobody set, which the store
@@ -388,13 +485,19 @@ def _move(conn, old_id: str, new_id: str) -> dict | None:
                   (SELECT 1 FROM transaction_notes WHERE txn_id = %s)""",
         (new_id, old_id, new_id)).rowcount
     moved["transaction_notes"] = n
-    # the retired note goes only once its words are demonstrably on the
-    # live row
+    # a reimbursement link's pin remembers the category it set aside
+    # (web.data._stamp_link_category). Where both rows were linked and only
+    # one remembers, both do: the copy then goes as the copy it is, and
+    # undoing the link on the live row still puts the person's choice back.
     conn.execute(
-        """DELETE FROM transaction_notes l USING transaction_notes k
-            WHERE l.txn_id = %s AND k.txn_id = %s
-              AND position(l.note in k.note) > 0""",
-        (old_id, new_id))
+        """UPDATE manual_categories m SET link_prior = o.link_prior
+             FROM manual_categories o
+            WHERE m.transaction_id = ANY(%s) AND o.transaction_id = ANY(%s)
+              AND m.transaction_id <> o.transaction_id
+              AND m.category = o.category
+              AND m.link_made AND o.link_made
+              AND m.link_prior IS NULL AND o.link_prior IS NOT NULL""",
+        ([old_id, new_id], [old_id, new_id]))
     # one-row-per-transaction tables: move unless the live row has its own.
     # Two retired rows can point at one live row — the first moves, and the
     # second must not have its answers deleted for arriving late — so what
@@ -464,28 +567,7 @@ def _move(conn, old_id: str, new_id: str) -> dict | None:
                      (SELECT 1 FROM reimbursements x WHERE x.reimburse_id = %s
                        AND x.expense_id = r.expense_id))""",
         (old_id, new_id, old_id, new_id))
-    # the retired row lets go of exactly what the live row took from it,
-    # and keeps an answer the live row refused: nulling that one would
-    # destroy it, not tidy up
-    gone = ("k.category_override IS NOT DISTINCT FROM l.category_override"
-            " AND k.override_source IS NOT DISTINCT FROM l.override_source")
-    conn.execute(
-        f"""UPDATE transactions l SET
-               category_override = CASE WHEN {gone}
-                    THEN NULL ELSE l.category_override END,
-               override_source   = CASE WHEN {gone}
-                    THEN NULL ELSE l.override_source END,
-               owner_override = CASE
-                    WHEN k.owner_override IS NOT DISTINCT FROM l.owner_override
-                    THEN NULL ELSE l.owner_override END,
-               people_override = CASE
-                    WHEN k.people_override IS NOT DISTINCT FROM l.people_override
-                    THEN NULL ELSE l.people_override END,
-               entity_id = CASE
-                    WHEN k.entity_id IS NOT DISTINCT FROM l.entity_id
-                    THEN NULL ELSE l.entity_id END
-           FROM transactions k WHERE l.id = %s AND k.id = %s""",
-        (old_id, new_id))
+    let_go_of_taken(conn, [new_id], [old_id])
     if carried:
         # the carried links come back to the ledger on the twin: they take
         # only the room the other side has left, and a link that gave way
@@ -497,6 +579,29 @@ def _move(conn, old_id: str, new_id: str) -> dict | None:
             conn, [new_id], returning=True,
             only={(p["expense_id"], p["reimburse_id"]) for p in carried})
     return {k: v for k, v in moved.items() if v}
+
+
+def _apply_payee_answers(conn, twins: list[str]) -> None:
+    """File the rows a payee answer has just arrived on under the payee it
+    names (engine.payee_check.apply).
+
+    Only when no transaction is open. The move above holds the people
+    lock to the end of its transaction, and the household's identity
+    lock, which the pin is written under, is taken BEFORE that one
+    everywhere: asking for it inside a caller's transaction would be the
+    one inversion that can deadlock against a merchant rename. Inside a
+    caller's transaction the answer has still moved, and the pass that
+    follows the sync opens by making the row agree
+    (payee_check.apply_answered)."""
+    from psycopg.pq import TransactionStatus
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        return
+    try:
+        from ..engine import payee_check
+        payee_check.apply(conn, txn_ids=twins)
+    except Exception:                                     # noqa: BLE001
+        log.warning("payee answers not applied after a re-anchor",
+                    exc_info=True)
 
 
 def reanchor_stranded(conn, ids: list[str] | None = None, *,
@@ -524,6 +629,7 @@ def reanchor_stranded(conn, ids: list[str] | None = None, *,
                  "raced": 0, "released": 0, "fronted_released": 0,
                  "tables": {}}
     orphans: list[str] = []
+    answered: list[str] = []
     for row in stranded(conn, ids):
         twin, verdict = find_twin(conn, row)
         if twin is None:
@@ -539,6 +645,8 @@ def reanchor_stranded(conn, ids: list[str] | None = None, *,
                     continue
                 for t, n in tables.items():
                     out["tables"][t] = out["tables"].get(t, 0) + n
+                if tables.get("payee_answers"):
+                    answered.append(twin)
                 left = bool(stranded(conn, [row["id"]]))
         except Exception:                                 # noqa: BLE001
             # one row's carry must not stop the rest; the next run retries
@@ -546,6 +654,8 @@ def reanchor_stranded(conn, ids: list[str] | None = None, *,
                         exc_info=True)
             continue
         out["left" if left else "moved"] += 1
+    if answered:
+        _apply_payee_answers(conn, answered)
     if release_after_days is not None and orphans:
         from ..engine import budget
         try:

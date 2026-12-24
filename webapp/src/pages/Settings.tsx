@@ -1,13 +1,16 @@
-import { focusManager, onlineManager, useMutation, useQuery, useQueryClient }
+import { focusManager, onlineManager, type QueryClient, useMutation,
+         useQuery, useQueryClient }
   from "@tanstack/react-query";
 import { createContext, Fragment, useContext, useEffect, useId, useRef, useState,
          type ReactNode } from "react";
-import { Link, NavLink, useNavigate, useParams } from "react-router";
+import { Link, NavLink, useLocation, useNavigate, useParams }
+  from "react-router";
 import { MxFlow, PlaidFlow, SimplefinFlow } from "../components/ConnectHub";
 import DemoLock from "../components/DemoLock";
 import { copyText, RecoverySheetButtons }
   from "../components/RecoverySheetButtons";
 import { VerifyEmailCard } from "../components/VerifyEmailCard";
+import { ReloadHold, useReloadHold } from "../useReloadHold";
 import { sharedLock } from "../sharedlogin";
 import { api, errText, mmdd, money, MOBILE_HOMES, NextCodeNeeded, WEB_HOMES,
          type ActivityPage, type ApiToken, type Invite, type Me, type Member,
@@ -21,17 +24,25 @@ import { patchQuery, removeFromList, saveSettings, SETTINGS_SAVES,
   from "../api/cache";
 import ManageAccounts from "../components/ManageAccounts";
 import { ShowAllButton, useShowMore } from "../components/ShowMore";
-import Doctor from "./Doctor";
-import Rules from "./Rules";
-import Merchants from "./Merchants";
 import { canEdit, isOwner, isViewer } from "../role";
 import { ext } from "../ext";
+import { confirmFor, EMAIL_STYLE_LABEL, EMAIL_STYLES, entriesFor, hourLabel,
+         MAIL_NAMES, mailList, listedMember, browserFacts, settingsPath,
+         TAKE_OFF_LIST, OLD_SECTIONS, ROLE_WORDS, SCREENS, screensFor,
+         searchSettings, searchSuggestions, sectionTarget, themePick, themeRule,
+         themeScopeLine, zoneLine, type ConfirmAction, type ConfirmCtx,
+         type Role, type ScreenId }
+  from "../settingsIndex";
+import { chooseTheme, followHouseholdTheme, THEME_APPLIED, THEME_OWN_KEY,
+         type Theme }
+  from "../components/themeChoice";
+import { readStore } from "../safestorage";
 
 // the add-on's account card, fixed for the life of the bundle
 const AccountCard = ext.account?.Card;
 import { deviceZone } from "../devicezone";
-import { EMAIL_KIND_LABEL, EMAIL_KINDS, kindOffNote, prefOn, withPref,
-         type EmailKind } from "../recipients";
+import { EMAIL_KIND_LABEL, EMAIL_KINDS, kindOffNote, PLAIN_KIND, PLAIN_LABEL,
+         plainOn, prefOn, withPref, type EmailKind } from "../recipients";
 import { looksLikeMailbox, myDailyFrom, myEmailSubtitle, NEED_BASE_URL,
          recipientDuplicate, resendHeld }
   from "../recipients";
@@ -40,8 +51,11 @@ import { FailedLine, StaleLine } from "../components/Loaded";
 import { INVEST_STALE_STATUS, investChanges, investFormOf, investSeenOf,
          type BasisRow, type FeeRow, type InvestForm,
          type InvestSeen } from "../investsettings";
-import { droppedCredentialsNote, EMPTY_LINES, localDayOf, rebaseSchedule,
-         SettingsMovedError } from "../moneymath";
+import { aiCardFollows, bundledName, documentRoute, removesCustomEndpoint }
+  from "../airoutes";
+import { answerLost, droppedCredentialsNote, EMPTY_LINES, holdsSheet, localDayOf,
+         rebaseSchedule, SettingsMovedError, SHEET_ANSWER_LOST,
+         sheetAnswerLost } from "../moneymath";
 import { DeleteAccountCard, LeaveHouseholdCard } from "../components/AccountExits";
 import { browserPushBlocked, disableBrowserPush, enableBrowserPush,
          ownPushEndpoint as ownPushEndpointShared } from "../push";
@@ -57,74 +71,38 @@ import RoleRows from "../components/RoleRows";
 // specs/settings-two-pane.md). A single long scroll behind a chip bar
 // cannot carry navigation for twenty-odd cards and a hundred controls,
 // which is why the sections are routes.
-const SECS = [
-  // Order is the order of a person's attention, not the order these were
-  // built. Where the money comes from, then what we send
-  // about it, then who else sees it, then what is stored, then the engine
-  // that sorts it — and Security last, because that is where the password,
-  // the second factor and the delete button are, and a destructive control
-  // should never be the thing you land next to.
-  { id: "connections", label: "Connections", title: "Connections" },
-  // the id stays "email" for deep links; the section owns every channel
-  // the summaries go out on — email, push, SMS
-  { id: "email", label: "Email & Push", title: "Email & Push" },
-  // what the instance tells OTHER PROGRAMS: webhooks out, the metrics
-  // and summary doors in, the read tokens that open them. Beside Email &
-  // Push because it is the same subject — what leaves the box about the
-  // money — for a machine instead of a person.
-  { id: "integrations", label: "Integrations", title: "Integrations" },
-  // the people who share the books: "Household" in the list, on the page
-  // and in the help docs alike; the id stays "household" for deep links
-  { id: "household", label: "Household", title: "Household" },
-  // how the app presents itself to this household: which page each app
-  // opens on. Not delivery, not data — its own small subject.
-  { id: "prefs", label: "Preferences", title: "Preferences" },
-  { id: "data", label: "Data", title: "Data & maintenance" },
-  // Self-host only — hosted instance health is operator-owned. Next to Data
-  // for the same reason: both are about the box, not the budget.
-  { id: "system", label: "System", title: "System health" },
-  // merged `llm` + `rules`: both answer "how does a transaction get
-  // its category", and neither filled a destination alone
-  { id: "categorize", label: "Categorization", title: "Categorization" },
-  // Merchants is a Settings page of its own: who a payee
-  // is — names, merges, logos, where it has been seen. The full catalog
-  // renders here; /merchants stays as the deep link.
-  { id: "merchants", label: "Merchants", title: "Merchants" },
-  // the optional LLM is its OWN subject: categorization works without it
-  // thanks to the local classifier, and the
-  // endpoint also powers the Assistant — filing it under Categorization
-  // undersold half of what it does.
-  { id: "ai", label: "AI", title: "AI" },
-  // Both guided walkthroughs are re-runnable from here, so neither is a
-  // one-way door: Welcome's nav pill disappears once setup is marked done
-  // and Retire's wizard only offers itself on a first visit, so someone who
-  // skipped early, or who wants to redo it after a life change, would
-  // otherwise have no route back short of editing config. Near the end
-  // because re-running a walkthrough is a rare, deliberate act, not a
-  // place to start.
-  // no budgets — the Budget page owns the plan, its fine-tuning,
-  // income scenarios and the bill tweaks that feed it.
-  { id: "wizards", label: "Wizards", title: "Wizards" },
-  // The installed add-on's own section, if it has one — the account's
-  // contract, visited rarely and deliberately, so late in the list, before
-  // Security. The id stays "billing" for deep links and return URLs.
-  ...(ext.account
-    ? [{ id: "billing", label: ext.account.label, title: ext.account.label }]
-    : []),
-  { id: "security", label: "Security", title: "Security" },
-];
+//
+// The sections, their names and which card lives in which are the shared
+// table's (settingsIndex — the phone's Settings list is drawn from a
+// byte-identical copy), in the order of a person's attention: their own
+// account, what reaches them, who shares the books, where the money comes
+// from, how the app looks, and last what only someone wiring up other
+// programs or running the server needs. The add-on's own section, if it
+// has one, keeps the id "billing" for deep links and return URLs and takes
+// the add-on's name.
+const SECS = SCREENS.map((sc) => {
+  const label = sc.addon && ext.account ? ext.account.label : sc.label;
+  return { id: sc.id as string, label, title: label };
+});
 
 // Deep links minted by older emails, docs and the browser histories of
-// anyone who bookmarked a section. They cost four lines here, and a
-// 404-feeling dead scroll if left out.
-const OLD_SEC: Record<string, string> = {
-  setup: "wizards", planning: "wizards", llm: "ai",
-  rules: "categorize",
-  // "general" is a retired id — cheap to honor, and it was a real URL
-  general: "wizards",
-  // script tokens live under Connections; old alert mails link here
-  scripts: "connections", tokens: "connections",
-};
+// anyone who bookmarked a section: every id a section ever had still
+// opens the section that took its cards, at the card.
+// own keys only: "constructor" and its kind are not section ids
+const oldSec = (id: string | undefined) =>
+  id && Object.hasOwn(OLD_SECTIONS, id) ? OLD_SECTIONS[id] : null;
+
+/** Where a settings link lands: the section, and the card inside it
+ *  (settingsIndex settingsPath, which writes the card as one value). */
+const settingsTo = settingsPath;
+
+/** Ask before an act that is hard to take back, in the words both clients
+ *  share (settingsIndex confirmFor); the act runs only on the yes. */
+function confirmThen(action: ConfirmAction, ctx: ConfirmCtx,
+                     run: () => void): void {
+  const c = confirmFor(action, ctx);
+  if (window.confirm(`${c.title}\n\n${c.body}`)) run();
+}
 
 // This browser's own web-push endpoint, for the posture changes that drop
 // every OTHER browser's subscription. `serviceWorker.ready` never rejects
@@ -192,17 +170,25 @@ function Sec({ id, show, children }: {
   );
 }
 
-// display:none (not unmount) so a card's half-typed form survives
-// filtering, and moving between sections too
-function Show({ on, children }: { on: boolean; children: ReactNode }) {
-  return <div style={on ? undefined : { display: "none" }}>{children}</div>;
+// One card of a section, where a link that names it lands (?card=). A
+// card this person does not have is not drawn: the shared table decides,
+// so the list, the search and the page never disagree about who has what.
+const CardsShown = createContext<ReadonlySet<string>>(new Set());
+
+function At({ sec, card, children }: {
+  sec: ScreenId; card: string; children: ReactNode;
+}) {
+  const shown = useContext(CardsShown);
+  if (!shown.has(`${sec}/${card}`)) return null;
+  return <div id={"card-" + card} className="setcard">{children}</div>;
 }
 
-function NoHits() {
+function NoHits({ tries }: { tries: string[] }) {
   return (
     <p className="mut" style={{ marginTop: "1.2rem" }}>
-      Nothing matches that. Search covers every setting's name and its
-      keywords — try <code>smtp</code>, <code>2fa</code>, <code>export</code>.
+      Nothing matches that.{tries.length > 0 && <> Try{" "}
+        {tries.map((w, i) => (
+          <Fragment key={w}>{i > 0 && ", "}<code>{w}</code></Fragment>))}.</>}
     </p>
   );
 }
@@ -287,8 +273,6 @@ export default function Settings() {
     // removes whole addresses, and the round trip through a joined string
     // is where "a, b" vs "a,b" bugs come from
     recipients: string[]; muted: string[]; sched: Sched;
-    // "" = follow the instance's zone (the server reads "" as clear)
-    timezone: string;
   } | null>(null);
   // A failure and a success must not render in the same amber note, nor a
   // failure as the raw error string — status code, JSON braces and all.
@@ -336,13 +320,6 @@ export default function Settings() {
   // so it is not asked (the read answered 404 on every Settings load)
   const passkeyQ = useQuery({ queryKey: ["passkeys"], queryFn: api.passkeys,
                               enabled: !!meQ.data?.hosted });
-  const onbQ = useQuery({ queryKey: ["onboarding"], queryFn: api.onboarding });
-  // the Categorization subtitle: the first page of "Your rules" the
-  // section itself opens on (same key), whose counts cover every source.
-  // A viewer has no such section.
-  const rulesQ = useQuery({ queryKey: ["rules", "user", "", 1],
-                            queryFn: () => api.rules("user", "", 1),
-                            enabled: !!meQ.data && !isViewer(meQ) });
   // Doctor is self-host only, and it already computes the verdict the System
   // subtitle needs — the card below shares this exact cache entry. Must sit
   // with the other hooks: the early returns further down are conditional.
@@ -354,8 +331,7 @@ export default function Settings() {
   const doctorQ = useQuery({ queryKey: ["doctor"], queryFn: api.doctor,
                              enabled: !meQ.data?.hosted
                                       && isOwner(meQ)
-                                      && (secParam0 === "system"
-                                          || filter.trim() !== "") });
+                                      && secParam0 === "advanced" });
 
   // the section list is sticky under the top bar, so it needs that
   // bar's height measured.
@@ -387,24 +363,57 @@ export default function Settings() {
   // translated once on arrival.
   const nav = useNavigate();
   const { sec: secParam } = useParams<{ sec?: string }>();
+  const loc = useLocation();
+  const cardParam = new URLSearchParams(loc.search).get("card");
+  const findParam = new URLSearchParams(loc.search).get("find");
   useEffect(() => {
     const h = window.location.hash.replace(/^#sec-/, "");
     if (h && h !== window.location.hash) {
-      nav("/settings/" + (OLD_SEC[h] ?? h), { replace: true });
+      const t = sectionTarget(h);
+      nav(t ? settingsTo(t.screen, t.card) : "/settings", { replace: true });
       return;
     }
-    if (secParam && OLD_SEC[secParam])
-      nav("/settings/" + OLD_SEC[secParam], { replace: true });
+    // an older section id: the section that took its cards, at the card
+    const moved = oldSec(secParam);
+    if (moved) {
+      const t = moved;
+      nav(settingsTo(t.screen, cardParam ?? t.card), { replace: true });
+      return;
+    }
     // Inbound links to an add-on's account section carry no section — a
     // payment return lands on /app/settings?billing=success, and the mail
     // that leads there points at the same place. With no section in the
-    // URL the page falls back to ids[0], which is Connections, so the
-    // banner would attach to the wrong card. Send those to the account
-    // section, keeping the query so the banner still renders.
+    // URL the page falls back to the first one, so the banner would attach
+    // to the wrong card. Send those to the account section, keeping the
+    // query so the banner still renders.
     if (!secParam
         && new URLSearchParams(window.location.search).has("billing"))
       nav("/settings/billing" + window.location.search, { replace: true });
-  }, [secParam, nav]);
+  }, [secParam, cardParam, nav]);
+  // ?find=<words> opens the first thing those words find for this person;
+  // words that find nothing are left in the search box, which says so
+  const role = (meQ.data?.role ?? null) as Role | null;
+  const hostedNow = !!meQ.data?.hosted;
+  const demoNow = !!meQ.data?.demo;
+  useEffect(() => {
+    if (!findParam || !role) return;
+    const first = searchSettings(findParam, role,
+      { hosted: hostedNow, demo: demoNow, addon: billingOn && !!ext.account,
+        features: meQ.data?.features },
+      "web", ext.account ?? undefined)[0];
+    if (first) nav(settingsTo(first.screen, first.card), { replace: true });
+    else { setFilter(findParam); nav("/settings", { replace: true }); }
+  }, [findParam, role, hostedNow, demoNow, billingOn, nav]);
+  // a link that names a card lands on it. The card may be waiting for its
+  // own read, so the scroll is tried again shortly after.
+  useEffect(() => {
+    if (!cardParam) return;
+    const go = () => document.getElementById("card-" + cardParam)
+      ?.scrollIntoView({ block: "start" });
+    const a = window.setTimeout(go, 0);
+    const b = window.setTimeout(go, 500);
+    return () => { window.clearTimeout(a); window.clearTimeout(b); };
+  }, [cardParam, secParam, role]);
 
   // One-shot flag: a FAILED auto-save must snap the form back to server
   // truth once the refetch lands. The seed effect otherwise only fires
@@ -420,7 +429,6 @@ export default function Settings() {
       setForm({
         recipients: d.email_recipients ?? [],
         muted: d.email_muted ?? [],
-        timezone: d.timezone ?? "",
         sched: schedOf(d.email_schedule),
       });
     }
@@ -461,13 +469,12 @@ export default function Settings() {
     // one save at a time: each edit's read of the stored schedule must
     // see the edit before it
     scope: SETTINGS_SAVES,
-    // what the schedule and zone were BEFORE the write, so success can
-    // tell a recipient edit (moves nothing else) from a cadence or zone
-    // change (moves the verdict and the calendar)
+    // what the schedule was BEFORE the write, so success can tell a
+    // recipient edit (moves nothing else) from a cadence change (moves
+    // the verdict and the calendar)
     onMutate: () => {
       const s = qc.getQueryData<SettingsData>(["settings"]);
-      return { sched: JSON.stringify(s?.email_schedule ?? null),
-               tz: s?.timezone ?? "" };
+      return { sched: JSON.stringify(s?.email_schedule ?? null) };
     },
     onSuccess: (v, body, prev) => {
       setNotice({ text: "Saved." });
@@ -481,12 +488,14 @@ export default function Settings() {
         setForm((f) => f && { ...f,
           ...(recips ? { recipients: v.email_recipients ?? [] } : {}),
           ...(mutes ? { muted: v.email_muted ?? [] } : {}) });
+      // the roster's rows say who is on the list (the phone refreshes it
+      // the same way): a person just added or taken off must read so
+      if (recips) qc.invalidateQueries({ queryKey: ["members"] });
       // show what was stored, keeping any edit made since this one went out
       if (schedBase.current.has(body))
         setForm((f) => f && { ...f, sched: rebaseSched(
           f.sched, body.email_schedule as Sched, schedOf(v.email_schedule)) });
-      if (JSON.stringify(v.email_schedule ?? null) !== prev?.sched
-          || (v.timezone ?? "") !== prev?.tz) {
+      if (JSON.stringify(v.email_schedule ?? null) !== prev?.sched) {
         qc.invalidateQueries({ queryKey: ["today"] });
         qc.invalidateQueries({ queryKey: ["calendar"] });
       }
@@ -497,7 +506,7 @@ export default function Settings() {
       qc.invalidateQueries({ queryKey: ["settings"] });
     },
   });
-  const applyEmail = (next: EmailForm) => {
+  const applyEmail = (next: EmailForm, removal?: Record<string, unknown>) => {
     // a newer edit supersedes a pending snap-back — its own save decides
     // again, so a stale refetch must not overwrite what was just typed
     emailResync.current = false;
@@ -518,7 +527,8 @@ export default function Settings() {
       const on = next.recipients.filter((r) => !had.has(r.toLowerCase()));
       const off = prev.recipients.filter((r) => !has.has(r.toLowerCase()));
       if (on.length) body.email_recipients_added = on;
-      if (off.length) body.email_recipients_removed = off;
+      if (off.length) Object.assign(body,
+        { email_recipients_removed: off }, removal);
     }
     if (!same(low(prev.muted), low(next.muted))) {
       // the toggle, applied to the freshest stored list rather than to the
@@ -534,7 +544,6 @@ export default function Settings() {
       body.email_schedule = next.sched;
       schedBase.current.set(body, prev.sched);
     }
-    if (prev.timezone !== next.timezone) body.timezone = next.timezone;
     if (Object.keys(body).length) saveEmail.mutate(body);
   };
   // Removing a member takes their address off the mail list server-side;
@@ -544,8 +553,8 @@ export default function Settings() {
     emailResync.current = true;
     qc.invalidateQueries({ queryKey: ["settings"] });
   };
-  // "Send today's email now" lives IN the Daily email card, not under
-  // Maintenance: it belongs beside the list of people it goes to.
+  // "Send today's email now" lives with Notifications, not with the sync:
+  // it belongs beside the list of people it goes to.
   // Same recipients rules as the scheduled send;
   // forces the email channel, never SMS/push, never the heartbeat.
   const sendNow = useMutation({
@@ -561,127 +570,59 @@ export default function Settings() {
   if (q.isPending || form === null)
     return <div className="centered"><span className="mut">loading…</span></div>;
 
-  // card-level filter hits — title + hand-picked keywords per card,
-  // section shows while any of its cards match
-  const q2 = filter.trim().toLowerCase();
-  const hit = (words: string) => q2 === "" || words.toLowerCase().includes(q2);
-  const h = {
-    daily: hit("daily email verdict recipients schedule cadence monthly yearly report send email now"),
-    smtp: hit("email delivery smtp host port password sender test"),
-    conn: hit("connections providers plaid mx simplefin bank keys client "
-              + "secret scripts manage accounts rename hide remove shared "
-              + "add link reconnect recurring streams enrich"),
-    tokens: hit("script tokens api bearer collectors community push import"),
-    invest: hit("investment fees basis advisory fee robo advisor net worth "
-                + "money in cost basis self-directed exempt brokerage"),
-    webhooks: hit("webhooks webhook events post url signature home assistant "
-                  + "automation matrix integrations outbound"),
-    readtokens: hit("integration tokens read token api bearer prometheus "
-                    + "metrics grafana home assistant sensor mcp assistant "
-                    + "assistant scrape"),
-    endpoints: hit("metrics prometheus home assistant rest sensor mcp "
-                   + "desktop json summary endpoint integrations"),
-    llm: hit("ai assistant smart categorization llm ollama openai model endpoint api key extra body vision receipts"),
-    setup: hit("setup wizard walkthrough guided onboarding welcome tour "
-               + "re-run rerun again restart redo first run getting started "
-               // the retirement and business wizards live in this card, so
-               // "retirement" has to find it here — the word must not stop
-               // finding anything just because the read-only inputs moved
-               + "retirement retire business birthdate"),
-    family: hit("users family household members invite viewer role"),
-    people: hit("people person shared whose money primary earner spouse "
-                + "children colour archive"),
-    activity: hit("activity log history who changed what audit edits changes"),
-    email: hit("change email username login address account"),
-    password: hit("change password current new"),
-    totp: hit("two-factor authentication totp authenticator code 2fa"),
-    passkeys: hit("passkeys webauthn security key fingerprint face touch"),
-    sessions: hit("sessions devices signed in sign out"),
-    support: hit("support access grant operator help data consent"),
-    deleteacct: hit("delete account erase data close leave remove everything"),
-    maint: hit("maintenance jobs run sync now"),
-    data: hit("your data export csv dump database backup restore"),
-    continuity: hit("continuity packet if i die spouse partner survivor "
-                    + "estate emergency pdf where things are will print"),
-    move: hit("move fresh environment bundle passphrase connections backup import"),
-    feedback: hit("feedback bug report reports"),
-    billing: !!ext.account && hit(ext.account.keywords),
-    rules: hit("rules categorization learn model seed correct disable"),
-    merchants: hit("merchant merchants payee rename merge logos icons minimal location map where"),
-    system: hit("system health doctor checks diagnostics collectors scripts bundle"),
-    // the theme words point here too: the toggle itself lives in the nav,
-    // but Preferences is where someone looking for appearance settings goes
-    // the web has no theme card here — the toggle lives in the nav — so only
-    // the home-page words: a hit on "dark" would open an empty section
-    prefs: hit("preferences home page default landing screen opens"),
-  };
   const hosted = !!meQ.data?.hosted;
-  // Does this section hold anything the search matched? Every card the
-  // section renders has to appear here: a card missing from this map hides
-  // the whole section around the one card the search actually matched.
-  const secShow: Record<string, boolean> = {
-    wizards: h.setup,
-    billing: billingOn && h.billing,
-    email: h.daily || h.smtp,
-    integrations: h.webhooks || h.readtokens || h.endpoints,
-    connections: h.conn || h.tokens || h.invest,
-    categorize: h.rules,
-    merchants: h.merchants,
-    ai: h.llm,
-    household: h.family || h.people || h.activity || (hosted && h.billing),
-    prefs: h.prefs,
-    data: h.maint || h.data || h.continuity || h.move || h.feedback,
-    security: h.email || h.password || h.totp || h.passkeys || h.sessions
-              || h.support || h.deleteacct,
-    // Hosted: no system-health section — the host runs the box
-    system: !hosted && h.system,
-  };
-
-  // Which sections this instance has at all (hosted/self-host, billing on).
-  // a viewer has an account and a household roster and nothing else
-  // — every tenant-config section is owner chrome (writes 403 server-side).
   const viewer = isViewer(meQ);
   const owner = isOwner(meQ);
-  // A member gets the sections that hold the household's MONEY — rules,
-  // merchants, the roster, maintenance, their own account. The ones left
-  // out are the account rather than the money: bank connections and their
-  // keys, the AI endpoint, exports and backups, billing, the instance's
-  // own health, and the setup wizard that walks through connecting a bank.
-  // Every one of them would 403 on save, and a settings field that quietly
-  // does nothing is worse than one that is not there.
-  const MEMBER_SECS = ["email", "categorize", "merchants", "household",
-                       "data", "security"];
-  if (!owner && !viewer)
-    for (const k of Object.keys(secShow))
-      if (!MEMBER_SECS.includes(k)) secShow[k] = false;
-  // a viewer manages their own notices and their own login, nothing
-  // else — the roster is the owner's to read
-  const ids = (viewer ? ["email", "security"]
-               : owner ? SECS.map((s) => s.id) : MEMBER_SECS)
-    .filter((id) => (id !== "billing" || billingOn)
-                    && (id !== "system" || !hosted));
-  // Searching shows every section that matched, stacked — the results ARE
-  // the page, so a hit in a section you weren't looking at is still findable.
-  // Otherwise exactly one section renders: the one in the URL. On a phone
-  // with no section in the URL, none does, and the list stands alone.
+  // The demo instance is READ-ONLY: its credentials are shared and printed
+  // publicly, so one visitor's edit would reconfigure the instance for
+  // everyone after them. Rather than lock cards one by one (a per-card
+  // DemoLock keeps missing new cards as they are added),
+  // the whole page is greyed out under a single banner — and the server
+  // refuses every settings write regardless, so this can't drift out of
+  // being true.
+  const demo = !!meQ.data?.demo;
+  // Who has which section and which card is the shared table's answer
+  // (settingsIndex): a view-only person has their own account, their own
+  // notices and a theme; a member adds the household and how charges read;
+  // the owner has everything this instance has. Every card left out would
+  // 403 on save, and a settings field that quietly does nothing is worse
+  // than one that is not there.
+  const where = { hosted, demo, addon: billingOn && !!ext.account,
+                  features: meQ.data?.features };
+  const cards = new Set(entriesFor(role, where, "web")
+    .map((e) => `${e.screen}/${e.card}`));
+  const ids = screensFor(role, where, "web", ext.account?.label)
+    .map((sc) => sc.id as string);
+  // Searching lists what matched — "Section › Card" — and each result opens
+  // its section at that card. The words are the shared table's, so a
+  // search finds the same thing on the phone, and never a card this
+  // person does not have.
   const searching = filter.trim() !== "";
-  // A URL naming a section this instance does NOT have — /settings/system on
-  // hosted, /settings/billing on self-host — must not silently render a
-  // different section while the address bar goes on claiming the first one.
-  // Say so instead; the link is usually from a doc or an old bookmark, and
-  // "that section doesn't exist here" is the answer.
+  const hits = searching
+    ? searchSettings(filter, role, where, "web", ext.account ?? undefined)
+    : [];
+  const secShow: Record<string, boolean> = Object.fromEntries(
+    ids.map((id) => [id, !searching || hits.some((x) => x.screen === id)]));
+  // A URL naming a section this person does NOT have — /settings/billing on
+  // a self-hosted server, /settings/banks for a member — must not silently
+  // render a different section while the address bar goes on claiming the
+  // first one. Say so instead; the link is usually from a doc or an old
+  // bookmark.
   const missingSec = !!secParam && !ids.includes(secParam)
-    && !OLD_SEC[secParam];
+    && !oldSec(secParam);
   const active = secParam && ids.includes(secParam) ? secParam
                  : missingSec ? "" : narrow ? "" : ids[0];
-  const secOn = (id: string) => searching ? !!secShow[id] : id === active;
+  const secOn = (id: string) => !searching && id === active;
   // said on every branch of the page — an owner following an old link to
   // /settings/billing on a self-hosted server got a blank body
+  const known = SECS.find((x) => x.id === secParam);
   const missingNote = missingSec && (
     <div className="note" style={{ marginTop: 0 }}>
-      This instance has no <b>{secParam}</b> settings section —
-      it belongs to the {secParam === "system" ? "self-hosted"
-        : "hosted"} setup. Pick one from the list.
+      {known
+        ? <>You don't have <b>{known.label}</b> settings here —{" "}
+            {owner ? "this server has none." : "the owner manages them."}</>
+        : <>There is no <b>{secParam}</b> settings section.</>}
+      {" "}Pick one from the list.
     </div>
   );
 
@@ -689,7 +630,7 @@ export default function Settings() {
   // a second request, and never a guess. A section with nothing honest to
   // say gets no subtitle rather than a vague one.
   // a removed link the household has since linked again is history, not
-  // a connection (it is listed once, under Connections, to forget)
+  // a connection (it is listed once, under Banks & data, to forget)
   const nConn = (connQ.data?.connections ?? []).filter((c) => !c.replaced)
     .length;
   // A connection that stopped working is the page's most actionable fact,
@@ -706,7 +647,6 @@ export default function Settings() {
   // passkeys", and must not raise "no 2FA or passkey"
   const nKeys = passkeyQ.data ? passkeyQ.data.passkeys.length : null;
   const twoFA = !!meQ.data?.totp_enabled;
-  const nTxn = onbQ.data?.transactions ?? 0;
 
   // A subtitle may state a PROBLEM, which is what turns this list into the
   // page's status board. `warn` marks the ones that do.
@@ -721,98 +661,59 @@ export default function Settings() {
       // the household's schedule and recipients are the owner's to read;
       // anyone else is told about their own daily email, never a default
       // who actually receives it is the server's answer (notify/reach):
-      // "daily 9am · nobody receiving it" when every address is muted and
-      // no device takes the push
+      // "nobody receiving it" when every address is muted and no device
+      // takes the push
       : owner ? (dailyReach
           ? { text: dailyReach.text, warn: dailyReach.warn } : undefined)
       : (() => {
           const mine = myEmailSubtitle(meQ.data, q.data);
           return mine ? { text: mine } : undefined;
         })(),
-    connections: connQ.data
+    banks: connQ.data
       ? (nBad ? { text: `${nConn} linked · ${nBad} need${nBad === 1 ? "s" : ""} attention`, warn: true }
          : { text: nConn ? `${nConn} linked` : "nothing linked" })
       : undefined,
-    // What the server says answers (llm_effective — the resolver the
-    // calls themselves use): a named backend or the bundled model answers
-    // with no legacy llm_model set, so that field alone would say "no
-    // endpoint" on a working install. The endpoint is the owner's to
-    // read: anyone else is sent none of it, and its absence must not read
-    // as a fact about the household's AI, so they get no subtitle.
-    ai: owner ? (() => {
-          const effs = q.data.llm_effective ?? {};
-          const eff = effs.categorize
-            ?? LLM_TASKS.map(([r]) => effs[r]).find((e) => !!e);
-          // the model in words (the server's label), never its raw id
-          return eff ? { text: eff.label || eff.name || "endpoint set" }
-            : { text: "no endpoint — built-in only" };
-        })()
-      : undefined,
     billing: ext.account?.summary?.(meQ.data?.plan),
-    integrations: hooksQ.data
-      ? (() => {
-          const hooks = hooksQ.data.webhooks;
-          const off = hooks.filter((w) => w.disabled_reason).length;
-          const on = hooks.filter((w) => w.enabled).length;
-          if (off) return { text: `${on} webhook${on === 1 ? "" : "s"} · `
-                                  + `${off} switched off`, warn: true };
-          return { text: on ? `${on} webhook${on === 1 ? "" : "s"}`
-                            : "no webhooks" };
-        })()
-      : undefined,
+    // what is wrong there, when something is: a webhook the app switched
+    // off, or a failing check on a server the owner runs
+    advanced: (() => {
+      const off = (hooksQ.data?.webhooks ?? [])
+        .filter((w) => w.disabled_reason).length;
+      if (off) return { text: `${off} webhook${off === 1 ? "" : "s"} `
+                              + "switched off", warn: true };
+      if (doctorQ.data && !doctorQ.data.ok) {
+        const n = doctorQ.data.checks.filter((c) => !c.ok).length;
+        return { text: `${n} check${n === 1 ? "" : "s"} failing`, warn: true };
+      }
+      return undefined;
+    })(),
     household: membersQ.data
       ? { text: `${nUsers} ${nUsers === 1 ? "person" : "people"}`
                 + (nInv ? ` · ${nInv} invited` : "") }
       : undefined,
-    // What is stored — the honest answer to "what's in here", and the only
-    // number the Data section is really about.
-    data: onbQ.data
-      ? { text: `${nTxn.toLocaleString()} transaction${nTxn === 1 ? "" : "s"}` }
-      : undefined,
-    // System is the Doctor's own verdict; it already computes it.
-    system: doctorQ.data
-      ? (doctorQ.data.ok ? { text: "all checks passing" }
-         : { text: (() => {
-               const n = doctorQ.data.checks.filter((c) => !c.ok).length;
-               return `${n} check${n === 1 ? "" : "s"} failing`;
-             })(), warn: true })
-      : undefined,
-    wizards: onbQ.data
-      ? { text: onbQ.data.setup_complete ? "setup complete" : "setup unfinished" }
-      : undefined,
-    prefs: { text: "web opens on " + (WEB_HOMES.find(
-      ([r]) => r === (q.data.home_web || "/"))?.[1] ?? "Today") },
-    categorize: rulesQ.data?.counts
-      ? (() => {
-          const c = rulesQ.data.counts;
-          const n = c.user + c.llm + c.seed + (c.model ?? 0);
-          return { text: `${n.toLocaleString()} rule${n === 1 ? "" : "s"}`
-                         + (c.user ? ` · ${c.user.toLocaleString()} yours` : "") };
-        })()
-      : undefined,
-    merchants: { text: switches.on("merchant_logos", q.data.merchant_logos)
-                       ? "logos on" : "logos off" },
+    display: viewer ? undefined
+      : { text: "web opens on " + (WEB_HOMES.find(
+          ([r]) => r === (q.data.home_web || "/"))?.[1] ?? "Today") },
     // No second factor AT ALL is a problem worth saying out loud, in the
     // one place someone scanning their setup will see it. A passkey IS a
     // second factor — password + passkey is the model working as intended,
-    // so it must not read as a warning: a fresh passkey signup seeing
-    // "⚠ 2FA off · 1 passkey" would take it for an error.
-    // a self-hosted server has no passkeys, so 2FA is the whole answer
+    // so it must not read as a warning.
+    // a self-hosted server has no passkeys, so two-step is the whole answer
     security: meQ.data && !meQ.data.hosted
-      ? (twoFA ? { text: "2FA on" } : { text: "2FA off", warn: true })
+      ? (twoFA ? { text: "two-step sign-in on" }
+               : { text: "two-step sign-in off", warn: true })
       : meQ.data
       ? (twoFA
-         ? { text: `2FA on${nKeys ? ` · ${nKeys} passkey${nKeys > 1 ? "s" : ""}` : ""}` }
+         ? { text: `two-step sign-in on${nKeys ? ` · ${nKeys} passkey${nKeys > 1 ? "s" : ""}` : ""}` }
          : nKeys
            ? { text: `${nKeys} passkey${nKeys > 1 ? "s" : ""}` }
-           : nKeys === 0 ? { text: "no 2FA or passkey", warn: true }
+           : nKeys === 0 ? { text: "no two-step sign-in or passkey",
+                             warn: true }
            // the passkey list did not answer: nothing is claimed
            : undefined)
       : undefined,
   };
 
-  // viewers get their own account + the household roster; every
-  // tenant-config card is owner chrome (writes are 403'd server-side too)
   // The list and the body are two panes on a desktop and two screens on a
   // phone: there, the list stands alone until you pick something, and the
   // body replaces it behind a back link.
@@ -820,20 +721,32 @@ export default function Settings() {
   // survive typing in it. Were `searching` alone to decide, it would flip
   // true on the first keystroke and unmount the pane holding the focused
   // input — one character in, the box vanishes and the keyboard closes.
-  // Keep the list up while a search is running, and let the results below
-  // it be the answer; the body pane waits until a section is picked.
+  // Keep the list up while a search is running, with the results under
+  // it; the body pane waits until a section is picked.
   const showSide = !narrow || !active || searching;
   const showBody = !narrow || (active !== "" && !searching);
   const side = (
-    <SettingsSide items={SECS.filter((s) => ids.includes(s.id))}
+    <SettingsSide items={SECS.filter((x) => ids.includes(x.id))}
                   show={secShow} active={searching ? "" : active}
                   summary={summary} top={topOff}
                   filter={filter} setFilter={setFilter}
-                  onPick={() => window.scrollTo(0, 0)} />
+                  onPick={() => { setFilter(""); window.scrollTo(0, 0); }} />
   );
-  const back = narrow && (
+  const back = narrow && !searching && (
     <Link className="setback" to="/settings"
           onClick={() => setFilter("")}>‹ All settings</Link>
+  );
+  const results = searching && (
+    <div className="card" data-sec="results">
+      <h2>Results</h2>
+      {hits.map((x) => (
+        <div key={`${x.screen}/${x.card}/${x.title}`} className="setrow">
+          <Link to={settingsTo(x.screen, x.card)}
+                onClick={() => setFilter("")}>{x.title}</Link>
+        </div>))}
+      {hits.length === 0
+        && <NoHits tries={searchSuggestions(role, where, "web")} />}
+    </div>
   );
 
   // The shared demonstration login (an owner whose password is handed out)
@@ -854,75 +767,15 @@ export default function Settings() {
     invalidateAfterRotation(qc);
   };
 
-  if (viewer)
-    return (
-      <SecHeadingShown.Provider value={narrow || searching}>
-        <h1>Settings</h1>
-        <p className="mut">You have view-only access — the budget and instance
-          configuration are managed by the owner.</p>
-        <div className="setpane">
-          {showSide && side}
-          {showBody && (
-          <div className="setbody">
-            {back}
-            {missingNote}
-            {/* a member's own delivery: on/off for THEIR inbox; the
-                schedule is the owner's */}
-            <Sec id="email" show={secOn("email")}>
-              {/* a view-only login's mailbox bounces like anyone's, and
-                  the top banner sends them here: say so, and point at the
-                  address control under Security */}
-              {meQ.data?.email_delivery && (
-                <DeliveryProblemCard state={meQ.data.email_delivery}
-                                     email={meQ.data.email} />)}
-              {!meQ.data?.email_delivery && (
-              <VerifyEmailCard me={meQ.data}>
-                Household email reaches you once the address is confirmed.
-              </VerifyEmailCard>)}
-              <MyEmailCard />
-              <MyPushCard />
-            </Sec>
-            <Sec id="security" show={secOn("security")}>
-              {/* the confirm-your-email card lives on Email & Push alone */}
-              <DemoLock on={false} shared={lockLogin}>
-              {/* every role changes its own sign-in address */}
-              <Show on={h.email}>
-              <EmailCard current={meQ.data?.email}
-                         pending={meQ.data?.pending_email ?? null}
-                         pendingUntil={meQ.data?.pending_email_expires_at ?? null}
-                         onChanged={afterEmailChanged} />
-              </Show>
-              <Show on={h.password}><PasswordCard /></Show>
-              <Show on={h.totp}><TwoFactorCard /></Show>
-              <Show on={h.passkeys}><PasskeysCard /></Show>
-              </DemoLock>
-              {/* demo: the account is shared, so the session list is a roster
-                  of strangers — hidden, and the API returns none either way */}
-              {!meQ.data?.demo && <Show on={h.sessions}><SessionsCard /></Show>}
-              <DemoLock on={false} shared={lockLogin}>
-              <LeaveHouseholdCard />
-              </DemoLock>
-            </Sec>
-            {searching && !ids.some((id) => secShow[id]) && <NoHits />}
-          </div>)}
-        </div>
-      </SecHeadingShown.Provider>
-    );
-
-  // The demo instance is READ-ONLY: its credentials are shared and printed
-  // publicly, so one visitor's edit would reconfigure the instance for
-  // everyone after them. Rather than lock cards one by one (a per-card
-  // DemoLock keeps missing new cards as they are added),
-  // the whole page is greyed out under a single banner — and the server
-  // refuses every settings write regardless, so this can't drift out of
-  // being true.
-  const demo = !!meQ.data?.demo;
-
   return (
-    <SecHeadingShown.Provider value={narrow || searching}>
+    <SecHeadingShown.Provider value={narrow}>
+    <CardsShown.Provider value={cards}>
       <h1>Settings</h1>
       {/* settings kept from before a refresh that failed */}
       <StaleLine query={q} />
+      {viewer && (
+        <p className="mut">You have view-only access — the owner manages
+          the household's settings.</p>)}
       {q.data?.outbound_paused && (
         <OutboundPausedBanner p={q.data.outbound_paused}
           canResume={owner && !lockGrant} lock={owner ? lockGrant : null}
@@ -941,32 +794,75 @@ export default function Settings() {
       )}
       {notice && <Note tone={notice.bad ? "bad" : "good"}
                       onDismiss={() => setNotice(null)}>{notice.text}</Note>}
-      <fieldset disabled={demo} style={demo
-          ? { border: 0, margin: 0, padding: 0, opacity: 0.55 }
-          : { border: 0, margin: 0, padding: 0 }}>
       <div className="setpane">
       {showSide && side}
+      {narrow && results}
       {showBody && (
       <div className="setbody">
       {back}
+      {!narrow && results}
       {missingNote}
+      <fieldset disabled={demo} style={demo
+          ? { border: 0, margin: 0, padding: 0, opacity: 0.55 }
+          : { border: 0, margin: 0, padding: 0 }}>
 
-      {/* The guided walkthroughs, re-runnable. Savings goals live on
-          /budget and property & vehicles on /networth; the read-only
-          retirement inputs are not here either — the Retire page states
-          your SS at your claim age and derives age from the birthdate, and
-          the retirement wizard below is where both are set, so a copy here
-          could only be read. */}
-      <Sec id="wizards" show={secOn("wizards")}>
-      {/* the guided walkthrough starts by connecting a bank and ends at
-          the instance's mail settings — both the owner's */}
-      {owner && (
-      <Show on={h.setup}>
-      <GuidedSetupCard />
-      </Show>
-      )}
+      {/* ---- Your account: the login, and the way out */}
+      <Sec id="security" show={secOn("security")}>
+      {/* the confirm-your-email card lives on Notifications alone: the
+          mail it holds up is that section's subject, and one card in two
+          places read as two things to do */}
+      <At sec="security" card="email">
+      <DemoLock on={demo} shared={lockLogin}>
+      <EmailCard current={meQ.data?.email}
+                 pending={meQ.data?.pending_email ?? null}
+                 pendingUntil={meQ.data?.pending_email_expires_at ?? null}
+                 onChanged={afterEmailChanged} />
+      </DemoLock>
+      </At>
+      <At sec="security" card="password">
+      <DemoLock on={demo} shared={lockLogin}>
+      <PasswordCard />
+      </DemoLock>
+      </At>
+      <At sec="security" card="totp">
+      <DemoLock on={demo} shared={lockLogin}>
+      <TwoFactorCard />
+      </DemoLock>
+      </At>
+      <At sec="security" card="passkeys">
+      <DemoLock on={demo} shared={lockLogin}>
+      <PasskeysCard />
+      </DemoLock>
+      </At>
+      {/* demo: shared account → the list is other visitors' browsers and
+          activity; not in the table there, and empty from the API */}
+      <At sec="security" card="sessions">
+      <SessionsCard />
+      </At>
+      <At sec="security" card="support">
+      <DemoLock on={demo} shared={lockGrant}>
+      <SupportAccessCard owner={owner} />
+      </DemoLock>
+      </At>
+      <At sec="security" card="about">
+      <div className="card" style={{ marginTop: "1rem" }}>
+        <h2>About</h2>
+        <p className="mut" style={{ margin: 0 }}>
+          Signed in as <b>{meQ.data?.email}</b> ·{" "}
+          {ROLE_WORDS[meQ.data?.role ?? ""] ?? meQ.data?.role}
+          {hosted ? "" : " · self-hosted server"}</p>
+      </div>
+      </At>
+      {/* the owner deletes the account; anyone else leaves the household,
+          which removes THEIR login and nothing else */}
+      <At sec="security" card="exit">
+      <DemoLock on={owner && demo} shared={lockLogin}>
+      {owner ? <DeleteAccountCard owner /> : <LeaveHouseholdCard />}
+      </DemoLock>
+      </At>
       </Sec>
 
+      {/* ---- Notifications: what reaches whom, and when */}
       <Sec id="email" show={secOn("email")}>
       {/* before anything about WHAT we send, the answer to whether
           it is arriving. Rendered only when it is not — a permanent "mail
@@ -983,21 +879,41 @@ export default function Settings() {
         <VerifyEmailCard me={meQ.data}>
           Household email reaches you once the address is confirmed.
         </VerifyEmailCard>)}
-      {/* WHO the household's mail goes to, and when, is the owner's —
-          the recipient list is a door out of the instance. A member sets
-          their own delivery on or off, exactly as a viewer does. */}
-      {!owner && <><MyEmailCard /><MyPushCard /></>}
-      {owner && (<>
-      <Show on={h.daily}>
-      <DemoLock on={meQ.data?.demo}>
-      <div className="card">
-        <h2>Daily email</h2>
-        <p className="mut">One email every morning: the verdict and the
-          number to hit today.{hosted
-            ? <> We send it — there is nothing to configure.</>
-            : <> Needs SMTP configured below or in <code>docker/.env</code> —
-                System health shows whether it is.</>}{" "}
+      {/* every role, the owner included: whether household email and push
+          reach ME. WHO else the household's mail goes to, and when, is the
+          owner's — the recipient list is a door out of the instance. */}
+      <At sec="email" card="mine">
+        <MyEmailCard /><MyPushCard />
+      </At>
+      {!owner && (
+        <p className="mut" style={{ marginTop: "1rem" }}>The owner sets when
+          household email goes out.</p>)}
+      <At sec="email" card="schedule">
+      <DemoLock on={demo}>
+      <div className="card" style={{ marginTop: "1rem" }}>
+        <h2>Household schedule</h2>
+        <p className="mut">When the household's email, push and text
+          messages go out.{hosted
+            ? <> We send them — there is nothing to set up.</>
+            : <> Email needs a mail server: Advanced → Email server
+                (SMTP).</>}{" "}
           <Link to="/help?topic=today">How this works</Link></p>
+        <div className="field-grid">
+          <CadenceEditor sched={form.sched} reach={q.data.email_reach}
+            onChange={(sched) => applyEmail({ ...form, sched })} />
+        </div>
+        {saveEmail.isPending && <span className="sub">saving…</span>}
+      </div>
+      </DemoLock>
+      </At>
+      <At sec="email" card="recipients">
+      <DemoLock on={demo}>
+      <div className="card" style={{ marginTop: "1rem" }}>
+        <h2>Who gets household email and push</h2>
+        <p className="mut">Everyone else the household's email goes to:
+          the people who sign in, and any other address you add. An address
+          that isn't a login gets the email only. Your own copy is under
+          My email and push.</p>
         <div className="field-grid">
           {/* not a comma-separated text box: such a list can only tell you
               what you typed — never that an address has never been
@@ -1008,67 +924,145 @@ export default function Settings() {
             recipients={form.recipients}
             muted={form.muted}
             status={q.data.email_recipient_status ?? []}
+            people={membersQ.data?.users}
             onChange={(recipients) => applyEmail({ ...form, recipients })}
             onMutedChange={(muted) => applyEmail({ ...form, muted })}
             addLock={lockGrant} />
-          <CadenceEditor sched={form.sched} reach={q.data.email_reach}
-            onChange={(sched) => applyEmail({ ...form, sched })}
-            timezone={form.timezone}
-            onTimezone={(timezone) => applyEmail({ ...form, timezone })} />
         </div>
-        <EmailPrefsGrid status={q.data.email_recipient_status ?? []}
+        <EmailPrefsGrid
+          status={outsideStatus(q.data.email_recipient_status ?? [],
+                                form.recipients, membersQ.data?.users)}
           sending={{ daily: form.sched.daily.on,
                      monthly: form.sched.monthly.on,
                      yearly: form.sched.yearly.on }}
           onError={(text) => setNotice({ text, bad: true })} />
-        <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap",
-                      marginTop: ".8rem", alignItems: "center" }}>
-          {saveEmail.isPending && <span className="sub">saving…</span>}
-          <button disabled={sendNow.isPending || !!lockGrant}
-                  title={lockGrant ?? "sends to everyone on the list above, even if the daily toggle is off; SMS/push don't fire and the scheduled send still happens"}
-                  onClick={() => sendNow.mutate()}>
-            {sendNow.isPending ? "sending…" : "Send today's email now"}
-          </button>
-        </div>
+        <MemberNotices sending={{ daily: form.sched.daily.on,
+                                  monthly: form.sched.monthly.on,
+                                  yearly: form.sched.yearly.on }}
+          onAdd={lockGrant ? undefined : (email) => applyEmail(
+            { ...form, recipients: [...form.recipients, email] })}
+          recipients={form.recipients}
+          invites={q.data.email_recipient_status ?? []}
+          onUnlist={(email, last) => applyEmail({ ...form,
+            recipients: form.recipients.filter(
+              (x) => x.trim().toLowerCase() !== email.trim().toLowerCase()) },
+            // the confirm said others stay on the list: if another device
+            // emptied the rest meanwhile, the server changes nothing
+            last ? undefined : { only_if_recipients_remain: true })} />
       </div>
       </DemoLock>
-      </Show>
-
-      {/* Hosted sends the mail. /api 403s the smtp_* group and withholds
-          it from GET, so there is nothing to render and nothing to render
-          it from. */}
-      {!hosted && (
-      <Show on={h.smtp}>
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
-      <SmtpCard data={q.data} onSaved={() => {
-        setNotice({ text: "Email delivery settings saved." });
-        // the card seeds ["settings"] from the save response itself; the
-        // mail-delivery health check is the one other thing that moved
-        qc.invalidateQueries({ queryKey: ["doctor"] });
-      }} />
+      </At>
+      <At sec="email" card="sms">
+      <DemoLock on={demo}>
+      <NotifyCard part="sms" title="Text messages"
+        lead="The household's one number for text messages. Household
+              schedule decides which of them are sent as a text." />
       </DemoLock>
-      </Show>)}
-      </>)}
+      </At>
+      <At sec="email" card="testpush">
+      <NotifyCard part="push" title="Send a test push"
+        lead="Goes to every phone and browser registered in the
+              household." />
+      </At>
+      <At sec="email" card="sendnow">
+      <DemoLock on={demo}>
+      <div className="card" style={{ marginTop: "1rem" }}>
+        <h2>Send today's email now</h2>
+        <p className="mut">Sends today's email to everyone who gets
+          household email, without waiting for the scheduled time. No push
+          and no text message goes with it, and the scheduled email is
+          still sent.</p>
+        <button disabled={sendNow.isPending || !!lockGrant}
+                title={lockGrant ?? undefined}
+                onClick={() => confirmThen("sendNow", {},
+                                           () => sendNow.mutate())}>
+          {sendNow.isPending ? "sending…" : "Send today's email now"}
+        </button>
+      </div>
+      </DemoLock>
+      </At>
       </Sec>
 
-      <Sec id="connections" show={secOn("connections")}>
-      {owner && (<>
-      <Show on={h.conn}>
-      <DemoLock on={meQ.data?.demo}>
-      <ConnectionsCard data={q.data} hosted={hosted} onSaved={() => {
-        setNotice({ text: "Connection settings updated." });
-        // the card patches or refetches ["settings"] itself, per action
+      {/* ---- Household: who signs in, whose money, which clock */}
+      <Sec id="household" show={secOn("household")}>
+      <At sec="household" card="family">
+      <DemoLock on={demo} shared={lockGrant}>
+      <FamilyCard onMemberRemoved={onMemberRemoved} />
+      </DemoLock>
+      </At>
+      <At sec="household" card="people">
+      <DemoLock on={demo} shared={lockGrant}>
+      <PeopleCard />
+      </DemoLock>
+      </At>
+      <At sec="household" card="timezone">
+      <DemoLock on={demo}>
+      <TimeZoneCard />
+      </DemoLock>
+      </At>
+      {/* a member may run a sync, and has no Banks & data screen to do it
+          from; the owner's button is there */}
+      <At sec="household" card="sync">
+      <DemoLock on={demo}>
+      <MaintenanceCard onDone={() => {
+        qc.invalidateQueries({ queryKey: ["accounts"] });
         qc.invalidateQueries({ queryKey: ["connections"] });
       }} />
       </DemoLock>
-      </Show>
+      </At>
+      <At sec="household" card="activity"><ActivityCard /></At>
+      {/* cards an add-on mounts in the household section belong to the
+          owner: the server refuses anyone else, so a member or viewer
+          shown one would only ever get an error — mobile also mounts them
+          for the owner only */}
+      {owner && ext.householdCards.map((Card, i) => (
+      <DemoLock key={i} on={demo} shared={lockGrant}>
+      <Card />
+      </DemoLock>
+      ))}
+      </Sec>
+
+      {/* ---- Banks & data: where the money comes from, and taking it out */}
+      <Sec id="banks" show={secOn("banks")}>
+      <At sec="banks" card="conn">
+      <DemoLock on={demo}>
+      <ConnectionsCard part="accounts" data={q.data} hosted={hosted}
+        onSaved={() => {
+          setNotice({ text: "Connection settings updated." });
+          // the card patches or refetches ["settings"] itself, per action
+          qc.invalidateQueries({ queryKey: ["connections"] });
+        }} />
+      </DemoLock>
+      </At>
+      <At sec="banks" card="sources">
+      <div className="card" style={{ marginTop: "1rem" }}>
+        <h2>Where your bank data comes from</h2>
+        {/* The aggregator runs under the platform's credentials and /api
+            refuses a tenant's own keys, so the page must not offer the
+            buttons — otherwise the only way to learn that is to fill in
+            the form and be told 403. */}
+        <p className="mut" style={{ margin: 0 }}>Your banks connect through
+          the provider this service uses — there are no keys to add. Link a
+          bank from <Link to="/accounts">Accounts</Link>.{" "}
+          <Link to="/help?topic=accounts">How this works</Link></p>
+      </div>
+      </At>
+      <At sec="banks" card="sync">
+      <DemoLock on={demo}>
+      <MaintenanceCard onDone={() => {
+        qc.invalidateQueries({ queryKey: ["accounts"] });
+        qc.invalidateQueries({ queryKey: ["connections"] });
+        qc.invalidateQueries({ queryKey: ["today"] });
+      }} />
+      </DemoLock>
+      </At>
       {/* the plan may not include the cross-check; the server refuses the
           setting then, so the box is not offered */}
       {meQ.data?.features?.plaid_recurring !== false && (
-      <Show on={h.conn}>
-      <DemoLock on={meQ.data?.demo}>
+      <At sec="banks" card="plaidrecurring">
+      <DemoLock on={demo}>
       <div className="card" style={{ marginTop: "1rem" }}>
-        <b>Plaid's recurring detection</b>
+        <h2>Check bills with Plaid too</h2>
         <div className="sub" style={{ margin: ".2rem 0 .5rem" }}>
           Plaid detects recurring charges across every spelling of a
           merchant, with more history than this instance may have. Each
@@ -1083,45 +1077,36 @@ export default function Settings() {
         </label>
       </div>
       </DemoLock>
-      </Show>)}
-      <Show on={h.conn}>
+      </At>)}
       {/* off when the operator opted out of the billed Plaid products */}
       {meQ.data?.features?.enrich !== false && (
-      <DemoLock on={meQ.data?.demo}>
+      <At sec="banks" card="enrich">
+      <DemoLock on={demo}>
       <EnrichCard />
-      </DemoLock>)}
-      </Show>
-      <Show on={h.invest}>
-      <DemoLock on={meQ.data?.demo}>
+      </DemoLock>
+      </At>)}
+      <At sec="banks" card="export">
+      <DataExportCard part="zip" />
+      </At>
+      <At sec="banks" card="continuity">
+      <DemoLock on={demo}>
+      <ContinuityCard />
+      </DemoLock>
+      </At>
+      <At sec="banks" card="invest">
+      <DemoLock on={demo}>
       <InvestmentFeesCard data={q.data} />
       </DemoLock>
-      </Show>
-      <Show on={h.tokens}>
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
-      <ScriptTokensCard />
-      </DemoLock>
-      </Show>
-      </>)}
+      </At>
       </Sec>
 
-      <Sec id="categorize" show={secOn("categorize")}>
-      <Show on={h.rules}>
+      {/* ---- App & display: how the app looks and opens */}
+      <Sec id="display" show={secOn("display")}>
+      <At sec="display" card="theme"><ThemeCard /></At>
+      <At sec="display" card="home"><HomePageCard /></At>
+      <At sec="display" card="logos">
       <div className="card" style={{ marginTop: "1rem" }}>
-        <Rules embedded />
-      </div>
-      </Show>
-      </Sec>
-
-      <Sec id="merchants" show={secOn("merchants")}>
-      <Show on={h.merchants}>
-      <div className="card" style={{ marginTop: "1rem" }}>
-        <div className="sub" style={{ margin: "0 0 .5rem" }}>
-          Every name your ledger shows, and the source strings underneath it.
-          Rename a merchant, or merge two that are the same shop under
-          different names — every change is undoable. Open a merchant for
-          its details and where it has been seen.
-        </div>
-        <label className="check" style={{ marginTop: ".4rem" }}>
+        <label className="check">
           <input type="checkbox"
             checked={switches.on("merchant_logos", q.data.merchant_logos)}
             onChange={(e) => {
@@ -1129,110 +1114,104 @@ export default function Settings() {
               patchQuery<Me>(qc, ["me"], { merchant_logos: e.target.checked });
               switches.set("merchant_logos", e.target.checked);
             }} />
-          Show merchant logos <span className="mut">— on the ledger,
+          Show store logos <span className="mut">— on the ledger,
             merchants, spending and accounts; off for a plainer look
             (the daily email never carries images)</span>
         </label>
       </div>
-      {/* mounted only while its section is visible, unlike the cards above:
-          the catalog is a query of its own, and a hidden mount would fire it
-          on every Settings visit for a list nobody is looking at */}
-      {secOn("merchants") && h.merchants && <Merchants embedded />}
-      </Show>
+      </At>
+      {/* Rules and Merchants are pages of their own; Settings points at
+          them rather than holding a second copy of each */}
+      <At sec="display" card="categorize">
+      <div className="card" style={{ marginTop: "1rem" }}>
+        <h2>Categories &amp; merchants</h2>
+        <p className="mut">How a charge gets its category, and what each
+          store is called.</p>
+        <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap" }}>
+          <Link className="btn" to="/rules">Category rules</Link>
+          <Link className="btn" to="/merchants">Merchants</Link>
+        </div>
+      </div>
+      </At>
+      {/* the guided walkthrough starts by connecting a bank and ends at
+          the server's mail settings — both the owner's */}
+      <At sec="display" card="wizards"><GuidedSetupCard /></At>
+      <At sec="display" card="feedback">
+      <div className="card" style={{ marginTop: "1rem" }}>
+        <h2>Feedback page</h2>
+        <p className="mut" style={{ marginBottom: ".5rem" }}>The Feedback
+          &amp; bug reports page sends feedback and bug reports to the
+          maintainer, with the system-health bundle attached. Turn it
+          off to hide the page.</p>
+        <label className="check">
+          <input type="checkbox"
+            checked={switches.on("feedback_enabled", q.data.feedback_enabled)}
+            onChange={(e) => switches.set("feedback_enabled", e.target.checked)} />
+          Show the Feedback &amp; bug reports page
+        </label>
+      </div>
+      </At>
       </Sec>
 
-      <Sec id="ai" show={secOn("ai")}>
-      {owner && (<>
-      <Show on={h.llm}>
+      {/* ---- Advanced: other programs, and running your own server */}
+      <Sec id="advanced" show={secOn("advanced")}>
+      <p className="mut" style={{ marginTop: 0 }}>
+        {SCREENS.find((sc) => sc.id === "advanced")?.helper}</p>
+      <At sec="advanced" card="ai">
       {/* the llm_* keys are demo-door keys — the server
           403s them, so show the card disabled-in-place like SMTP */}
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
+      <DemoLock on={demo} shared={lockGrant}>
       <LlmCard data={q.data} hosted={hosted} onSaved={() => {
         // the card seeds ["settings"] from the save response itself
-        setNotice({ text: "LLM settings saved." });
+        setNotice({ text: "AI settings saved." });
       }} />
       </DemoLock>
-      </Show>
-      </>)}
-      </Sec>
-
-      <Sec id="integrations" show={secOn("integrations")}>
-      {owner && (<>
-      <Show on={h.webhooks}>
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
+      </At>
+      <At sec="advanced" card="tokens">
+      <DemoLock on={demo} shared={lockGrant}>
+      <ScriptTokensCard />
+      </DemoLock>
+      </At>
+      <At sec="advanced" card="webhooks">
+      <DemoLock on={demo} shared={lockGrant}>
       <WebhooksCard />
       </DemoLock>
-      </Show>
-      <Show on={h.readtokens}>
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
+      </At>
+      <At sec="advanced" card="readtokens">
+      <DemoLock on={demo} shared={lockGrant}>
       <ScriptTokensCard scope="read" />
       </DemoLock>
-      </Show>
-      <Show on={h.endpoints}>
+      </At>
+      <At sec="advanced" card="endpoints">
       <EndpointsCard />
-      </Show>
-      </>)}
-      </Sec>
-
-      <Sec id="household" show={secOn("household")}>
-      <Show on={h.family}>
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
-      <FamilyCard onMemberRemoved={onMemberRemoved} />
+      </At>
+      <At sec="advanced" card="keys">
+      <DemoLock on={demo}>
+      <ConnectionsCard part="keys" data={q.data} hosted={hosted}
+        onSaved={() => {
+          setNotice({ text: "Connection settings updated." });
+          qc.invalidateQueries({ queryKey: ["connections"] });
+        }} />
       </DemoLock>
-      </Show>
-      <Show on={h.people}>
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
-      <PeopleCard />
-      </DemoLock>
-      </Show>
-      <Show on={h.activity}><ActivityCard /></Show>
-      {/* cards an add-on mounts in the household section belong to the
-          owner: the server refuses anyone else, so a member or viewer
-          shown one would only ever get an error — mobile also mounts them
-          for the owner only */}
-      {owner && ext.householdCards.map((Card, i) => (
-      <Show key={i} on={h.billing || h.family}>
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
-      <Card />
-      </DemoLock>
-      </Show>
-      ))}
-      </Sec>
-
-      <Sec id="prefs" show={secOn("prefs")}>
-        <Show on={h.prefs}><HomePageCard /></Show>
-      </Sec>
-      <Sec id="data" show={secOn("data")}>
-      <Show on={h.maint}>
-      <DemoLock on={meQ.data?.demo}>
-      <MaintenanceCard onDone={() => {
-        qc.invalidateQueries({ queryKey: ["accounts"] });
-        qc.invalidateQueries({ queryKey: ["connections"] });
-        qc.invalidateQueries({ queryKey: ["today"] });
+      </At>
+      {/* Hosted sends the mail. /api 403s the smtp_* group and withholds
+          it from GET, so there is nothing to render and nothing to render
+          it from. */}
+      <At sec="advanced" card="smtp">
+      <DemoLock on={demo} shared={lockGrant}>
+      <SmtpCard data={q.data} onSaved={() => {
+        setNotice({ text: "Email server settings saved." });
+        // the card seeds ["settings"] from the save response itself; the
+        // mail-delivery health check is the one other thing that moved
+        qc.invalidateQueries({ queryKey: ["doctor"] });
       }} />
       </DemoLock>
-      </Show>
-
-      {owner && (
-      <Show on={h.data}>
-      <DataExportCard hosted={hosted} />
-      </Show>
-      )}
-
-      {owner && (
-      <Show on={h.continuity}>
-      <DemoLock on={meQ.data?.demo}>
-      <ContinuityCard />
-      </DemoLock>
-      </Show>
-      )}
-
+      </At>
       {/* credentials bundle is a SELF-HOST migration tool — hosted owns
           the providers, so there is nothing of the user's to bundle and
           the card would only invite confusion */}
-      {!hosted && owner && (
-      <Show on={h.move}>
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
+      <At sec="advanced" card="move">
+      <DemoLock on={demo} shared={lockGrant}>
       <ConnectionsBackupCard onImported={() => {
         setNotice({ text: "Connections imported — run a sync to pull accounts." });
         // restores provider config and bank links, and nothing the ledger
@@ -1244,120 +1223,265 @@ export default function Settings() {
         invalidateAiRoute(qc);
       }} />
       </DemoLock>
-      </Show>
-      )}
-
-      {!demo && (
-      <Show on={h.feedback}>
+      </At>
+      {/* System health is a page of its own; Settings links to it and says
+          what it found, rather than running a second copy of its checks */}
+      <At sec="advanced" card="system">
       <div className="card" style={{ marginTop: "1rem" }}>
-        <h2>Feedback &amp; bug reports</h2>
-        <p className="mut" style={{ marginBottom: ".5rem" }}>The Feedback
-          &amp; bug reports tab sends feedback and bug reports to the
-          maintainer, with the system-health bundle attached. Turn it
-          off to hide the tab.</p>
-        <label className="check">
-          <input type="checkbox"
-            checked={switches.on("feedback_enabled", q.data.feedback_enabled)}
-            onChange={(e) => switches.set("feedback_enabled", e.target.checked)} />
-          Feedback enabled on this instance
-        </label>
+        <h2>System health</h2>
+        <p className="mut">Checks on the server you run: the database, the
+          sync, mail delivery, scripts.{" "}
+          {doctorQ.data && (doctorQ.data.ok
+            ? <b>All checks passing.</b>
+            : <b style={{ color: "var(--amber)" }}>
+                {doctorQ.data.checks.filter((c) => !c.ok).length} failing.
+              </b>)}</p>
+        <Link className="btn" to="/doctor">Open System health</Link>
       </div>
-      </Show>
-      )}
+      </At>
+      <At sec="advanced" card="dump">
+      <DataExportCard part="dump" />
+      </At>
       </Sec>
 
-      {!hosted && owner && (
-      <Sec id="system" show={secOn("system")}>
-      {/* NOT wrapped in a card: Doctor renders one card per check group, and
-          a wrapper makes the whole stack of them read as a single wall.
-
-          MOUNTED ONLY WHILE SHOWN, unlike every other section. `Sec` hides
-          with display:none rather than unmounting, deliberately, so a
-          half-typed form survives moving between sections — but Doctor
-          holds no form and polls at 10s and 30s, so staying mounted would
-          run two health sweeps a minute for as long as Settings is open, no
-          matter which section is actually being read. */}
-      {secOn("system") && (
-      <Show on={h.system}>
-      <Doctor embedded />
-      </Show>
-      )}
-      </Sec>
-      )}
-
-      {/* demo creds are shared/printed — password, 2FA and
-          passkey changes could only lock the next visitor out */}
-      {billingOn && owner && AccountCard && (
+      {AccountCard && (
       <Sec id="billing" show={secOn("billing")}>
-      <Show on={h.billing}>
-      <DemoLock on={meQ.data?.demo}>
+      <At sec="billing" card="account">
+      <DemoLock on={demo}>
       <AccountCard />
       </DemoLock>
-      </Show>
+      </At>
       </Sec>
       )}
 
-      <Sec id="security" show={secOn("security")}>
-      {/* the confirm-your-email card lives on Email & Push alone: the
-          mail it holds up is that section's subject, and one card in two
-          places read as two things to do */}
-      <Show on={h.email}>
-      <DemoLock on={meQ.data?.demo} shared={lockLogin}>
-      <EmailCard current={meQ.data?.email}
-                 pending={meQ.data?.pending_email ?? null}
-                 pendingUntil={meQ.data?.pending_email_expires_at ?? null}
-                 onChanged={afterEmailChanged} />
-      </DemoLock>
-      </Show>
-      <Show on={h.password}>
-      <DemoLock on={meQ.data?.demo} shared={lockLogin}>
-      <PasswordCard />
-      </DemoLock>
-      </Show>
-      <Show on={h.totp}>
-      <DemoLock on={meQ.data?.demo} shared={lockLogin}>
-      <TwoFactorCard />
-      </DemoLock>
-      </Show>
-      <Show on={h.passkeys}>
-      <DemoLock on={meQ.data?.demo} shared={lockLogin}>
-      <PasskeysCard />
-      </DemoLock>
-      </Show>
-      {/* demo: shared account → the session list is other visitors'
-          browsers and activity; hidden here, empty from the API */}
-      {!demo && (
-      <Show on={h.sessions}>
-      <SessionsCard />
-      </Show>
-      )}
-      {meQ.data?.hosted && (
-      <Show on={h.support}>
-      <DemoLock on={meQ.data?.demo} shared={lockGrant}>
-      <SupportAccessCard owner={meQ.data?.role === "owner"} />
-      </DemoLock>
-      </Show>
-      )}
-      <Show on={h.deleteacct}>
-      <DemoLock on={meQ.data?.demo} shared={lockLogin}>
-      <DeleteAccountCard owner={meQ.data?.role === "owner"} />
-      </DemoLock>
-      </Show>
-      {/* the member's counterpart to Delete account: it removes THEIR
-          login and nothing else. A viewer has always had it (their
-          Settings renders it below); a member needs the same way out. */}
-      {!owner && (
-      <DemoLock on={false} shared={lockLogin}>
-      <LeaveHouseholdCard />
-      </DemoLock>
-      )}
-      </Sec>
-
-      {searching && !ids.some((id) => secShow[id]) && <NoHits />}
+      </fieldset>
       </div>)}
       </div>
-      </fieldset>
+    </CardsShown.Provider>
     </SecHeadingShown.Provider>
+  );
+}
+
+/** "Take off the list", asked in words read from a FRESH copy of the
+ *  list: the copy on screen may be from before another device took the
+ *  other addresses off, and then the question would say others stay on
+ *  it while the removal empties it (and an empty list mails everyone who
+ *  signs in). A read that fails falls back to the copy on screen — the
+ *  server still refuses a removal that would empty the list after a
+ *  question that said it would not. */
+async function unlistFresh(
+    qc: ReturnType<typeof useQueryClient>, email: string,
+    recipients: string[],
+    invites: NonNullable<SettingsData["email_recipient_status"]>,
+    onUnlist: (email: string, last: boolean) => void): Promise<void> {
+  let list = recipients, status = invites;
+  try {
+    const v = await qc.fetchQuery({ queryKey: ["settings"],
+                                    queryFn: api.settings, staleTime: 0 });
+    list = v.email_recipients ?? [];
+    status = v.email_recipient_status ?? invites;
+  } catch { /* the copy on screen; the server holds the rule */ }
+  const on = listedMember(list, email, status);
+  if (!on.listed) return;      // already off, from somewhere else
+  confirmThen("unlistMember", { name: email, last: on.last },
+              () => onUnlist(email, on.last));
+}
+
+/** A member's notices as the owner sees them, under the mail list: the
+ *  same switches the member's own "My email and push" writes, so a change
+ *  on either side shows on the other. */
+function MemberNotices({ sending, onAdd, recipients, invites, onUnlist }: {
+  sending: Partial<Record<string, boolean>>;
+  // puts a person who signs in on the mail list; absent when adding a
+  // destination is refused (the shared demonstration login)
+  onAdd?: (email: string) => void;
+  // the mail list and each address's invitation, for the people on it:
+  // one of them can be taken off the list or sent the invitation again
+  // here, where their row is (settingsIndex listedMember)
+  recipients: string[];
+  invites: NonNullable<SettingsData["email_recipient_status"]>;
+  // `last`: the confirm, read from a fresh copy of the list, said theirs
+  // was the only address on it
+  onUnlist: (email: string, last: boolean) => void;
+}) {
+  const qc = useQueryClient();
+  const again = useInviteResend();
+  const members = useQuery({ queryKey: ["members"], queryFn: api.members });
+  const status = useQuery({ queryKey: ["notify"], queryFn: api.notifyStatus });
+  const notify = useMutation({
+    mutationFn: (v: { id: string } & Parameters<typeof api.memberNotify>[1]) =>
+      api.memberNotify(v.id, v),
+    onSuccess: (r, v) => {
+      qc.setQueryData<{ users: Member[]; assignable_roles: string[] }>(
+        ["members"], (old) => old && { ...old, users: old.users.map((u) =>
+          u.id === v.id ? { ...u, notify: r.notify } : u) });
+      qc.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => window.alert(errText(e)) });
+  if (members.data === undefined)
+    return members.isError
+      ? <FailedLine q={members} what="the people who sign in" /> : null;
+  // an added address is mailed only after it accepts an invitation, which
+  // a server with no public address cannot send — the Add box refuses
+  // then, and so does this button
+  const add = status.data && !status.data.invites_need_base_url
+    ? onAdd : undefined;
+  // the roster carries each member's notices for the owner (an older
+  // server sends none, and the list stays out)
+  // the owner aside: their own copy is "My email and push", and a second
+  // set of the same switches here would be a second place to get it wrong
+  const rows = members.data.users.filter((u) => u.notify && !u.me);
+  if (rows.length === 0) return null;
+  return (
+    <div style={{ marginTop: ".8rem" }}>
+      <h3 style={{ margin: "0 0 .2rem" }}>People who sign in</h3>
+      {rows.map((u) => {
+        const on = listedMember(recipients, u.email, invites);
+        return (
+        <div key={u.id} className="notify-row" style={{ padding: ".3rem 0" }}>
+          <div>{u.email}
+            <span className="mut"> · {ROLE_LABEL[u.role] ?? u.role}</span></div>
+          <MemberNotifyRow n={u.notify!} sending={sending}
+            busy={notify.isPending && notify.variables?.id === u.id}
+            onAdd={add && (() => add(u.email))}
+            listed={on} resending={again.resending === u.email}
+            onResend={() => again.resend.mutate(u.email)}
+            onUnlist={() => void unlistFresh(qc, u.email, recipients,
+                                               invites, onUnlist)}
+            onChange={(body) => notify.mutate({ id: u.id, ...body })} />
+          <span className="sub">Can sign in — remove them under{" "}
+            <Link to={settingsTo("household", "family")}>Household</Link>.
+          </span>
+        </div>);
+      })}
+      {again.resendMsg && (
+        <Note as="p" tone={again.resendMsg.bad ? "bad" : "good"}
+              style={{ marginTop: ".3rem" }}
+              onDismiss={() => again.setResendMsg(null)}>
+          {again.resendMsg.text}</Note>)}
+    </div>
+  );
+}
+
+/** The household's text-message number, or the test push: each its own
+ *  card over the same read of what this instance can send. */
+function NotifyCard({ part, title, lead }: {
+  part: "sms" | "push"; title: string; lead: string;
+}) {
+  const notify = useQuery({ queryKey: ["notify"], queryFn: api.notifyStatus });
+  return (
+    <div className="card" style={{ marginTop: "1rem" }}>
+      <h2>{title}</h2>
+      <p className="mut">{lead}</p>
+      {notify.data === undefined && notify.isError
+        ? <FailedLine q={notify} what="the text and push setup" />
+        : <NotifyChannels status={notify.data} part={part} />}
+    </div>
+  );
+}
+
+/** The household's time zone: the clock "today", the calendar and every
+ *  scheduled send are kept in. It has its own Save because changing it
+ *  moves what day it is — the verdict and the calendar are read again. */
+function TimeZoneCard() {
+  const qc = useQueryClient();
+  const me = useQuery({ queryKey: ["me"], queryFn: api.me });
+  const q = useQuery({ queryKey: ["settings"], queryFn: api.settings });
+  const stored = q.data?.timezone ?? "";
+  // "" = follow the server's zone (the server reads "" as clear)
+  const [zone, setZone] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ text: string; bad?: boolean } | null>(null);
+  const save = useMutation({
+    scope: SETTINGS_SAVES,
+    mutationFn: (timezone: string) => saveSettings(qc, { timezone }),
+    onSuccess: () => {
+      setZone(null);
+      setMsg({ text: "Saved." });
+      qc.invalidateQueries({ queryKey: ["me"] });
+      qc.invalidateQueries({ queryKey: ["today"] });
+      qc.invalidateQueries({ queryKey: ["calendar"] });
+    },
+    onError: (e) => setMsg({ text: errText(e), bad: true }),
+  });
+  if (!q.data) return null;
+  const value = zone ?? stored;
+  const instanceZone = me.data?.instance_timezone ?? "";
+  const device = deviceZone();
+  const zones = knownZones([value, stored, instanceZone, device]);
+  return (
+    <div className="card" style={{ marginTop: "1rem" }}>
+      <h2>Household time zone</h2>
+      {/* A hosted service runs on one clock and its households on many, so
+          a 9am there is 2am for a household west of it unless they can say
+          where they are. The default is right for a box in your own
+          closet. */}
+      <p className="mut">The clock your day, your calendar and every
+        scheduled email run on. Now:{" "}
+        <b>{zoneLine(stored ? zoneLabel(stored) : "",
+                     instanceZone ? zoneLabel(instanceZone) : "")}</b>.</p>
+      {msg && <Note tone={msg.bad ? "bad" : "good"}
+                   onDismiss={() => setMsg(null)}>{msg.text}</Note>}
+      <div style={{ display: "flex", gap: ".5rem", alignItems: "center",
+                    flexWrap: "wrap" }}>
+        <select aria-label="Household time zone" value={value}
+                onChange={(e) => setZone(e.target.value)}>
+          <option value="">
+            {zoneLine("", instanceZone ? zoneLabel(instanceZone) : "")}
+          </option>
+          {zones.map((z) => <option key={z} value={z}>{zoneLabel(z)}</option>)}
+        </select>
+        {device && device !== value && (
+          <button type="button" onClick={() => setZone(device)}>
+            Use this device's ({zoneLabel(device)})
+          </button>
+        )}
+        <button className="pri" disabled={value === stored || save.isPending}
+                onClick={() => save.mutate(value)}>
+          {save.isPending ? "saving…" : "Save"}</button>
+      </div>
+    </div>
+  );
+}
+
+/** Light, dark, or whatever the device uses. The shell owns the theme (its
+ *  nav control cycles the same value), so the pick goes through it: the
+ *  owner's is the household's and is stored; anyone else's stays in this
+ *  browser. */
+function ThemeCard() {
+  const me = useQuery({ queryKey: ["me"], queryFn: api.me });
+  const [theme, setTheme] = useState<Theme>(
+    (readStore("local", "oiko-theme") as Theme) || "auto");
+  useEffect(() => {
+    const on = (e: Event) => setTheme((e as CustomEvent<Theme>).detail);
+    window.addEventListener(THEME_APPLIED, on);
+    return () => window.removeEventListener(THEME_APPLIED, on);
+  }, []);
+  // a person who has never picked here is following the owner's choice
+  const own = readStore("local", THEME_OWN_KEY) === "1";
+  const following = themeRule(me.data, own).followsHousehold
+    && me.data?.role !== "owner";
+  // someone who picked for this browser can go back to the household's
+  const [, redraw] = useState(0);
+  const canFollow = themePick(me.data) === "device" && own;
+  return (
+    <div className="card" style={{ marginTop: "1rem" }}>
+      <h2>Theme</h2>
+      <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap" }}>
+        {([["light", "Light"], ["dark", "Dark"],
+           ["auto", "Match device"]] as [Theme, string][]).map(([t, label]) => (
+          <button key={t} className={theme === t ? "pri" : ""}
+                  aria-pressed={theme === t}
+                  onClick={() => chooseTheme(t)}>{label}</button>))}
+      </div>
+      <p className="mut" style={{ margin: ".5rem 0 0" }}>
+        {themeScopeLine(me.data)}
+        {following ? " Until you pick, this browser follows the owner's "
+                     + "choice." : ""}</p>
+      {canFollow && (
+        <button style={{ marginTop: ".5rem" }}
+                onClick={() => { followHouseholdTheme(); redraw((n) => n + 1); }}>
+          Follow the household</button>)}
+    </div>
   );
 }
 
@@ -1599,6 +1723,11 @@ function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
   const [fresh, setFresh] = useState<{ name: string; token: string } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const read = scope === "read";
+  // the scripts these tokens feed: how often each is expected, and its
+  // stale email, are set on the collectors list — a hosted household's
+  // only way there
+  const scripts = useQuery({ queryKey: ["doctor-scripts"],
+                             queryFn: api.doctorScripts, enabled: !read });
   // a durable credential — the server wants an elevated session, and the
   // request wrapper's sheet collects the proof when it is not
   const minted = useMutation({
@@ -1654,11 +1783,16 @@ function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
           settings.{" "}
           <Link to="/help?topic=community-scripts">How this works</Link></p>
       )}
+      {!read && (scripts.data?.scripts.length ?? 0) > 0 && (
+        <p className="mut">Retired a script, or want an email when one goes
+          quiet?{" "}
+          <Link to="/doctor">Set what is expected of each collector</Link></p>
+      )}
       {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}
       {fresh && (
         <div className="note good" style={{ display: "block" }}>
           <div><b>{fresh.name}</b> — copy this token now; it won't be shown
-            again:</div>
+            again:<ReloadHold /></div>
           <input aria-label={`${fresh.name} token`}
                  readOnly value={fresh.token} style={{ width: "100%",
               marginTop: ".4rem", fontFamily: "monospace", fontSize: 12 }}
@@ -1739,6 +1873,7 @@ function EventPicker({ events, value, onChange }: {
 function SecretOnce({ label, secret, onDone }: {
   label: string; secret: string; onDone: () => void;
 }) {
+  useReloadHold();
   return (
     <div className="note good" style={{ display: "block" }}>
       <div><b>{label}</b> — copy the signing secret now; it won't be shown
@@ -2054,12 +2189,14 @@ function EndpointsCard() {
 // how long the export card keeps asking for the ZIP's restore warnings
 const EXPORT_WARN_WAIT_MS = 120_000;
 
-function DataExportCard({ hosted }: { hosted: boolean }) {
-  const me = useQuery({ queryKey: ["me"], queryFn: api.me });
+function DataExportCard({ part }: {
+  /** everything as a ZIP (Banks & data), or the exact database dump a
+   *  self-hosted server restores from (Advanced) */
+  part: "zip" | "dump";
+}) {
   const [err, setErr] = useState<string | null>(null);
   // what the server says a restore of the ZIP just saved would refuse
   const [warn, setWarn] = useState<string[]>([]);
-  const owner = me.data?.role === "owner";
   // a newer click or leaving the page ends an earlier poll
   const polls = useRef(0);
   useEffect(() => () => { polls.current += 1; }, []);
@@ -2105,26 +2242,23 @@ function DataExportCard({ hosted }: { hosted: boolean }) {
   const ready = !get.isPending;
   return (
     <div className="card" style={{ marginTop: "1rem" }}>
-      <h2>Your data</h2>
-      <p className="mut">Everything is exportable, always: the full export
-        ZIP{hosted
-          ? <>.</>
-          : <>, or the exact database dump — restore one with{" "}
-        <code>./oikonome.sh restore &lt;file&gt;</code>.</>}
+      <h2>{part === "zip" ? "Download all my data" : "Database dump"}</h2>
+      <p className="mut">{part === "zip"
+        ? <>Everything the household has here, as one ZIP of plain files.</>
+        : <>The exact database, for moving or restoring this server —
+            restore one with{" "}
+            <code>./oikonome.sh restore &lt;file&gt;</code>.</>}
         {" "}You'll confirm it's you before the download starts — it is
-        your whole household leaving the instance.
+        your whole household's data leaving the server.
       </p>
       <div style={{ marginTop: ".8rem", display: "flex", gap: ".5rem",
                     flexWrap: "wrap" }}>
-        <button className="pri" disabled={!ready}
-          onClick={() => get.mutate("zip")}>
-          {get.isPending ? "preparing…" : "Download export ZIP"}
+        <button className={part === "zip" ? "pri" : ""} disabled={!ready}
+          onClick={() => get.mutate(part)}>
+          {get.isPending ? "preparing…"
+            : part === "zip" ? "Download all my data"
+            : "Download database dump (.sql.gz)"}
         </button>
-        {!hosted && owner && (
-          <button disabled={!ready} onClick={() => get.mutate("dump")}>
-            Download database dump (.sql.gz)
-          </button>
-        )}
       </div>
       {warn.length > 0 && (
         <Note style={{ display: "block", marginTop: ".6rem" }}>
@@ -2408,6 +2542,14 @@ function ConnectionsBackupCard({ onImported }: { onImported: () => void }) {
   );
 }
 
+/** After a lost answer to a change that replaces the recovery codes: the
+ *  security cards show what the server holds now, not what they held when
+ *  the button was pressed. */
+function lostSheetRefetch(qc: QueryClient) {
+  for (const k of ["me", "passkeys", "sessions", "devices"])
+    qc.invalidateQueries({ queryKey: [k] });
+}
+
 // passkeys — optional WebAuthn sign-in for this account.
 // Needs a secure context (https or localhost); plain-http LAN installs
 // get an explanation instead of a broken button.
@@ -2443,7 +2585,16 @@ function PasskeysCard() {
           o.options) as never });
       const label = window.prompt(
         "Name this passkey (e.g. 'laptop', 'phone'):") ?? "";
-      return api.passkeyRegister(o.challenge_id, cred, label);
+      try {
+        return await api.passkeyRegister(o.challenge_id, cred, label);
+      } catch (e) {
+        // only this request can have replaced or minted a sheet
+        if (!answerLost(e)) throw e;
+        const was = qc.getQueryData<Me>(["me"]);
+        setRecovery(null);
+        lostSheetRefetch(qc);
+        throw new Error(sheetAnswerLost(was));
+      }
     },
     onSuccess: (r) => { setErr(null);
                         if (r?.recovery_codes && r.recovery_codes.length)
@@ -2533,6 +2684,10 @@ function PasskeysCard() {
     onError: (e) => {
       const m = String(e instanceof Error ? e.message : e);
       if (m.includes("cancelled")) return;
+      if (answerLost(e)) {
+        setRecovery(null);
+        lostSheetRefetch(qc); setErr(SHEET_ANSWER_LOST); return;
+      }
       setErr(m.includes("last_factor")
         ? "This is your only two-factor method — add another passkey or an "
           + "authenticator app before removing it."
@@ -2619,7 +2774,12 @@ const HOURS12 = Array.from({ length: 24 }, (_, h) => ({
   h, label: `${h % 12 === 0 ? 12 : h % 12}:00 ${h < 12 ? "am" : "pm"}` }));
 // phone verification + this-browser push enrollment + channel
 // test buttons — rendered under the cadence matrix.
-function NotifyChannels({ status }: { status?: NotifyStatus }) {
+function NotifyChannels({ status, part }: {
+  status?: NotifyStatus;
+  /** the household's text-message number, or this browser's push and the
+   *  household's test push */
+  part: "sms" | "push";
+}) {
   const qc = useQueryClient();
   const meQ = useQuery({ queryKey: ["me"], queryFn: api.me });
   // A browser subscription and an SMS number are new outbound
@@ -2668,7 +2828,6 @@ function NotifyChannels({ status }: { status?: NotifyStatus }) {
     onSuccess: () => ok("Test sent."),
     onError: err,
   });
-  const [pushBusy, setPushBusy] = useState(false);
   // Deliberately NOT persisted across reloads: the box must be ticked in the
   // same interaction that submits the number, so the affirmative action and
   // the opt-in are one event rather than a setting someone flipped once.
@@ -2680,47 +2839,18 @@ function NotifyChannels({ status }: { status?: NotifyStatus }) {
   // to a carrier about what the code sends. It comes back WITH the sender,
   // not before it.
   const smsConsent = cSummary ? ["summary"] : [];
-  // Web push needs a SECURE CONTEXT: https, or localhost. On a plain-http
-  // origin — which is exactly how most self-hosters reach a box on their LAN
-  // — the browser does not expose navigator.serviceWorker at all, and
-  // Notification.requestPermission() resolves "denied" INSTANTLY without ever
-  // prompting. Reporting that as "Notifications were blocked." would send
-  // the user off to un-block a permission Chrome never asked for. The
-  // constraint is the origin, and only the browser knows it: the server's
-  // push_available only means "VAPID keys are configured".
-  const pushBlockedByOrigin = browserPushBlocked();
-
-  // the same door the setup wizard's delivery choice uses (push.ts)
-  const enablePush = async () => {
-    if (!status?.vapid_public_key || grantLock) return;
-    setPushBusy(true); setMsg(null);
-    try {
-      const r = await enableBrowserPush(status.vapid_public_key);
-      if (!r.ok) { err(r.reason); return; }
-      ok("Push enabled in this browser."); patch({ push_subscribed: true });
-    } catch (e) { err(e); }
-    finally { setPushBusy(false); }
-  };
-  const disablePush = async () => {
-    setPushBusy(true);
-    try {
-      await disableBrowserPush();
-      ok("Push disabled in this browser."); patch({ push_subscribed: false });
-    } catch (e) { err(e); }
-    finally { setPushBusy(false); }
-  };
   if (!status) return null;
   return (
     <div style={{ marginTop: ".6rem", fontSize: 14 }}>
-      {status.sms_available ? (<>
+      {part !== "sms" ? null : status.sms_available ? (<>
         <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap",
                       alignItems: "center", marginTop: ".3rem" }}>
-          <span className="mut">SMS number:</span>
+          <span className="mut">Number:</span>
           {status.phone_verified ? (<>
-            <span>{status.phone} <span className="pill g">verified</span></span>
+            <span>{status.phone} <span className="pill g">confirmed</span></span>
             <button onClick={() => test.mutate("sms")}
                     title={grantLock ?? undefined}
-                    disabled={test.isPending || !!grantLock}>send test SMS</button>
+                    disabled={test.isPending || !!grantLock}>Send a test text</button>
             <button onClick={() => clearP.mutate()}
                     disabled={clearP.isPending || !!grantLock}
                     title={grantLock ?? ""}>remove</button>
@@ -2831,40 +2961,28 @@ function NotifyChannels({ status }: { status?: NotifyStatus }) {
       </>) : status.sms_entitled === false ? (
         // the gate withholds SMS from this household; there is nothing on
         // this page to upgrade to, so this must not offer it.
-        <p className="mut" style={{ margin: ".3rem 0 0" }}>Text alerts aren't
-          available on this account — your daily verdict and alerts arrive by
-          <b> email and push</b>.</p>
+        <p className="mut" style={{ margin: ".3rem 0 0" }}>Text messages
+          aren't available on this account — your daily email and alerts
+          arrive by <b> email and push</b>.</p>
       ) : (
-        <p className="mut" style={{ margin: ".3rem 0 0" }}>SMS: not
-          configured on this instance (needs Twilio credentials in the
+        <p className="mut" style={{ margin: ".3rem 0 0" }}>Text messages
+          are not set up on this server (it needs Twilio credentials in its
           environment).</p>
       )}
-      {status.push_available && (
+      {/* turning push on for THIS browser is the person's own switch, on
+          "My email and push"; here is only the test */}
+      {part === "push" && !status.push_subscribed
+        && (status.native_push_devices ?? 0) === 0 && (
+        <p className="mut" style={{ margin: ".3rem 0 0" }}>None of your
+          phones or browsers is registered for push yet — turn it on under
+          My email and push, or sign in on the phone app.</p>)}
+      {part === "push" && (status.push_subscribed
+                           || (status.native_push_devices ?? 0) > 0) && (
         <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap",
                       alignItems: "center", marginTop: ".4rem" }}>
-          <span className="mut">Push:</span>
-          <button disabled={pushBusy || pushBlockedByOrigin || !!grantLock}
-                  title={grantLock ?? (pushBlockedByOrigin
-                    ? "Browsers only allow notifications on https://or localhost"
-                    : "")}
-                  onClick={enablePush}>
-            {status.push_subscribed ? "re-enable in this browser"
-                                    : "enable in this browser"}</button>
           {grantLock && (
             <span style={{ fontSize: 12, color: "var(--amber)" }}>
               {grantLock}</span>
-          )}
-          {!grantLock && pushBlockedByOrigin && (
-            // stated AT the control, not only in the note at the foot of the
-            // card: a message that far from the button leaves the click
-            // reading as "nothing happened"
-            <span className="mut" style={{ fontSize: 12 }}>
-              needs <b>https</b> — this page is on http, so the browser will
-              not allow it
-            </span>
-          )}
-          {status.push_subscribed && (
-            <button disabled={pushBusy} onClick={disablePush}>disable</button>
           )}
           {(status.native_push_devices ?? 0) > 0 && (
             <span className="mut" style={{ fontSize: 12 }}>
@@ -2877,7 +2995,7 @@ function NotifyChannels({ status }: { status?: NotifyStatus }) {
             || (status.native_push_devices ?? 0) > 0) && (
             <button onClick={() => test.mutate("push")}
                     title={grantLock ?? undefined}
-                    disabled={test.isPending || !!grantLock}>send test push</button>
+                    disabled={test.isPending || !!grantLock}>Send a test push</button>
           )}
         </div>
       )}
@@ -3054,7 +3172,7 @@ function OutboundPausedBanner({ p, canResume, lock, onResumed, onError }: {
   );
 }
 
-function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
+function CadenceEditor({ sched, reach, onChange }: {
   /** who each saved cadence reaches — the server's (notify/reach) */
   reach?: SettingsData["email_reach"];
   sched: { daily: { on: boolean; hour: number; sms: boolean; push: boolean;
@@ -3062,15 +3180,12 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
            monthly: { on: boolean; hour: number; sms: boolean; push: boolean };
            yearly: { on: boolean; hour: number; sms: boolean; push: boolean } };
   onChange: (s: typeof sched) => void;
-  /** the household's zone; "" = following the instance */
-  timezone: string;
-  onTimezone: (z: string) => void;
 }) {
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
+  // the zone the hours are kept in: the household's own, else the server's
+  const household = me.data?.timezone_source === "household"
+    ? (me.data.timezone ?? "") : "";
   const instanceZone = me.data?.instance_timezone ?? "";
-  const effective = timezone || instanceZone;
-  const device = deviceZone();
-  const zones = knownZones([timezone, instanceZone, device]);
   // Not a cadence × channel checkbox matrix — a control cluster you would
   // have to READ to learn the current value. Each cadence is a row that
   // states what it does in words, and the controls open in place behind
@@ -3094,11 +3209,11 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
   const smsWhy = pushLock ? pushLock
     : notify.data === undefined ? ""
     : !notify.data.sms_available
-    ? "SMS isn't configured on this instance"
+    ? "Text messages aren't set up on this server."
     : notify.data?.phone && !notify.data.phone_verified
-      ? "texts are paused until you confirm the number below"
+      ? "Texts are paused until you confirm the number under Text messages."
     : !notify.data?.phone_verified
-      ? "verify a phone number below first" : "";
+      ? "Add a phone number under Text messages first." : "";
   const [openCad, setOpenCad] = useState<string | null>(null);
   const hourSel = (value: number, set: (h: number) => void, label: string) => (
     <select aria-label={label} value={value}
@@ -3109,33 +3224,33 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
   type Cad = keyof typeof sched;
   const setFlag = (cad: Cad, key: "on" | "sms" | "push", v: boolean) =>
     onChange({ ...sched, [cad]: { ...sched[cad], [key]: v } });
-  const hourLabel = (h: number) =>
-    HOURS12.find((o) => o.h === h)?.label ?? `${h}:00`;
 
   const rows: { cad: Cad; label: string; when: string; edit: ReactNode }[] = [
-    { cad: "daily", label: "Daily verdict",
+    { cad: "daily", label: MAIL_NAMES.daily,
       when: `every day at ${hourLabel(sched.daily.hour)}`,
       edit: <>at {hourSel(sched.daily.hour, (hour) =>
         onChange({ ...sched, daily: { ...sched.daily, hour } }),
-        "Daily verdict hour")}</> },
-    { cad: "monthly", label: "Monthly report card",
+        `${MAIL_NAMES.daily} time`)}</> },
+    { cad: "monthly", label: MAIL_NAMES.monthly,
       when: `on the 1st at ${hourLabel(sched.monthly.hour)}`,
       edit: <>on the 1st at {hourSel(sched.monthly.hour, (hour) =>
         onChange({ ...sched, monthly: { ...sched.monthly, hour } }),
-        "Monthly report card hour")}</> },
-    { cad: "yearly", label: "Year in review",
+        `${MAIL_NAMES.monthly} time`)}</> },
+    { cad: "yearly", label: MAIL_NAMES.yearly,
       when: `on Jan 1 at ${hourLabel(sched.yearly.hour)}`,
       edit: <>on Jan 1 at {hourSel(sched.yearly.hour, (hour) =>
         onChange({ ...sched, yearly: { ...sched.yearly, hour } }),
-        "Year in review hour")}</> },
+        `${MAIL_NAMES.yearly} time`)}</> },
   ];
 
   // what a row says at rest: the channels it actually reaches you on
   const channels = (cad: Cad) => [
     sched[cad].on
-      ? cad === "daily" && sched.daily.summary ? "email (summary)" : "email"
+      ? cad === "daily"
+        ? `email (${EMAIL_STYLES[sched.daily.summary ? "summary" : "detail"]})`
+        : "email"
       : null,
-    sched[cad].sms ? "SMS" : null,
+    sched[cad].sms ? "text message" : null,
     sched[cad].push ? "push" : null,
   ].filter(Boolean).join(", ");
 
@@ -3154,33 +3269,11 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
 
   return (
     <div style={{ gridColumn: "1 / -1" }}>
-      <span className="mut" style={{ fontSize: 13 }}>Scheduled summaries —
-        times are {effective ? <b>{zoneLabel(effective)}</b> : "local time"}
-        {!timezone && instanceZone ? " (your instance's zone)" : ""}.
-        SMS is the short form; push notifies this browser (and any other
-        you enable).</span>
-      {/* The zone the hours are kept in. A hosted instance runs on one
-          clock and its households on many, so a 9am here is 2am for a
-          household west of the instance unless they can say where they
-          are. Blank = follow the instance, which is right for a box in
-          your own closet. */}
-      <div style={{ marginTop: ".35rem", display: "flex", gap: ".5rem",
-                    alignItems: "center", flexWrap: "wrap" }}>
-        <span className="mut" style={{ fontSize: 13 }}>Time zone</span>
-        <select aria-label="Time zone" value={timezone}
-                onChange={(e) => onTimezone(e.target.value)}>
-          <option value="">
-            {instanceZone ? `instance default — ${zoneLabel(instanceZone)}`
-                          : "instance default"}
-          </option>
-          {zones.map((z) => <option key={z} value={z}>{zoneLabel(z)}</option>)}
-        </select>
-        {device && device !== effective && (
-          <button type="button" onClick={() => onTimezone(device)}>
-            use this device's ({zoneLabel(device)})
-          </button>
-        )}
-      </div>
+      <span className="mut" style={{ fontSize: 13 }}>Times are in{" "}
+        <b>{zoneLine(household ? zoneLabel(household) : "",
+                     instanceZone ? zoneLabel(instanceZone) : "")}</b> —{" "}
+        <Link to="/settings/household?card=timezone">change under
+          Household</Link>.</span>
       <div style={{ marginTop: ".35rem" }}>
         {rows.map(({ cad, label, when, edit }) => {
           const chans = channels(cad);
@@ -3189,7 +3282,7 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
             <div key={cad} className="setrow">
               <span className="lab">{label}</span>
               <span className="val">{chans
-                ? `${when} · ${chans}` : "off"}
+                ? `${when} · ${chans}` : "Off"}
                 {/* and what keeps the list's addresses off it, in the
                     server's words (absent from an older server) */}
                 {reach?.[cad].warn && (
@@ -3200,14 +3293,14 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
                 <button style={{ fontSize: 13 }}
                         aria-expanded={open}
                         onClick={() => setOpenCad(open ? null : cad)}>
-                  {open ? "done" : chans ? "change" : "turn on"}</button>
+                  {open ? "Done" : chans ? "Change" : "Turn on"}</button>
               </span>
               {open && (
                 <div style={{ flexBasis: "100%", display: "flex", gap: ".8rem",
                               flexWrap: "wrap", alignItems: "center",
                               padding: ".4rem 0 .1rem" }}>
                   <span className="sub">{edit}</span>
-                  {chanBox(cad, "on", "email", true, "")}
+                  {chanBox(cad, "on", "Email", true, "")}
                   {/* daily only: the email's own summary/detail choice —
                       summary = the verdict card alone,
                       detail = the full report. Deliberately NOT linked to
@@ -3215,23 +3308,23 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
                       what the page opens to are separate preferences. */}
                   {cad === "daily" && (
                     <label className="sub"
-                           title="summary = the verdict card alone (left-to-spend, pinned bills); detail = the full report (plan, money map, cash timeline)">
-                      email face{" "}
+                           title="short = the verdict card alone (left to spend, pinned bills); full = the whole report (plan, money map, cash timeline)">
+                      {EMAIL_STYLE_LABEL}{" "}
                       <select value={sched.daily.summary ? "summary" : "detail"}
                         disabled={!sched.daily.on}
                         onChange={(e) => onChange({ ...sched, daily:
                           { ...sched.daily,
                             summary: e.target.value === "summary" } })}>
-                        <option value="summary">summary</option>
-                        <option value="detail">detail</option>
+                        <option value="summary">{EMAIL_STYLES.summary}</option>
+                        <option value="detail">{EMAIL_STYLES.detail}</option>
                       </select>
                     </label>
                   )}
-                  {chanBox(cad, "sms", "SMS", smsOk, smsWhy)}
-                  {chanBox(cad, "push", "push", pushOk,
+                  {chanBox(cad, "push", "Push", pushOk,
                            pushLock ?? (notify.data === undefined ? ""
-                             : "push needs a supported browser "
-                               + "over HTTPS, or the mobile app"))}
+                             : "Push needs a supported browser "
+                               + "over HTTPS, or the mobile app."))}
+                  {chanBox(cad, "sms", "Text message", smsOk, smsWhy)}
                 </div>
               )}
             </div>
@@ -3239,8 +3332,7 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
         })}
       </div>
       {notify.data === undefined && notify.isError
-        ? <FailedLine q={notify} what="the text and push setup" />
-        : <NotifyChannels status={notify.data} />}
+        && <FailedLine q={notify} what="the text and push setup" />}
     </div>
   );
 }
@@ -3250,8 +3342,17 @@ function CadenceEditor({ sched, reach, onChange, timezone, onTimezone }: {
  *  with the devices it governs. Every box here writes the same place the
  *  member's own Settings page writes, so a change on either side shows on
  *  the other. */
-function MemberNotifyRow({ n, busy, sending, onChange }: {
+function MemberNotifyRow({ n, busy, sending, onChange, onAdd, listed,
+                           resending, onResend, onUnlist }: {
   n: MemberNotify; busy: boolean;
+  // puts this person on the household's mail list, where that is offered
+  onAdd?: () => void;
+  // their address is on the list (settingsIndex listedMember): it can be
+  // taken off, and the invitation sent again while that would help
+  listed?: ReturnType<typeof listedMember>;
+  resending?: boolean;
+  onResend?: () => void;
+  onUnlist?: () => void;
   // which kinds the household sends at all; one it does not send reads as
   // off here, whatever this person chose for it
   sending?: Partial<Record<string, boolean>>;
@@ -3267,12 +3368,16 @@ function MemberNotifyRow({ n, busy, sending, onChange }: {
       <span style={{ display: "flex", gap: ".6rem", flexWrap: "wrap",
                      alignItems: "center" }}>
         <span className="mut">email</span>
-        {!n.on_mail && !n.mail_listed ? (
-          <span className="mut" title="not on the household's mail list — add them under Email & Push">
+        {!n.on_mail && !n.mail_listed ? (<>
+          <span className="mut" title="not on the household's mail list — add them under Who gets household email and push">
             not on the mail list</span>
-        ) : (<>
+          {onAdd && (
+            <button disabled={busy} onClick={onAdd}
+                    style={{ padding: ".1rem .5rem", fontSize: 12 }}>
+              Add to the list</button>)}
+        </>) : (<>
           {!n.on_mail && (
-            <span className="mut" title="listed under Email & Push, but no mail goes to them yet: their invite is unanswered, the household's mail is paused, or the address is not confirmed">
+            <span className="mut" title="on the list, but no mail goes to them yet: their invite is unanswered, the household's mail is paused, or the address is not confirmed">
               listed, not receiving yet</span>
           )}
           <label className="check" title="receive none of the household's email">
@@ -3291,6 +3396,25 @@ function MemberNotifyRow({ n, busy, sending, onChange }: {
               {off && <span className="mut"> (off)</span>}
             </label>);
           })}
+          {!n.email_muted && (
+            <label className="check" title="send this person's email as plain text, with no formatting or images">
+              <input type="checkbox" checked={plainOn(n.email_prefs)}
+                     disabled={busy}
+                     onChange={(e) => onChange({ email_pref: { kind: PLAIN_KIND, on: e.target.checked } })} />
+              {PLAIN_LABEL}
+            </label>
+          )}
+          {listed?.listed && listed.resend && onResend && (
+            <button disabled={busy || resending} onClick={onResend}
+                    title="Send the invitation to this person again"
+                    style={{ padding: ".1rem .5rem", fontSize: 12 }}>
+              {resending ? "sending…" : listed.resend}</button>)}
+          {listed?.listed && onUnlist && (
+            <button disabled={busy} onClick={onUnlist}
+                    style={{ padding: ".1rem .5rem", fontSize: 12,
+                             background: "none", border: "none",
+                             color: "var(--mut)" }}>
+              {TAKE_OFF_LIST}</button>)}
         </>)}
       </span>
       <span style={{ display: "flex", gap: ".6rem", flexWrap: "wrap",
@@ -3310,9 +3434,8 @@ function MemberNotifyRow({ n, busy, sending, onChange }: {
 // What each role is called on screen. One spelling, so the roster, the
 // invite picker and the pending-invite row cannot describe the same grant
 // three ways.
-const ROLE_LABEL: Record<string, string> = {
-  owner: "owner", member: "member · can edit", viewer: "view-only",
-};
+// what each role is called, on both clients (settingsIndex)
+const ROLE_LABEL = ROLE_WORDS;
 
 // The household's activity log: who changed which category, bill, note,
 // split, rule… and when. Everyone reads it (everyone sees everything);
@@ -4040,8 +4163,6 @@ function FamilyCard({ onMemberRemoved }: {
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
   const members = useQuery({ queryKey: ["members"], queryFn: api.members });
   const owner = me.data?.role === "owner";
-  const settingsQ = useQuery({ queryKey: ["settings"], queryFn: api.settings,
-                               enabled: owner });
   const invites = useQuery({ queryKey: ["invites"], queryFn: api.invites,
                              enabled: owner });
   const [label, setLabel] = useState("");
@@ -4119,23 +4240,6 @@ function FamilyCard({ onMemberRemoved }: {
     },
     onError: (e) => { if (!String(e).includes("cancelled"))
       window.alert(errText(e)); } });
-  // one member's switches, written where the member's own doors write;
-  // the reply is the row as the roster now shows it
-  const notify = useMutation({
-    mutationFn: (v: { id: string } & Parameters<typeof api.memberNotify>[1]) =>
-      api.memberNotify(v.id, v),
-    onSuccess: (r, v) => {
-      qc.setQueryData<{ users: Member[]; assignable_roles: string[] }>(
-        memKey, (old) => old && { ...old, users: old.users.map((u) =>
-          u.id === v.id ? { ...u, notify: r.notify } : u) });
-      // the owner's own row is also MyEmailCard/MyPushCard's state and
-      // the recipient grid's
-      if (members.data?.users.find((u) => u.id === v.id)?.me) {
-        qc.invalidateQueries({ queryKey: ["me"] });
-      }
-      qc.invalidateQueries({ queryKey: ["settings"] });
-    },
-    onError: (e) => window.alert(errText(e)) });
   if (members.isPending) return null;
   // a failed roster keeps the card, saying so: gone, it read as nobody
   if (members.data === undefined)
@@ -4143,18 +4247,13 @@ function FamilyCard({ onMemberRemoved }: {
       <div className="card" style={{ marginTop: "1rem" }}>
         <FailedLine q={members} what="the household's people" />
       </div>);
-  const sched = settingsQ.data ? schedOf(settingsQ.data.email_schedule) : null;
-  const sending = sched ? { daily: sched.daily.on, monthly: sched.monthly.on,
-                            yearly: sched.yearly.on } : undefined;
-  // the roster carries each member's notices for the owner (older servers
-  // send none, and the column stays out)
-  const showNotify = owner && members.data.users.some((u) => u.notify);
   return (
     <div className="card" style={{ marginTop: "1rem" }}>
-      <p className="mut" style={{ marginTop: 0 }}>Everyone in the household
+      <h2>People who can sign in</h2>
+      <p className="mut" style={{ marginTop: 0 }}>Everyone here
         sees everything; what differs is
         what they can change.
-        {owner && " A member can edit the money; connections, exports, "
+        {owner && " “Can edit” changes the money; connections, exports, "
                 + "billing, who is in the household and deleting the "
                 + "account stay yours. Invitations are one-time and "
                 + "expire in 7 days."}
@@ -4192,15 +4291,6 @@ function FamilyCard({ onMemberRemoved }: {
                 </>)}
               </td>
             </tr>
-            {showNotify && u.notify && (
-            <tr className="notify-row">
-              <td colSpan={3} style={{ paddingTop: 0, paddingBottom: ".7rem" }}>
-                <MemberNotifyRow n={u.notify} sending={sending}
-                  busy={notify.isPending && notify.variables?.id === u.id}
-                  onChange={(body) => notify.mutate({ id: u.id, ...body })} />
-              </td>
-            </tr>
-            )}
           </Fragment>))}
           {owner && invites.data === undefined && invites.isError && (
             <tr><td colSpan={3}>
@@ -4208,14 +4298,16 @@ function FamilyCard({ onMemberRemoved }: {
           {owner && (invites.data?.invites ?? []).map((i) => (
             <tr key={i.token_hash}>
               <td className="mut">{i.label || "pending invite"}</td>
-              <td className="mut">invite · {ROLE_LABEL[i.role] ?? i.role}
+              <td className="mut">invited · {ROLE_LABEL[i.role] ?? i.role}
                 {" · expires "}{mmdd(i.expires_at)}</td>
               <td style={{ textAlign: "right" }}>
                 <button disabled={revoke.isPending
                                   && revoke.variables === i.token_hash}
-                  onClick={() => revoke.mutate(i.token_hash)}>
+                  onClick={() => confirmThen("revokeInvite",
+                    { name: i.label || "" },
+                    () => revoke.mutate(i.token_hash))}>
                   {revoke.isPending && revoke.variables === i.token_hash
-                    ? "revoking…" : "revoke"}</button>
+                    ? "cancelling…" : "Cancel invitation"}</button>
               </td>
             </tr>
           ))}
@@ -4229,7 +4321,7 @@ function FamilyCard({ onMemberRemoved }: {
                   borderColor: "rgba(92,181,107,.4)",
                   wordBreak: "break-all" }}>
               {fresh.url ? (<>
-                Share this one-time link (shown once)
+                Share this one-time link (shown once)<ReloadHold />
                 {fresh.emailed
                   ? <>. We also emailed it to <b>{fresh.label}</b>.</>
                   : ":"}<br />
@@ -4292,7 +4384,10 @@ function FamilyCard({ onMemberRemoved }: {
 
 // per-provider status + key management, reusing the connect
 // hub's guided flows. Secrets stay write-only (presence flags).
-function ConnectionsCard({ data, hosted = false, onSaved }: {
+function ConnectionsCard({ part, data, hosted = false, onSaved }: {
+  /** the linked accounts (Banks & data), or the provider keys a
+   *  self-hosted server holds (Advanced) */
+  part: "accounts" | "keys";
   data: SettingsData; hosted?: boolean; onSaved: () => void;
 }) {
   const qc = useQueryClient();
@@ -4335,22 +4430,26 @@ function ConnectionsCard({ data, hosted = false, onSaved }: {
       <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>{actions}</td>
     </tr>
   );
+  if (part === "accounts")
+    return (
+      <div className="card" style={{ marginTop: "1rem" }}>
+        {/* the account workbench, always open — not minimized, and not a
+            copy of the Accounts page: settings up front. Purpose-built
+            management rows, every control visible, no pencil to find. The
+            Accounts page stays the balances/holdings view. */}
+        <h2>Bank connections</h2>
+        <p className="mut" style={{ margin: "0 0 .2rem" }}>
+          Rename, retype, set primary or excluded, hide, remove — per
+          account; sync, fix and shared-accounts per connection.{" "}
+          <Link to="/help?topic=accounts">How this works</Link></p>
+        <ManageAccounts />
+      </div>);
   return (
     <div className="card" style={{ marginTop: "1rem" }}>
-      {/* no card title: it would only repeat the section's name */}
-      {hosted ? (
-        /* The aggregator runs under the platform's credentials and /api
-           refuses a tenant's own keys, so the SPA must not offer the
-           buttons — otherwise the only way to learn that is to fill in the
-           form and be told 403. Banks are linked from Accounts here; what
-           remains tenant-owned is the push door. */
-        <p className="mut" style={{ marginTop: 0 }}>Your banks connect through the operator's provider —
-          there are no keys to add.{" "}
-          <Link to="/help?topic=accounts">How this works</Link></p>
-      ) : (
+      <h2>Data sources &amp; keys</h2>
       <p className="mut" style={{ marginTop: 0 }}>Provider credentials and live feeds — keys are
         stored encrypted and never shown back.{" "}
-        <Link to="/help?topic=accounts">How this works</Link></p>)}
+        <Link to="/help?topic=accounts">How this works</Link></p>
       {clearErr && <p style={{ color: "var(--red)" }}>{clearErr}</p>}
       <table style={{ fontSize: 14 }}>
         <tbody>
@@ -4383,26 +4482,13 @@ function ConnectionsCard({ data, hosted = false, onSaved }: {
             <button onClick={() => setOpen(open === "simplefin" ? null : "simplefin")}>
               {sfin.length ? "add / replace token" : "set up"}</button>)}
           {row("API / community scripts",
-            <span className="mut">push-based{hosted ? "" : " — health under System health"}</span>,
-            /* System health is the operator's on hosted, so the section —
-               and this link to it — does not exist there */
-            hosted ? <span className="mut">—</span>
-              : <Link className="btn" to="/settings/system">
-                  System health → collectors</Link>)}
+            <span className="mut">push-based — health under System health</span>,
+            <Link className="btn" to="/doctor">System health</Link>)}
         </tbody>
       </table>
       {open === "plaid" && <div style={{ marginTop: "1rem" }}><PlaidFlow onDone={done} /></div>}
       {open === "mx" && <div style={{ marginTop: "1rem" }}><MxFlow onDone={done} /></div>}
       {open === "simplefin" && <div style={{ marginTop: "1rem" }}><SimplefinFlow onDone={done} /></div>}
-      {/* the account workbench, always open — not minimized, and not a
-          copy of the Accounts page: settings up front. Purpose-built
-          management rows, every control visible, no pencil to find. The
-          Accounts page stays the balances/holdings view. */}
-      <h3 style={{ margin: "1.1rem 0 .1rem" }}>Manage accounts</h3>
-      <p className="mut" style={{ margin: "0 0 .2rem" }}>
-        Rename, retype, set primary or excluded, hide, remove — per
-        account; sync, fix and shared-accounts per connection.</p>
-      <ManageAccounts />
     </div>
   );
 }
@@ -4579,11 +4665,19 @@ function LlmCard({ data, hosted = false, onSaved }: {
   // with the save, so a list another device saved since is merged rather
   // than replaced. `data` itself moves on every refetch; this does not.
   const [basis, setBasis] = useState<SettingsData>(data);
-  const reseed = (v: SettingsData) => {
-    setBasis(v); setBackends(seed(v)); setRoles({ ...(v.llm_roles ?? {}) });
-  };
+  // the yes to sending tax documents and checks, held as the endpoints it
+  // was given for: a draft that sends them elsewhere shows the box
+  // unticked, and going back to where they went shows it ticked again
+  const storedRoute = (v: SettingsData) =>
+    documentRoute(v.llm_url, seed(v), v.llm_roles ?? {});
+  const yesOf = (v: SettingsData) =>
+    v.taxdocs_allow_remote_llm ? storedRoute(v) : null;
+  const [yesFor, setYesFor] = useState<string | null>(() => yesOf(data));
+  const route = documentRoute(basis.llm_url, backends, roles,
+                              !(basis.llm_backends ?? []).length);
+  const routeMoved = route !== storedRoute(basis);
+  const taxOk = yesFor === route;
   const [editing, setEditing] = useState<string | null>(null);
-  const [taxOk, setTaxOk] = useState(!!data.taxdocs_allow_remote_llm);
   // vision model for the bundled/env default backend — the top-level
   // config key the receipt reader falls back to when no added backend is
   // routed. The per-backend vision_model fields don't cover it, so a
@@ -4591,6 +4685,10 @@ function LlmCard({ data, hosted = false, onSaved }: {
   // unreachable from the UI.
   const [bundledVision, setBundledVision] =
     useState(data.llm_vision_model ?? "");
+  const reseed = (v: SettingsData) => {
+    setBasis(v); setBackends(seed(v)); setRoles({ ...(v.llm_roles ?? {}) });
+    setYesFor(yesOf(v)); setBundledVision(v.llm_vision_model ?? "");
+  };
   const [err, setErr] = useState<string | null>(null);
   const qc = useQueryClient();
   const save = useMutation({
@@ -4601,10 +4699,22 @@ function LlmCard({ data, hosted = false, onSaved }: {
       llm_backends: backends.map(
         ({ api_key_set, extra_body_set, ...rest }) => rest),
       llm_roles: roles,
-      taxdocs_allow_remote_llm: taxOk ? "1" : "",
+      ...(removesCustomEndpoint(basis, backends) ? { llm_url: "" } : {}),
+      // sent only when it was changed here: an import can withdraw the
+      // consent while this card is open, and saving something else must
+      // not give it back
+      ...(taxOk !== !!basis.taxdocs_allow_remote_llm
+        ? { taxdocs_allow_remote_llm: taxOk ? "1" : "" } : {}),
+      // and said again when the documents go somewhere new: the server
+      // drops a stored yes there unless this save carries one
+      ...(taxOk && routeMoved ? { taxdocs_allow_remote_llm: "1" } : {}),
       // empty clears; only sent when the input is shown, so installs
-      // without a bundled backend never touch the key
-      ...(data.llm_bundled
+      // without a bundled backend never touch the key, and only when it
+      // was changed here, so a value saved on another device stands. The
+      // save that folds the single custom endpoint into the list retires
+      // the key, so that one always says it.
+      ...(data.llm_bundled && (basis.llm_url
+          || bundledVision.trim() !== (basis.llm_vision_model ?? ""))
         ? { llm_vision_model: bundledVision.trim() } : {}),
     }, basis),
     // the reply is the stored view: the next save is based on it, and the
@@ -4617,6 +4727,20 @@ function LlmCard({ data, hosted = false, onSaved }: {
       setErr(errText(e));
     },
   });
+  if (data !== basis && !save.isPending) {
+    const follows = aiCardFollows(
+      editing !== null || yesFor !== yesOf(basis)
+      || JSON.stringify(backends) !== JSON.stringify(seed(basis))
+      || JSON.stringify(roles) !== JSON.stringify(basis.llm_roles ?? {})
+      || bundledVision !== (basis.llm_vision_model ?? ""), basis, data);
+    if (follows === "all") reseed(data);
+    else if (follows === "consent") {
+      // a tick not saved yet is theirs and stays
+      if (yesFor === yesOf(basis)) setYesFor(yesOf(data));
+      setBasis({ ...basis,
+                 taxdocs_allow_remote_llm: data.taxdocs_allow_remote_llm });
+    }
+  }
   const isLocal = (url: string) => {
     const h = (url.split("//")[1] ?? "").split(/[/:]/)[0].toLowerCase();
     return !!h && (h === "localhost" || h.endsWith(".local")
@@ -4659,11 +4783,13 @@ function LlmCard({ data, hosted = false, onSaved }: {
           <div style={{ display: "flex", gap: ".5rem",
                         alignItems: "baseline",
                         padding: ".25rem 0", flexWrap: "wrap" }}>
-            <b>Bundled Ollama</b>
+            <b>{bundledName(data.llm_bundled)}</b>
             <span className="sub">
               {data.llm_bundled.model || "(no model)"}</span>
-            {pill(true)}
-            <span className="sub">built-in · managed by the install</span>
+            {pill(data.llm_bundled.local)}
+            <span className="sub">{data.llm_bundled.local
+              ? "built-in · managed by the install"
+              : `${data.llm_bundled.url} · set by the install`}</span>
           </div>
           <p style={{ margin: ".15rem 0 .4rem" }}><label>
             <span className="sub">Vision model</span>{" "}
@@ -4755,7 +4881,8 @@ function LlmCard({ data, hosted = false, onSaved }: {
               </option>
               {data.llm_bundled && (
                 <option value="bundled">
-                  Bundled Ollama — {data.llm_bundled.model}</option>
+                  {bundledName(data.llm_bundled)} — {data.llm_bundled.model}
+                </option>
               )}
               {backends.map((b) => (
                 <option key={b.id} value={b.id}>{b.name} — {b.model}</option>
@@ -4773,8 +4900,15 @@ function LlmCard({ data, hosted = false, onSaved }: {
           leaves the machine. */}
       <p><label className="mut" style={{ cursor: "pointer" }}>
         <input type="checkbox" checked={taxOk}
-               onChange={(e) => setTaxOk(e.target.checked)} />{" "}
+               onChange={(e) => setYesFor(e.target.checked ? route : null)}
+        />{" "}
         Allow sensitive documents to be sent to my remote model
+        {routeMoved && !taxOk && !!basis.taxdocs_allow_remote_llm && (
+          <div style={{ marginLeft: "1.4rem", color: "var(--amber)" }}>
+            These documents would now go to a different endpoint, so tick
+            this again if you want them sent there.
+          </div>
+        )}
         <div className="sub" style={{ marginLeft: "1.4rem" }}>
           Off by default. W-2 and 1040 imports send an image of the whole
           document, <b>including your Social Security number</b>; reading a
@@ -4960,7 +5094,7 @@ function GuidedSetupCard() {
   });
   return (
     <div className="card">
-      <h2>Guided setup</h2>
+      <h2>Setup wizards</h2>
       {/* One vocabulary for all three: "<thing> wizard". Naming them
           separately ("Re-run welcome walkthrough", "Set up a business", …)
           gives one kind of thing three names, and the card then reads like
@@ -5001,6 +5135,7 @@ function GuidedSetupCard() {
 // on-demand job triggers: run the worker task bodies for THIS tenant
 // right now (POST /api/jobs/sync · /api/jobs/email)
 function MaintenanceCard({ onDone }: { onDone: () => void }) {
+  const owner = isOwner(useQuery({ queryKey: ["me"], queryFn: api.me }));
   const [msg, setMsg] = useState<{ text: string; bad: boolean } | null>(null);
   const sync = useMutation({
     mutationFn: api.jobsSync,
@@ -5015,8 +5150,12 @@ function MaintenanceCard({ onDone }: { onDone: () => void }) {
         setMsg({ text: "A sync is already running — this one didn't start. "
                        + "Give it a minute.", bad: false });
       } else if (!items.length) {
-        setMsg({ text: "No synced connections — connect a bank on the " +
-                       "Accounts page first.", bad: false });
+        // connecting a bank is the owner's to do
+        setMsg({ text: owner
+          ? "No synced connections — connect a bank on the Accounts page "
+            + "first."
+          : "No synced connections — ask the owner to connect a bank.",
+                 bad: false });
       } else {
         setMsg({ text: "Synced — " +
                        items.map(([k, v]) => `${k}: ${v}`).join(" · "),
@@ -5031,9 +5170,9 @@ function MaintenanceCard({ onDone }: { onDone: () => void }) {
   const busy = sync.isPending;
   return (
     <div className="card" style={{ marginTop: "1rem" }}>
-      <h2>Maintenance</h2>
-      <p className="mut">Sync runs on its own schedule (hourly by default) — this
-        runs one now.</p>
+      <h2>Sync now</h2>
+      <p className="mut">Your banks sync on their own schedule (hourly by
+        default) — this runs one now.</p>
       {msg && <Note tone={msg.bad ? "bad" : "good"}
                    onDismiss={() => setMsg(null)}>{msg.text}</Note>}
       <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap" }}>
@@ -5063,9 +5202,48 @@ function MaintenanceCard({ onDone }: { onDone: () => void }) {
 // Adds apply IMMEDIATELY (auto-save): pressing Add (or Enter) is the save.
 // A typed-but-not-added draft says so on screen — the silent-discard
 // failure mode, made visible instead of flushed.
-function RecipientsEditor({ recipients, muted, status, onChange,
+/** The status rows of the outside addresses only — the ones this card
+ *  lists; the people who sign in have their own rows and switches. */
+function outsideStatus(
+    status: NonNullable<SettingsData["email_recipient_status"]>,
+    recipients: string[],
+    people: { email: string; me?: boolean }[] | undefined) {
+  const out = new Set(mailList(recipients, people).outside
+    .map((x) => x.toLowerCase()));
+  return status.filter((r) => out.has(r.email.toLowerCase()));
+}
+
+/** Sending an invitation again, for an outside address's row and for a
+ *  listed person's alike: which row is sending, and what came of it. */
+function useInviteResend() {
+  const qc = useQueryClient();
+  const [resendMsg, setResendMsg] = useState<
+    { text: string; bad: boolean } | null>(null);
+  const [resending, setResending] = useState<string | null>(null);
+  const resend = useMutation({
+    mutationFn: (email: string) => api.recipientInviteResend(email),
+    onMutate: (email) => { setResending(email); setResendMsg(null); },
+    onSuccess: (r, email) => {
+      const held = resendHeld(r, email);
+      setResendMsg(held ? { text: held, bad: true }
+        : { text: `Invitation re-sent to ${email}.`, bad: false });
+      // the response carries the refreshed per-recipient status — the only
+      // part of the settings view a resend can move
+      patchQuery<SettingsData>(qc, ["settings"],
+        { email_recipient_status: r.email_recipient_status });
+    },
+    onError: (e) => setResendMsg({ text: errText(e), bad: true }),
+    onSettled: () => setResending(null),
+  });
+  return { resend, resending, resendMsg, setResendMsg };
+}
+
+function RecipientsEditor({ recipients, muted, status, people, onChange,
                             onMutedChange, addLock = null }: {
   recipients: string[];
+  // everyone who signs in: their addresses are not outside addresses.
+  // Absent until the roster is read — no row is offered Remove before then
+  people: { email: string; me?: boolean }[] | undefined;
   // addresses opted out of the scheduled mail — the per-person off
   // switch, the owner included; an always-on owner would make
   // "partner gets it, I don't" impossible
@@ -5085,7 +5263,6 @@ function RecipientsEditor({ recipients, muted, status, onChange,
       : [...muted, e.toLowerCase()]);
   const [draft, setDraft] = useState("");
   const [err, setErr] = useState<string | null>(null);
-  const qc = useQueryClient();
   // "they never got it" is the one thing an owner can act on
   // themselves, so it is a button next to the row rather than a support
   // question. Rotates the link; the old one dies with it.
@@ -5093,24 +5270,7 @@ function RecipientsEditor({ recipients, muted, status, onChange,
   // someone clicking twice will hit — must be shown rather than swallowed,
   // and the pending state has to be per ROW: `resend.isPending` is
   // per-hook, so it would disable every row's button at once.
-  const [resendMsg, setResendMsg] = useState<
-    { text: string; bad: boolean } | null>(null);
-  const [resending, setResending] = useState<string | null>(null);
-  const resend = useMutation({
-    mutationFn: (email: string) => api.recipientInviteResend(email),
-    onMutate: (email) => { setResending(email); setResendMsg(null); },
-    onSuccess: (r, email) => {
-      const held = resendHeld(r, email);
-      setResendMsg(held ? { text: held, bad: true }
-        : { text: `Invitation re-sent to ${email}.`, bad: false });
-      // the response carries the refreshed per-recipient status — the only
-      // part of the settings view a resend can move
-      patchQuery<SettingsData>(qc, ["settings"],
-        { email_recipient_status: r.email_recipient_status });
-    },
-    onError: (e) => setResendMsg({ text: errText(e), bad: true }),
-    onSettled: () => setResending(null),
-  });
+  const { resend, resending, resendMsg, setResendMsg } = useInviteResend();
   const byEmail = new Map(status.map((s) => [s.email.toLowerCase(), s]));
   const owner = status.find((s) => s.owner);
   // an added address is mailed only after it accepts an invitation, and a
@@ -5134,13 +5294,14 @@ function RecipientsEditor({ recipients, muted, status, onChange,
     setErr(null); setDraft("");
     onChange([...recipients, v]);
   };
-  const rows = [
-    ...(owner ? [{ email: owner.email, removable: false }] : []),
-    ...recipients.map((e) => ({ email: e, removable: true })),
-  ];
+  // (settingsIndex mailList) only an address that belongs to nobody who
+  // signs in is listed here, with Remove; the owner's own copy is "My
+  // email and push", and a person who signs in is removed under Household
+  const list = mailList(recipients, people);
+  const rows = list.outside.map((e) => ({ email: e, removable: true }));
   return (
     <div>
-      <label style={{ display: "block" }}>Who receives it</label>
+      <label style={{ display: "block" }}>Other addresses</label>
       {/* one track that may shrink below its content, and rows that wrap:
           an address plus its badge and two buttons is wider than a phone,
           and a grid item that cannot shrink widens the whole card */}
@@ -5157,10 +5318,9 @@ function RecipientsEditor({ recipients, muted, status, onChange,
                           border: "1px solid var(--line)",
                           borderRadius: "var(--rs)",
                           opacity: rowMuted ? 0.6 : 1 }}>
-              {/* the per-person switch — the OWNER'S included. Removing a
-                  row deletes the person from the list; this keeps them on
-                  it and just stops their copy, which is the only way
-                  "partner gets it, I don't" can exist. */}
+              {/* the per-address switch. Removing a row deletes the
+                  address from the list; this keeps it there and just stops
+                  its copy. */}
               <input type="checkbox" checked={!rowMuted}
                      aria-label={`${r.email} receives the scheduled email`}
                      title={rowMuted ? "not receiving — tick to resume"
@@ -5199,8 +5359,9 @@ function RecipientsEditor({ recipients, muted, status, onChange,
                         style={{ padding: ".1rem .5rem", lineHeight: 1.4,
                                  fontSize: 12, background: "none",
                                  border: "none", color: "var(--mut)" }}
-                        onClick={() => onChange(
-                          recipients.filter((x) => x !== r.email))}>remove</button>)}
+                        onClick={() => confirmThen("removeRecipient",
+                          { name: r.email }, () => onChange(
+                            recipients.filter((x) => x !== r.email)))}>Remove</button>)}
             </div>
           );
         })}
@@ -5241,6 +5402,12 @@ function RecipientsEditor({ recipients, muted, status, onChange,
         Adding someone emails them an invitation right away — they start
         receiving the summary once they accept.
       </p>
+      {list.warnFixed && (
+        <p className="sub" style={{ marginTop: ".3rem",
+                                    color: "var(--amber)" }}>
+          Right now everyone who can sign in gets household email. Adding
+          the first address here makes this a fixed list: the people below
+          stop getting email until you add each of them too.</p>)}
       </>)}
     </div>
   );
@@ -5310,6 +5477,8 @@ function EmailPrefsGrid({ status, sending, onError }: {
                     {k === "daily" ? "email off" : "report off"}</span>}
                 </th>);
             })}
+            <th title="send this address its email as plain text, with no formatting or images"
+                style={{ ...cell, fontWeight: 500 }}>{PLAIN_LABEL}</th>
           </tr>
         </thead>
         <tbody>
@@ -5342,6 +5511,13 @@ function EmailPrefsGrid({ status, sending, onError }: {
                                                     on: e.target.checked })} />
                   </td>);
               })}
+              <td style={cell}>
+                <input type="checkbox" disabled={!!r.muted}
+                  checked={plainOn(r.prefs)}
+                  aria-label={`${r.email} gets plain-text email`}
+                  onChange={(e) => set.mutate({ email: r.email,
+                    kind: PLAIN_KIND, on: e.target.checked })} />
+              </td>
             </tr>
           ))}
         </tbody>
@@ -5405,7 +5581,7 @@ function RecipientBadge({ status, owner }: {
 }
 
 // this instance's mail is not reaching this address, and here is the provider's
-// own reason. Shown in Settings → Email & Push, which is where both the banner and
+// own reason. Shown in Settings → Notifications, which is where both the banner and
 // the worker's log line point, so the three agree on one destination.
 //
 // The tone is deliberate: this is not the user's fault to be scolded for,
@@ -5454,6 +5630,7 @@ function EmailCard({ current, pending, pendingUntil, onChanged }: {
   onChanged: () => void;
 }) {
   const qc = useQueryClient();
+  const me = useQuery({ queryKey: ["me"], queryFn: api.me });
   const [email, setEmail] = useState("");
   const [msg, setMsg] = useState<{ text: string; bad: boolean } | null>(null);
   // the change voided the recovery sheet; the new one is shown once
@@ -5510,6 +5687,13 @@ function EmailCard({ current, pending, pendingUntil, onChanged }: {
     },
     onError: (e) => {
       const m = String(e instanceof Error ? e.message : e);
+      if (answerLost(e) && holdsSheet(me.data)) {
+        // an account with a second factor has its sheet replaced too
+        setRecovery(null);
+        lostSheetRefetch(qc);
+        setMsg({ text: SHEET_ANSWER_LOST, bad: true });
+        return;
+      }
       setMsg({ text:
         m.includes("already in use") ? "That email is already in use."
         : m.includes("look like an email") ? "That doesn't look like an email."
@@ -5530,11 +5714,9 @@ function EmailCard({ current, pending, pendingUntil, onChanged }: {
   });
   return (
     <div className="card">
-      <h2>Email / username</h2>
-      <p className="mut">Your login email is <b>{current}</b>. Changing it
-        signs out every other session and removes every passkey,
-        signed-in phone, script token and pending family invite — re-add
-        them after.{" "}
+      <h2>Email address</h2>
+      <p className="mut">You sign in as <b>{current}</b>. Changing it
+        signs you out everywhere else.{" "}
         <Link to="/help?topic=security">How this works</Link></p>
       {pending && (
         <p>Waiting for confirmation: <b>{pending}</b>
@@ -5567,7 +5749,9 @@ function EmailCard({ current, pending, pendingUntil, onChanged }: {
       </div>
       <button className="pri" style={{ marginTop: ".8rem" }}
               disabled={change.isPending || !email.trim()}
-              onClick={() => change.mutate()}>
+              onClick={() => confirmThen("changeEmail",
+                { role: me.data?.role, hosted: me.data?.hosted,
+                  name: email.trim() }, () => change.mutate())}>
         {change.isPending ? "saving…" : "Change email"}
       </button>
     </div>
@@ -5576,6 +5760,7 @@ function EmailCard({ current, pending, pendingUntil, onChanged }: {
 
 function PasswordCard() {
   const qc = useQueryClient();
+  const me = useQuery({ queryKey: ["me"], queryFn: api.me });
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -5651,6 +5836,11 @@ function PasswordCard() {
                  bad: true, on: "next" });
       } else if (m.includes("too many requests")) {
         setMsg({ text: "Too many attempts — try again later.", bad: true });
+      } else if (answerLost(e) && holdsSheet(me.data)) {
+        // an account with a second factor has its sheet replaced too
+        setRecovery(null);
+        lostSheetRefetch(qc);
+        setMsg({ text: SHEET_ANSWER_LOST, bad: true });
       } else {
         setMsg({ text: errText(e), bad: true });
       }
@@ -5668,15 +5858,15 @@ function PasswordCard() {
       return;
     }
     setMsg(null);
-    change.mutate();
+    confirmThen("changePassword",
+      { role: me.data?.role, hosted: me.data?.hosted },
+      () => change.mutate());
   };
 
   return (
     <div className="card" style={{ marginTop: "1rem" }}>
-      <h2>Change password</h2>
-      <p className="mut">Changing it signs out every other session and
-        removes every passkey, signed-in phone, script token and pending
-        family invite — re-add them after.{" "}
+      <h2>Password</h2>
+      <p className="mut">Changing it signs you out everywhere else.{" "}
         <Link to="/help?topic=security">How this works</Link></p>
       {msg && (
         <Note tone={msg.bad ? "bad" : "good"} id={errId}
@@ -5733,6 +5923,9 @@ function TwoFactorCard() {
   const qc = useQueryClient();
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
   const [enroll, setEnroll] = useState<{ secret: string; qr: string } | null>(null);
+  // whether that enrolment is for a first authenticator: once one is on,
+  // the form is finished, even when the answer that said so was lost
+  const [first, setFirst] = useState(false);
   const [code, setCode] = useState("");
   // every door here is elevation-gated (a stolen session must not be able
   // to bolt 2FA on and sign the real owner out, nor strip it) — the
@@ -5764,10 +5957,19 @@ function TwoFactorCard() {
                bad: true });
     else setMsg({ text: errText(e), bad: true });
   };
+  // confirm, turn off and regenerate each replace the recovery codes
+  const failSheet = (e: unknown) => {
+    if (!answerLost(e)) { fail(e); return; }
+    setCode("");
+    setRecovery(null);
+    lostSheetRefetch(qc);
+    setMsg({ text: sheetAnswerLost(me.data), bad: true });
+  };
 
   const start = useMutation({
     mutationFn: () => api.totpEnroll(),
-    onSuccess: (r) => { setEnroll(r); setCode(""); setMsg(null); },
+    onSuccess: (r) => { setEnroll(r); setFirst(!enabled); setCode("");
+                        setMsg(null); },
     onError: fail,
   });
   const confirm = useMutation({
@@ -5791,7 +5993,7 @@ function TwoFactorCard() {
       qc.invalidateQueries({ queryKey: ["sessions"] });
       invalidateAfterRotation(qc);
     },
-    onError: fail,
+    onError: failSheet,
   });
   // one-time recovery codes to display after enrol / regenerate
   const [recovery, setRecovery] = useState<string[] | null>(null);
@@ -5814,7 +6016,7 @@ function TwoFactorCard() {
       for (const k of ["sessions", "devices"])
         qc.invalidateQueries({ queryKey: [k] });
     },
-    onError: fail,
+    onError: failSheet,
   });
   const cancelRecovery = useMutation({
     mutationFn: () => api.cancelPendingRecovery(),
@@ -5848,7 +6050,7 @@ function TwoFactorCard() {
           ? { recovery_codes_left: r.recovery_codes.length } : {}) });
       qc.invalidateQueries({ queryKey: ["me"] });
     },
-    onError: fail,
+    onError: failSheet,
   });
 
   if (me.isPending || me.isLoadingError) return null;
@@ -5856,7 +6058,7 @@ function TwoFactorCard() {
 
   return (
     <div className="card" style={{ marginTop: "1rem" }}>
-      <h2>Two-factor authentication</h2>
+      <h2>Two-step sign-in</h2>
       {msg && (
         <Note tone={msg.bad ? "bad" : "good"}
              onDismiss={() => setMsg(null)}>{msg.text}</Note>
@@ -5909,7 +6111,7 @@ function TwoFactorCard() {
             {regen.isPending ? "generating…" : "regenerate"}</button>
         </p>
       )}
-      {enroll ? (
+      {enroll && !(first && enabled) ? (
         <>
           <p className="mut">Scan this QR with your authenticator app (or type
             the secret in manually), then enter the 6-digit code it shows to
@@ -6018,7 +6220,7 @@ function MyEmailCard() {
   // one kind on or off for my own inbox; the box moves on the tap and the
   // reply (my whole row) settles it
   const pref = useMutation({
-    mutationFn: (v: { kind: EmailKind; on: boolean }) =>
+    mutationFn: (v: { kind: EmailKind | typeof PLAIN_KIND; on: boolean }) =>
       api.meEmailPref(v.kind, v.on),
     onMutate: (v) => qc.setQueryData<Me>(["me"], (old) =>
       old && old.daily_email && { ...old, daily_email: { ...old.daily_email,
@@ -6031,20 +6233,22 @@ function MyEmailCard() {
       qc.invalidateQueries({ queryKey: ["me"] }); },
   });
   if (!d) return null;
-  const hourLabel = (h: number) =>
-    h === 0 ? "12am" : h < 12 ? `${h}am` : h === 12 ? "12pm" : `${h - 12}pm`;
+  const owner = me.data?.role === "owner";
   const line = myDailyFrom(me.data, settings.data,
                            notify.data?.invites_need_base_url)!;
   return (
     <div className="card">
-      <h2>Daily email</h2>
+      <h2>My email and push</h2>
       <p className="mut">
-        The household's verdict email goes out at <b>{hourLabel(d.hour)}</b>
-        {" "}as {d.summary ? "the verdict-only card" : "the full report"} —
-        whether it reaches <b>your</b> inbox is yours:
+        The household's daily email goes out at <b>{hourLabel(d.hour)}</b>
+        {" "}as {d.summary ? "the short email" : "the full email"} —
+        whether household email reaches <b>your</b> inbox is yours:
       </p>
-      {!d.on && <p className="mut">The owner has the daily email turned off
-        for the household right now.</p>}
+      {!d.on && <p className="mut">{owner
+        ? "The daily email is turned off for the household right now — "
+          + "Household schedule turns it on."
+        : "The owner has the daily email turned off for the household "
+          + "right now."}</p>}
       <p>
         <b>{line.text}</b>{" "}
         {/* a mute stops every kind of household mail, not just the daily
@@ -6072,6 +6276,13 @@ function MyEmailCard() {
                 {" "}({k === "daily" ? "email off" : "report off"})</span>}
             </label>);
         })}
+        <label className="check" title="send my email as plain text, with no formatting or images">
+          <input type="checkbox" disabled={d.muted || pref.isPending}
+                 checked={plainOn(d.prefs)}
+                 onChange={(e) => pref.mutate({ kind: PLAIN_KIND,
+                                                on: e.target.checked })} />
+          {PLAIN_LABEL}
+        </label>
       </div>
       {err && <p className="mut">{err}</p>}
     </div>
@@ -6126,20 +6337,19 @@ function MyPushCard() {
   };
   return (
     <div className="card">
-      <h2>Push</h2>
-      <p className="mut">
-        Whether the household's push notices — the daily verdict, alerts,
-        reports — reach your phones and browsers is yours. Notices about
-        your own login, household security warnings and your own test push
-        always arrive.{" "}
-        <Link to="/help?topic=security">How this works</Link>
-      </p>
       <p>
-        <b>{muted ? "Household push is off for you." : "You receive household push."}</b>{" "}
+        <b>Household push to my phones and browsers:{" "}
+          {muted ? "off." : "on."}</b>{" "}
         <button className={muted ? "pri" : ""} disabled={set.isPending}
                 onClick={() => set.mutate(!muted)}>
           {muted ? "Turn push back on" : "Turn off for me"}
         </button>
+      </p>
+      <p className="mut">
+        The daily email's push, alerts and reports. Notices about your own
+        sign-in, household security warnings and your own test push always
+        arrive.{" "}
+        <Link to="/help?topic=security">How this works</Link>
       </p>
       {status?.push_available && (
         <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap",
@@ -6285,50 +6495,73 @@ function SessionsCard() {
   if (q.data === undefined)
     return (
       <div className="card" style={{ marginTop: "1rem" }}>
-        <h2>Sessions</h2>
-        <FailedLine q={q} what="the sessions" />
+        <h2>Where you're signed in</h2>
+        <FailedLine q={q} what="the browsers you are signed in on" />
       </div>);
   // a shared login's roster is other visitors' — the server withholds it,
-  // and an empty "everywhere you're signed in" card would be untrue
+  // and an empty "where you're signed in" card would be untrue
   if (q.data.hidden) return null;
   const rows = q.data.sessions;
+  const devs = devQ.data?.devices ?? [];
+  // One list: a browser and a phone are both "somewhere I am signed in".
+  // Each row has a plain name, when it was last used, and its own sign-out,
+  // which asks first.
+  type Row = { key: string; name: string; current: boolean; facts: string[];
+               busy: boolean; out: () => void };
+  const list: Row[] = [
+    ...rows.map((x) => ({
+      key: `s${x.id}`, name: browserLabel(x.user_agent), current: !!x.current,
+      // when it was last used, where it connects from and when it expires
+      // (settingsIndex browserFacts): the address is what tells two
+      // sign-ins from the same kind of browser apart. Timestamps are each
+      // the day it was in this device's zone, not the UTC date
+      facts: browserFacts(x, (iso) => mmdd(localDayOf(iso))),
+      busy: revoke.isPending && (revoke.variables?.id === x.id
+                                 || !!revoke.variables?.all_others),
+      out: () => revoke.mutate({ id: x.id }) })),
+    ...devs.map((d) => ({
+      key: `d${d.id}`, current: false,
+      name: d.device_name || (d.platform === "ios" ? "iPhone"
+        : d.platform === "android" ? "Android phone" : "Phone"),
+      facts: [d.last_seen ? `last used ${mmdd(d.last_seen)}`
+                          : `added ${mmdd(d.created_at)}`,
+              ...(d.push === "dead" ? ["push broken (open the app)"] : [])],
+      busy: devRevoke.isPending && devRevoke.variables?.id === d.id,
+      out: () => devRevoke.mutate({ id: d.id }) })),
+  ].sort((a, b) => Number(b.current) - Number(a.current));
   return (
     <div className="card" style={{ marginTop: "1rem" }}>
-      <h2>Sessions</h2>
-      <p className="mut">Everywhere you're signed in.{" "}
+      <h2>Where you're signed in</h2>
+      <p className="mut">Every browser and phone signed in as you. Sign out
+        one you don't recognise or no longer have.{" "}
         <Link to="/help?topic=security">How this works</Link></p>
       <StaleLine query={q} />
+      {/* the phones are their own read: a failed one is not "no phones" */}
+      {devQ.data === undefined && devQ.isError && (
+        <FailedLine q={devQ} what="the phones you are signed in on" />)}
       <table>
         <tbody>
-          {rows.map((s) => (
-            <tr key={s.id}>
-              <td>{browserLabel(s.user_agent)}
-                {s.ip && <span className="mut" style={{ whiteSpace: "nowrap" }}>
-                  {" "}{s.ip}</span>}
-                {s.current && <span className="pill g" style={{ marginLeft: 6 }}>this device</span>}
+          {list.map((r) => (
+            <tr key={r.key}>
+              <td>{r.name}
+                {r.current && <span className="pill g" style={{ marginLeft: 6 }}>this browser</span>}
               </td>
               {/* each fact whole, spaced rather than dotted: in a narrow
                   cell a separator would end one line or start the next */}
               <td className="mut">
-                {/* timestamps, each the day it was in this device's zone,
-                    not the UTC date */}
-                {[`signed in ${mmdd(localDayOf(s.created_at))}`,
-                  s.last_seen ? `active ${mmdd(localDayOf(s.last_seen))}` : null,
-                  `expires ${mmdd(s.expires_at && localDayOf(s.expires_at))}`].filter(Boolean).map((t) => (
+                {r.facts.map((t) => (
                   <span key={t} style={{ display: "inline-block",
                                          whiteSpace: "nowrap",
                                          marginRight: ".7rem" }}>{t}</span>))}
               </td>
               <td style={{ textAlign: "right" }}>
-                {!s.current && (
-                  <button disabled={revoke.isPending
-                              && (revoke.variables?.id === s.id
-                                  || !!revoke.variables?.all_others)}
-                          title="Sign this session out"
+                {!r.current && (
+                  <button disabled={r.busy}
+                          title={`Sign ${r.name} out`}
                           style={{ whiteSpace: "nowrap" }}
-                          onClick={() => revoke.mutate({ id: s.id })}>
-                    {revoke.isPending && revoke.variables?.id === s.id
-                      ? "signing out…" : "sign out"}
+                          onClick={() => confirmThen("signOutOne",
+                            { name: r.name }, r.out)}>
+                    {r.busy ? "signing out…" : "Sign out"}
                   </button>
                 )}
               </td>
@@ -6336,49 +6569,15 @@ function SessionsCard() {
           ))}
         </tbody>
       </table>
-      {/* the phones are their own read: a failed one is not "no phones" */}
-      {devQ.data === undefined && devQ.isError && (
-        <FailedLine q={devQ} what="the mobile devices" />)}
-      {(devQ.data?.devices.length ?? 0) > 0 && (
-        <>
-          <h3 style={{ marginTop: "1rem" }}>Mobile devices</h3>
-          <p className="mut">Phones and tablets signed in with the Oikonome
-            app. Signing one out here makes it ask for your login again.</p>
-          <table>
-            <tbody>
-              {devQ.data!.devices.map((d) => (
-                <tr key={d.id}>
-                  <td>{d.device_name || "Mobile device"}
-                    {d.platform && <span className="mut"> · {d.platform}</span>}
-                  </td>
-                  <td className="mut">added {mmdd(d.created_at)}
-                    {d.last_seen && ` · active ${mmdd(d.last_seen)}`}
-                    {d.push === "on" && " · push on"}
-                    {d.push === "dead" && " · push broken (open the app)"}</td>
-                  <td style={{ textAlign: "right" }}>
-                    <button disabled={devRevoke.isPending
-                                && devRevoke.variables?.id === d.id}
-                            title="Sign this device out"
-                            onClick={() => devRevoke.mutate({ id: d.id })}>
-                      {devRevoke.isPending && devRevoke.variables?.id === d.id
-                        ? "signing out…" : "sign out"}
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      )}
-      {(rows.filter((s) => !s.current).length > 0
-        || (devQ.data?.devices.length ?? 0) > 0) && (
+      {list.some((r) => !r.current) && (
         <>
           {allErr && <Note tone="bad"
             onDismiss={() => setAllErr(null)}>{allErr}</Note>}
           <div style={{ display: "flex", gap: ".5rem", marginTop: ".5rem",
                         flexWrap: "wrap", alignItems: "center" }}>
             <button disabled={revoke.isPending}
-                    onClick={() => revoke.mutate({ all_others: true })}>
+                    onClick={() => confirmThen("signOutOthers", {},
+                      () => revoke.mutate({ all_others: true }))}>
               Sign out everywhere else
             </button>
           </div>
@@ -6451,7 +6650,7 @@ function HomePageCard() {
     r !== "/business" || meQ.data?.has_business);
   return (
     <div className="card">
-      <h2>Home page</h2>
+      <h2>Opens on</h2>
       <p className="mut">Where each app opens. Applied once per launch —
         the logo still goes to Today.</p>
       {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}

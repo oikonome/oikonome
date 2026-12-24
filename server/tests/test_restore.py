@@ -147,6 +147,10 @@ class RoundTripKeepsEveryColumnTests(unittest.TestCase):
     # Anything NOT here that exists on the live table must be restored.
     # tenant_id is ambient via RLS in every table: never in the ZIP.
     SKIP = {
+        "receipts": {
+            # the sending phone's id for the photo; the archive leaves it out
+            "send_id": "answers a phone's retry, says nothing of the receipt",
+        },
         "forecast_nights": {
             # the grading as of that night, computed from the kept rows
             # again when read (a restored night is graded with its own)

@@ -576,11 +576,16 @@ function IncomeSection({ range, setRange }: {
   );
 }
 
+// a role whose pay is marked but nobody holds; only an editor, who has
+// the picker beside it, is asked to pick (mobile twin in cashflow.tsx)
 const ROLE_UNSET = {
   primary: "Pay marked the primary earner's has nobody set as the primary "
-    + "earner — pick the primary earner",
-  spouse: "Pay marked the spouse's has nobody set as the spouse — pick the "
-    + "spouse",
+    + "earner",
+  spouse: "Pay marked the spouse's has nobody set as the spouse",
+} as const;
+const ROLE_UNSET_PICK = {
+  primary: " — pick the primary earner",
+  spouse: " — pick the spouse",
 } as const;
 
 /** A year's income by person: each month's income cut into the people's
@@ -676,9 +681,10 @@ function IncomeByPerson({ mayEdit }: { mayEdit: boolean }) {
           <WithheldPay series={series} year={year} holders />)}
       {(d.role_unset ?? []).map((role) => (
         <p key={role} style={{ margin: ".5rem 0 0", fontSize: ".82rem" }}>
-          {ROLE_UNSET[role]}{" "}
+          {ROLE_UNSET[role] + (mayEdit ? ROLE_UNSET_PICK[role] : ".")}{" "}
           {mayEdit && (
-            <select aria-label={ROLE_UNSET[role]} value=""
+            <select aria-label={ROLE_UNSET[role] + ROLE_UNSET_PICK[role]}
+                    value=""
                     disabled={setRole.isPending} style={{ fontSize: 12 }}
                     onChange={(e) => setRole.mutate(
                       { role, member: e.target.value })}>
@@ -712,7 +718,6 @@ function CashCosts() {
         <FailedLine q={q} what="the interest and fees paid" /></div>);
   if (!r || r.by_year.length === 0) return null;
   const ytd = r.ytd;
-  const year = r.by_year[0].year;
   // The tiles and every cell are the server's whole dollars (`shown`,
   // reporting.compute_cash_costs): a year's interest + fees − refunds give
   // its net as printed, and "vs interest earned" is earned less paid as
@@ -725,7 +730,7 @@ function CashCosts() {
         — what holding money costs you, by year</span></h2>
       <div style={{ display: "flex", gap: "1.4rem", flexWrap: "wrap",
                     alignItems: "baseline" }}>
-        <div><span className="sub">{ytd ? `${ytd.year} so far` : `${year}`}</span>
+        <div><span className="sub">{`${r.year} so far`}</span>
           <div className={`kpi sm ${net > 0 ? "neg" : net < 0 ? "pos" : ""}`}>
             {signedMoney(net, money)}</div>
           <div className="sub" style={{ fontSize: 11 }}>

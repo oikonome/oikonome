@@ -875,6 +875,31 @@ class ClosedMonths(Base):
         self.assertNotIn("..", sms)
         self.assertIn("left to spend.", sms)
 
+    def test_with_no_income_the_mails_ask_is_not_in_a_verdicts_colour(self):
+        """The ask stands where the verdict's sentence would, but it judges
+        nothing: drawn in the on-budget green (or the over red) it would
+        read as a verdict on a month nobody has measured. The subject
+        already carries a neutral mark for the same reason."""
+        import re
+        household(self.conn, income=0.0, history=False)
+        st = report.gather(self.conn, TODAY)
+        ask = st["one_number"]["headline"]
+        self.assertTrue(ask.startswith("Add your paycheck"), ask)
+        for kwargs in ({}, {"summary": True}, {"face": "light"}):
+            html = report.build(st, **kwargs)[2]
+            m = re.search(r'<span style="([^"]*)">Add your paycheck', html)
+            self.assertIsNotNone(m, kwargs)
+            self.assertNotIn("color:", m.group(1), kwargs)
+        # a month that has its income keeps the verdict's colour
+        self.conn.execute("DELETE FROM transactions")
+        household(self.conn)
+        st = report.gather(self.conn, TODAY)
+        html = report.build(st)[2]
+        m = re.search(r'<span style="([^"]*)">'
+                      + re.escape(st["one_number"]["headline"]), html)
+        self.assertIsNotNone(m)
+        self.assertIn("color:", m.group(1))
+
     def test_a_month_from_before_the_budget_shows_no_number(self):
         """A closed month no budget stood behind is read without bills: a
         one-number household must not be shown "income less $0 bills" as
@@ -1050,7 +1075,7 @@ class TheOneRowIsJudgedWhole(Base):
         self.assertNotIn("absolute", sent[0])
         self.assertEqual(sent[0]["status"]["text"], "$500 left")
         _s, plain, html = report.build(st)[:3]
-        self.assertIn("Everything else $1,500 / $2,000 — $500 left", plain)
+        self.assertIn("Everyday spending $1,500 / $2,000 — $500 left", plain)
         for text in (plain, html):
             self.assertNotIn("under pace", text)
             self.assertNotIn("over pace", text)
@@ -1072,7 +1097,7 @@ class TheOneRowIsJudgedWhole(Base):
         self.assertEqual(next(r for r in rows if r["judged"])
                          ["status"]["text"], "over by $130")
         _s, plain, html = report.build(st)[:3]
-        self.assertIn("Everything else $2,130 / $2,000 — over by $130",
+        self.assertIn("Everyday spending $2,130 / $2,000 — over by $130",
                       plain)
         self.assertNotIn("pace", plain.split("Monthly budget:")[1]
                          .split("\n\n")[0])
@@ -1081,7 +1106,7 @@ class TheOneRowIsJudgedWhole(Base):
         household(self.conn, mode="categories")
         add_txn(self.conn, TODAY.replace(day=9), 100.0, "PINE OUTFITTERS")
         rows, _total = todayview.today_map(report.gather(self.conn, TODAY))
-        self.assertTrue(any("pace" in r["status"]["text"]
+        self.assertTrue(any("plan" in r["status"]["text"]
                             for r in rows if r["judged"] and r["status"]))
 
 
@@ -1113,7 +1138,7 @@ class ADayIsOneFigure(Base):
         for summary in (False, True):
             _s, plain, html = report.build(st, summary=summary)[:3]
             for text in (plain, html):
-                self.assertNotIn("LEFT TO SPEND", text.upper())
+                self.assertNotIn("LEFT TO SPEND TODAY", text.upper())
                 self.assertNotIn("daily raised", text)
                 self.assertNotIn("daily reduced", text)
                 self.assertIn("a day for the 14 days left", text)

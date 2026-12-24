@@ -202,16 +202,35 @@ it is removed. Two bounds:
 
 * **Overshoot.** A bank refused at the cap is ledgered so it holds its
   place for `RELEASED_HOLD_DAYS` — the hold is what stops link,
-  disconnect, link again from minting a billed Item every pass. A bank a
+  disconnect, link again from passing the cap. A bank a
   several-bank session brought past the cap is not that: it was handed
   back within minutes and never synced. It is ledgered `overshoot`, which
-  the hold leaves out — at most `OVERSHOOT_FREE_PER_DAY` (2) a day per
-  household; past that a cap refusal holds its place as before, so
-  repeated sessions past the cap still run into it.
+  the hold leaves out — at most `OVERSHOOT_FREE_LIMIT` (2) per household
+  inside the hold window (`RELEASED_HOLD_DAYS`, 30 days); past that a cap refusal holds its place
+  as before, so repeated sessions past the cap still run into it.
+* **The instance's own releases.** A bank the reaper removed, one that
+  vanished at Plaid, and one released when the household's access lapsed
+  (`INSTANCE_RELEASE_REASONS`) are what the app then asks to be connected
+  again, so they hold no place — up to as many as the cap inside the hold
+  window, one full set of replacements. Past that they hold their places,
+  so lapsing and coming back repeatedly still runs into the cap.
+* **A reconnect of a bank gone at Plaid.** Until the nightly pass archives
+  it, such a connection still counts as live, and its own reconnect would
+  be refused for the place it holds. The reconnect button sends the
+  connection as `replace_item_id`, and the link settles like a relink of
+  that bank: its place counts as free, and it is released once the new link
+  of the same bank is saved. Its ledger reason is the nightly pass's own,
+  `plaid-gone`, so it is one of the instance's releases above: past a full
+  set of replacements inside the hold window, a dead bank's place no longer
+  counts as free and the reconnect is refused at the start, as it would be
+  after the nightly pass. Any other id is an ordinary add.
 * **Repeats.** The repeat limit is read before the exchange but applied
   only to a token found to be a repeat: a new bank in a session full of
-  repeats is kept. Its words say the bank is already connected and that
-  linking it again today will not help; banks refused for one reason are
+  repeats is kept. The limit is `REPEAT_LIMIT` (3) refused repeats inside
+  the hold window (`RELEASED_HOLD_DAYS`, not a rolling day: a day's window
+  would refill every morning). Past it the words say the bank is already
+  connected and that too many repeated bank links were made this month,
+  so linking it again will not help; banks refused for one reason are
   worded together ("these banks are already connected…"). Within the
   limit a repeat is ledgered `repeat` (no
   place under the cap); past it, it is still exchanged and handed back

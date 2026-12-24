@@ -402,10 +402,24 @@ def b_business_flags(h):
 
 
 def b_business_txn_class(h):
-    h.put("business_txn_class", [
+    rows = [
         {"txn_id": t, "bucket": h.rng.choice(("organizational", "operating")),
          "sched_c_line": "L8", "note": text(h.rng), "updated_at": ts(h.rng)}
-        for t in _some_txns(h, 2)])
+        for t in _some_txns(h, 2)]
+    for r in rows:
+        # stated, all principal, not said — taken from the row itself, so
+        # the tables built after this one draw what they always drew
+        r["interest_amount"] = (42.5, 0, None)[len(r["note"]) % 3]
+    h.put("business_txn_class", rows)
+
+
+def b_payee_answers(h):
+    h.put("payee_answers", [
+        {"txn_id": t, "verdict": h.rng.choice(("other", "bank")),
+         "payee_key": text(h.rng), "bank_line": text(h.rng),
+         "feed_name": text(h.rng), "rule": h.rng.choice(("hold", "repeat")),
+         "answered_at": ts(h.rng)}
+        for t in _some_txns(h, 3)])
 
 
 def b_transaction_notes(h):
@@ -1027,6 +1041,9 @@ BUILDERS = {
     "member_roles": b_member_roles,
     "person_rules": b_person_rules,
     "card_users": b_card_users,
+    # last, so the seeded values of every builder before it stay what the
+    # golden digests were written from
+    "payee_answers": b_payee_answers,
 }
 
 # Tables the export carries and the restore never loads, each with why.
@@ -1193,6 +1210,7 @@ FROZEN_IDENTITY: dict[str, tuple[str, ...]] = {
     "business_flags": ("txn_id",),
     "business_txn_class": ("txn_id",),
     "transaction_notes": ("txn_id",),
+    "payee_answers": ("txn_id",),
     "account_links": ("account_id",),
     "account_adoptions": ("account_id", "old_account_id"),
     "account_sources": ("door", "source_hmac", "account_id"),

@@ -52,14 +52,14 @@ import threading
 
 from .. import localtime
 from . import bills, budget, business_days
-from .compat import as_date
+from .compat import PLAIN_NUMBER_RE_SQL, as_date
 
 HORIZON_DAYS = 60
 # The forecast's model, kept with every night it records
 # (specs/forecast-grading.md): bumped in the same commit as any change to
 # an estimator (the pace, card timing, amounts, the band), so grading and
 # the benchmark can tell one model's misses from another's.
-FORECAST_MODEL = "w15"
+FORECAST_MODEL = "w18"
 
 log = logging.getLogger(__name__)
 
@@ -203,17 +203,17 @@ def card_balances(conn, excluded: list, *,
                   -- on it aborts this query, and with it every Today
                   -- load and nightly email for the household
                   CASE WHEN l.raw ->> 'last_statement_balance'
-                            ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                            ~ {PLAIN_NUMBER_RE_SQL}
                        THEN (l.raw ->> 'last_statement_balance')::double precision
                   END AS stmt,
                   l.raw ->> 'last_statement_issue_date' AS issued,
                   CASE WHEN l.raw ->> 'minimum_payment_amount'
-                            ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                            ~ {PLAIN_NUMBER_RE_SQL}
                        THEN (l.raw ->> 'minimum_payment_amount')::double precision
                   END AS minimum,
                   l.raw ->> 'last_payment_date' AS paid_on,
                   CASE WHEN l.raw ->> 'last_payment_amount'
-                            ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                            ~ {PLAIN_NUMBER_RE_SQL}
                        THEN (l.raw ->> 'last_payment_amount')::double precision
                   END AS paid
            FROM accounts a LEFT JOIN liabilities l ON l.account_id = a.id
@@ -1112,7 +1112,7 @@ def window_one_offs(conn, rows: list[dict], start: dt.date,
     [{txn_id, payee, amount, date}] largest first, one per merchant: the
     largest charge's id, payee and date, the purchase's total (with
     `with_parts`, also `txn_ids`: every charge of the purchase)."""
-    from . import merchant_sql
+    from . import links, merchant_sql
     if not rows or days < 1:
         return []
     # decided in whole cents: a tie (two equal rows, a row exactly half or
@@ -1163,11 +1163,13 @@ def window_one_offs(conn, rows: list[dict], start: dt.date,
                    FROM transactions
                    WHERE removed = 0 AND date < %s AND date >= %s
                      AND ROUND(amount * 100) * 3 >= %s
+                     AND NOT (account_id = ANY(%s))
                      AND (LOWER(BTRIM({merchant_sql.RAW_KEY_UNALIASED})) = %s
                           OR merchant_id = %s::uuid)""",
                 (on - dt.timedelta(days=ONE_OFF_LOOKBACK_DAYS), start,
                  on - dt.timedelta(days=ONE_OFF_HABIT_DAYS),
-                 total, m, lead.get("merchant_id"))).fetchone()
+                 total, links.shadow_ids(conn), m,
+                 lead.get("merchant_id"))).fetchone()
             half, year = habit["half"], habit["year"]
         if half >= 1 or year >= 2:
             continue
@@ -1566,6 +1568,52 @@ def _tenant(conn) -> str:
         "SELECT current_setting('app.tenant_id', true) AS t").fetchone()["t"])
 
 
+# where a request's memo keeps the ledger probe that was read before its
+# rows (_held_probe)
+_PROBE_KEY = "forecast.ledger_probe"
+
+
+def _held_probe(conn, memo: dict | None) -> str:
+    """reporting._fixed_month_probe as it read before `memo` held any
+    ledger row (hold_stamps and build ask first; a caller with a memo of
+    its own is held from its first closed month on)."""
+    from . import reporting
+    if memo is None:
+        return reporting._fixed_month_probe(conn)
+    if _PROBE_KEY not in memo:
+        memo[_PROBE_KEY] = reporting._fixed_month_probe(conn)
+    return memo[_PROBE_KEY]
+
+
+def hold_stamps(conn, cfg: dict, today: dt.date, *,
+                memo: dict | None = None) -> None:
+    """Take the stamps a build files its answers under now, for this
+    checkout. A page that reads the bills and the ledger into its memo
+    before it builds calls this first: a write another connection commits
+    in between is then under a stamp newer than this one, so what was
+    built from the older reads is never kept as the newer schedule's
+    (store_learned reads the history again; the next build's stamp
+    misses). `memo` is the request's, whose ledger rows the closed months
+    are read from: it holds the ledger probe for _closed_month_rows."""
+    _held_probe(conn, memo)
+    learned_stamp(conn, cfg, today)
+    history_stamp(conn, cfg, today)
+
+
+def _held_inputs_stamp(conn, cfg: dict) -> str:
+    """reporting._fixed_inputs_stamp, one per checkout (hold_stamps)."""
+    key = ("forecast.inputs_stamp",)
+    hit = getattr(conn, "memo_get", lambda k: None)(key)
+    if hit is not None:
+        return hit
+    from . import reporting
+    out = reporting._fixed_inputs_stamp(conn, cfg)
+    if hasattr(conn, "memo_put"):
+        conn.memo_put(key, out, *reporting._FIXED_LEDGER_TABLES,
+                      *budget._LEDGER_TABLES, "bills")
+    return out
+
+
 def learned_stamp(conn, cfg: dict, today: dt.date) -> tuple[str, str]:
     """(tenant, stamp) the learned facts are kept under: the day and a
     fingerprint of every input they read. One per checkout."""
@@ -1585,7 +1633,7 @@ def learned_stamp(conn, cfg: dict, today: dt.date) -> tuple[str, str]:
         "balance_available::text, ''), '|' ORDER BY id)), '') AS h "
         "FROM accounts").fetchone()["h"]
     stamp = hashlib.md5(
-        "|".join((today.isoformat(), reporting._fixed_inputs_stamp(conn, cfg),
+        "|".join((today.isoformat(), _held_inputs_stamp(conn, cfg),
                   reporting._fixed_month_probe(conn), liab, bals)).encode(),
         usedforsecurity=False).hexdigest()
     out = (_tenant(conn), stamp)
@@ -1685,9 +1733,15 @@ def _closed_month_rows(conn, y: int, m: int, memo: dict | None,
     into today's month matches no row dated today or later
     (month_status's rows_until), so a payment arriving today re-files none
     of its rows until tomorrow — the forecast's closed months are
-    yesterday's too."""
+    yesterday's too.
+
+    The rows come from the request's memo, which can be older than the
+    month stamps read here: when a dated write landed since the memo's
+    first read (_held_probe), the month is answered but not kept, or the
+    older rows would stand under the newer stamp."""
     from . import reporting
     cfg = budget.load_config(conn, memo=memo)
+    probe = _held_probe(conn, memo)
     stamps = reporting._fixed_month_stamps(conn)
     first = dt.date(y, m, 1)
     # the months a closed month's walk reads, as reporting defines them:
@@ -1702,7 +1756,7 @@ def _closed_month_rows(conn, y: int, m: int, memo: dict | None,
     reach_end = (budget._month_after(after.year, after.month)
                  + dt.timedelta(days=budget.PREPAY_MATCH_DAYS))
     cap = today if today is not None and reach_end > today else None
-    stamp = "|".join((reporting._fixed_inputs_stamp(conn, cfg),
+    stamp = "|".join((_held_inputs_stamp(conn, cfg),
                       reporting._fixed_month_digest(
                           stamps, reporting._fixed_month_reach(first), stop),
                       f"until:{cap}"))
@@ -1714,6 +1768,8 @@ def _closed_month_rows(conn, y: int, m: int, memo: dict | None,
     ms = budget.month_status(conn, dt.date(y, m, calendar.monthrange(y, m)[1]),
                              closed=True, memo=memo, rows_until=cap)
     rows = [r for k in ("food", "other") for r in ms["buckets"][k]["rows"]]
+    if reporting._fixed_month_probe(conn) != probe:
+        return rows
     # only the months a build can read are kept: the newest
     # CLOSED_KEPT_MONTHS of the household's
     kept = dict(months)
@@ -1923,7 +1979,7 @@ def habit_lookup(conn, since: dt.date, until: dt.date):
     one per merchant per window: every live charge dated [since, until),
     by its merchant and by its raw descriptor key — the same rows the
     one-off rule's own statement counts."""
-    from . import merchant_sql
+    from . import links, merchant_sql
     by: dict[str, list[tuple[dt.date, int, str]]] = {}
     for r in conn.execute(
             f"""SELECT id, date, ROUND(amount * 100) AS c,
@@ -1932,7 +1988,9 @@ def habit_lookup(conn, since: dt.date, until: dt.date):
                  FROM transactions
                 WHERE removed = 0 AND amount > 0
                   AND date >= %s AND date < %s
-                ORDER BY date, id""", (since, until)).fetchall():
+                  AND NOT (account_id = ANY(%s))
+                ORDER BY date, id""",
+            (since, until, links.shadow_ids(conn))).fetchall():
         row = (as_date(r["date"]), int(r["c"]), r["id"])
         by.setdefault("k:" + (r["k"] or ""), []).append(row)
         if r["mid"]:
@@ -2206,7 +2264,10 @@ def bill_payments(conn, today: dt.date, bills_: list, lookback_days: int,
     newest first: {payee: [(date, amount, account id)]}. A payment matches
     by the bill's own matcher (its merchant identity, else its words) and,
     for an occurrence bill, inside its amount bands; an envelope (no
-    bands) by its matcher alone."""
+    bands) by its matcher alone. A hidden account's rows and a linked
+    account's second copy (links.shadow_ids) are no payments: the copy
+    carries the serving account's rows a second time."""
+    from . import links
     key = ("forecast.bill_payments", today, lookback_days,
            tuple(sorted(str(b["payee"]) for b in bills_)))
     if memo is not None and key in memo:
@@ -2221,7 +2282,9 @@ def bill_payments(conn, today: dt.date, bills_: list, lookback_days: int,
              FROM transactions t
             WHERE t.removed = 0 AND t.amount > 0
               AND t.date >= %s AND t.date < %s
-            ORDER BY t.date DESC, t.id DESC""", (since, today)).fetchall()
+              AND NOT (t.account_id = ANY(%s))
+            ORDER BY t.date DESC, t.id DESC""",
+        (since, today, links.shadow_ids(conn))).fetchall()
     # each row's words once, and an index of the rows by merchant and by
     # word: a bill with an identity reads only its merchants' rows, a bill
     # matched by words only the rows carrying one of its words; a phrase
@@ -2635,6 +2698,342 @@ def autopaid_statements(conn, card: dict, issued: dt.date, due: dt.date,
     return paid, judged, full
 
 
+def carried_months(first: dt.date | None,
+                   today: dt.date) -> list[tuple[int, int]]:
+    """The calendar months a carried card's habit is read over: the last
+    CARRIED_PAYMENT_MONTHS whole ones since `first`, the card's first
+    ledger row; with no whole month yet, the months it was seen in."""
+    back = [_month_back(today.year, today.month, k)
+            for k in range(1, CARRIED_PAYMENT_MONTHS + 1)]
+    if first is None:
+        return back
+    return ([m for m in back if dt.date(*m, 1) >= first]
+            or [m for m in back if m >= (first.year, first.month)]
+            or back)
+
+
+def carried_payment(by_month: dict[tuple[int, int], float],
+                    first: dt.date | None, today: dt.date) -> float:
+    """What a carried card has been paying a month: the median of its last
+    CARRIED_PAYMENT_MONTHS calendar months' payments (`by_month`), a month
+    without one counting as $0 — over the whole months since `first`, the
+    card's first ledger row. A month before the card was on the ledger is
+    no data, not a month nothing was paid. With no whole month yet, the
+    months it was seen in (carried_months)."""
+    return statistics.median(by_month.get(m, 0.0)
+                             for m in carried_months(first, today))
+
+
+def _month_turn(days: list[int]) -> int | None:
+    """Where the circle of the month's days is cut, at the widest gap
+    between `days`: the first day that belongs before the month's turn,
+    None when the widest gap is the turn itself (it wins a tie)."""
+    xs = sorted(set(days))
+    gap, start = xs[0] + 31 - xs[-1], None
+    for a, b in zip(xs, xs[1:]):
+        if b - a > gap:
+            gap, start = b - a, b
+    return start
+
+
+def usual_day(days: list[int]) -> int:
+    """The usual day of the month of payments made on `days`: their median,
+    read around the month's turn. The month is a circle (the 31st is a day
+    before the 1st), so it is cut at the widest gap between the days: a
+    card paid on the 30th, the 31st and the 1st is paid at the turn, never
+    mid-month. Days that do not straddle the turn read as their plain
+    median."""
+    turn = _month_turn(days)
+    mid = math.floor(statistics.median(
+        d - 31 if turn is not None and d >= turn else d for d in days))
+    return mid if mid >= 1 else mid + 31
+
+
+# a payment belongs to the usual day it is nearest to, at most this many
+# days before it
+CARRIED_AHEAD_DAYS = 15
+# a day of the month is a card's own usual day when at least this share of
+# its months had a payment within this many days of it (a weekend's reach)
+CARRIED_DAY_SHARE = 0.75
+CARRIED_DAY_REACH = 2
+# a card paid once a month has moved its day when its last two payments
+# came this far from the old one and this near each other
+CARRIED_MOVED_DAYS = 8
+CARRIED_MOVED_NEAR = 3
+
+
+def _moved_day(day: int, paid: list[dt.date]) -> int | None:
+    """The new day of a card usually paid on `day` whose last two payments
+    (`paid`, days in order), in two different months, agree on another one;
+    None while they do not. The median of six months would follow a moved
+    due date only after three."""
+    def apart(a: int, b: int) -> int:
+        return min(abs(a - b), 31 - abs(a - b))
+    if len(paid) < 2:
+        return None
+    a, b = paid[-2:]
+    if ((b - a).days <= CARRIED_AHEAD_DAYS
+            or apart(a.day, b.day) > CARRIED_MOVED_NEAR
+            or min(apart(a.day, day),
+                   apart(b.day, day)) < CARRIED_MOVED_DAYS):
+        return None
+    return usual_day([a.day, b.day])
+
+
+def carried_days(payments: list[tuple[dt.date, float]], usual: float,
+                 first: dt.date | None, today: dt.date
+                 ) -> list[tuple[int, float]]:
+    """The usual days of the month a carried card is paid on and what each
+    takes: [(day of the month, dollars)], the dollars adding up to `usual`,
+    what it pays a month. A day of 0 or less is before the month's turn
+    (0 is the 31st of the month before).
+
+    As many days as the median month has payments, half of the months being
+    enough: a payment made in fewer is not expected. One a month: the usual
+    day (usual_day), or the one it moved to (_moved_day). More: each is a
+    payment of its own, never one sum on their middle day, which would put
+    a whole month's payments inside a stretch that holds half of them, or
+    none. First the days most months were paid on (CARRIED_DAY_SHARE), the
+    steadiest first, so an autopay keeps its day beside hand payments that
+    wander; then the payments left, in their order in the month."""
+    if not payments:
+        return []
+    whole = set(carried_months(first, today))
+    counts: dict[tuple, float] = {}
+    for d in {d for d, _a in payments}:
+        counts[(d.year, d.month)] = counts.get((d.year, d.month), 0) + 1
+    n = max(1, math.ceil(carried_payment(counts, first, today)))
+    mine = ([p for p in payments if (p[0].year, p[0].month) in whole]
+            or payments)
+    one = usual_day([d.day for d, _a in mine])
+    if n == 1:
+        paid = sorted({d for d, _a in payments})
+        return [(_moved_day(one, paid) or one, usual)]
+    # the month cut at its widest gap, as usual_day cuts it
+    turn = _month_turn([d.day for d, _a in mine])
+    months: dict[tuple, dict[int, float]] = {}
+    for d, a in mine:
+        key, day = (d.year, d.month), d.day
+        if turn is not None and day >= turn:
+            key, day = _month_back(d.year, d.month, -1), day - 31
+        m = months.setdefault(key, {})
+        m[day] = m.get(day, 0.0) + a
+    need = CARRIED_DAY_SHARE * len(months)
+    taken: list[list[tuple[int, float]]] = []
+    while len(taken) < n:
+        best = None
+        for x in sorted({x for m in months.values() for x in m}):
+            hit = {k: min(m, key=lambda y: (abs(y - x), -m[y], y))
+                   for k, m in months.items() if m}
+            hit = {k: y for k, y in hit.items()
+                   if abs(y - x) <= CARRIED_DAY_REACH}
+            score = (len(hit), -sum(abs(y - x) for y in hit.values()))
+            if len(hit) >= need and (best is None or score > best[0]):
+                best = (score, hit)
+        if best is None:
+            break
+        taken.append([(y, months[k].pop(y)) for k, y in best[1].items()])
+    left = n - len(taken)
+    if left:
+        rest: list[list[tuple[int, float]]] = [[] for _ in range(left)]
+        for m in months.values():
+            big = sorted(sorted(m, key=lambda y: (-m[y], y))[:left])
+            if len(big) == left:
+                for i, y in enumerate(big):
+                    rest[i].append((y, m[y]))
+        taken += [r for r in rest if r]
+    out = sorted((math.floor(statistics.median(y for y, _a in t)),
+                  statistics.median(a for _y, a in t)) for t in taken)
+    total = sum(a for _d, a in out)
+    if total <= 0:
+        return [(one, usual)]
+    return [(d, usual * a / total) for d, a in out]
+
+
+def carried_calendar(days: list[tuple[int, float]], since: dt.date,
+                     end: dt.date
+                     ) -> list[tuple[dt.date, float, tuple[int, int]]]:
+    """The usual days (`days`, carried_days) on the calendar from the month
+    before `since` through the first ones after `end`: [(date, dollars, the
+    month it is a payment of)], a day past a month's length cut to it."""
+    out: dict[tuple[dt.date, tuple[int, int]], float] = {}
+    y, m = _month_back(since.year, since.month, 1)
+    while dt.date(y, m, 1) <= end + dt.timedelta(days=62):
+        for day, amt in days:
+            yy, mm = (y, m) if day >= 1 else _month_back(y, m, 1)
+            on = dt.date(yy, mm, min(day if day >= 1 else day + 31,
+                                     calendar.monthrange(yy, mm)[1]))
+            out[(on, (y, m))] = out.get((on, (y, m)), 0.0) + amt
+        y, m = _month_back(y, m, -1)
+    return [(on, amt, of) for (on, of), amt in sorted(out.items())]
+
+
+def _nearest_usual_day(cal: list[tuple[dt.date, float, tuple[int, int]]],
+                       d: dt.date) -> int:
+    """Which usual day of `cal` (carried_calendar) a payment made on `d`
+    is for: the nearest, never one CARRIED_AHEAD_DAYS or more ahead."""
+    for i, (a, b) in enumerate(zip(cal, cal[1:])):
+        half = ((b[0] - a[0]).days + 1) // 2
+        if (b[0] - d).days >= min(CARRIED_AHEAD_DAYS, half):
+            return i
+    return len(cal) - 1
+
+
+def carried_early_extra(payments: list[tuple[dt.date, float]],
+                        days: list[tuple[int, float]],
+                        today: dt.date) -> bool:
+    """Whether a payment made early on this card is an extra one, its
+    usual day's payment still to come: in the months the habit is read over
+    (CARRIED_PAYMENT_MONTHS, and this one) a usual day had both an early
+    payment, more than CARRIED_DAY_REACH days ahead of it, and one on the
+    day itself, a weekend's landing allowed. An autopay takes its amount
+    whatever was paid by hand before it. Only for a card with one usual
+    day: with several, each payment already has a day of its own."""
+    if len(days) != 1 or not payments:
+        return False
+    since = dt.date(*_month_back(today.year, today.month,
+                                 CARRIED_PAYMENT_MONTHS), 1)
+    cal = carried_calendar(days, since, today)
+    early, on_day = set(), set()
+    for d, _a in payments:
+        if d < since:
+            continue
+        i = _nearest_usual_day(cal, d)
+        ahead = (cal[i][0] - d).days
+        if ahead > CARRIED_DAY_REACH:
+            early.add(i)
+        elif ahead >= -(CARRIED_DAY_REACH + 2):
+            on_day.add(i)
+    return bool(early & on_day)
+
+
+def carried_to_come(payments: list[tuple[dt.date, float, bool]],
+                    days: list[tuple[int, float]], today: dt.date,
+                    end: dt.date, *, early_extra: bool = False
+                    ) -> list[tuple[dt.date, float]]:
+    """What a carried card's usual payments (`days`, carried_days) still
+    take from checking through `end`: [(day, dollars)], days before
+    weekends move them. The one rule (specs/today-figures.md, "Each card is
+    paid its own way"):
+
+    - each payment (day, dollars, did it clear the balance) is for the
+      usual day it is nearest to, so the month's turn is no edge;
+    - a usual day takes its amount less what was paid for it, never below
+      $0: what was paid beyond it is extra, and leaves the next one whole;
+    - a month paid its whole usual amount, or a payment that cleared the
+      balance, settles every usual day of that month;
+    - a usual day that is today or has passed is still expected tomorrow
+      while a payment made then would be for it. One payment settles it,
+      whatever its size: a smaller payment than usual is no debt;
+    - `early_extra` (carried_early_extra): the card's early payments come
+      beside the usual one, so one settles nothing unless it cleared the
+      balance."""
+    tomorrow = today + dt.timedelta(days=1)
+    cal = carried_calendar(
+        days, min([today, *(p[0] for p in payments)]), end)
+    usual = sum(a for _d, a in days)
+
+    got: dict[int, float] = {}
+    month: dict[tuple[int, int], float] = {}
+    cleared: set[tuple[int, int]] = set()
+    for d, a, clear in payments:
+        i = _nearest_usual_day(cal, d)
+        if (early_extra and not clear
+                and (cal[i][0] - d).days > CARRIED_DAY_REACH):
+            continue
+        got[i] = got.get(i, 0.0) + a
+        month[cal[i][2]] = month.get(cal[i][2], 0.0) + a
+        if clear:
+            cleared.add(cal[i][2])
+    now = _nearest_usual_day(cal, tomorrow)
+    out = []
+    for i, (on, amt, of) in enumerate(cal):
+        if of in cleared or month.get(of, 0.0) >= usual - 0.005:
+            continue
+        if on > today:
+            if on <= end:
+                out.append((on, amt - got.get(i, 0.0)))
+        elif i == now and i not in got:
+            out.append((tomorrow, amt))
+    return [(d, round(a, 2)) for d, a in out if a > 0.005]
+
+
+def carried_payments_made(conn, cfg: dict, cards: list[dict], ids: list[str],
+                          today: dt.date
+                          ) -> dict[str, list[tuple[dt.date, float, bool]]]:
+    """The payments already made on the carried cards `ids`, today's
+    included, as carried_to_come reads them: {card id: [(day, dollars, did
+    it clear the balance)]}, over the days its two usual days reach back.
+    `cards` are today's balances (card_balances).
+
+    A payment is a posted payment credit on the card; the debit it still
+    owes checking is an event of its own (payments_on_their_way). Money
+    can also be out of checking before the card shows it: a checking-side
+    leg inside the walked balance that no posted credit pairs with is a
+    payment on the card whose pending credit it pairs with, or else, when
+    the feed marks it as a card payment, on the one card its name names
+    (a plain transfer's name may name the card's bank and mean its
+    savings). A pending credit with no such leg has left
+    checking nowhere, so it is no payment yet: the walk still takes it."""
+    out: dict[str, list[tuple[dt.date, float, bool]]] = {c: [] for c in ids}
+    if not ids:
+        return out
+    from . import reporting
+    since = today - dt.timedelta(days=31 + CARRIED_AHEAD_DAYS)
+    reach = dt.timedelta(days=reporting.CARD_SETTLE_DAYS)
+    credits = reporting.card_credit_inflows(conn, since - reach, today)
+    made = [(c["account_id"], as_date(c["date"]), float(c["amount"]), 0.0)
+            for c in credits if not c["pending"]]
+    unpaired = [c for c in credits if not c["pending"]]
+    waiting = [c for c in credits if c["pending"]]
+    landed = budget._pending_landed(conn, cfg)
+    loose = []
+    pay_rows, xfer_rows = reporting.card_settlement_legs(
+        conn, since, today + dt.timedelta(days=1))
+    marked = {r["id"] for r in pay_rows}
+    for r in [*pay_rows, *xfer_rows]:
+        if r["pending"] and not landed(r):
+            continue
+        if reporting.claim_card_settlement(unpaired, r["date"],
+                                           float(r["amount"])) is None:
+            loose.append(r)
+    if loose:
+        text = {r["id"]: f'{r["name"]} {r["merchant"]}' for r in conn.execute(
+            """SELECT id, COALESCE(name, '') AS name,
+                      COALESCE(merchant_name, '') AS merchant
+                 FROM transactions WHERE id = ANY(%s) ORDER BY id""",
+            ([r["id"] for r in loose],)).fetchall()}
+        names = _card_names(conn, {c["id"] for c in cards})
+        for r in loose:
+            on, amt = as_date(r["date"]), float(r["amount"])
+            was = list(waiting)
+            i = reporting.claim_card_settlement(waiting, on, amt)
+            named = ([was[i]["account_id"]] if i is not None else
+                     [cid for cid in sorted(names)
+                      if r["id"] in marked
+                      and _names_card(text[r["id"]], names[cid])])
+            if len(named) == 1:
+                # not in the card's balance yet
+                made.append((named[0], on, amt, amt))
+    posted = {c["id"]: float(c["posted"]) for c in cards}
+    rows: dict[str, list[tuple[dt.date, float]]] = {}
+    for r in conn.execute(
+            "SELECT account_id, date, SUM(amount) AS s FROM transactions "
+            "WHERE removed = 0 AND COALESCE(pending, 0) = 0 "
+            "AND account_id = ANY(%s) AND date > %s AND date <= %s "
+            "GROUP BY account_id, date ORDER BY account_id, date",
+            (sorted(ids), since - reach, today)).fetchall():
+        rows.setdefault(r["account_id"], []).append(
+            (as_date(r["date"]), float(r["s"])))
+    for cid, on, amt, not_in in made:
+        if cid in out:
+            # the balance the day's end left on the card
+            after = (posted.get(cid, 0.0) - not_in
+                     - sum(x for d, x in rows.get(cid, []) if d > on))
+            out[cid].append((on, amt, after <= 1.0))
+    return {k: sorted(v) for k, v in out.items()}
+
+
 def card_timing(conn, cards: list[dict], today: dt.date, *,
                 habit: dict | None = None) -> dict[str, dict]:
     """Each walked card's timing — {card id: {name, issued, due, lag,
@@ -2652,19 +3051,24 @@ def card_timing(conn, cards: list[dict], today: dt.date, *,
       with payments covering CARD_PAYDOWN_SHARE of its charges;
     - "carried": a measured lag, but a longer one or payments short of
       that share — the balance is carried, and the walk pays what the
-      household has been paying (`payment`, `payment_day`);
+      household has been paying (`payment` a month, on its usual days,
+      `payment_days`) where it is still to come (carried_to_come);
     - "statement": a cycle and no other evidence; "charge": neither.
     The cycle is card_cycle's. The decision is a function of the ledger
     and the day alone: no memory of an earlier day's mode (two workers, a
     restart and a rebuild after a write decide alike)."""
     from . import reporting
     since = today - dt.timedelta(days=31 * CARRIED_PAYMENT_MONTHS)
+    # a carried card's payment is read over whole calendar months, and
+    # late in a month `since` falls inside the first of them
+    months_since = min(since, dt.date(*_month_back(
+        today.year, today.month, CARRIED_PAYMENT_MONTHS), 1))
     # the ledger as it stood at the end of yesterday: credits through
     # yesterday, balances (`cards[*].posted`) as of then
     yesterday = today - dt.timedelta(days=1)
-    credits = [p for p in reporting.card_credit_inflows(conn, since,
-                                                        yesterday)
-               if not p["pending"]]
+    month_credits = [p for p in reporting.card_credit_inflows(
+        conn, months_since, yesterday) if not p["pending"]]
+    credits = [p for p in month_credits if as_date(p["date"]) >= since]
     payments = [p for p in credits
                 if as_date(p["date"]) >= today - dt.timedelta(
                     days=CARD_LAG_DAYS)]
@@ -2691,7 +3095,8 @@ def card_timing(conn, cards: list[dict], today: dt.date, *,
                             "stmt_lag": ((due - issued).days + 15)
                             if due is not None else None,
                             "autopaid": 0, "judged": 0, "payday_share": 0.0,
-                            "payment": None, "payment_day": None,
+                            "payment": None, "payment_days": None,
+                            "early_extra": False,
                             "gap": None, "last_paid": None}
             continue
         lag = _card_lag(conn, c, today, payments)
@@ -2730,28 +3135,35 @@ def card_timing(conn, cards: list[dict], today: dt.date, *,
         paid_days = sorted({as_date(p["date"]) for p in mine})
         # read from what the card does now when that changed (habit_gap)
         card_gap = habit_gap(paid_days, today, ROUND_GAP_MIN_PAYMENTS - 1)
-        pay_amt = pay_day = None
+        pay_amt = pay_days = None
+        early_extra = False
         if mode == "carried":
             by_month: dict[tuple, float] = {}
-            days_: list[int] = []
-            for p in mine:
+            paid_on: list[tuple[dt.date, float]] = []
+            for p in month_credits:
+                if p["account_id"] != c["id"]:
+                    continue
                 d = as_date(p["date"])
                 by_month[(d.year, d.month)] = by_month.get(
                     (d.year, d.month), 0.0) + float(p["amount"])
-                days_.append(d.day)
-            months = [by_month.get(_month_back(today.year, today.month, k),
-                                   0.0) for k in range(1, 7)]
-            pay_amt = round(max(statistics.median(months),
+                paid_on.append((d, float(p["amount"])))
+            first = conn.execute(
+                "SELECT MIN(date) AS d FROM transactions WHERE removed = 0 "
+                "AND account_id = %s", (c["id"],)).fetchone()["d"]
+            first = as_date(first) if first else None
+            pay_amt = round(max(carried_payment(by_month, first, today),
                                 float(c.get("minimum") or 0.0)), 2)
-            pay_day = int(statistics.median(days_)) if days_ else (
-                due.day if due else today.day)
+            pay_days = (carried_days(paid_on, pay_amt, first, today)
+                        or [(due.day if due else today.day, pay_amt)])
+            early_extra = carried_early_extra(paid_on, pay_days, today)
         out[c["id"]] = {"name": c["name"], "issued": issued if due else None,
                         "due": due, "lag": lag, "mode": mode,
                         "stmt_lag": stmt_lag, "autopaid": autopaid,
                         "judged": judged,
                         "payday_share": (round(near / total, 3)
                                          if total > 0 else 0.0),
-                        "payment": pay_amt, "payment_day": pay_day,
+                        "payment": pay_amt, "payment_days": pay_days,
+                        "early_extra": early_extra,
                         "gap": card_gap,
                         "last_paid": paid_days[-1] if paid_days else None}
     return out
@@ -4186,12 +4598,21 @@ BONUS_MOVED_DAYS = 10
 # a bonus's arrivals swing this far around its usual size
 BONUS_SIZE_BAND = 0.5
 BONUS_CHECK_RECENT = 3
+# the checks a check is measured against are its size only when each sits
+# this close to their median: a check that moves with the month
+# (commission, hours) has no size of its own for a bonus to sit on top of
+BONUS_STEADY_SHARE = 0.10
 # how far back the arrival test and "why it missed" read a paycheck payer's
 # deposits to tell the regular check from the bonus: three monthly checks
 # before the earliest one in question (check_overages sizes a check by the
 # checks before it)
 BONUS_ARRIVAL_CONTEXT_DAYS = 105
 BONUS_SUFFIX = " (estimate, half the usual)"
+# what a seasonal bill's and a pattern paycheck's label says after the
+# payee, and every such ending: forecast_score._payee_of takes one off
+SEASONAL_SUFFIX = " (estimate)"
+PATTERN_SUFFIX = " (estimate, from last year's pattern)"
+ESTIMATE_SUFFIXES = (SEASONAL_SUFFIX, PATTERN_SUFFIX, BONUS_SUFFIX)
 # a bonus whose day passed without it is said for this many days
 BONUS_MISSED_SAY_DAYS = 14
 # a deposit from the payer this many days before its usual date, or one
@@ -4210,8 +4631,11 @@ def check_overages(checks: list[dict], payday_of: dict[str, dt.date],
 
     In date order, a check is measured against the median of the (up to
     BONUS_CHECK_RECENT) checks before it that carried nothing beyond —
-    at least two of them, else it is not judged — so a quarter's big check
-    never raises the size the next quarter is measured against. It
+    at least two of them, each within BONUS_STEADY_SHARE of that median
+    or past the line below (an earlier quarter's check read too early to
+    be judged), else it is not judged: a check that varies has no size to
+    be above — so a quarter's big check never raises the size the next
+    quarter is measured against. It
     carries `amount - size` when it is more than BONUS_APART_FROM_CHECK
     above that size and the difference is at least BONUS_MIN, unless
     - the check before it or after it is up there too (a raise: the new
@@ -4219,14 +4643,36 @@ def check_overages(checks: list[dict], payday_of: dict[str, dt.date],
     - a scheduled payday next to it went without its check (a catch-up
       paying two periods at once, or the last check of a job that ended
       carrying a payout)."""
+    return _overages(checks, payday_of, paydays, has_check, steady=True)
+
+
+def next_check_overages(checks: list[dict]) -> dict[str, float]:
+    """check_overages without the steadiness test, every payday taken to
+    have had its check: the part of each check beyond the plain checks
+    before it, to size the NEXT regular check (budget.
+    regular_check_amount). A check that varies has no bonus a quarter
+    could repeat, but its strong check is still not the size of the one
+    after it."""
+    return _overages(checks, {c["id"]: c["date"] for c in checks}, [],
+                     lambda _d: True, steady=False)
+
+
+def _overages(checks, payday_of, paydays, has_check, *,
+              steady: bool) -> dict[str, float]:
+    """check_overages' rule; `steady` false skips the steadiness test."""
     out: dict[str, float] = {}
     plain: list[float] = []
     xs = sorted(checks, key=lambda x: (x["date"], x["id"]))
     for i, x in enumerate(xs):
         prior = plain[-BONUS_CHECK_RECENT:]
-        if len(prior) >= 2:
-            size = statistics.median(prior)
-            line = (1 + BONUS_APART_FROM_CHECK) * size
+        size = statistics.median(prior) if len(prior) >= 2 else None
+        line = (1 + BONUS_APART_FROM_CHECK) * size if size else 0.0
+        # steady: every one of them near the size, but for one above the
+        # line (a check too early in what was read to be judged, carrying
+        # its own quarter's bonus)
+        if size is not None and (not steady or all(
+                abs(c - size) <= BONUS_STEADY_SHARE * size or c > line
+                for c in prior)):
             raised = ((i > 0 and xs[i - 1]["amount"] > line)
                       or (i + 1 < len(xs) and xs[i + 1]["amount"] > line))
             if (x["amount"] > line and not raised
@@ -4520,6 +4966,7 @@ def build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
     # window for all of them: reporting.month_deposit_rows)
     memo = {} if memo is None else memo
     memo.setdefault("forecast.as_of", day)
+    _held_probe(conn, memo)
     out = _build(conn, day, days, memo=memo)
     _BUILT.put(tid, (key, out, now + BUILT_TTL_S))
     # what this build had to learn is stored for every worker and the
@@ -4671,7 +5118,7 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
                     hand_set=bills.in_manual_grace(
                         raws.get(o["payee"], {}), today))
                 if est:
-                    planned, label = amt, f"{o['payee']} (estimate)"
+                    planned, label = amt, o["payee"] + SEASONAL_SUFFIX
                     estimated.add(label)
             occs2.append(dict(o, planned=planned, label=label))
         bill_occs = occs2
@@ -4799,8 +5246,7 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
             amt, est = paycheck_pattern_amount(
                 amounts[payee], claims.get(payee) or [], p["occ"]["due"],
                 today)
-        label = (f"{payee} (estimate, from last year's pattern)" if est
-                 else payee)
+        label = payee + PATTERN_SUFFIX if est else payee
         if est:
             estimated.add(label)
         events.append((day, amt, label))
@@ -4977,12 +5423,18 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
                 continue
             current = (y, m) == (today.year, today.month)
             room = cur_surplus if current else std_surplus
+            # what each goal already received this month left its plan AND
+            # the month's surplus, which every goal shares
+            swept = [max(0.0, _savings.posted_for_plan(
+                conn, cfg, g, since=first, memo=memo))
+                if current and not _savings.is_plan_only(g) else 0.0
+                for g in _sweep_goals]
+            room = max(0.0, room - sum(swept) - (
+                _savings.beyond_fixed_plans(conn, cfg, since=first, memo=memo)
+                if current else 0.0))
             wants: list[tuple[str, float]] = []
-            for g in _sweep_goals:
-                plan = float(g.get("monthly_plan") or 0)
-                if current and not _savings.is_plan_only(g):
-                    plan -= max(0.0, _savings.posted_for_plan(
-                        conn, cfg, g, since=first, memo=memo))
+            for g, got in zip(_sweep_goals, swept):
+                plan = float(g.get("monthly_plan") or 0) - got
                 take = round(min(max(0.0, plan), room), 2)
                 if take > 0.005:
                     room -= take
@@ -5210,6 +5662,10 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
     from . import reporting as _rep
     paid_today = {p["account_id"] for p in _rep.card_credit_inflows(
         conn, today, today) if not p["pending"]}
+    # ...and the carried cards' payments already made
+    carried_made = carried_payments_made(
+        conn, cfg, all_cards, [cid for cid, t in timing.items()
+                               if t["mode"] == "carried"], today)
     bill_dicts = {id(o["occ"]["bill"]): o["occ"]["bill"] for o in bill_occs}
     paid_all = bills_paid([])
     pay = learned(
@@ -5395,6 +5851,30 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
                 charge(cid, d, byd.get(d, 0.0))
         for o in card_bills:
             charge(pay[o["payee"]], o["due"], o["planned"])
+        # a carried balance: what the household has been paying, monthly on
+        # its usual day, while the balance lasts; the rest stays on the card.
+        # Placed before the payday rounds: a round is affordable only with
+        # these payments counted
+        for cid in {e[0] for e in carry}:
+            t = timing[cid]
+            mine = [e for e in carry if e[0] == cid]
+            left = 0.0
+            # paying every card today clears this one's balance today
+            made = ([(today, t["payment"] or 0.0, True)] if payoff
+                    else carried_made.get(cid, []))
+            to_come = carried_to_come(made, t["payment_days"] or [],
+                                      today, end,
+                                      early_extra=t["early_extra"])
+            for on, amt in to_come:
+                day = bill_landing(on)
+                if day > end:
+                    break
+                owed = sum(e[2] for e in mine if e[1] <= day) - left
+                take = round(min(amt, max(owed, 0.0)), 2)
+                if take > 0.005:
+                    leave(cid, day, take, True, kind="carried")
+                    left += take
+            stays[cid] = sum(e[2] for e in mine) - left
         paid_rounds: list[dt.date] = []
         round_cards: dict[dt.date, list[str]] = {}
         # each payday's decision, for tests and read-only probes
@@ -5410,8 +5890,8 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
             # checking as the walk will see it: the month-start bank
             # transfers (bank_takes), its own events, its share of the
             # spending and envelopes, and every card payment already
-            # placed (the other cards' statements and lags, the pay-today
-            # payoff)
+            # placed (the other cards' statements and lags, the carried
+            # cards' usual payments, the pay-today payoff)
             placed = dict(out_by_day)
             bal = checking_bal
             later = sorted(p for p in paydays if p > today)
@@ -5525,28 +6005,6 @@ def _build(conn, today: dt.date | None = None, days: int = HORIZON_DAYS,
                 if e[2] > 0:
                     # its due date is past the chart's end
                     leave(e[0], e[3], e[2], True)
-        # a carried balance: what the household has been paying, monthly on
-        # its usual day, while the balance lasts; the rest stays on the card
-        for cid in {e[0] for e in carry}:
-            t = timing[cid]
-            mine = [e for e in carry if e[0] == cid]
-            left = 0.0
-            y, mth = today.year, today.month
-            while True:
-                pd_ = dt.date(y, mth, min(t["payment_day"] or 1,
-                                          calendar.monthrange(y, mth)[1]))
-                y, mth = (y, mth + 1) if mth < 12 else (y + 1, 1)
-                day = max(bill_landing(pd_), today + dt.timedelta(days=1))
-                if pd_ <= today:
-                    continue
-                if day > end:
-                    break
-                owed = sum(e[2] for e in mine if e[1] <= day) - left
-                take = round(min(t["payment"] or 0.0, max(owed, 0.0)), 2)
-                if take > 0.005:
-                    leave(cid, day, take, True, kind="carried")
-                    left += take
-            stays[cid] = sum(e[2] for e in mine) - left
         w = walk(rate * share_ck, start_val=checking_bal, extra=out_by_day,
                  dated=ck_by_day, env=env_ck, shown_rate=rate)
         # the payday rounds this walk paid (rounds=None: decided here)

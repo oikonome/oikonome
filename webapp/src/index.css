@@ -244,6 +244,9 @@ h2{font-size:1.05rem;margin:1.4rem 0 .6rem;letter-spacing:-.01em}
   font-variant-numeric:tabular-nums;line-height:1.2}
 /* ==== Today hero: verdict sentence, the
    left-to-spend-today tiles with per-tile daily notes, merchant chips ==== */
+/* how the month is going, in one sentence, under the day's number */
+.hero-sentence{display:block;margin-top:.35rem;font-size:15px;font-weight:600;
+  line-height:1.4;text-decoration:none}
 .hero-verdict{display:flex;align-items:baseline;gap:.65rem;flex-wrap:wrap}
 .hv-state{font-size:21px;font-weight:800;letter-spacing:-.01em}
 .hv-delta{font-size:15px;font-variant-numeric:tabular-nums}
@@ -1676,6 +1679,8 @@ h2.ssec{margin:0 0 .2rem;padding-left:.55rem;border-left:3px solid var(--blue);
   display:inline-block}
 .wiz i.on{background:var(--blue)}
 .wiz i.done{background:var(--green)}
+/* walked past with "Skip this step": a hollow ring, not a finished dot */
+.wiz i.skipped{background:transparent;box-shadow:inset 0 0 0 1.5px var(--mut)}
 .wiz-dots{display:inline-flex;gap:.4rem;align-items:center}
 .wiz-where{margin-left:.4rem}
 .wiz-later{margin-left:auto}
@@ -1956,6 +1961,9 @@ main:focus{outline:none}
 .needsrow.info{border-left-color:var(--blue)}
 .needsrow.good{border-left-color:var(--green)}
 .needsrow.setup{border-left-color:var(--blue)}
+/* a row that opens a page (Today's Savings goals / Monthly budget / Cash
+   timeline): the same slim line, with no severity on its edge */
+.needsrow.plain{border-left:1px solid var(--line)}
 .needsrow-msg{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap;color:var(--mut)}
 .needsrow-go{flex-shrink:0;color:var(--blue);font-size:16px}
@@ -2024,3 +2032,43 @@ button:where(.as-link){font:inherit;background:none;border:none;padding:0;
 button:where(.as-link):where(:not(:disabled)):hover{background:none;
   text-decoration-color:var(--ink)}
 button:where(.as-link):where(:not(:disabled)):active{transform:none}
+
+/* the page while the server restarts (RestartPage in App.tsx) */
+.restart{position:fixed;inset:0;z-index:9999;background:var(--bg);overflow:auto;display:flex;flex-direction:column}
+.restart-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 28px}
+.restart-brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:20px}
+.restart-pill{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.restart-dot{width:8px;height:8px;border-radius:50%;background:var(--blue);animation:restart-pulse 1.4s ease-in-out infinite}
+@keyframes restart-pulse{0%,100%{opacity:.35}50%{opacity:1}}
+.restart-prog{height:3px;background:var(--line);overflow:hidden}
+.restart-prog i{display:block;height:100%;width:0;background:var(--blue);transition:width 1s linear}
+.restart-prog.wait i{width:30%;animation:restart-slide 1.2s linear infinite;transition:none}
+@keyframes restart-slide{from{margin-left:-30%}to{margin-left:100%}}
+.restart-note{margin:8px 0 0;text-align:center;color:var(--mut);font-size:12.5px}
+.restart-main{padding:28px 28px 40px;max-width:44rem;margin:0 auto;width:100%;box-sizing:border-box}
+.restart-eyebrow{color:var(--blue);font-size:13px;margin-bottom:6px}
+.restart-main h1{font-size:34px;line-height:1.15;margin:0 0 14px}
+.restart-msg{margin:0 0 10px;color:var(--mut);font-size:16px;line-height:1.6;text-wrap:pretty}
+.restart-main hr{border:0;border-top:1px solid var(--line);margin:26px 0 22px}
+.restart-tag{color:var(--blue);font-size:12px}
+.restart-fact h2{font-size:24px;line-height:1.3;margin:4px 0 8px}
+.restart-fact p{margin:0;font-size:16.5px;line-height:1.7;text-wrap:pretty}
+@media (max-width:640px){.restart-top{padding:12px 16px}.restart-main{padding:20px 18px 28px}.restart-main h1{font-size:26px}
+ .restart-fact h2{font-size:20px}.restart-fact p,.restart-msg{font-size:14.5px}}
+/* the pop-up the minute before (RestartWarning in App.tsx) */
+.restart-warn{position:fixed;inset:0;z-index:9998;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;padding:24px;animation:restart-fade .2s ease-out}
+@keyframes restart-fade{from{opacity:0}to{opacity:1}}
+.restart-warn-card{width:100%;max-width:400px;background:var(--card,var(--bg));border:1px solid var(--red);border-radius:18px;padding:24px;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+.restart-warn-card .restart-brand{justify-content:center;font-size:18px}
+.restart-warn-n{color:var(--red);font-size:68px;font-weight:800;line-height:1;margin-top:12px;font-variant-numeric:tabular-nums}
+.restart-warn-unit{color:var(--mut);font-size:12px;margin-top:2px}
+.restart-warn-prog{height:5px;border-radius:3px;margin:12px 0 2px}
+.restart-warn-prog i{background:var(--red)}
+.restart-warn-card h2{font-size:19px;margin:14px 0 8px}
+.restart-warn-card p{margin:0 0 8px;font-size:14.5px;line-height:1.55;text-wrap:pretty}
+.restart-warn-card .restart-msg{font-size:14.5px}
+.restart-warn-teaser{color:var(--blue);font-style:italic;font-size:13.5px!important;margin-top:12px!important}
+.restart-warn-ok{margin-top:14px;width:100%;background:var(--danger,var(--red));color:#fff;border:0;border-radius:10px;padding:11px;font-size:16px;font-weight:600;cursor:pointer}
+.restart-pillbar{display:flex;justify-content:center;padding:6px 0}
+.restart-pillbar span{background:var(--danger,var(--red));color:#fff;border-radius:999px;padding:6px 14px;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){.restart-dot{animation:none}.restart-prog.wait i{animation:none}.restart-warn{animation:none}}

@@ -22,6 +22,7 @@ from unittest import mock
 
 from ofxtools.Parser import OFXTree
 
+from oikonome.engine import merchant_identity
 from oikonome.sync import competitors, csvimport, mintimport, ofximport, \
     qifimport, rowcap, ynabimport
 from oikonome.web import bulk_import
@@ -29,7 +30,7 @@ from oikonome.web import bulk_import
 from .bulk_job_util import submit_and_run
 from .test_ofximport import OFX
 from .test_competitors import MONARCH
-from .util import make_db, write_config
+from .util import TODAY, add_txn, make_db, write_config
 
 _HEAD = OFX.split(b"<STMTTRN>", 1)[0]
 _TAIL = b"</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>\n"
@@ -117,6 +118,108 @@ class OfxIsRefusedBeforeItIsParsed(unittest.TestCase):
         self.assertEqual(len(seen), 2)
 
 
+class ALongHeaderIsKeptOnce(unittest.TestCase):
+    """The column names of a register are one per file, not one per row."""
+
+    def test_reading_a_register_does_not_copy_the_header_per_row(self):
+        pad = "Memo " + "X" * 60_000
+        text = (f"Date,Payee,Outflow,Inflow,{pad}\n"
+                + "2026-07-01,Fern Tea,4.00,,\n" * 1_000)
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        lines = ynabimport.parse(text)
+        peak = tracemalloc.get_traced_memory()[1]
+        self.assertEqual(len(lines), 1_000)
+        # a copy per row is 60 MB
+        self.assertLess(peak, 30_000_000)
+
+    def test_a_header_too_long_for_its_rows_is_refused_by_every_reader(self):
+        """The names are stored with each row, so they cost their length
+        once a row in the database however they are read."""
+        pad = "X" * 60_000
+        conn = make_db()
+        self.addCleanup(conn.close)
+        write_config(conn)
+        for head, row, read in (
+                ("Date,Payee,Outflow,Inflow", "2026-07-01,Fern Tea,4.00,",
+                 lambda t: ynabimport.parse(t)),
+                ("Date,Description,Original Description,Amount,"
+                 "Transaction Type,Category,Account Name",
+                 "7/1/2026,Fern Tea,FERN,4.00,debit,,",
+                 lambda t: mintimport.import_mint(conn, "chk", t)),
+                (MONARCH.splitlines()[0], MONARCH.splitlines()[1],
+                 lambda t: competitors.import_monarch(conn, "chk", t)),
+                ("Date,Payee,Amount", "2026-07-01,Fern Tea,4.00",
+                 lambda t: csvimport.import_csv(
+                     conn, "chk", t, {"date": "Date", "name": "Payee",
+                                      "amount": "Amount"}))):
+            with self.subTest(head=head), \
+                    self.assertRaisesRegex(ValueError, "column names"):
+                read(f"{head},{pad}\n" + f"{row},\n" * 1_100)
+        n = conn.execute("SELECT count(*) AS n FROM transactions").fetchone()
+        self.assertEqual(n["n"], 0)
+
+    def test_the_names_are_counted_as_they_are_stored(self):
+        """A control character is stored as six bytes, an emoji as four."""
+        for ch, rows in (("\x01", 200), ("\U0001f642", 300)):
+            with self.subTest(ch=ch), \
+                    self.assertRaisesRegex(ValueError, "column names"):
+                ynabimport.parse(f"Date,Payee,Outflow,Inflow,{ch * 60_000}\n"
+                                 + "2026-07-01,Fern Tea,4.00,,\n" * rows)
+
+    def test_cells_are_weighed_as_they_are_read_back(self):
+        """Control characters grow sixfold in the database, and one emoji
+        makes a cell's every character four bytes in memory."""
+        cell = "\x01" * 39_999 + "\U0001f642"
+        text = ("Date,Payee,Outflow,Inflow,Memo\n"
+                + f"2026-07-01,Fern Tea,4.00,,{cell}\n" * 300)
+        with self.assertRaisesRegex(ValueError, "more text"):
+            ynabimport.parse(text)
+
+    def test_a_large_plain_file_is_read(self):
+        text = ("Date,Payee,Outflow,Inflow,Memo\n"
+                + f"2026-07-01,Fern Tea,4.00,,{'m' * 39_000}\n" * 1_000)
+        self.assertEqual(len(ynabimport.parse(text)), 1_000)
+
+    def test_a_qif_account_name_is_weighed_with_every_record(self):
+        head = "!Account\nN" + "A" * 1_000_000 + "\nTBank\n^\n!Type:Bank\n"
+        rec = "D7/1/2026\nT-4.00\nPFern Tea\n^\n"
+        with self.assertRaisesRegex(ValueError, "more text"):
+            qifimport.parse_qif(head + rec * 200)
+
+    def test_resolving_merchants_reads_only_what_names_one(self):
+        """The rest of a file's row stays in the database: a ledger of
+        wide rows read whole does not fit the app's memory."""
+        conn = make_db()
+        self.addCleanup(conn.close)
+        write_config(conn)
+        with conn.transaction():
+            for i in range(400):
+                add_txn(conn, TODAY, 4.0 + i, "FERN TEA", txn_id=f"csv:{i}")
+            conn.execute("UPDATE transactions SET raw = jsonb_build_object("
+                         "'Payee', 'Fern Tea', repeat('x', 60000), '')")
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        merchant_identity.resolve(conn, only_unresolved=False)
+        # read whole they are 24 MB
+        self.assertLess(tracemalloc.get_traced_memory()[1], 8_000_000)
+
+    def test_a_wide_real_export_near_the_row_cap_is_read(self):
+        names = ["Date", "Payee", "Outflow", "Inflow",
+                 *(f"Column number {i:02d}" for i in range(36))]
+        rows = 20_000
+        text = ",".join(names) + "\n" + "2026-07-01,Tea,4.00,\n" * rows
+        self.assertEqual(len(ynabimport.parse(text)), rows)
+
+    def test_the_names_are_shared_and_the_cells_the_same(self):
+        rows = [{" Date ": "2026-07-01", "NOTE": None},
+                {" Date ": "2026-07-02", "NOTE": "a"}]
+        out = csvimport.lowered(rows)
+        self.assertEqual(out, [{"date": "2026-07-01", "note": ""},
+                               {"date": "2026-07-02", "note": "a"}])
+        self.assertTrue(all(a is b for a, b in zip(*out)))
+
+
 class TextImportersStayBounded(unittest.TestCase):
     def test_qif_reads_lines_without_building_them_all(self):
         text = "a\n" * 500_000                       # no record ever closes
@@ -134,6 +237,28 @@ class TextImportersStayBounded(unittest.TestCase):
             rows = qifimport.parse_qif(sep.join(rec * 2) + sep)
             self.assertEqual([r["payee"] for r in rows],
                              ["COFFEE", "COFFEE"], repr(sep))
+
+    def test_a_wide_and_long_csv_is_refused_while_its_rows_are_read(self):
+        """Every row becomes a dict over the whole header, so rows and
+        columns each inside their own cap still multiply to more memory
+        than the shared process has."""
+        extra = ",".join(f"c{i}" for i in range(csvimport.MAX_COLUMNS - 3))
+        text = f"date,name,amount,{extra}\n" + "2024-01-01,a,1\n" * 50_000
+        tracemalloc.start()
+        try:
+            with self.assertRaises(ValueError) as caught:
+                csvimport.import_csv(None, "chk", text, {
+                    "date": "date", "name": "name", "amount": "amount"})
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertIn("columns", str(caught.exception))
+        self.assertLess(peak, 200 * 1024 * 1024)
+
+    def test_the_cell_cap_leaves_room_for_any_real_export(self):
+        """The longest file the row cap allows, forty columns wide."""
+        self.assertGreaterEqual(csvimport.MAX_CELLS,
+                                rowcap.MAX_IMPORT_ROWS * 40)
 
     def test_a_register_with_a_runaway_header_is_refused(self):
         extra = ",".join(f"c{i}" for i in range(1000))

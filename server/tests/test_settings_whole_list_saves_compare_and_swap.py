@@ -22,7 +22,8 @@ from .util import _ensure_db
 PW = "correct-horse-battery"
 
 LISTS = ("savings_goals", "custom_buckets", "income_scenarios",
-         "email_schedule", "llm_backends", "llm_roles", "manual_assets")
+         "email_schedule", "llm_backends", "llm_roles", "manual_assets",
+         "ss_estimates")
 
 # one edit per list, two distinct values each: what device A and device B
 # would each save
@@ -37,6 +38,7 @@ EDITS = {
                            "cadence": "monthly"}]),
     "email_schedule": ({"daily": {"on": True, "hour": 6}},
                        {"daily": {"on": True, "hour": 9}}),
+    "ss_estimates": ({"67": 2000, "70": 3000}, {"67": 2100}),
 }
 
 
@@ -60,7 +62,7 @@ class WholeListSavesCompareAndSwap(unittest.TestCase):
         r = self.client.post("/api/settings", json={
             "savings_goals": [], "custom_buckets": [],
             "income_scenarios": [], "email_schedule": None,
-            "food_monthly": 300})
+            "ss_estimates": {}, "food_monthly": 300})
         self.assertEqual(r.status_code, 200, r.text)
 
     def _stored(self) -> dict:

@@ -21,15 +21,20 @@ checks pin the typed reading:
 Every name, number and amount here is invented.
 """
 
+import contextlib
 import inspect
 import os
 import unittest
 import uuid
 from unittest import mock
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from fastapi.testclient import TestClient
 
 from oikonome.db import tenancy
+from oikonome.sync import base as sync_base
+from oikonome.sync import coinbase
 
 from .test_bill_doors_refuse_wrong_types import BAD_VALUES, _raw_reads
 from .push_keys import browser_keys
@@ -43,8 +48,9 @@ PLAN_CSV = ("Trade Date,Investments,Ticker,Transaction,Transaction Amount,"
             "Share Price,Total shares\n"
             '07/01/2025,Example Index Fund,EXIDX,Contribution,"250.00",'
             "50.00,5.000\n")
-PEM = ("-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIExampleExampleExample\n"
-       "-----END EC PRIVATE KEY-----\n")
+PEM = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+    serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+    serialization.NoEncryption()).decode()
 ENDPOINT = "https://fcm.googleapis.com/fcm/send/matrix-" + "0" * 16
 MASK = "4417"
 
@@ -262,6 +268,32 @@ class ShippedCallerBodiesAreAccepted(unittest.TestCase):
             "label": "Main", "key_name": "organizations/o/apiKeys/k",
             "private_key": PEM})
         self.assertTrue(out["ok"])
+
+    def test_a_coinbase_key_that_cannot_sign_is_refused(self):
+        def pem(key):
+            return key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption()).decode()
+        for bad in (PEM[:80], "not a key",
+                    pem(ed25519.Ed25519PrivateKey.generate()),
+                    pem(ec.generate_private_key(ec.SECP384R1()))):
+            _clear_limits()
+            r = self.client.post("/api/accounts/coinbase/link", json={
+                "label": "Main", "key_name": "k", "private_key": bad})
+            self.assertEqual(r.status_code, 400, r.text)
+            self.assertIn("private_key", r.json()["detail"])
+
+    def test_a_coinbase_link_waits_for_the_sync_that_is_running(self):
+        """A pull on the key being replaced would write its wallets and its
+        status over the new link."""
+        body = {"label": "Main", "key_name": "k", "private_key": PEM}
+        with mock.patch.object(sync_base, "tenant_sync_lock",
+                               return_value=contextlib.nullcontext(False)), \
+                mock.patch.object(coinbase, "link") as link:
+            r = self.client.post("/api/accounts/coinbase/link", json=body)
+        self.assertEqual(r.status_code, 409, r.text)
+        link.assert_not_called()
+        self._ok("/accounts/coinbase/link", body)
 
     def test_an_enrich_run_reads_its_limit_as_it_always_has(self):
         from oikonome.sync import plaid as _plaid

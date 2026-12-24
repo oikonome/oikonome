@@ -18,7 +18,10 @@ from oikonome.db import tenancy
 from .util import _ensure_db, add_txn, seed_accounts, write_config
 
 PW = "correct-horse-battery"
-PNG = ("r.png", b"\x89PNG...", "image/png")
+
+def png():
+    """A photo no other test sent: the same file twice is one receipt."""
+    return ("r.png", b"\x89PNG" + uuid.uuid4().bytes, "image/png")
 
 
 def _app():
@@ -81,7 +84,7 @@ class WaitingReceiptDoorTests(unittest.TestCase):
             conn.close()
 
     def test_snap_list_match_unmatch_delete(self):
-        r = self.owner.post("/api/receipts", files={"file": PNG})
+        r = self.owner.post("/api/receipts", files={"file": png()})
         self.assertEqual(r.status_code, 200, r.text)
         rid = r.json()["id"]
         self.assertIn(rid, [w["id"] for w in r.json()["waiting"]])
@@ -136,7 +139,7 @@ class WaitingReceiptDoorTests(unittest.TestCase):
 
     def test_match_to_an_unknown_transaction_is_404(self):
         rid = self.owner.post("/api/receipts",
-                              files={"file": PNG}).json()["id"]
+                              files={"file": png()}).json()["id"]
         r = self.owner.post(f"/api/receipts/{rid}/match",
                             json={"txn_id": "no-such-txn"})
         self.assertEqual(r.status_code, 404)
@@ -164,9 +167,9 @@ class WaitingReceiptDoorTests(unittest.TestCase):
                  "attach": f"/api/transactions/{self.txn}/receipt"}
         for name, url in doors.items():
             with self.subTest(door=name, refusal="quota"), mock.patch.object(
-                    receipts, "add", side_effect=storage_quota
+                    receipts, "add_once", side_effect=storage_quota
                     .StorageQuotaExceeded("household storage is full")):
-                r = self.owner.post(url, files={"file": PNG})
+                r = self.owner.post(url, files={"file": png()})
                 self.assertEqual(r.status_code, 413, r.text)
                 self.assertIn("household storage is full", r.text)
             with self.subTest(door=name, refusal="bad upload"):
@@ -194,11 +197,11 @@ class WhoMaySnapTests(unittest.TestCase):
     def test_a_viewer_can_neither_attach_nor_snap(self):
         self.assertEqual(self.viewer.post(
             f"/api/transactions/{self.txn}/receipt",
-            files={"file": PNG}).status_code, 403)
+            files={"file": png()}).status_code, 403)
         self.assertEqual(self.viewer.post(
-            "/api/receipts", files={"file": PNG}).status_code, 403)
+            "/api/receipts", files={"file": png()}).status_code, 403)
         rid = self.owner.post("/api/receipts",
-                              files={"file": PNG}).json()["id"]
+                              files={"file": png()}).json()["id"]
         self.assertEqual(self.viewer.post(
             f"/api/receipts/{rid}/match",
             json={"txn_id": self.txn}).status_code, 403)
@@ -210,7 +213,7 @@ class WhoMaySnapTests(unittest.TestCase):
         self.assertIn(rid, [w["id"] for w in got.json()["waiting"]])
 
     def test_a_member_snaps_and_matches(self):
-        r = self.member.post("/api/receipts", files={"file": PNG})
+        r = self.member.post("/api/receipts", files={"file": png()})
         self.assertEqual(r.status_code, 200, r.text)
         m = self.member.post(f"/api/receipts/{r.json()['id']}/match",
                              json={"txn_id": self.txn})
@@ -232,7 +235,7 @@ class DemoRefusesSnapTests(unittest.TestCase):
             conn.close()
         demoguard._cache.clear()
         try:
-            r = client.post("/api/receipts", files={"file": PNG})
+            r = client.post("/api/receipts", files={"file": png()})
             self.assertEqual(r.status_code, 403, r.text)
         finally:
             demoguard._cache.clear()

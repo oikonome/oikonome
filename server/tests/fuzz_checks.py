@@ -142,9 +142,23 @@ class Checks:
     def __init__(self, canary: Canary):
         self.canary = canary
         self.detector = write_detector.Detector()
+        self.settle()
 
     def settle(self):
         """Forget what a household rebuilt between requests wrote."""
+        # A session is stamped once a minute by whatever request comes
+        # next, refused or not: on a slow machine that lands in the middle
+        # of a run. Stamped ahead, none falls due here, and any other write
+        # to a session is still seen. The canary's stay as they are: its
+        # rows are compared before and after.
+        admin = write_detector._admin()
+        try:
+            admin.execute("UPDATE sessions SET last_seen = "
+                          "now() + interval '1 day' "
+                          "WHERE tenant_id::text <> %s",
+                          (str(self.canary.tid),))
+        finally:
+            admin.close()
         self.detector.delta()
 
     def after(self, where: str, resp) -> list[str]:

@@ -499,19 +499,24 @@ class InviteMailTests(unittest.TestCase):
     """The message itself — the only mail Oikonome sends to somebody who has
     no account and may want nothing to do with one."""
 
+    def _bodies(self, url, inviter):
+        from oikonome.notify import mailkit
+        from oikonome.web.app import _recipient_invite_message
+        return mailkit.render(_recipient_invite_message(url, inviter), "dark")
+
     def test_it_says_who_is_asking_and_what_arrives(self):
-        from oikonome.web.app import _recipient_invite_body
-        plain, html = _recipient_invite_body(
+        plain, html = self._bodies(
             "https://oik.example/recipient-invite?token=abc", "sam@x.dev")
         for body in (plain, html):
             self.assertIn("sam@x.dev", body)
             self.assertIn("recipient-invite?token=abc", body)
             self.assertIn("each morning", body)
         self.assertIn("14 days", plain)
+        # who is asking comes before anything else the mail says
+        self.assertLess(plain.index("sam@x.dev"), plain.index("each morning"))
 
     def test_it_works_without_a_named_inviter(self):
-        from oikonome.web.app import _recipient_invite_body
-        plain, html = _recipient_invite_body("https://oik.example/x", None)
+        plain, html = self._bodies("https://oik.example/x", None)
         self.assertNotIn("None", plain)
         self.assertNotIn("None", html)
 
@@ -519,9 +524,14 @@ class InviteMailTests(unittest.TestCase):
         """The promise the gate actually keeps — worth pinning, because a
         later edit that drops the line would be claiming less than the code
         does, and one that drops the GATE would make it a lie."""
-        from oikonome.web.app import _recipient_invite_body
-        plain, _ = _recipient_invite_body("https://oik.example/x", None)
+        plain, _ = self._bodies("https://oik.example/x", None)
         self.assertIn("nothing else is sent", plain.lower())
+
+    def test_it_says_what_to_do_if_they_do_not_know_the_sender(self):
+        plain, html = self._bodies("https://oik.example/x", "sam@x.dev")
+        self.assertIn("If you don't know who this is, ignore this email",
+                      plain)
+        self.assertIn("know who this is, ignore this email", html)
 
 
 class BackfillTests(unittest.TestCase):
@@ -769,12 +779,14 @@ class InviteFanOutTests(unittest.TestCase):
                 threads.append(getattr(self, "name", "?"))
                 return super().start()
 
+        faces, face_reads = [], []
         delivered: list[str] = []
         resolves: list[object] = []
 
         def fake_deliver(email, token, tenant_id, inviter=None,
-                         smtp=None, resolved=False):
+                         smtp=None, resolved=False, face=None):
             delivered.append(email)
+            faces.append(face)
             # the batch resolves for the tenant and passes the answer down
             self_assert = resolved
             if not self_assert:
@@ -784,7 +796,12 @@ class InviteFanOutTests(unittest.TestCase):
             resolves.append(tenant_id)
             return None
 
+        def fake_face(tenant_id):
+            face_reads.append(tenant_id)
+            return "light"
+
         with mock.patch("threading.Thread", CountingThread), \
+             mock.patch("oikonome.web.app._tenant_face", fake_face), \
              mock.patch("oikonome.web.app._deliver_recipient_invite",
                         fake_deliver), \
              mock.patch("oikonome.web.app._tenant_smtp", fake_resolve), \
@@ -804,6 +821,9 @@ class InviteFanOutTests(unittest.TestCase):
         self.assertEqual(len(resolves), 1,
                          "SMTP resolved once per batch, not once per address")
         self.assertEqual(sorted(delivered), sorted(emails))
+        self.assertEqual(len(face_reads), 1,
+                         "the face is read once per batch, not per address")
+        self.assertEqual(faces, ["light"] * len(emails))
 
     def test_nothing_is_started_when_every_address_was_already_answered(self):
         """invite() returns None for an address that already accepted or

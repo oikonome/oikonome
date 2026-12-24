@@ -8,13 +8,14 @@
 // merge regresses.
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import zlib from "node:zlib";
 import test from "node:test";
 
 import { ApiError, busyText, countsInTotals, downloadRefusal, errText,
          inOperatingProfit, signInErrText, whatIfRefusal }
   from "../src/lib/api.ts";
-import { alertSections, withLiveLinks, historyToggleLabel, accountTheme, themeFollowsHousehold, billToggleNote, categoryForServer, CLEAR_CATEGORY, composeBugReport,
+import { alertSections, withLiveLinks, historyToggleLabel, accountTheme, billToggleNote, categoryForServer, CLEAR_CATEGORY, composeBugReport,
          filterCategories, dominantCategory, dayLabel,
          elevationProof, recoveryNeedsPassword, hostOf,
          hueOf, isPlanOnlySavingsGoal, isPlanSavingsGoal, isPrivateHost, isValidYmd, logoProxyUrl,
@@ -31,7 +32,8 @@ import { FIRST_SYNC_RUNNING, firstSyncPending, linkedLine }
   from "../src/lib/pure.ts";
 import { moneyCases } from "./money-cases.mjs";
 import { accountsSummary, adjustOf, billLine, billsSummary, budgetsSummary,
-         clockHour, deliverySummary, dueDayOf, finishBlurb, HISTORY_CHOICES, reachLine,
+         clockHour, deliverySummary, dueDayFields, dueDayOf, finishBlurb,
+         HISTORY_CHOICES, reachLine,
          historyMonthsOf, historyPhrase, MANUAL_CADENCES, manualTally,
          nextDueForDay, ordinal, parseDueDay, proposalCadenceValue,
          recipientRole, WIZARD_STEPS, wizardThemeChoice, cadenceTakesDueDay,
@@ -477,7 +479,7 @@ test("budget cards mark every edit unsaved and clear only their own", () => {
             && !refresh.includes("setPlanDirty(false)"),
             "refresh clears the saved card's unsaved flag");
   // each card clears its own flag on a save that landed with nothing typed
-  for (const msg of ["Plan saved.", "Bucket rules saved.",
+  for (const msg of ["Plan saved.", "Budget rules saved.",
                      "Savings goals saved."]) {
     const i = src.indexOf(`setMsg("${msg}")`);
     assert.ok(i >= 0, msg);
@@ -492,7 +494,7 @@ test("budget cards mark every edit unsaved and clear only their own", () => {
               `${anchor}: the edit does not mark the card unsaved`);
   };
   marks("setUnallocEdited(v)", 80);            // Everything else
-  marks("+ add category", 220);
+  marks("{BUDGET_ADD}", 220);                 // the planner's add row
   marks("+ Add goal", 320);
   const remove = src.indexOf('{ color: C.bad }]}>remove</Text>');
   assert.ok(remove >= 0, "bucket remove not found");
@@ -1453,6 +1455,39 @@ for (const [side, m] of BIZ_SIDES) {
     assert.equal(m.bizNeedsLine(r("operating", null, -40)), false);
   });
 
+  test(`${side}: a loan payment's row says how it splits, or that it is whole`, () => {
+    const fmt = (v) => `$${v.toFixed(2)}`;
+    assert.equal(m.bizLoanWords({ includes_principal: true, cost_amount: 640,
+      principal_amount: null }, fmt), "includes principal");
+    // the server's two amounts, never one taken from the other here
+    assert.equal(m.bizLoanWords({ includes_principal: false,
+      cost_amount: 90, principal_amount: 550 }, fmt),
+      "$90.00 interest, $550.00 principal");
+    assert.equal(m.bizLoanWords({ includes_principal: false,
+      cost_amount: 0, principal_amount: 640 }, fmt),
+      "$0.00 interest, $640.00 principal");
+    // an ordinary cost, and a row from an older server
+    assert.equal(m.bizLoanWords({ includes_principal: false,
+      cost_amount: 40, principal_amount: null }, fmt), null);
+    assert.equal(m.bizLoanWords({}, fmt), null);
+  });
+
+  test(`${side}: the overview says which figure counts loan principal`, () => {
+    const note = "Includes $640.00 of loan payments, principal included.";
+    assert.deepEqual(m.bizPrincipalLines(
+      { principal_note: note, this_month: { principal_note: null } },
+      { principal_note: note }),
+      [`Profit this year and estimated tax: ${note}`]);
+    assert.deepEqual(m.bizPrincipalLines(
+      { principal_note: note, this_month: { principal_note: "M" } },
+      { principal_note: "T" }),
+      [`Profit this year: ${note}`, "Profit this month: M",
+       "Estimated tax: T"]);
+    // nothing loaded yet, and an older server
+    assert.deepEqual(m.bizPrincipalLines(undefined, undefined), []);
+    assert.deepEqual(m.bizPrincipalLines({ this_month: {} }, {}), []);
+  });
+
   test(`${side}: a number save sends only the field that changed`, () => {
     const f = (rate, sqft) => ({
       income_tax_rate: { draft: rate, loaded: "22", label: "tax rate" },
@@ -1465,10 +1500,49 @@ for (const [side, m] of BIZ_SIDES) {
                      { home_office_sqft: null });
     assert.deepEqual(m.numberFieldsPatch(f(" 22 ", "150")), {});
     // a typo is refused rather than sent as null, which clears the value
-    assert.throws(() => m.numberFieldsPatch(f("7,5", "150")),
+    assert.throws(() => m.numberFieldsPatch(f("7;5", "150")),
                   /tax rate is not a number/);
+    // a decimal comma is a rate, as it is an amount in the money boxes
+    assert.deepEqual(m.numberFieldsPatch(f("7,5", "150")),
+                     { income_tax_rate: 7.5 });
     assert.equal(m.numberDraft("7%"), undefined);
     assert.equal(m.numberDraft("1,200"), 1200);
+  });
+
+  test(`${side}: a details save sends only the fields that changed`, () => {
+    const loaded = { name: "Acme LLC", structure: "sole_prop", state: "ID",
+                     formation_date: "", owner: "unknown" };
+    // the rest may have been changed elsewhere since the form opened
+    assert.deepEqual(m.changedText({ ...loaded, name: " Acme Works " },
+                                   loaded), { name: "Acme Works" });
+    assert.deepEqual(m.changedText({ ...loaded, state: " " }, loaded),
+                     { state: null });
+    assert.deepEqual(m.changedText({ ...loaded, name: "Acme LLC " },
+                                   loaded), {});
+  });
+
+  test(`${side}: a member save sends only the fields that changed`, () => {
+    const loaded = { name: "Robin Vale", pct: "35", manager: false,
+                     household: true };
+    const save = (over) => m.memberPatch({ ...loaded, ...over }, loaded);
+    // the share and the "this is us" mark may have moved elsewhere since
+    assert.deepEqual(save({ name: " Robin V. " }),
+                     { member_name: "Robin V." });
+    assert.deepEqual(save({ pct: "" }), { ownership_pct: null });
+    assert.deepEqual(save({ pct: "40%" }), { ownership_pct: 40 });
+    assert.deepEqual(save({ household: false, manager: true }),
+                     { is_manager: true, is_household: false });
+    assert.deepEqual(save({ pct: " 35 " }), {});
+    assert.throws(() => save({ pct: "x" }), /ownership share is not a number/);
+    assert.throws(() => save({ name: " " }), /A member needs a name/);
+  });
+
+  test(`${side}: guided setup lists no account another business has`, () => {
+    const rows = [{ id: "a", entity_id: null }, { id: "b", entity_id: "e1" },
+                  { id: "c", entity_id: "e2" }, { id: "d" }];
+    const ids = (e) => m.bizSetupAccounts(rows, e).map((a) => a.id);
+    assert.deepEqual(ids("e1"), ["a", "b", "d"]);
+    assert.deepEqual(ids(null), ["a", "d"]);
   });
 
   test(`${side}: only a missing route hides the member controls`, () => {
@@ -1524,7 +1598,9 @@ test("the two copies of the business rules are the same text", () => {
   for (const fn of ["bizSetupEntity", "bizWizardEntryStep",
                     "bizTaxYears", "bizDefaultTaxYear",
                     "bizShownBucket", "bizNeedsLine", "numberDraft",
-                    "numberFieldsPatch",
+                    "percentDraft", "savedPercent",
+                    "numberFieldsPatch", "changedText", "memberPatch",
+                    "bizSetupAccounts",
                     "bizMemberDoorMissing", "bizPairingQuestion",
                     "bizPairingAnswers", "bizQuestionsNote"]) {
     const body = (src) => {
@@ -1760,7 +1836,7 @@ test("writes that change what top holdings counts refresh it", () => {
   };
   const sites = [
     ["../src/lib/cache.ts", "export const personalKeys", 160, '["holdings"]'],
-    ["../src/app/(tabs)/accounts.tsx", "const setHidden = useMutation", 900,
+    ["../src/app/(tabs)/accounts.tsx", "const setHidden = useMutation", 1100,
      '"holdings"'],
     ["../src/app/(tabs)/accounts.tsx", "const linkAct = useMutation", 1100,
      '"holdings"'],
@@ -1779,7 +1855,7 @@ test("writes that change what top holdings counts refresh it", () => {
     ["../../webapp/src/pages/Business.tsx", "api.businessCombine(v)", 500,
      '"holdings"'],
     ["../../webapp/src/components/BusinessWizard.tsx",
-     "const assign = useMutation", 900, '"holdings"'],
+     "const assign = useMutation", 1100, '"holdings"'],
     ["../../webapp/src/components/RemoveAccountPanel.tsx",
      "export function accountRemoveMoved", 200, '"holdings"'],
   ];
@@ -1827,7 +1903,6 @@ test("every category picker filters on the label, not the raw constant", () => {
     "src/app/bill-history.tsx": "filter",
     "src/app/rules.tsx": "catFilter",
     "src/app/(tabs)/transactions.tsx": "bulkFilter",
-    "src/app/(tabs)/bills.tsx": "nCategory",
   };
   for (const [file, typed] of Object.entries(pickers)) {
     const src = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -2007,7 +2082,25 @@ test("moved money is told from the category's key, not its display form", () => 
   assert.equal(catLabel(catKey("FOOD_AND_DRINK")), "Food and Drink");
 });
 
-import { rowCategoryLabel } from "../src/lib/pure.ts";
+import { cardPaymentNote, cardPaymentsNote,
+         rowCategoryLabel } from "../src/lib/pure.ts";
+
+test("picking a category for a card payment says it still never counts", () => {
+  const cc = "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT";
+  assert.match(cardPaymentNote(cc, "FOOD_AND_DRINK"), /out of your spending/);
+  // a name somebody typed is spending, whatever it starts with
+  assert.match(cardPaymentNote(cc, "Transfer fees"), /out of your spending/);
+  // nothing to say for money moved, or for a
+  // mortgage, which is spending
+  assert.equal(cardPaymentNote(cc, "TRANSFER_OUT"), null);
+  assert.equal(cardPaymentNote("LOAN_PAYMENTS_MORTGAGE_PAYMENT", "Rent"), null);
+  assert.equal(cardPaymentNote(undefined, "Rent"), null);
+  assert.match(cardPaymentsNote(1), /^1 of these is a card payment and stays/);
+  assert.match(cardPaymentsNote(3), /^3 of these are card payments and stay /);
+  // none, or a server that does not count them
+  assert.equal(cardPaymentsNote(0), null);
+  assert.equal(cardPaymentsNote(undefined), null);
+});
 
 test("a card payment is money moved on both sides and says so", () => {
   const cc = "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT";
@@ -2211,6 +2304,13 @@ test("what-if query: blanks stay off, money parsed, the rest as typed", () => {
                   cash: "", end: " 95 " },
                 ["spend", "employer_mo", "taxable_mo"], true),
     { spend: "60000", employer_mo: "1250", ret: "7.0", end: "95" });
+  assert.deepEqual(whatIfQuery({ ret: "6,125", stockpct: "60,0",
+                                 end: "95%" }, []),
+                   { ret: "6.125", stockpct: "60", end: "95%" });
+  // a rate's decimal comma rides as the number the server reads; text
+  // that is no number rides as typed, so the refusal is shown
+  assert.deepEqual(whatIfQuery({ ret: "6,5", infl: "2.5%", cash: "x,y" }, []),
+                   { ret: "6.5", infl: "2.5", cash: "x,y" });
 });
 
 test("what-if refusal: a 4xx is the server's sentence, not an outage", () => {
@@ -2478,8 +2578,45 @@ test("numberDraft: blank clears, a typo is refused, never NaN", () => {
   assert.equal(numberDraft("22.5"), 22.5);
   assert.equal(numberDraft(" 1,200 "), 1200);
   assert.equal(numberDraft("50"), 50);
-  for (const bad of ["22,5", "22%", "abc", "1.2.3", "12,00"])
+  for (const bad of ["22%", "abc", "1.2.3", "1,2,3", "6 5", "$5"])
     assert.equal(numberDraft(bad), undefined, bad);
+});
+
+test("a percent takes a comma or a dot, and refuses what it cannot read", () => {
+  for (const m of [mobileBiz, webBiz]) {
+    for (const [typed, n] of [["6,5", 6.5], ["6.5", 6.5], ["2,5%", 2.5],
+                              ["2.5 %", 2.5], ["-1,5", -1.5], ["12", 12],
+                              // nothing is grouped after a lone zero
+                              ["0,125", 0.125], ["0,05", 0.05],
+                              // a lone comma is the decimal mark, however
+                              // many digits follow it
+                              ["6,125", 6.125], ["1,000", 1],
+                              ["1,234.5", 1234.5], ["1.234,5", 1234.5]])
+      assert.equal(m.percentDraft(typed), n, typed);
+    assert.equal(m.percentDraft("  "), null);
+    for (const bad of ["%", "six", "6,5,5", "6.5.1", "6 5", "$6"])
+      assert.equal(m.percentDraft(bad), undefined, bad);
+    assert.equal(m.savedPercent("6,125", "Card APR"), 6.125);
+    // miles, floor area and money group before exactly three digits
+    assert.equal(m.numberDraft("6,125"), 6125);
+    assert.equal(m.savedPercent("", "Card APR"), null);
+    assert.throws(() => m.savedPercent("six", "Card APR"),
+      { message: 'Card APR: "six" is not a percent — type it like 6.5.' });
+  }
+});
+
+test("Clear on the ledger resets every filter its count includes", () => {
+  const src = srcOf("../src/app/(tabs)/transactions.tsx");
+  const from = src.indexOf("const nFilters =");
+  const count = src.slice(from, src.indexOf(";", from));
+  const at = src.indexOf("const clearAll = () => {");
+  const clear = src.slice(at, src.indexOf("\n  };", at));
+  const names = [...count.matchAll(/\(([a-zA-Z]+)(?: \|\| ([a-zA-Z]+))?/g)]
+    .flatMap((m) => [m[1], m[2]]).filter(Boolean)
+    .map((n) => (n === "personOn" ? "person" : n));
+  assert.ok(names.includes("person") && names.includes("dateTo"));
+  for (const n of names)
+    assert.ok(clear.includes(`set${n[0].toUpperCase()}${n.slice(1)}(`), n);
 });
 
 // ---- the bank-link poll survives a lost request ----
@@ -2703,20 +2840,6 @@ test("theme: an explicit auto survives the account reconcile", () => {
   assert.equal(accountTheme(null), "auto");
   // not a theme this build knows: leave the phone's choice alone
   assert.equal(accountTheme("neon"), null);
-});
-
-// ---- whose theme is the household's: the web's rule (App.tsx
-// perDeviceTheme = viewer-or-loading || demo), so a member's pick is saved
-// and the household's pin reaches a member's phone too ----
-test("theme: owners and members follow the household, viewers and the demo keep their own", () => {
-  assert.equal(themeFollowsHousehold({ role: "owner" }), true);
-  assert.equal(themeFollowsHousehold({ role: "member" }), true);
-  assert.equal(themeFollowsHousehold({ role: "viewer" }), false);
-  assert.equal(themeFollowsHousehold({ role: "owner", demo: true }), false);
-  assert.equal(themeFollowsHousehold({ role: "member", demo: true }), false);
-  // not yet known: per-device, the safe side (the web's isViewer)
-  assert.equal(themeFollowsHousehold(undefined), false);
-  assert.equal(themeFollowsHousehold(null), false);
 });
 
 // ---- the bill edit picker keeps a bill's own cadence ----
@@ -3119,7 +3242,7 @@ test("the claim age is answered in the walkthrough, never saved from the what-if
     assert.ok([...page.matchAll(/ret_wizard_answers:/g)].length
               <= [...page.matchAll(/ret_answers_v: 2/g)].length, side);
   }
-  const webWiz = read("../../webapp/src/components/RetireWizard.tsx");
+  const webWiz = read("../../webapp/src/retWizard.ts");
   assert.match(webWiz, /ret_answers_v = 2/);
   assert.match(webWiz, /assumptions: \["ret", "infl", "end", "ssage"\]/);
 });
@@ -3271,7 +3394,8 @@ test("alerts: a live alert follows its own link to the native screen", () => {
   assert.equal(alertRoute({ kind: "setup", link: "/bills" }), "/bills");
   assert.equal(alertRoute({ kind: "llm-backend", link: "/doctor" }), "/doctor");
   assert.equal(alertRoute({ kind: "collector-token-revoked",
-                            link: "/settings/scripts" }), "/settings");
+                            link: "/settings/scripts" }),
+               "/settings-advanced?card=tokens");
   assert.equal(alertRoute({ kind: "drift",
                             link: "/bills/history?payee=Acme%20Power" }),
                "/bill-history?payee=Acme%20Power");
@@ -3299,7 +3423,8 @@ test("alerts: history rows (no link) route by kind, as the web does", () => {
     ["drift", "/bills"], ["merges", "/merchants"], ["reimb", "/reimburse"],
     ["funding", "/networth"], ["transfer", "/transactions"],
     ["anomaly", "/transactions"], ["bonus", "/transactions"],
-    ["llm-backend", "/doctor"], ["collector-token-revoked", "/settings"]])
+    ["llm-backend", "/doctor"],
+    ["collector-token-revoked", "/settings-advanced?card=tokens"]])
     assert.equal(alertRoute({ kind }), want, kind);
   assert.equal(alertRoute({ kind: "unheard-of" }), null);
   // a queue is reviewed, breakage is fixed — the web's verbs
@@ -3428,6 +3553,164 @@ test("settings: the legacy endpoint row carries the vision model", () => {
   assert.deepEqual(llmBackendsSeed({ llm_backends: named, llm_url: "x" }), named);
 });
 
+import { aiCardFollows, bundledName, documentRoute, removesCustomEndpoint } from "../src/lib/settings-pure.ts";
+import * as webAiRoutes from "../../webapp/src/airoutes.ts";
+
+test("settings: the AI card knows when its draft moves tax documents", () => {
+  const a = { id: "a", url: "https://a.test" };
+  const b = { id: "b", url: "https://b.test" };
+  const one = { id: "legacy", url: "https://one.test" };
+  const both = { vision: "a", categorize: "a" };
+  const cases = [
+    [null, [a, b], both],
+    [null, [a, b], { ...both, vision: "b" }],         // rerouted
+    [null, [{ ...a, url: "https://c.test" }, b], both],  // edited
+    [null, [b], {}],                                   // removed
+    [null, [a, b], { ...both, vision: "bundled" }],
+    ["https://one.test", [one], {}],
+    ["https://one.test", [], {}],
+  ];
+  const at = cases.map((c) => documentRoute(...c));
+  assert.deepEqual(at, cases.map((c) => webAiRoutes.documentRoute(...c)));
+  for (const i of [1, 2, 3, 4]) assert.notEqual(at[i], at[0]);
+  // another task's route, or the endpoint folding into the list, is no move
+  assert.equal(documentRoute(null, [a, b], { ...both, assistant: "b" }), at[0]);
+  assert.equal(at[5], at[6]);
+  assert.equal(documentRoute(null, [one],
+    { vision: "legacy", categorize: "legacy" }), at[5]);
+});
+
+test("settings: one address written two ways is one place, as the server says", () => {
+  const same = [
+    ["https://a.test/v1", " HTTPS://A.test:443/v1/ "],
+    ["http://a.test", "http://a.test:80//"],
+    ["https://u:one@a.test/v1", "https://u@a.test/v1"],
+  ];
+  const other = [
+    ["https://a.test/v1", "https://a.test/V1"],
+    ["https://a.test/v1", "http://a.test/v1"],
+    ["https://a.test/v1", "https://a.test:8443/v1"],
+    ["https://a.test/v1", "https://b.a.test/v1"],
+    ["https://a.test/v1", "https://a.test/v1?k=1"],
+    ["https://u@a.test/v1", "https://w@a.test/v1"],
+  ];
+  const roles = { vision: "a", categorize: "a" };
+  for (const f of [documentRoute, webAiRoutes.documentRoute]) {
+    const at = (url) => f(null, [{ id: "a", url }], roles);
+    for (const [x, y] of same) assert.equal(at(x), at(y), y);
+    for (const [x, y] of other) assert.notEqual(at(x), at(y), y);
+  }
+});
+
+test("settings: only a row the card drew can be removed from it", () => {
+  const url = "https://one.test";
+  const row = { id: "legacy" };
+  for (const f of [removesCustomEndpoint, webAiRoutes.removesCustomEndpoint]) {
+    assert.equal(f({ llm_url: url, llm_backends: [] }, []), true);
+    assert.equal(f({ llm_url: url }, [{ id: "b" }]), true);
+    assert.equal(f({ llm_url: url, llm_backends: [] }, [row]), false);
+    // a card open since before it was added, and one that never drew it
+    assert.equal(f({ llm_url: null, llm_backends: [] }, []), false);
+    assert.equal(f({ llm_url: url, llm_backends: [{ id: "b" }] }, []), false);
+  }
+});
+
+test("settings: the custom endpoint's removed row moves tax documents", () => {
+  const one = "https://one.test";
+  for (const f of [documentRoute, webAiRoutes.documentRoute]) {
+    // drawn as a row, so a list without the row has removed it
+    assert.notEqual(f(one, [], {}, true),
+                    f(one, [{ id: "legacy", url: one }], {}, true));
+    // never drawn beside a stored list: still what unrouted tasks read
+    assert.equal(f(one, [{ id: "b", url: "https://b.test" }], {}, false),
+                 f(one, [], {}, false));
+  }
+});
+
+test("settings: an open AI card follows a consent an import withdrew", () => {
+  const was = { llm_backends: [{ id: "a", url: "https://a.test" }],
+                llm_roles: {}, taxdocs_allow_remote_llm: true };
+  const withdrawn = { ...was, taxdocs_allow_remote_llm: false };
+  const moved = { ...was, llm_backends: [{ id: "a", url: "https://b.test" }] };
+  for (const f of [aiCardFollows, webAiRoutes.aiCardFollows]) {
+    // a refetch that changed nothing here leaves the card alone
+    assert.equal(f(false, was, { ...was, unrelated: 1 }), null);
+    assert.equal(f(false, was, withdrawn), "all");
+    assert.equal(f(false, was, moved), "all");
+    // a draft is never thrown away, but its consent is the stored one
+    assert.equal(f(true, was, withdrawn), "consent");
+    assert.equal(f(true, was, moved), null);
+  }
+});
+
+test("settings: only a local install backend is called the bundled one", () => {
+  for (const name of [bundledName, webAiRoutes.bundledName]) {
+    assert.equal(name({ local: true }), "Bundled Ollama");
+    assert.equal(name({ local: false }), "Server default");
+  }
+});
+
+import * as lostPhone from "../src/lib/pure.ts";
+import * as lostWeb from "../../webapp/src/moneymath.ts";
+
+test("recovery codes: only an answer that never came is a lost one", () => {
+  const refused = Object.assign(new Error("wrong code"), { status: 400 });
+  const down = Object.assign(new Error("bad gateway"), { status: 502 });
+  for (const m of [lostPhone, lostWeb]) {
+    assert.equal(m.answerLost(new TypeError("Failed to fetch")), true);
+    assert.equal(m.answerLost(new Error("fetch failed: reset")), true);
+    assert.equal(m.answerLost(down), true);
+    assert.equal(m.answerLost(new Error("502: bad gateway")), true);
+    assert.equal(m.answerLost(refused), false);
+    assert.equal(m.answerLost(new Error("cancelled")), false);
+  }
+  assert.equal(lostPhone.SHEET_ANSWER_LOST, lostWeb.SHEET_ANSWER_LOST);
+});
+
+test("recovery codes: the server saying it is busy is an answer", () => {
+  // nothing was written, so the codes a person holds still work: both 503s
+  // the app itself sends, as each client's failure carries them
+  for (const body of [
+    { detail: "server busy — try again shortly" },
+    { error: "busy", detail: "another change to this account is in "
+                             + "progress — try again in a moment" }]) {
+    for (const said of [JSON.stringify(body), body.detail]) {
+      const busy = Object.assign(new Error(`503: ${said}`),
+                                 { status: 503, retryAfter: "2" });
+      const away = Object.assign(new Error("503: restarting"),
+                                 { status: 503, restarting: true });
+      for (const m of [lostPhone, lostWeb]) {
+        assert.equal(m.answerLost(busy), false);
+        assert.equal(m.answerLost(Object.assign(busy, { restarting: false })),
+                     false);
+        // the proxy's 503 for a server that went away says nothing of it
+        assert.equal(m.answerLost(away), true);
+      }
+    }
+  }
+});
+
+test("recovery codes: a lost answer names saved codes only where some were", () => {
+  // as /api/me sends it: a count always, 0 before any factor
+  const fresh = { totp_enabled: false, recovery_codes_left: 0 };
+  const held = [{ totp_enabled: true, recovery_codes_left: 8 },
+                { totp_enabled: true, recovery_codes_left: 0 },
+                { totp_enabled: false, recovery_codes_left: 8 }];  // passkey
+  for (const m of [lostPhone, lostWeb]) {
+    for (const none of [fresh, undefined]) {
+      assert.equal(m.holdsSheet(none), false);
+      assert.doesNotMatch(m.sheetAnswerLost(none), /you saved/);
+      assert.match(m.sheetAnswerLost(none), /regenerate/);
+    }
+    for (const me of held) {
+      assert.equal(m.holdsSheet(me), true);
+      assert.equal(m.sheetAnswerLost(me), m.SHEET_ANSWER_LOST);
+    }
+  }
+  assert.equal(lostPhone.sheetAnswerLost(fresh),
+               lostWeb.sheetAnswerLost(fresh));
+});
+
 test("settings: the Enrich cap is the server's clamped value", () => {
   assert.equal(storedEnrichCap({ plaid_enrich_cap: 2000 }, 10000), 2000);
   assert.equal(storedEnrichCap({}, 250), 250);
@@ -3502,7 +3785,8 @@ test("push tap: the period is read on the household's clock, not the phone's", (
 // ---- what a removal says ----
 // A purge keeps the rows the bank feed relies on and says so in its own
 // note; that sentence must reach the person instead of a bare "Removed."
-import { accountRemoveNote, keptRowsNote, keptRowsQuestion, purgeKeptRows }
+import { accountRemoveNote, keptRowsNote, keptRowsQuestion, purgeKeptRows,
+         secondCopyQuestion }
   from "../src/lib/pure.ts";
 
 test("a purge that kept rows says so", () => {
@@ -3536,6 +3820,16 @@ test("a delete that would keep rows only a note holds asks first", () => {
   assert.equal(keptRowsQuestion(null), null);
 });
 
+test("adding back a bank already connected is asked about, not failed", () => {
+  const q = "Demo Bank is also connected through Plaid.";
+  const refused = new ApiError(409, q,
+    { error: "bank_already_connected", detail: q });
+  assert.equal(secondCopyQuestion(refused), q);
+  assert.equal(keptRowsQuestion(refused), null);
+  assert.equal(secondCopyQuestion(new ApiError(409, "a sync is running",
+    { detail: "a sync is running" })), null);
+});
+
 // ---- who receives which kind of email: the grid's rules, both copies ----
 for (const [side, m] of [["mobile", mobileRecip], ["web", webRecip]]) {
   test(`${side}: the grid's columns are the server's kinds`, () => {
@@ -3551,11 +3845,37 @@ for (const [side, m] of [["mobile", mobileRecip], ["web", webRecip]]) {
     assert.equal(m.prefOn({ weekly: false }, "daily"), true);
   });
 
+  test(`${side}: plain text is off unless the server says on, and is not a kind`, () => {
+    assert.equal(m.PLAIN_KIND, "plain");
+    assert.ok(![...m.EMAIL_KINDS].includes(m.PLAIN_KIND));
+    assert.equal(m.plainOn(undefined), false);
+    assert.equal(m.plainOn({}), false);
+    assert.equal(m.plainOn({ daily: false }), false);
+    assert.equal(m.plainOn({ plain: true }), true);
+    // choosing plain text never reads as a kind turned off
+    assert.equal(m.prefOn({ plain: true }, "daily"), true);
+    const rows = [{ email: "p@x.example", prefs: { daily: false } }];
+    assert.deepEqual(m.withPref(rows, "P@x.example", m.PLAIN_KIND, true)[0].prefs,
+                     { daily: false, plain: true });
+  });
+
+  if (m.plainOffered) {
+    test(`${side}: the plain-text switch is drawn only when the server sends the field`, () => {
+      // an older server sends no such field and refuses the save, so the
+      // switch must not be drawn there at all
+      assert.equal(m.plainOffered(undefined), false);
+      assert.equal(m.plainOffered({}), false);
+      assert.equal(m.plainOffered({ daily: true }), false);
+      assert.equal(m.plainOffered({ plain: false }), true);
+      assert.equal(m.plainOffered({ plain: true }), true);
+    });
+  }
+
   test(`${side}: a cadence the household does not send dims its column`, () => {
     const sending = { daily: true, weekly: false, monthly: false };
     assert.equal(m.kindOffNote("daily", sending), null);
     assert.equal(m.kindOffNote("weekly", sending), "weekly report is off");
-    assert.equal(m.kindOffNote("yearly", sending), "year in review is off");
+    assert.equal(m.kindOffNote("yearly", sending), "yearly report is off");
     assert.equal(m.kindOffNote("daily", {}), "daily email is off");
     // alerts have no schedule
     assert.equal(m.kindOffNote("alerts", {}), null);
@@ -3575,7 +3895,8 @@ for (const [side, m] of [["mobile", mobileRecip], ["web", webRecip]]) {
   });
 }
 
-import { routeInt, routeYm, smsPauseSentence } from "../src/lib/pure.ts";
+import { emailWithdrawnSentence, routeInt, routeYm,
+         smsPauseSentence } from "../src/lib/pure.ts";
 
 test("a deep link's month and year open in range or on today", () => {
   const now = new Date(2026, 9, 3);              // October 2026
@@ -3591,6 +3912,14 @@ test("a deep link's month and year open in range or on today", () => {
   assert.equal(routeInt(7, 1, 12), 7);
   assert.equal(routeInt(7.5, 1, 12), null);
   assert.equal(routeInt([], 1, 12), null);
+});
+
+test("a credential change that ended a waiting email change names it", () => {
+  const s = emailWithdrawnSentence({ email_change_withdrawn: "new@example.dev" });
+  assert.match(s, /^ .*new@example\.dev.*withdrawn/);
+  assert.equal(emailWithdrawnSentence({ email_change_withdrawn: null }), "");
+  assert.equal(emailWithdrawnSentence({}), "");       // an older server
+  assert.equal(emailWithdrawnSentence(null), "");
 });
 
 test("a credential change that paused the text number says so", () => {
@@ -4584,6 +4913,10 @@ for (const [side, m] of [["mobile", mobileInvest], ["web", webInvest]]) {
     assert.equal(r.ok, true);
     assert.deepEqual(r.body.investment_basis_override,
                      { "3333": 1250.5, "4444": 12.5 });
+    // a fee's percent takes the comma too
+    assert.deepEqual(m.investBody({ basis: [], exempt: "",
+      fees: [{ inst: "robo", pct: "0,35 %" }, { inst: "other", pct: "0,125" }],
+    }).body.advisory_fees, { robo: 0.0035, other: 0.00125 });
     // a comma that fits no convention is refused, not stripped to 123
     assert.equal(m.investBody({ fees: [], exempt: "",
       basis: [{ mask: "3333", amount: "1,2,3" }] }).ok, false);
@@ -4797,6 +5130,18 @@ test("wizard due day: ordinals, parsing, and the next date it falls on", () => {
   assert.equal(nextDueForDay(31, "2026-04-10"), "2026-04-30");
   assert.equal(nextDueForDay(30, "2026-02-15"), "2026-02-28");
   assert.equal(nextDueForDay(31, "2026-11-30"), "2026-11-30");
+});
+
+test("wizard manual form: a monthly due day travels beside its date", () => {
+  // the date is the day clamped into a short month; the day is the rule
+  assert.deepEqual(dueDayFields("MONTHLY:1", 31, "2027-02-10"),
+    { next_due: "2027-02-28", by_month_day: [31] });
+  assert.deepEqual(dueDayFields("MONTHLY:3", 30, "2027-02-10"),
+    { next_due: "2027-02-28", by_month_day: [30] });
+  // no other cadence is anchored to a day of the month the server takes
+  for (const cad of ["WEEKLY:1", "WEEKLY:2", "YEARLY:1"])
+    assert.deepEqual(dueDayFields(cad, 17, "2027-02-10"),
+      { next_due: "2027-02-17" });
 });
 
 test("wizard Adjust: only the fields the person moved ride with the approve", () => {
@@ -5351,15 +5696,19 @@ test("a view-only login is offered its own address change on both clients", () =
   assert.ok(/<EmailCard\b/.test(phone), "security.tsx: EmailCard not found");
   assert.ok(!/mayEdit\s*&&\s*<EmailCard/.test(phone),
             "security.tsx: the address card must not hide from a viewer");
+  // the web draws one page for every role; which cards a person gets is
+  // the shared table's answer, and the address card is every role's
   const web = read("../../webapp/src/pages/Settings.tsx");
-  const from = web.indexOf("if (viewer)\n    return (");
-  const to = web.indexOf("// The demo instance is READ-ONLY", from);
-  assert.ok(from >= 0 && to > from, "Settings.tsx: viewer branch not found");
-  const branch = web.slice(from, to);
-  assert.ok(/<EmailCard\b/.test(branch),
-            "Settings.tsx: the viewer's Security section offers EmailCard");
-  assert.ok(/<DeliveryProblemCard\b/.test(branch),
-            "Settings.tsx: the viewer's Email section says mail is not arriving");
+  assert.ok(/<At sec="security" card="email">\s*<DemoLock[^>]*>\s*<EmailCard\b/
+    .test(web), "Settings.tsx: the address card sits at security/email");
+  const viewer = phoneIdx.entriesFor("viewer", { hosted: true }, "web")
+    .map((e) => `${e.screen}/${e.card}`);
+  assert.ok(viewer.includes("security/email"));
+  // and the section a view-only login does get says mail is not arriving
+  const sec = web.slice(web.indexOf('<Sec id="email"'),
+                        web.indexOf('<At sec="email" card="mine">'));
+  assert.ok(/<DeliveryProblemCard\b/.test(sec) && !/owner &&/.test(sec),
+            "Settings.tsx: the delivery problem is shown to every role");
 });
 
 // The import door refuses a ZIP that is not a household export BEFORE it
@@ -5407,8 +5756,8 @@ test("a choose-one row holds the import until a card is picked", () => {
 
 // ---- a rule on several days of the month ----
 
-import * as webDays from "../../webapp/src/monthdays.ts";
 import * as mobDays from "../src/lib/monthdays.ts";
+import * as webDays from "../../webapp/src/monthdays.ts";
 
 test("the two copies of the several-days helpers are the same text", () => {
   assert.equal(
@@ -5450,6 +5799,50 @@ test("a save names days only when the person changed them", () => {
   assert.deepEqual(f("WEEKLY:2", [15, -1], [15, -1], "2031-02-20"), { cadence: "WEEKLY:2" });
 });
 
+test("two days left for one keep the rule's day, not a short month's date", () => {
+  const f = mobDays.cadenceFields;
+  const one = (had, due) => f("MONTHLY:1", had, had, due).by_month_day;
+  assert.deepEqual(one([15, -1], "2031-02-28"), [-1]);
+  assert.deepEqual(one([15, 31], "2031-02-28"), [31]);
+  assert.deepEqual(one([15, -1], "2031-11-30"), [-1]);
+  assert.deepEqual(one([15, 30], "2032-02-29"), [30]);
+  assert.deepEqual(one([15, -1], "2031-02-15"), [15]);
+  // no date: one of the bill's own days, never the 1st
+  assert.deepEqual(one([15, -1], ""), [15]);
+});
+
+test("a ledger fit's day goes with its date, and a typed date is its own", () => {
+  const { fitDaysFor, cadenceFields, changedTerms } = mobDays;
+  assert.deepEqual(fitDaysFor([31], "2031-02-28", "2031-02-28"), [31]);
+  assert.equal(fitDaysFor([31], "2031-02-28", "2031-02-20"), null);
+  assert.equal(fitDaysFor([31], "", ""), null);
+  assert.equal(fitDaysFor(null, "2031-02-28", "2031-02-28"), null);
+  // the bill is due that day already: accepting an amount moves nothing
+  assert.equal(fitDaysFor([30], "2031-11-30", "2031-11-30",
+                          { cadence: "MONTHLY:1", due: "2031-11-30" }), null);
+  // a weekly or yearly bill due that date has no day of the month to keep
+  for (const cadence of ["WEEKLY:1", "WEEKLY:2", "YEARLY:1"])
+    assert.deepEqual(changedTerms(
+      billTerms({ cadence }),
+      billTerms({ days: fitDaysFor([31], "2031-02-28", "2031-02-28",
+                                   { cadence, due: "2031-02-28" }) }),
+      "2031-02-28"), { cadence: "MONTHLY:1", by_month_day: [31] });
+  assert.deepEqual(fitDaysFor([15, -1], "2031-02-28", "2031-02-20"), [15, -1]);
+  assert.deepEqual(cadenceFields("MONTHLY:1", null, [31], "2031-02-28"),
+                   { cadence: "MONTHLY:1", by_month_day: [31] });
+  assert.deepEqual(cadenceFields("MONTHLY:3", null, [31], "2031-02-28"),
+                   { cadence: "MONTHLY:3", by_month_day: [31] });
+  assert.deepEqual(cadenceFields("WEEKLY:1", null, [31], "2031-02-28"),
+                   { cadence: "WEEKLY:1" });
+  assert.deepEqual(changedTerms(billTerms(), billTerms({ amount: "790", days: [31] }),
+                                "2031-02-28"),
+                   { amount: "790", cadence: "MONTHLY:1", by_month_day: [31] });
+  for (const f of ["../../webapp/src/pages/Bills.tsx", "../src/app/bill.tsx",
+                   "../../webapp/src/pages/BillsHistory.tsx",
+                   "../src/app/bill-history.tsx"])
+    assert.ok(srcOf(f).includes("fitDaysFor("), f);
+});
+
 test("the wizard's Adjust leaves an offer's two days only on request", () => {
   const p = { payee: "Payer", amount: 100, next_due: "2031-02-15",
               frequency: "MONTHLY", interval: 1, by_month_day: [15, -1] };
@@ -5466,6 +5859,28 @@ test("the wizard's Adjust leaves an offer's two days only on request", () => {
                    { cadence: "MONTHLY:1", due_day: 20, by_month_day: [20] });
   assert.deepEqual(adjustOf(p, form({ cadence: "WEEKLY:2" })).adjust,
                    { cadence: "WEEKLY:2" });
+  // a date a short month cut stands for the offer's own day
+  assert.deepEqual(adjustOf({ ...p, next_due: "2031-02-28" },
+                            form({ cadence: "MONTHLY:1", dueDay: "28" })).adjust,
+                   { cadence: "MONTHLY:1", by_month_day: [-1] });
+});
+
+test("one of an offer's two days is kept the same way in both clients", () => {
+  for (const m of [mobDays, webDays]) {
+    // the form's day as it opened, on a date a short month cut
+    assert.equal(m.keptDay([15, -1], "2031-02-28", 28), -1);
+    assert.equal(m.keptDay([15, 31], "2031-04-30", 30), 31);
+    assert.equal(m.keptDay([15, -1], "2031-02-15", 15), 15);
+    assert.equal(m.keptDay([15, -1], "2031-02-28", 20), 20);
+    // the date is on neither day, or there is none
+    assert.equal(m.keptDay([15, -1], "2031-02-20", 20), 20);
+    assert.equal(m.keptDay([15, -1], null, 7), 7);
+    assert.equal(m.keptDay(null, null, null), 1);
+  }
+  // the web's form asks the shared rule, with the day its picker holds
+  const web = readFileSync(new URL("../../webapp/src/components/WizardBills.tsx",
+                                   import.meta.url), "utf8");
+  assert.match(web, /a\.by_month_day = \[keptDay\(p\.by_month_day, p\.next_due, day\)\]/);
 });
 
 // ---- copying a one-time secret ----
@@ -5844,6 +6259,50 @@ test("the tab warm-ups run once per session, after Today's own fresh answer", ()
 
 import { RET_WIZARD_STEPS, retWizardMidway, retWizardPrefill,
          retWizardResumeAt, retWizardStepBody } from "../src/lib/pure.ts";
+import * as mobileRet from "../src/lib/pure.ts";
+import * as webRet from "../../webapp/src/retWizard.ts";
+
+for (const [side, m] of [["mobile", mobileRet], ["web", webRet]]) {
+  test(`${side}: a retirement rate typed with a comma is saved as that rate`, () => {
+    const draft = { ret: "6,5", infl: "2,5", end: "95", ssage: "67" };
+    assert.equal(m.retWizardProblem("assumptions", draft), null);
+    assert.deepEqual(m.retWizardStepBody("assumptions", draft)
+                       .ret_wizard_answers, { ret: 6.5, infl: 2.5, end: 95 });
+  });
+
+  test(`${side}: a retirement answer that cannot be read is refused, never cleared`, () => {
+    const ok = { age: "52", spend: "60,000", employer_mo: "1,250.50",
+                 roth_mo: "", taxable_mo: "", ret: "6.5", infl: "", end: "95",
+                 ssage: "67" };
+    for (const step of ["age", "spend", "saving", "assumptions", "done"])
+      assert.equal(m.retWizardProblem(step, ok), null, step);
+    for (const [step, k, says] of [
+      ["assumptions", "ret", /return.*percent, like 6\.5/],
+      ["assumptions", "infl", /inflation.*percent, like 2\.5/],
+      ["assumptions", "end", /age/], ["assumptions", "ssage", /age/],
+      ["saving", "employer_mo", /amount/], ["saving", "roth_mo", /amount/],
+      ["saving", "taxable_mo", /amount/], ["spend", "spend", /amount/],
+      ["age", "age", /age/]]) {
+      const bad = { ...ok, [k]: "6,5,5" };
+      assert.match(m.retWizardProblem(step, bad) ?? "", says, k);
+      // and were it sent, the earlier answer would be left alone
+      const body = m.retWizardStepBody(step, bad);
+      assert.ok(!(k in (body.ret_wizard_answers ?? {})), k);
+      assert.ok(!(k === "ssage" && "ret_wizard_ssage" in body));
+      assert.ok(!(k === "roth_mo" && "ret_wizard_roth_mo" in body));
+    }
+  });
+}
+
+test("both retirement wizards say an unreadable box on its own step", () => {
+  for (const rel of ["../src/app/retire.tsx",
+                     "../../webapp/src/components/RetireWizard.tsx"]) {
+    const src = srcOf(rel);
+    const at = src.indexOf("const next = async");
+    const next = src.slice(at, src.indexOf("await saveStep(", at));
+    assert.match(next, /retWizardProblem\(/, rel);
+  }
+});
 
 test("retirement wizard resumes at the first step it has no answer for", () => {
   assert.equal(retWizardResumeAt(undefined), 0);
@@ -5901,11 +6360,11 @@ test("each retirement wizard step confirms every box on it, marked", () => {
   // a blank Roth box is an answered $0, never "not asked"
   assert.deepEqual(retWizardStepBody("saving", { ...draft, roth_mo: "" })
                      .ret_wizard_roth_mo, 0);
-  // text that is not a number is not saved as one; the claim age rides
-  // beside the answers
+  // text that is not a number is not sent, so the earlier answer stands;
+  // the claim age rides beside the answers
   assert.deepEqual(retWizardStepBody("assumptions", draft), {
     ret_wizard_steps: { assumptions: "done" }, ret_answers_v: 2,
-    ret_wizard_answers: { ret: 6.5, infl: 3, end: null },
+    ret_wizard_answers: { ret: 6.5, infl: 3 },
     ret_wizard_ssage: 67 });
   assert.deepEqual(retWizardStepBody("done", draft),
                    { ret_wizard_steps: { done: "done" } });
@@ -5931,14 +6390,77 @@ test("no client puts a key an older server refuses inside the answers", () => {
   }
 });
 
-test("both wizards refuse a claim age that is not a whole year in range", () => {
-  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
-  for (const [side, src] of [
-      ["web", read("../../webapp/src/components/RetireWizard.tsx")],
-      ["mobile", read("../src/app/retire.tsx")]]) {
-    assert.match(src, /RET_WIZARD_BOUNDS\.ssage/, side);
-    assert.match(src, /Number\.isInteger\(/, side);
+for (const [side, m] of [["mobile", mobileRet], ["web", webRet]]) {
+  test(`${side}: a walkthrough answer out of range is said in the server's words`, () => {
+    // unsaved answers (a read-only login) go on as what-ifs, which the
+    // projection would hold to its limits without a word
+    const says = (k, text, step = "assumptions") =>
+      m.retWizardProblem(step, { ret: "6.5", infl: "3", end: "95",
+                                 ssage: "67", [k]: text });
+    assert.equal(says("ret", "45"),
+                 "Expected return must be between \u221220% and 30%.");
+    assert.equal(says("ret", "-20"), null);
+    assert.equal(says("ssage", "71"), "Social Security claim age must be "
+                 + "a whole number from 62 to 70.");
+    assert.notEqual(says("ssage", "66,5"), null);
+    assert.equal(says("ssage", ""), null);
+    assert.notEqual(says("spend", "-5", "spend"), null);
+  });
+
+  test(`${side}: a what-if never runs on a figure the boxes do not show`, () => {
+    const f = { age: "52", spend: "60,000", ret: "6,125", infl: "2,5",
+                cash: "", end: "95", ssage: "67", stockpct: "80",
+                employer_mo: "500", roth_mo: "", taxable_mo: "", resume: "52" };
+    assert.equal(m.retWhatIfProblem(f), null);
+    // every one of these the server would hold to its limit unsaid, or
+    // read as "use the default"
+    for (const [k, text] of [["ret", "45"], ["infl", "-30"], ["cash", "31"],
+        ["cash", "x"], ["end", "120"], ["end", "50"], ["ssage", "60"],
+        ["stockpct", "120"], ["stockpct", "60,5"], ["resume", "0"],
+        ["resume", "111"], ["spend", "0"], ["spend", "-5"], ["spend", "lots"],
+        ["employer_mo", "20,000,000"], ["ret", "6,5,5"]]) {
+      const bad = m.retWhatIfProblem({ ...f, [k]: text });
+      assert.equal(bad?.key, k, `${k} ${text}`);
+      assert.match(bad.text, /^[A-Z].*\.$/, k);
+    }
+    assert.deepEqual(m.retWhatIfProblem({ ...f, ret: "61,25" }),
+      { key: "ret", text: "Expected return must be between \u221220% and 30%." });
+  });
+}
+
+test("the two copies of the retirement boxes' checks are the same text", () => {
+  const cut = (rel) => {
+    const src = srcOf(rel);
+    const at = src.indexOf("// ---- the retirement boxes, read and checked");
+    assert.ok(at > 0, rel);
+    return src.slice(at, src.indexOf("// ---- end of the shared checks", at));
+  };
+  assert.equal(cut("../../webapp/src/retWizard.ts"), cut("../src/lib/pure.ts"));
+});
+
+test("a refused what-if is said beside its box and is not sent", () => {
+  for (const rel of ["../src/app/retire.tsx",
+                     "../../webapp/src/pages/Retirement.tsx"]) {
+    const src = srcOf(rel);
+    const at = src.indexOf("const recalc =");
+    const fn = src.slice(at, src.indexOf("\n  };", at));
+    assert.match(fn, /retWhatIfProblem\(/, rel);
+    assert.ok(fn.indexOf("return;", fn.indexOf("retWhatIfProblem("))
+              < fn.indexOf("setParams("), rel);
+    const form = src.slice(src.indexOf("{adjust && ("));
+    for (const k of ["spend", "ret", "infl", "cash", "end", "ssage",
+                     "stockpct", "employer_mo", "roth_mo", "taxable_mo",
+                     "resume"])
+      assert.match(form, new RegExp(`err=\\{badBox\\("${k}"\\)\\}`), `${rel} ${k}`);
   }
+});
+
+test("the web wizard's amount and rate boxes ask a phone for its number keys", () => {
+  const src = srcOf("../../webapp/src/components/RetireWizard.tsx");
+  assert.match(src, /inputMode=\{kind === "date" \? undefined : kind\}/);
+  for (const rel of ["../../webapp/src/components/RetireWizard.tsx",
+                     "../../webapp/src/pages/Retirement.tsx"])
+    assert.doesNotMatch(srcOf(rel), /type=["{][^\n]*number/, rel);
 });
 
 test("saved retirement answers prefill the wizard over the projection's defaults", () => {
@@ -6341,7 +6863,7 @@ test("the money map prints the server's words and works out no row's state", () 
   assert.match(delta, /row\.status/);
   assert.doesNotMatch(delta, /row\.budget|row\.expected|row\.actual/);
   // the "Variable spending" row is the server's on Today and Budget
-  assert.match(read("../src/app/(tabs)/index.tsx"), /sentPlanTotal\(d\.plan_total\)/);
+  assert.match(read("../src/components/today-cards.tsx"), /sentPlanTotal\(d\.plan_total\)/);
   assert.match(read("../src/app/budget.tsx"), /sentPlanTotal\(d\.plan_total\)/);
 });
 
@@ -7150,6 +7672,13 @@ test("a rule's split adds in hundredths, so thirds that make 100 are 100", () =>
   assert.equal(personRules.splitProblem([p("50", "a"), p("50", "shared")]),
                null);
   assert.equal(personRules.splitTotal([p("40", "a"), p("", "b")]), 40);
+  // a decimal comma is the same percent
+  assert.equal(personRules.splitProblem([p("62,5", "a"), p("37,50", "b")]),
+               null);
+  assert.deepEqual(personRules.partsForServer([p("62,5", "m1")]),
+                   [{ member: "m1", pct: 62.5 }]);
+  assert.equal(personRules.pctHundredths("50,000"), 5000);
+  assert.equal(personRules.pctHundredths("33,333"), null);
 });
 
 test("a rule's split that cannot be saved says why, never evens out", () => {
@@ -7203,9 +7732,44 @@ test("the dry run's count is said before the save, and none is said as none", ()
                "Always Sam for Maple Fitness");
 });
 
+test("a charge's split is checked and read as a rule's is, on both clients", () => {
+  // Number() on the typed text turned "62,5" into nothing
+  for (const rel of ["../src/components/people-editor.tsx",
+                     "../../webapp/src/components/PeoplePanel.tsx"]) {
+    const src = srcOf(rel);
+    assert.doesNotMatch(src, /Number\(p\.pct\)/, rel);
+    const at = src.indexOf("const save = () =>");
+    const save = src.slice(at, src.indexOf("\n  };", at));
+    assert.match(save, /splitProblem\(parts\)/, rel);
+    assert.match(save, /partsForServer\(parts\)/, rel);
+  }
+});
+
+test("the web's percent boxes hand over the text that was typed", () => {
+  // a number box gives "" for text its browser cannot read ("6,5"), which
+  // every save takes as a cleared answer
+  const box = (rel, re) => {
+    const src = srcOf(rel);
+    const m = src.match(re);
+    assert.ok(m, `${rel}: ${re}`);
+    assert.doesNotMatch(m[0], /type="number"/, rel);
+  };
+  box("../../webapp/src/components/PeoplePanel.tsx",
+      /<input[^<]*?aria-label=\{`percent/);
+  box("../../webapp/src/components/PersonRules.tsx",
+      /<input[^<]*?aria-label=\{`percent/);
+  box("../../webapp/src/pages/Debt.tsx", /<input[^<]*?value=\{row\.apr\}/);
+  box("../../webapp/src/pages/Debt.tsx",
+      /<input[^<]*?value=\{row\.min_payment\}/);
+  box("../../webapp/src/pages/Business.tsx", /<input[^<]*?value=\{rate\}/);
+  box("../../webapp/src/pages/Business.tsx", /<input[^<]*?value=\{sqft\}/);
+  box("../../webapp/src/pages/Business.tsx", /<input[^<]*?value=\{f\.miles\}/);
+});
+
 test("the web's rule words are the phone's, word for word", () => {
   const strip = (f) => readFileSync(new URL(f, import.meta.url), "utf8")
-    .split("\n").filter((l) => !l.startsWith("//")).join("\n");
+    .split("\n").filter((l) => !l.startsWith("//")
+                             && !l.startsWith("import ")).join("\n");
   assert.equal(strip("../src/lib/person-rules.ts"),
                strip("../../webapp/src/personRules.ts"));
 });
@@ -7578,7 +8142,7 @@ for (const [where, pr] of [["phone", personRules], ["web", webPersonRules]]) {
 test("the web's copy of the person rules' words and checks is the phone's", async () => {
   const fs = await import("node:fs");
   const body = (u) => fs.readFileSync(new URL(u, import.meta.url), "utf8")
-    .split("\n").slice(6).join("\n");
+    .split("\n").slice(6).filter((l) => !l.startsWith("import ")).join("\n");
   assert.equal(body("../../webapp/src/personRules.ts"),
                body("../src/lib/person-rules.ts"));
 });
@@ -7833,7 +8397,7 @@ test("every phone door that inserts a fresh row is pressed through the gate", ()
     ["../src/app/feedback.tsx", ["send"]],
     ["../src/app/business.tsx", ["record", "addObl", "addTrip", "addMember"]],
     ["../src/app/business-wizard.tsx", ["addAcct"]],
-    ["../src/app/security.tsx", ["mint"]],
+    ["../src/app/settings-household.tsx", ["mint"]],
     ["../src/app/settings.tsx", ["mint", "create"]]]) {
     const src = read(rel);
     for (const name of names) {
@@ -7897,7 +8461,16 @@ test("every web door that inserts a fresh row is clicked through the gate", () =
   assert.match(hook, /useRef/);
 });
 
-// ---- the file door offers, and sends to the tax reader by name, only the
+// ---- the home-screen widget's components are called as plain functions
+// by the widget library, so the compiler must leave their file alone: a
+// memoised component throws there and the widget is blank ----
+test("the widget file opts out of the compiler", () => {
+  const src = readFileSync(new URL("../src/widgets/glance-widget.tsx", import.meta.url), "utf8");
+  const code = src.split("\n").filter((l) => l.trim() && !l.trim().startsWith("//"));
+  assert.equal(code[0].trim(), '"use no memo";');
+});
+
+
 // forms that reader has a path for: a form it cannot read is refused after
 // the upload, with the person told it was welcome ----
 test("the file door names no tax form the server's reader has no path for", () => {
@@ -7925,4 +8498,2919 @@ test("the file door names no tax form the server's reader has no path for", () =
         assert.ok(reads.has(f), `${rel} ${what} form ${f}, which nothing reads`);
     }
   }
+});
+
+// ---- names and navigation: a label, the screen it opens and the web's
+// page say the same words ----
+import { billHistoryTitle, helpGroupShown, hostedHealthLanding,
+         LEFT_TODAY_COVERS, MORE_SECTIONS, moreSections, noPlanYet,
+         PLAN_NOT_SET_UP, categoryPickerGroups, OWN_CATEGORIES }
+  from "../src/lib/pure.ts";
+import { billsQuestionBlurb, checklistLeft, finishTitle, wizardDot }
+  from "../src/components/wizard-logic.ts";
+
+const srcOf = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+
+test("every More row carries the title of the screen it opens", () => {
+  const stack = srcOf("../src/app/_layout.tsx");
+  // name="x" … title: "Y" pairs of the root Stack
+  const titles = new Map([...stack.matchAll(
+    /<Stack\.Screen name="([^"]+)"\s*options=\{\{ title: "([^"]+)" \}\}/g)]
+    .map((m) => [m[1], m[2]]));
+  const rows = MORE_SECTIONS.flatMap((s) => s.rows);
+  for (const r of rows) {
+    const screen = r.href.slice(1);
+    assert.equal(titles.get(screen), r.label,
+                 `${r.href} is titled ${titles.get(screen)}`);
+  }
+  // no destination twice, and none of the tabs
+  assert.equal(new Set(rows.map((r) => r.href)).size, rows.length);
+  assert.equal(new Set(rows.map((r) => r.label)).size, rows.length);
+});
+
+test("the three screens that had no title have one", () => {
+  const stack = srcOf("../src/app/_layout.tsx");
+  for (const [name, title] of [["connect-hub", "Connect your accounts"],
+                               ["merchants", "Merchants"],
+                               ["business-wizard", "Set up a business"]]) {
+    const at = stack.indexOf(`<Stack.Screen name="${name}"`);
+    assert.ok(at > 0, `${name} is registered`);
+    assert.ok(stack.slice(at, at + 160).includes(`title: "${title}"`), name);
+  }
+});
+
+test("the phone's screen titles are the web's page names", () => {
+  const web = srcOf("../../webapp/src/App.tsx");
+  const table = web.slice(web.indexOf("const PAGE_TITLES"),
+                          web.indexOf("};", web.indexOf("const PAGE_TITLES")));
+  const webTitle = (path) =>
+    (table.match(new RegExp(`"${path}": "([^"]+)"`)) ?? [])[1];
+  const stack = srcOf("../src/app/_layout.tsx");
+  const phoneTitle = (name) => (stack.match(new RegExp(
+    `<Stack\\.Screen name="${name}"\\s*options=\\{\\{ title: "([^"]+)"`)) ?? [])[1];
+  for (const [screen, path] of [
+    ["networth", "/networth"], ["cashflow", "/cashflow"],
+    ["retire", "/retirement"], ["reimburse", "/reimburse"],
+    ["doctor", "/doctor"], ["merchants", "/merchants"],
+    ["business-wizard", "/business/setup"], ["welcome", "/welcome"],
+    ["bill-history", "/bills/history"], ["debt", "/debt"],
+    ["rules", "/rules"], ["items", "/items"], ["alerts", "/alerts"],
+    ["budget", "/budget"], ["help", "/help"], ["feedback", "/feedback"],
+    ["assistant", "/assistant"], ["settings", "/settings"],
+    ["business", "/business"]]) {
+    assert.ok(webTitle(path), `the web names ${path}`);
+    assert.equal(phoneTitle(screen), webTitle(path), screen);
+  }
+  // the tab bar: the first tab says where it goes, and the Bills tab's
+  // screen carries the web page's whole name over a short tab word
+  const tabs = srcOf("../src/app/(tabs)/_layout.tsx");
+  assert.ok(/name="index"[\s\S]{0,400}title: "Today"/.test(tabs));
+  assert.ok(!/title: "Oikonome"/.test(tabs));
+  assert.ok(tabs.includes(`title: "${webTitle("/bills")}", tabBarLabel: "Bills"`));
+});
+
+test("More is grouped under plain headings, in words a newcomer reads", () => {
+  assert.deepEqual(MORE_SECTIONS.map((s) => s.title),
+                   ["Your money", "Keep it tidy", "Account & help"]);
+  const rows = MORE_SECTIONS.flatMap((s) => s.rows);
+  for (const r of rows) {
+    assert.ok(r.sub.length > 0 && r.sub.length <= 60, r.label);
+    assert.ok(!/verdict|bucket|entit|instance|\bpull\b|flag \+/i.test(
+      `${r.label} ${r.sub}`), `${r.label}: ${r.sub}`);
+  }
+  // Month and Year are reached by the switch on the first tab, which
+  // pushes the same two routes
+  assert.ok(!rows.some((r) => r.href === "/month" || r.href === "/year"));
+  const lens = srcOf("../src/components/lens-switch.tsx");
+  assert.ok(lens.includes("router.push(`/${lens}`"));
+  for (const f of ["month", "year"])
+    assert.ok(existsSync(new URL(`../src/app/${f}.tsx`, import.meta.url)));
+  // one Settings row: the account and the notifications are screens
+  // inside it, not rows of their own
+  const account = MORE_SECTIONS[2].rows.map((r) => r.href);
+  assert.ok(account.includes("/settings"));
+  for (const h of ["/security", "/notifications"])
+    assert.ok(!rows.some((r) => r.href === h), h);
+  assert.ok(MORE_SECTIONS[1].rows.some((r) => r.href === "/activity"));
+});
+
+test("More drops what does not apply, and a heading with nothing under it", () => {
+  const all = moreSections(new Set());
+  assert.equal(all.length, 3);
+  const hosted = moreSections(new Set(["/doctor", "/business"]));
+  const hrefs = hosted.flatMap((s) => s.rows.map((r) => r.href));
+  assert.ok(!hrefs.includes("/doctor") && !hrefs.includes("/business"));
+  assert.ok(hrefs.includes("/settings"));
+  const none = moreSections(new Set(MORE_SECTIONS[1].rows.map((r) => r.href)));
+  assert.deepEqual(none.map((s) => s.title), ["Your money", "Account & help"]);
+});
+
+test("a bill's history is headed by whose it is", () => {
+  assert.equal(billHistoryTitle("Northwind Power"), "History — Northwind Power");
+  assert.equal(billHistoryTitle("  "), "Bill history");
+  assert.equal(billHistoryTitle(undefined), "Bill history");
+});
+
+// ---- the category picker: nothing is dropped, and the household's own
+// names sit under their own heading ----
+test("a custom category that prints like a standard one stays pickable as itself", () => {
+  const standard = ["ENTERTAINMENT", "FOOD_AND_DRINK", "TRANSFER_IN"];
+  const used = ["Entertainment", "FOOD_AND_DRINK", "Food and Drink", "Pet care"];
+  const g = categoryPickerGroups([...used, ...standard], standard);
+  // every key offered is still offered, once, as the key it is
+  assert.deepEqual([...g.standard, ...g.own].sort(),
+                   [...new Set([...used, ...standard])].sort());
+  assert.deepEqual(g.standard, ["FOOD_AND_DRINK", "ENTERTAINMENT", "TRANSFER_IN"]);
+  assert.deepEqual(g.own, ["Entertainment", "Food and Drink", "Pet care"]);
+  // the twin rows print alike and are told apart by the group they sit in
+  assert.equal(pureModule.catLabel("Entertainment"),
+               pureModule.catLabel("ENTERTAINMENT"));
+  assert.ok(g.own.includes("Entertainment") && g.standard.includes("ENTERTAINMENT"));
+  // a pick writes the key of the row tapped, never its standard twin
+  assert.equal(categoryForServer("Food and Drink"), "Food and Drink");
+  assert.equal(categoryForServer("Entertainment"), "Entertainment");
+  assert.equal(OWN_CATEGORIES, "Your own categories");
+});
+
+test("two of the household's own names that differ only by case both stay", () => {
+  const g = categoryPickerGroups(["pet care", "Pet Care", "pet care"], ["TRAVEL"]);
+  assert.deepEqual(g.own, ["pet care", "Pet Care"]);
+  assert.deepEqual(g.standard, []);
+  assert.deepEqual(categoryPickerGroups([]), { standard: [], own: [] });
+});
+
+test("the pickers group, never drop, and use the web's heading", () => {
+  const web = srcOf("../../webapp/src/components/TxnTable.tsx");
+  assert.ok(web.includes(`<optgroup label="${OWN_CATEGORIES}">`));
+  for (const f of ["../src/app/txn.tsx", "../src/app/bill.tsx",
+                   "../src/app/bill-history.tsx"]) {
+    const src = srcOf(f);
+    assert.ok(src.includes("categoryPickerGroups("), f);
+    assert.ok(src.includes("{OWN_CATEGORIES}"), f);
+  }
+  // nothing that merges by printed label is left anywhere
+  for (const f of ["../src/app/txn.tsx", "../src/app/bill.tsx",
+                   "../src/app/bill-history.tsx", "../src/app/(tabs)/bills.tsx",
+                   "../src/lib/pure.ts"])
+    assert.ok(!srcOf(f).includes("uniqueByLabel"), f);
+  // the flow filter runs on raw keys before grouping, as it always did
+  assert.ok(/\.filter\(\(c\) => !flow\.has\(c\)\),\s*cats\.data\?\.plaid_spend \?\? \[\]\)/
+    .test(srcOf("../src/app/bill.tsx")));
+});
+
+// ---- Today: what the number covers, and a page with no plan ----
+test("Today says what its number covers, with the guide one tap away", () => {
+  assert.ok(/spend today/.test(LEFT_TODAY_COVERS));
+  assert.ok(/Bills and savings are already set aside/.test(LEFT_TODAY_COVERS));
+  assert.ok(!/variable|verdict|bucket/i.test(LEFT_TODAY_COVERS));
+  const today = srcOf("../src/app/(tabs)/index.tsx");
+  assert.ok(today.includes("{LEFT_TODAY_COVERS}"));
+  assert.ok(today.includes('<HelpLink topic="today" />'));
+  assert.ok(existsSync(new URL("../../docs/guides/today.md", import.meta.url)));
+});
+
+test("no plan yet: only an answered setup state with no budget says so", () => {
+  assert.equal(noPlanYet(undefined, false), false);   // unread: keep the page
+  assert.equal(noPlanYet({ budgets_set: true }, false), false);
+  assert.equal(noPlanYet({ budgets_set: false }, false), true);
+  // a one-number month reports without category budgets
+  assert.equal(noPlanYet({ budgets_set: false }, true), false);
+  assert.ok(/owner finishes setup/.test(PLAN_NOT_SET_UP));
+  const today = srcOf("../src/app/(tabs)/index.tsx");
+  // the sentence is for the people who get no line into setup (the
+  // layout's "no-plan" block), and the Monthly budget row leaves with
+  // the hero
+  assert.ok(/"no-plan": \(\) => tenantId[\s\S]{0,160}PLAN_NOT_SET_UP/.test(today));
+  const view = { isToday: true, recovery: false, face: "detail",
+                 oneNumber: false, noPlan: true, headline: true,
+                 nextThing: false, cashRow: false };
+  const member = pureModule.todayBlocks(view, { owner: false, viewer: false });
+  assert.ok(member.includes("no-plan") && !member.includes("budget-row"));
+  // a past day with no plan has no numbers either: the sentence is not
+  // tied to today
+  assert.ok(pureModule.todayBlocks({ ...view, isToday: false },
+    { owner: false, viewer: false }).includes("no-plan"));
+  assert.ok(!/is_today && noPlan/.test(today));
+});
+
+// ---- pointers name places that exist ----
+test("older history is pointed at the screen that imports it", () => {
+  const src = srcOf("../src/components/wizard-history.tsx");
+  assert.ok(!src.includes("Accounts → Import"));
+  const m = src.match(/later from More → ([^.]+)\./);
+  assert.ok(m, "the pointer names a More row");
+  const label = m[1].replace("&amp;", "&").replace(/\s+/g, " ");
+  assert.ok(MORE_SECTIONS.flatMap((s) => s.rows)
+    .some((r) => r.label === label && r.href === "/imports"), label);
+});
+
+test("a hosted household's System health link lands where it is fixed", () => {
+  assert.equal(hostedHealthLanding(true), "/settings-advanced?card=ai");
+  assert.equal(hostedHealthLanding(false), "/settings");
+  // the card it names is the AI one, on a screen a hosted owner has
+  assert.ok(phoneIdx.entriesFor("owner", { hosted: true }, "phone")
+    .some((e) => e.screen === "advanced" && e.card === "ai"));
+  // and the Assistant's "set one up" words still find it
+  assert.equal(phoneIdx.searchSettings("ai assistant", "owner",
+    { hosted: true }, "phone")[0].route, "/settings-advanced?card=ai");
+});
+
+test("self-host wording is for the people who run the server", () => {
+  const on = { hosted: true, searching: false, holdsOpenTopic: false };
+  assert.equal(helpGroupShown("selfhost", on), false);
+  assert.equal(helpGroupShown("guides", on), true);
+  // a search or a link that lands in the group still shows it
+  assert.equal(helpGroupShown("selfhost", { ...on, searching: true }), true);
+  assert.equal(helpGroupShown("selfhost", { ...on, holdsOpenTopic: true }), true);
+  assert.equal(helpGroupShown("selfhost", { ...on, hosted: false }), true);
+  const help = srcOf("../src/app/help.tsx");
+  // hidden while the account read is on its way, never because it failed
+  assert.ok(help.includes("me.data ? !!me.data.hosted : me.isPending"));
+  // the topic the visit opened on keeps its group after it is closed
+  assert.ok(help.includes("t.id === open || t.id === p.topic"));
+  assert.ok(/topics\.length > 0 && !hosted && \([\s\S]{0,160}docs\/ folder/.test(help));
+});
+
+// ---- the setup wizard claims only what happened ----
+test("a skipped step's dot is not a finished one", () => {
+  assert.equal(wizardDot("done", false), "done");
+  assert.equal(wizardDot("skipped", false), "skipped");
+  assert.equal(wizardDot(undefined, false), "todo");
+  assert.equal(wizardDot("skipped", true), "current");
+  const src = srcOf("../src/app/welcome.tsx");
+  assert.ok(!/marks\[x\.key\] \? C\.good/.test(src));
+});
+
+test("the bills step says the history is in only when some is", () => {
+  assert.ok(billsQuestionBlurb(12).startsWith("Your history is in."));
+  for (const n of [0, null, undefined]) {
+    const t = billsQuestionBlurb(n);
+    assert.ok(!t.includes("Your history is in"), String(n));
+    assert.ok(t.startsWith("No transactions are in yet"), String(n));
+  }
+});
+
+test("checklist: primary checking is not ticked before an account exists", () => {
+  const fresh = { accounts: 0, transactions: 0, bills: 0, budgets_set: false,
+                  primary_checking_set: false, checking_candidates: [] };
+  assert.equal(checklistSteps(fresh).find((s) => s.key === "checking").done,
+               false);
+  assert.deepEqual(checklistSteps(fresh).map((s) => s.done),
+                   [false, false, false, false, false]);
+  assert.equal(checklistLeft(fresh), 5);
+  // cards or savings only: nothing to pin, and the step does not hold
+  // the checklist open
+  assert.equal(checklistSteps({ ...fresh, accounts: 2 })
+    .find((s) => s.key === "checking").done, true);
+  assert.equal(checklistLeft(undefined), null);
+});
+
+test("the last step says Done only when nothing is left", () => {
+  assert.equal(finishTitle(0), "Done");
+  assert.equal(finishTitle(1), "Almost there — 1 thing left");
+  assert.equal(finishTitle(3), "Almost there — 3 things left");
+  assert.equal(finishTitle(null), "Last step");
+  const reach = { on: true, email: 1, push: 0, sms: false, receiving: true,
+                  warn: false, text: "" };
+  assert.ok(finishBlurb(reach, 7, 0).startsWith("That's everything. "));
+  for (const open of [2, null]) {
+    const t = finishBlurb(reach, 7, open);
+    assert.ok(!t.includes("That's everything"), String(open));
+    assert.ok(t.includes("the first email arrives tomorrow at"), t);
+  }
+  assert.ok(finishBlurb(reach, 7, 2)
+    .includes("keeps the list of what is left"));
+});
+
+test("the web wizard and the phone's say the same honest words", () => {
+  const web = srcOf("../../webapp/src/checklist.ts");
+  const phone = srcOf("../src/components/wizard-logic.ts");
+  for (const words of ["Almost there — ${open} ${open === 1 ? \"thing\" : \"things\"} left",
+                       "No transactions are in yet, so there is nothing to find bills",
+                       "and keeps the list of what is left",
+                       "\"Last step\""]) {
+    assert.ok(web.includes(words), `web: ${words}`);
+    assert.ok(phone.includes(words), `phone: ${words}`);
+  }
+  // neither ticks the checking step with no account
+  assert.ok(web.includes("data.accounts > 0 && Array.isArray(data.checking_candidates)"));
+  assert.ok(phone.includes("ob.accounts > 0 && Array.isArray(ob.checking_candidates)"));
+  // the web's dots draw the skipped state too
+  assert.ok(srcOf("../../webapp/src/index.css").includes(".wiz i.skipped{"));
+  assert.ok(srcOf("../../webapp/src/pages/Welcome.tsx")
+    .includes("className={wizardDot(mark, i === idx)}"));
+});
+
+test("the queue of detected bills has the web's name where the phone writes it", () => {
+  const bills = srcOf("../src/app/(tabs)/bills.tsx");
+  assert.ok(!bills.includes("detected pattern"));
+  assert.ok(bills.includes("<H>Proposed changes</H>"));
+  assert.ok(/proposed change\s*\{d\.proposals\.length === 1/.test(bills));
+  // Today's line names the page as the web's does
+  assert.ok(/review on Bills &amp; Income\./.test(srcOf("../src/components/today-cards.tsx")));
+});
+
+// ---- Settings: one list of screens, one home per control ----
+// lib/settings-index.ts is the table both clients draw from; the web keeps
+// a byte-identical copy, so every rule below holds for both.
+import * as phoneIdx from "../src/lib/settings-index.ts";
+import * as webIdx from "../../webapp/src/settingsIndex.ts";
+
+const HOSTED = { hosted: true, demo: false, addon: false };
+const SELF = { hosted: false, demo: false, addon: false };
+const ADDON = { hosted: true, demo: false, addon: true };
+const DEMO = { hosted: true, demo: true, addon: false };
+
+test("the web's settings index and the phone's are the same file", () => {
+  assert.equal(srcOf("../../webapp/src/settingsIndex.ts"),
+               srcOf("../src/lib/settings-index.ts"));
+  assert.deepEqual(webIdx.ENTRIES, phoneIdx.ENTRIES);
+  assert.deepEqual(webIdx.SCREENS, phoneIdx.SCREENS);
+  assert.deepEqual(webIdx.OLD_SECTIONS, phoneIdx.OLD_SECTIONS);
+});
+
+for (const [side, x] of [["phone", phoneIdx], ["web", webIdx]]) {
+  const titles = (q, role, where) =>
+    x.searchSettings(q, role, where, side).map((h) => h.title);
+
+  test(`${side}: the Settings list is the same screens for a role, in order`, () => {
+    const labels = (role, where, addon) =>
+      x.screensFor(role, where, side, addon).map((s) => s.label);
+    assert.deepEqual(labels("owner", SELF),
+      ["Your account", "Notifications", "Household", "Banks & data",
+       "App & display", "Advanced"]);
+    // the add-on's section is the owner's, named by the add-on, and last
+    assert.deepEqual(labels("owner", ADDON, "Plan").slice(-2),
+                     ["Advanced", "Plan"]);
+    assert.ok(!labels("member", ADDON, "Plan").includes("Plan"));
+    assert.deepEqual(labels("member", HOSTED),
+      ["Your account", "Notifications", "Household", "App & display"]);
+    assert.deepEqual(labels("viewer", HOSTED),
+      ["Your account", "Notifications", "App & display"]);
+    // nobody known yet: nothing to open
+    assert.deepEqual(labels(null, HOSTED), []);
+  });
+
+  test(`${side}: each role holds the cards the role matrix gives it`, () => {
+    const cards = (role, where) => x.entriesFor(role, where, side)
+      .map((e) => `${e.screen}/${e.card}`);
+    const viewer = cards("viewer", HOSTED);
+    // a view-only person: their own account, their own notices, a theme
+    assert.deepEqual([...new Set(viewer.map((c) => c.split("/")[0]))],
+                     ["security", "email", "display"]);
+    assert.deepEqual(viewer.filter((c) => c.startsWith("email/")),
+                     ["email/mine"]);
+    assert.deepEqual(viewer.filter((c) => c.startsWith("display/")),
+                     ["display/theme"]);
+    assert.ok(!viewer.includes("security/support"));
+    // a member adds the household and what shapes how charges read
+    const member = cards("member", HOSTED);
+    for (const c of ["household/family", "household/people", "display/home",
+                     "display/logos", "display/categorize",
+                     "display/feedback", "security/support"])
+      assert.ok(member.includes(c), c);
+    for (const c of ["household/timezone", "display/wizards", "email/schedule",
+                     "email/recipients", "email/sms", "email/sendnow"])
+      assert.ok(!member.includes(c), c);
+    assert.ok(!member.some((c) => /^(banks|advanced|billing)\//.test(c)));
+    // the owner has every card this instance has
+    const owner = cards("owner", SELF);
+    for (const e of x.ENTRIES)
+      if (e.roles.includes("owner") && e.hosted !== true
+          && (!e.on || e.on === side) && e.screen !== "billing")
+        assert.ok(owner.includes(`${e.screen}/${e.card}`), e.label);
+    // every role keeps the way out, under the name that is theirs
+    const exit = (role) => x.entriesFor(role, HOSTED, side)
+      .filter((e) => e.card === "exit").map((e) => e.label);
+    assert.deepEqual(exit("owner"), ["Delete account"]);
+    assert.deepEqual(exit("member"), ["Leave household"]);
+    assert.deepEqual(exit("viewer"), ["Leave household"]);
+  });
+
+  test(`${side}: hosted shows only what works there, and the demo no door it refuses`, () => {
+    const adv = (where) => x.entriesFor("owner", where, side)
+      .filter((e) => e.screen === "advanced").map((e) => e.card);
+    assert.deepEqual(adv(HOSTED),
+      ["ai", "tokens", "webhooks", "readtokens", "endpoints"]);
+    assert.deepEqual(adv(SELF),
+      ["ai", "tokens", "webhooks", "readtokens", "endpoints", "keys",
+       "smtp", "move", "system", "dump"]);
+    assert.deepEqual(adv(DEMO), ["ai", "tokens", "endpoints"]);
+    const sec = x.entriesFor("owner", SELF, side).map((e) => e.card);
+    assert.ok(!sec.includes("passkeys") && !sec.includes("support"));
+    assert.ok(!x.entriesFor("owner", DEMO, side)
+      .some((e) => e.card === "sessions"));
+  });
+
+  // The things a household member must find under the name they expect.
+  // Each row: what they type, who is asking, and the one place it is.
+  const WHERE_IS = [
+    ["change my password", "viewer", "Your account › Password"],
+    ["stop the daily email", "member", "Notifications › My email and push"],
+    ["stop the daily email", "owner", "Notifications › My email and push"],
+    ["household schedule", "owner", "Notifications › Household schedule"],
+    ["sign out my lost phone", "viewer",
+     "Your account › Where you're signed in"],
+    ["delete my account", "owner", "Your account › Delete account"],
+    ["delete my account", "member", "Your account › Leave household"],
+    ["export my data", "owner", "Banks & data › Download all my data"],
+    ["change dark/light", "viewer", "App & display › Theme"],
+    ["dark", "owner", "App & display › Theme"],
+    ["invite", "owner", "Household › People who can sign in"],
+    ["whose money", "member", "Household › Whose money"],
+    ["time zone", "owner", "Household › Household time zone"],
+    ["smtp", "owner", "Advanced › Email server (SMTP)"],
+    ["2fa", "viewer", "Your account › Two-step sign-in"],
+  ];
+  test(`${side}: where is X — each task opens one screen at one card`, () => {
+    for (const [q, role, title] of WHERE_IS)
+      assert.equal(titles(q, role, role === "owner" && q === "smtp"
+                             ? SELF : HOSTED)[0], title, `${role}: ${q}`);
+    // "add my spouse" is three different things, and all three are named:
+    // a login, a name money belongs to, a copy of the email
+    assert.deepEqual(titles("add my spouse", "owner", HOSTED),
+      ["Notifications › Who gets household email and push",
+       "Household › People who can sign in", "Household › Whose money"]);
+    // the phone's own lock is the phone's; the web has passkeys instead
+    assert.equal(titles("turn on fingerprint", "viewer", HOSTED)[0],
+      side === "phone" ? "Your account › This phone" : undefined);
+    assert.ok(titles("fingerprint", "viewer", HOSTED)
+      .includes("Your account › Passkeys"));
+    // the daily email, for the household: the owner is offered both homes
+    assert.deepEqual(titles("daily email", "owner", HOSTED).slice(0, 2),
+      ["Notifications › My email and push",
+       "Notifications › Household schedule"]);
+  });
+
+  test(`${side}: a search finds only what the person has, and never suggests a dead word`, () => {
+    // export is the owner's; nobody else is sent to a screen they lack
+    assert.deepEqual(titles("export", "member", HOSTED), []);
+    assert.deepEqual(titles("smtp", "owner", HOSTED), []);
+    assert.deepEqual(titles("   ", "owner", HOSTED), []);
+    for (const role of ["owner", "member", "viewer"])
+      for (const where of [HOSTED, SELF, DEMO]) {
+        const tries = x.searchSuggestions(role, where, side);
+        assert.ok(tries.length > 0, `${role} is offered something`);
+        for (const w of tries)
+          assert.ok(titles(w, role, where).length > 0, `${role}: ${w}`);
+      }
+    assert.ok(!x.searchSuggestions("viewer", HOSTED, side).includes("export"));
+    // every hit names a screen the list shows, so no result opens nothing
+    for (const role of ["owner", "member", "viewer"]) {
+      const shown = new Set(x.screensFor(role, SELF, side).map((s) => s.id));
+      for (const e of x.ENTRIES)
+        for (const h of x.searchSettings(e.label, role, SELF, side))
+          assert.ok(shown.has(h.screen), `${role}: ${h.title}`);
+    }
+    // the add-on's section answers to its own name and words
+    assert.deepEqual(
+      x.searchSettings("invoice", "owner", ADDON, side,
+                       { label: "Plan", keywords: "invoice card" })
+        .map((h) => h.title), ["Plan"]);
+  });
+
+  test(`${side}: every older section id still opens somewhere`, () => {
+    for (const id of ["connections", "data", "integrations", "ai", "llm",
+                      "system", "scripts", "tokens", "prefs", "categorize",
+                      "rules", "merchants", "wizards", "setup", "planning",
+                      "general"]) {
+      const t = x.sectionTarget(id);
+      assert.ok(t && x.SCREENS.some((s) => s.id === t.screen), id);
+      assert.ok(x.ENTRIES.some((e) => e.screen === t.screen
+                                      && e.card === t.card), id);
+    }
+    assert.deepEqual(x.sectionTarget("connections"),
+                     { screen: "banks", card: "conn" });
+    assert.deepEqual(x.sectionTarget("tokens"),
+                     { screen: "advanced", card: "tokens" });
+    // the ids that stayed are their own target
+    for (const id of ["security", "email", "household", "billing", "banks",
+                      "display", "advanced"])
+      assert.deepEqual(x.sectionTarget(id), { screen: id });
+    assert.equal(x.sectionTarget("nonsense"), null);
+  });
+
+  test(`${side}: only the owner's theme pick is the household's`, () => {
+    for (const own of [false, true]) {
+      assert.deepEqual(x.themeRule({ role: "owner" }, own),
+                       { writesHousehold: true, followsHousehold: true });
+      // a member or a view-only person never writes the household's theme
+      for (const role of ["member", "viewer"])
+        assert.equal(x.themeRule({ role }, own).writesHousehold, false, role);
+      // the shared login, and a login not yet known, write nothing
+      for (const me of [{ role: "owner", demo: true }, null, undefined, {}])
+        assert.deepEqual(x.themeRule(me, own),
+                         { writesHousehold: false, followsHousehold: false });
+    }
+    // they follow the owner's pick until they make one for the device
+    assert.equal(x.themeRule({ role: "member" }, false).followsHousehold, true);
+    assert.equal(x.themeRule({ role: "member" }, true).followsHousehold, false);
+    assert.equal(x.themeRule({ role: "viewer" }, true).followsHousehold, false);
+    assert.match(x.themeScopeLine({ role: "owner" }), /everyone in the household/);
+    assert.match(x.themeScopeLine({ role: "member" }), /this device only/);
+    assert.match(x.themeScopeLine({ role: "viewer" }), /this device only/);
+  });
+
+  test(`${side}: every action that takes something away asks first, and says what it costs`, () => {
+    assert.deepEqual([...x.CONFIRM_ACTIONS].sort(),
+      ["changeEmail", "changePassword", "removeRecipient", "revokeInvite",
+       "sendNow", "signOutOne", "signOutOthers", "unlistMember"]);
+    for (const a of x.CONFIRM_ACTIONS) {
+      const c = x.confirmFor(a, { role: "owner", hosted: true, name: "x" });
+      assert.ok(c.title.endsWith("?") && c.body.length > 20 && c.ok, a);
+    }
+    // sending now skips whoever muted household mail, the owner included
+    assert.match(x.confirmFor("sendNow").body, /muted[\s\S]*skipped/);
+    // the rotation's cost is the role's own: everyone loses their other
+    // sign-ins; only an owner has tokens, invitations and a text number
+    const member = x.confirmFor("changePassword",
+                                { role: "member", hosted: false }).body;
+    assert.match(member, /signed out of every other browser and phone/);
+    assert.ok(!/passkey|token|invitation|webhook/i.test(member));
+    const owner = x.confirmFor("changePassword",
+                               { role: "owner", hosted: true }).body;
+    for (const w of ["passkeys are removed", "Tokens", "webhooks are paused",
+                     "invitations are removed", "text messages",
+                     "Support access"])
+      assert.ok(owner.includes(w), w);
+    assert.ok(!x.confirmFor("changeEmail", { role: "owner", hosted: false })
+      .body.includes("Support access"));
+    assert.match(x.confirmFor("changeEmail", { name: "a@x.example" }).title,
+                 /a@x\.example/);
+  });
+
+  test(`${side}: the words settings use for the mails, the roles and the hour`, () => {
+    assert.deepEqual(x.MAIL_NAMES, { daily: "Daily email",
+      monthly: "Monthly report", yearly: "Yearly report" });
+    assert.deepEqual(x.EMAIL_STYLES, { summary: "short", detail: "full" });
+    assert.deepEqual(x.ROLE_WORDS, { owner: "Owner", member: "Can edit",
+                                     viewer: "View only" });
+    assert.equal(x.hourLabel(7), "7:00 am");
+    assert.equal(x.hourLabel(0), "12:00 am");
+    assert.equal(x.hourLabel(13), "1:00 pm");
+    assert.equal(x.zoneLine("", "Denver"), "the server's zone (Denver)");
+    assert.equal(x.zoneLine("Chicago", "Denver"), "Chicago");
+  });
+}
+
+test("a Settings link opens the phone screen that holds that section", () => {
+  const to = phoneIdx.phoneRouteForSettings;
+  assert.equal(to("/settings"), "/settings");
+  assert.equal(to("/settings/security"), "/security");
+  assert.equal(to("/settings/email"), "/notifications");
+  assert.equal(to("/settings/household"), "/settings-household");
+  assert.equal(to("/settings/billing"), "/settings-subscription");
+  // an older id lands on the card that took its place
+  assert.equal(to("/settings/connections"), "/settings-banks?card=conn");
+  assert.equal(to("/settings/data"), "/settings-banks?card=export");
+  assert.equal(to("/settings/ai"), "/settings-advanced?card=ai");
+  assert.equal(to("/settings/advanced?card=tokens"),
+               "/settings-advanced?card=tokens");
+  // a card that is a screen of its own on the phone opens that screen
+  assert.equal(to("/settings/email?card=schedule"), "/notifications-schedule");
+  assert.equal(to("/settings/nonsense"), "/settings");
+  // the alert for a revoked script token, live or from history
+  assert.equal(alertRoute({ kind: "collector-token-revoked",
+                            link: "/settings/advanced?card=tokens" }),
+               "/settings-advanced?card=tokens");
+  assert.equal(alertRoute({ kind: "collector-token-revoked" }),
+               "/settings-advanced?card=tokens");
+  assert.equal(alertRoute({ kind: "x", link: "/settings/connections" }),
+               "/settings-banks?card=conn");
+});
+
+/** The root Stack's screens by whether they exist while signed out: the
+ *  ones inside the session's guard, and the rest. */
+function rootScreens() {
+  const stack = srcOf("../src/app/_layout.tsx");
+  const from = stack.indexOf("<Stack.Protected guard={signedIn}>");
+  const to = stack.indexOf("</Stack.Protected>");
+  const block = from < 0 ? "" : stack.slice(from, to);
+  const named = (src) =>
+    [...src.matchAll(/<Stack\.Screen name="([^"]+)"/g)].map((m) => m[1]);
+  const guarded = named(block);
+  if (block.includes("{SETTINGS_STACK.map("))
+    guarded.push(...phoneIdx.SCREENS.map((s) => s.route.slice(1)),
+                 ...phoneIdx.ENTRIES.filter((e) => e.sub).map((e) => e.sub.slice(1)));
+  if (block.includes("ext.screens.map("))
+    guarded.push(...[...srcOf("../src/ext/index.tsx")
+      .matchAll(/\bname: "([^"]+)"/g)].map((m) => m[1]));
+  const files = readdirSync(new URL("../src/app/", import.meta.url))
+    .filter((f) => f !== "_layout.tsx").map((f) => f.replace(/\.tsx$/, ""));
+  return { guarded, block, open: files.filter((f) => !guarded.includes(f)) };
+}
+
+test("signed out, only the two sign-in screens exist: every other one goes with the session", () => {
+  const { block, open } = rootScreens();
+  // the router adds a route file the Stack does not name, outside any
+  // guard, so a new screen left out of the block shows up here
+  assert.deepEqual(open.sort(), ["connect", "login"]);
+  assert.ok(block.includes("ext.screens.map("), "an add-on's screens too");
+  // the guard falls when the session ends, never for a lock, which must
+  // keep the screen under it
+  assert.match(srcOf("../src/app/_layout.tsx"),
+               /const signedIn = useSession\(\)\.phase !== "setup";/);
+});
+
+test("the next person's Back never reaches the last household's screens", (t) => {
+  const at = new URL("../node_modules/expo-router/build/react-navigation/"
+                     + "routers/StackRouter.js", import.meta.url);
+  if (!existsSync(at)) return t.skip("the app's packages are not installed");
+  const { StackRouter } = createRequire(import.meta.url)(at.pathname);
+  const { guarded, open } = rootScreens();
+  const router = StackRouter({});
+  const opts = (routeNames) => ({ routeNames, routeParamList: {},
+                                  routeGetIdList: {}, routeKeyChanges: [] });
+  const all = [...guarded, ...open];
+  let state = router.getInitialState(opts(["(tabs)", ...all.filter((n) => n !== "(tabs)")]));
+  const go = (type, name, names) => {
+    state = router.getStateForAction(state, { type, payload: { name } }, opts(names)); };
+  go("PUSH", "txn", all); go("PUSH", "bill-history", all);
+  const before = state.routes.map((r) => r.key);
+  // signed out, then someone else signs in
+  state = router.getStateForRouteNamesChange(state, opts(open.sort()));
+  go("REPLACE", "login", open);
+  state = router.getStateForRouteNamesChange(state, opts(all));
+  go("REPLACE", "(tabs)", all);
+  assert.deepEqual(state.routes.map((r) => r.name), ["(tabs)"]);
+  assert.ok(!before.includes(state.routes[0].key), "and it is a new one");
+});
+
+test("a row or a bill fit handed to a screen does not outlive the session", async () => {
+  const api = await import("../src/lib/api.ts");
+  api.setHandedOffTxn({ id: "t1" });
+  api.setBillPrefill("Contoso", { amount: "10", cadence: "monthly", next_due: "" });
+  api.forgetHandOffs();
+  assert.equal(api.getHandedOffTxn("t1"), null);
+  assert.equal(api.takeBillPrefill("Contoso"), null);
+  const src = srcOf("../src/lib/session.tsx");
+  const lost = src.slice(src.indexOf("const credentialsLost"),
+                         src.indexOf("const goReady"));
+  assert.ok(lost.includes("forgetHandOffs()"));
+});
+
+test("every Settings route the index names is a screen with a title", () => {
+  const stack = srcOf("../src/app/_layout.tsx");
+  assert.ok(stack.includes("SETTINGS_STACK.map("));
+  const routes = [...phoneIdx.SCREENS.map((s) => s.route),
+                  ...phoneIdx.ENTRIES.filter((e) => e.sub).map((e) => e.sub)];
+  for (const r of routes)
+    assert.ok(existsSync(new URL(`../src/app${r}.tsx`, import.meta.url)), r);
+  // and a hit's route is one of them, with or without a card
+  for (const h of phoneIdx.searchSettings("e", "owner", SELF, "phone"))
+    assert.ok(routes.includes(h.route.split("?")[0]), h.route);
+});
+
+for (const [side, m] of [["phone", pureModule], ["web", webRecip]]) {
+  test(`${side}: the owner's own-mail line never reads as an invitation`, () => {
+    const base = { me: "o@x.example", on: true, muted: false, prefs: {},
+                   verified: true, hosted: true, owner: true };
+    // a saved list that names only other people, and a status roster with
+    // no accepted row for the owner: a member would read an invitation
+    // sentence; the owner is mailed by construction
+    const listed = { ...base, recipients: ["p@x.example"], listConfigured: true,
+      onList: false,
+      status: [{ email: "p@x.example", invite: "invited" }] };
+    assert.deepEqual(m.myDailyLine(listed),
+                     { receiving: true, text: "You receive it." });
+    assert.match(m.myDailyLine({ ...listed, owner: false }).text,
+                 /mail list doesn't include you/);
+    // what can hold the owner's copy: their own mute, their own choice, a
+    // household that is not sending, a bounce, an unconfirmed address
+    assert.match(m.myDailyLine({ ...listed, muted: true }).text, /muted/);
+    assert.equal(m.myDailyLine({ ...listed, on: false }).text, "Off.");
+    assert.match(m.myDailyLine({ ...listed, prefs: { daily: false } }).text,
+                 /turned the daily email off/);
+    assert.match(m.myDailyLine({ ...listed, status: [
+      { email: "o@x.example", delivery: "bouncing" }] }).text, /Held/);
+    assert.match(m.myDailyLine({ ...listed, verified: false }).text,
+                 /Confirm your email address/);
+    assert.equal(m.myDailyLine({ ...listed, verified: false, hosted: false })
+      .receiving, true);
+  });
+}
+
+test("both clients ask before each of the actions that take something away", () => {
+  const phone = ["../src/app/security.tsx", "../src/app/notifications.tsx",
+                 "../src/app/settings-household.tsx"].map(srcOf).join("\n");
+  const web = ["../../webapp/src/pages/Settings.tsx"].map(srcOf).join("\n");
+  for (const a of phoneIdx.CONFIRM_ACTIONS) {
+    assert.ok(phone.includes(`confirmThen("${a}"`), `phone: ${a}`);
+    assert.ok(web.includes(`confirmThen("${a}"`), `web: ${a}`);
+  }
+  // and the act is the dialog's confirming button, nothing else
+  const kit = srcOf("../src/components/settings-kit.tsx");
+  assert.ok(/text: c\.ok,[\s\S]{0,80}onPress: run/.test(kit));
+});
+
+test("a member's or a viewer's theme pick never writes the household key", () => {
+  const card = srcOf("../src/app/settings.tsx");
+  const at = card.indexOf("export function ThemeCard()");
+  const body = card.slice(at, card.indexOf("\n}\n", at));
+  // the only write sits behind the pick being the household's, and it is
+  // the one shared save
+  assert.ok(/if \(who !== "household"\) return;\s+saveTheme\(m0, \{ waited \}\);/.test(body));
+  assert.equal(body.split("saveTheme(").length - 1, 1);
+  assert.ok(!body.includes("settingsSave(") && !body.includes("saveQueued("));
+  // and a pick made before the role is known is held, not decided
+  // on the device, so it outlives the screen and the launch
+  assert.ok(/if \(who === "wait"\) \{ setThemePendingPick\(m0\); return; \}/.test(body));
+  const tabs = srcOf("../src/app/(tabs)/_layout.tsx");
+  assert.ok(/settlePendingTheme\(themePick\(me\.data\)/.test(tabs));
+  assert.ok(tabs.includes("if (settled !== null || themePendingPick() !== null) return;"));
+  const th = srcOf("../src/lib/theme.ts");
+  assert.ok(/if \(m === null \|\| who === "wait"\) return null;\s+setThemePendingPick\(null\);\s+if \(who === "device"\) setThemeOwnChoice\(true\);\s+if \(who === "household"\) write\(m\);/.test(th));
+  const web = srcOf("../../webapp/src/App.tsx");
+  assert.ok(/if \(!themeRule\(me\.data, true\)\.writesHousehold\) \{[\s\S]{0,200}return;/.test(web));
+  assert.ok(!/perDeviceTheme = viewerNow/.test(web));
+});
+
+test("More has one Settings row, and the phone's Settings is a list", () => {
+  const rows = MORE_SECTIONS.flatMap((s) => s.rows);
+  assert.deepEqual(rows.filter((r) => /settings|security|notif/i.test(r.href))
+    .map((r) => r.href), ["/settings"]);
+  const list = srcOf("../src/app/settings.tsx");
+  assert.ok(list.includes("screensFor(role, where, \"phone\""));
+  assert.ok(list.includes("<OutboundPausedBanner />"));
+  // the search box is every role's, not inside an editors-only block
+  assert.ok(/fieldA11y\("Search settings"\)/.test(list));
+});
+
+// ---- Settings: a screen opened at one card, and its search ----
+
+import { stillFollowing, FOLLOW_MS } from "../src/lib/settings-pure.ts";
+
+test("a screen opened at a card keeps following it only while it is the opening scroll", () => {
+  assert.equal(stillFollowing("sessions", false, 1000, 1000 + FOLLOW_MS), true);
+  // no card asked for, the person scrolled, or the screen has been open a while
+  assert.equal(stillFollowing("", false, 1000, 1001), false);
+  assert.equal(stillFollowing("sessions", true, 1000, 1001), false);
+  assert.equal(stillFollowing("sessions", false, 1000, 1001 + FOLLOW_MS), false);
+  // a card is placed against the scroll view's content, not its wrapper
+  const kit = srcOf("../src/components/settings-kit.tsx");
+  assert.ok(kit.includes("measureLayout("));
+  assert.ok(!/mark\(card, e\.nativeEvent\.layout\.y\)/.test(kit));
+  assert.ok(kit.includes("onContentSizeChange={jump}"));
+  // any touch, drag, fling or the keyboard opening ends the following
+  assert.ok(kit.includes("onTouchStart={stop} onScrollBeginDrag={stop}"));
+  assert.ok(kit.includes("onMomentumScrollBegin={stop}"));
+  assert.ok(kit.includes('Keyboard.addListener("keyboardDidShow", stop)'));
+  // and a failed account read is said, with a retry, not spun on
+  assert.ok(/failed \? <FailedLine q=\{me\} what="your account" \/>/.test(kit));
+});
+
+for (const [side, x] of [["phone", phoneIdx], ["web", webIdx]]) {
+  const cardsOf = (role, where) => x.entriesFor(role, where, side)
+    .map((e) => `${e.screen}/${e.card}`);
+  const found = (q, role, where) =>
+    x.searchSettings(q, role, where, side).map((h) => `${h.screen}/${h.card}`);
+
+  test(`${side}: a card a feature switches off is not in the index or the search`, () => {
+    for (const [feature, card, q] of [
+      ["plaid_recurring", "banks/plaidrecurring", "check bills with plaid"],
+      ["enrich", "banks/enrich", "fill in missing details"]]) {
+      const off = { ...SELF, features: { [feature]: false } };
+      assert.ok(cardsOf("owner", SELF).includes(card), card);
+      // an older server names no features: nothing is switched off
+      assert.ok(cardsOf("owner", { ...SELF, features: null }).includes(card));
+      assert.ok(cardsOf("owner", { ...SELF, features: {} }).includes(card));
+      assert.ok(!cardsOf("owner", off).includes(card), card);
+      assert.ok(found(q, "owner", SELF).includes(card), card);
+      assert.ok(!found(q, "owner", off).includes(card), card);
+    }
+  });
+
+  test(`${side}: a member's sync button is where their client has a door to it`, () => {
+    // the web: on Household, the one household screen a member has
+    assert.equal(cardsOf("member", SELF).includes("household/sync"),
+                 side === "web");
+    assert.equal(found("sync now", "member", SELF).includes("household/sync"),
+                 side === "web");
+    // the owner's stays on Banks & data, once
+    assert.deepEqual(cardsOf("owner", SELF).filter((c) => c.endsWith("/sync")),
+                     ["banks/sync"]);
+    assert.ok(!cardsOf("viewer", SELF).some((c) => c.endsWith("/sync")));
+  });
+
+  test(`${side}: only a section id of its own resolves, and nothing throws`, () => {
+    for (const id of ["constructor", "toString", "__proto__", "hasOwnProperty",
+                      "valueOf", "nope"]) {
+      assert.equal(x.sectionTarget(id), null, id);
+      assert.equal(x.phoneRouteForSettings(`/settings/${id}`), "/settings", id);
+      assert.equal(x.phoneRouteForSettings(`/settings/${id}?card=x`),
+                   "/settings", id);
+    }
+    for (const bad of [null, undefined, 7, {}, "", "/settings/", "?", "/"])
+      assert.equal(x.phoneRouteForSettings(bad), "/settings");
+    assert.equal(x.phoneRouteForSettings("/settings/connections"),
+                 "/settings-banks?card=conn");
+  });
+
+  test(`${side}: the household mail list keeps the owner and the people who sign in out of the outside addresses`, () => {
+    const people = [{ email: "Owner@example.com", me: true },
+                    { email: "partner@example.com" }];
+    // nothing saved: everyone who signs in is mailed, and adding the first
+    // address would change that
+    assert.deepEqual(x.mailList([], people),
+      { outside: [], others: ["partner@example.com"], warnFixed: true });
+    // the owner's and a member's address are never outside addresses
+    const l = x.mailList(["owner@example.com", "PARTNER@example.com ",
+                          "gran@example.com"], people);
+    assert.deepEqual(l.outside, ["gran@example.com"]);
+    assert.equal(l.warnFixed, false);
+    // the roster not read yet: nothing is an outside address, no warning
+    for (const none of [undefined, null])
+      assert.deepEqual(x.mailList(["gran@example.com"], none),
+        { outside: [], others: [], warnFixed: false });
+    // a household of one has nobody to warn about
+    assert.equal(x.mailList([], [people[0]]).warnFixed, false);
+  });
+
+  test(`${side}: a theme pick waits for the role, then is the household's or the device's`, () => {
+    assert.equal(x.themePick(undefined), "wait");
+    assert.equal(x.themePick({}), "wait");
+    assert.equal(x.themePick({ role: "owner" }), "household");
+    assert.equal(x.themePick({ role: "member" }), "device");
+    assert.equal(x.themePick({ role: "viewer" }), "device");
+    assert.equal(x.themePick({ role: "owner", demo: true }), "none");
+  });
+
+  test(`${side}: what a rotation and a send-now cost is said as the server does it`, () => {
+    const own = x.rotationCost({ role: "owner", hosted: true });
+    assert.ok(/old recovery codes stop working; a new sheet is shown when you still have two-step sign-in/.test(own));
+    assert.ok(!/you are shown a new sheet/.test(own));
+    assert.ok(/confirm this change with a passkey, that one is kept/.test(own));
+    // no passkeys off the hosted service
+    assert.ok(!/passkey/.test(x.rotationCost({ role: "member", hosted: false })));
+    const send = x.confirmFor("sendNow", { role: "owner", hosted: true });
+    assert.ok(/turned the daily email off for themselves/
+      .test(`${send.title} ${send.body}`));
+  });
+
+  test(`${side}: an alert about a script token opens the token card, whatever link it was stored with`, () => {
+    assert.equal(x.alertSettingsLink("collector-token-revoked",
+                                     "/settings/connections"),
+                 "/settings/advanced?card=tokens");
+    assert.equal(x.alertSettingsLink("stale-pull", "/accounts"), "/accounts");
+    assert.equal(x.alertSettingsLink("setup", null), null);
+  });
+
+  test(`${side}: a collector's hours are read before they are sent`, () => {
+    assert.deepEqual(x.watchHours("36"), { hours: 36 });
+    assert.deepEqual(x.watchHours(""), { hours: 0 });
+    assert.deepEqual(x.watchHours("2160"), { hours: 2160 });
+    for (const bad of ["2161", "4320", "-1", "soon"])
+      assert.match(x.watchHours(bad).refused, /0 to 2,160 hours/, bad);
+  });
+}
+
+test("a hosted household reaches the watch on its own collectors", () => {
+  for (const [page, tokens] of [
+    ["../../webapp/src/pages/Doctor.tsx", "../../webapp/src/pages/Settings.tsx"],
+    ["../src/app/doctor.tsx", "../src/app/settings.tsx"]]) {
+    const src = srcOf(page);
+    const at = src.indexOf("if (me.data?.hosted) {");
+    assert.ok(at > 0, page);
+    const hosted = src.slice(at, src.search(/<(Navigate|Redirect) /));
+    assert.match(hosted, /<Collectors rows=\{rows\}/, page);
+    // a failed read is not "no collectors"
+    assert.match(hosted, /scripts\.data === undefined/, page);
+    assert.match(hosted, /what="the data collectors"/, page);
+    // and the card its revoked-token alert opens leads there
+    const card = srcOf(tokens);
+    const from = card.indexOf("function ScriptTokensCard");
+    const body = card.slice(from, card.indexOf("Create token", from));
+    assert.match(body, /"doctor-scripts"/, tokens);
+    assert.match(body, /["(]\/doctor"/, tokens);
+  }
+});
+
+test("a refused collector setting is said, and its box shows what is saved", () => {
+  for (const rel of ["../../webapp/src/pages/Doctor.tsx",
+                     "../src/app/doctor.tsx"]) {
+    const src = srcOf(rel);
+    assert.match(src, /watchHours\(/, rel);
+    const at = src.indexOf("mutationFn", src.indexOf("doctorScriptUpdate") - 200);
+    const fail = src.slice(src.indexOf("onError", at),
+                           src.indexOf("onError", at) + 700);
+    assert.match(fail, /`Not saved\. \$\{errText\(e\)\}`/, rel);
+    assert.match(fail, /(showSaved|dropDraft)\(/, rel);
+  }
+});
+
+test("the phone opens a stored script-token alert at the token card", () => {
+  assert.equal(alertRoute({ kind: "collector-token-revoked",
+                            link: "/settings/connections" }),
+               "/settings-advanced?card=tokens");
+  assert.equal(alertRoute({ kind: "x", link: "/settings/constructor" }),
+               "/settings");
+});
+
+test("the theme a person picked for one device does not outlive their sign-out", () => {
+  const session = srcOf("../src/lib/session.tsx");
+  const lost = session.slice(session.indexOf("const credentialsLost"),
+                             session.indexOf("}, []);",
+                               session.indexOf("const credentialsLost")));
+  assert.ok(lost.includes("setThemeOwnChoice(false)"));
+  assert.ok(lost.includes("setThemePendingPick(null)"));
+  const push = srcOf("../../webapp/src/push.ts");
+  const out = push.slice(push.indexOf("export async function signOut"));
+  assert.ok(out.slice(0, out.indexOf("\n}\n")).includes("forgetThemeChoice()"));
+  // and there is a way back without signing out, on both
+  assert.ok(srcOf("../src/app/settings.tsx").includes("Follow the household"));
+  assert.ok(srcOf("../../webapp/src/pages/Settings.tsx")
+    .includes("Follow the household"));
+});
+
+test("the web's household mail card follows the phone's rules", () => {
+  const web = srcOf("../../webapp/src/pages/Settings.tsx");
+  // no owner row in the editor, none in the people list, and the grid is
+  // the outside addresses only
+  assert.ok(!web.includes("{ email: owner.email, removable: false }"));
+  assert.ok(web.includes("list.outside.map((e) => ({ email: e, removable: true }))"));
+  assert.ok(web.includes("u.notify && !u.me"));
+  assert.ok(/<EmailPrefsGrid\s+status=\{outsideStatus\(/.test(web));
+  assert.ok(web.includes("{list.warnFixed && ("));
+  assert.ok(web.includes("Can sign in — remove them under"));
+  // the roster unread: the editor is handed nothing to call outside
+  assert.ok(web.includes("people={membersQ.data?.users}"));
+  // adding a person is refused where the Add box is
+  assert.ok(/status\.data && !status\.data\.invites_need_base_url\s+\? onAdd : undefined/.test(web));
+  assert.ok(web.includes("ask the owner to connect a bank"));
+  // the phone reads the same rule
+  const phone = srcOf("../src/app/notifications.tsx");
+  assert.ok(phone.includes("mailList(recipients, members.data?.users)"));
+  assert.ok(phone.includes("{list.warnFixed ? ("));
+  // and the test push says who it reaches, in the phone's words
+  assert.ok(!web.includes("your own phones and browsers"));
+});
+
+test("the Subscription row and screen wait for the add-on to say the household has one", () => {
+  const list = srcOf("../src/app/settings.tsx");
+  assert.ok(list.includes("addon: !!ext.account && addonOn"));
+  assert.ok(/const addonOn = useAccountSection\(\);\s+const where = whereOf\(me\.data, addonOn\);/.test(list));
+  assert.ok(list.includes("ext.account && addonOn"));
+  const screen = srcOf("../src/app/settings-subscription.tsx");
+  assert.ok(/if \(!AccountCard \|\| !enabled\)/.test(screen));
+  // the index itself drops the screen and its card without the add-on
+  const off = { hosted: true, demo: false, addon: false };
+  assert.ok(!phoneIdx.screensFor("owner", off, "phone").some((s) => s.id === "billing"));
+  assert.ok(phoneIdx.screensFor("owner", ADDON, "phone").some((s) => s.id === "billing"));
+});
+
+test("a role-gated Settings screen waits for the role before saying whose it is", () => {
+  const hh = srcOf("../src/app/settings-household.tsx");
+  assert.ok(/if \(!known\) return <RoleLoading \/>;[\s\S]{0,160}if \(viewer\)/.test(hh));
+  const n = srcOf("../src/app/notifications.tsx");
+  assert.equal(n.split("if (!known) return <RoleLoading />;").length - 1, 3);
+  assert.equal(n.split("<OwnerManages />").length - 1, 3);
+});
+
+// ---- Today's layout: the number first, one next thing, the rest a tap
+// away (specs/today-layout.md). The web keeps the same rules in
+// webapp/src/todaylayout.ts; both copies run every case. ----
+import * as webToday from "../../webapp/src/todaylayout.ts";
+
+const dollars = (n) => "$" + Math.round(n).toLocaleString("en-US");
+const mmddOf = (iso) => `${iso.slice(5, 7)}/${iso.slice(8, 10)}`;
+const todayView = (over = {}) => ({
+  isToday: true, recovery: false, face: "summary", oneNumber: false,
+  noPlan: false, headline: true, nextThing: true, goalsRow: true,
+  cashRow: true, ...over });
+const OWNER = { owner: true, viewer: false };
+const VIEWER = { owner: false, viewer: true };
+
+for (const [client, m] of [["phone", pureModule], ["web", webToday]]) {
+  test(`today puts the number before everything but the safety lines (${client})`, () => {
+    // the plain day: label, number, sentence, and only then anything else
+    const plain = m.todayBlocks(todayView(), OWNER);
+    assert.deepEqual(plain, ["label", "number", "sentence", "next-thing",
+      "meter", "view-toggle", "supporting", "help"]);
+    // only what says whether the number can be trusted sits above it
+    const guarded = m.todayBlocks(
+      todayView({ recovery: true, isToday: false }), OWNER);
+    assert.deepEqual(guarded.slice(0, guarded.indexOf("label")),
+                     ["recovery", "past-day"]);
+    for (const view of [todayView(), todayView({ face: "detail" }),
+                        todayView({ oneNumber: true }),
+                        todayView({ recovery: true, isToday: false })]) {
+      const got = m.todayBlocks(view, OWNER);
+      const above = got.slice(0, got.indexOf("number"));
+      assert.ok(above.every((b) => ["recovery", "past-day", "label"]
+        .includes(b)), `${above} sits above the number`);
+      // setup, alerts, the toggle and the cards never push it down
+      for (const b of ["next-thing", "view-toggle", "supporting"])
+        assert.ok(got.indexOf(b) > got.indexOf("number"), b);
+    }
+    // Detail: the total first, then the per-budget rows, and the three
+    // screens as rows at the foot
+    assert.deepEqual(m.todayBlocks(todayView({ face: "detail" }), OWNER),
+      ["label", "number", "sentence", "next-thing", "bucket-rows",
+       "view-toggle", "supporting", "goals-row", "budget-row", "cash-row",
+       "help"]);
+    // one number: its own figure and sentence, no meter and no rows
+    assert.deepEqual(m.todayBlocks(todayView({ oneNumber: true }), OWNER),
+      ["label", "number", "sentence", "next-thing", "view-toggle",
+       "supporting", "help"]);
+    // a server from before the sentence: the three old lines in its place
+    assert.deepEqual(
+      m.todayBlocks(todayView({ headline: false }), OWNER).slice(0, 3),
+      ["label", "number", "old-lines"]);
+    // a viewer has no toggle to save
+    assert.ok(!m.todayBlocks(todayView(), VIEWER).includes("view-toggle"));
+    // no budget yet: whoever runs setup gets one line into it, anyone
+    // else the reason the page has no number; neither gets a hero
+    const fresh = m.todayBlocks(todayView({ noPlan: true, face: "detail" }),
+                                OWNER);
+    assert.deepEqual(fresh, ["set-budget", "next-thing", "view-toggle",
+                             "goals-row", "cash-row", "help"]);
+    assert.equal(m.todayBlocks(todayView({ noPlan: true }), VIEWER)[0],
+                 "no-plan");
+    assert.equal(m.SET_BUDGET_LINE, "Set your budget to see today's number");
+    assert.equal(m.PLAN_NOT_SET_UP, "This household's budget isn't set up "
+      + "yet. Today's numbers appear here once the owner finishes setup.");
+    // a row with nothing behind it is not drawn
+    const bare = m.todayBlocks(
+      todayView({ face: "detail", goalsRow: false, cashRow: false }), OWNER);
+    assert.ok(!bare.includes("goals-row") && !bare.includes("cash-row"));
+    assert.ok(bare.includes("budget-row"));
+  });
+
+  test(`today shows one next thing and the checklist is a screen (${client})`, () => {
+    const warn = { severity: "warn", message: "3 detected bills await review" };
+    const bad = { severity: "bad", message: "A bank connection stopped" };
+    const quiet = { isToday: true, alerts: [], cashAsk: null, setup: null };
+    // nothing to do: no row at all
+    assert.equal(m.todayNextThing(quiet), null);
+    // alerts alone: the row as it always read, opening Alerts
+    assert.deepEqual(m.todayNextThing({ ...quiet, alerts: [warn, bad] }), {
+      kind: "alerts", lead: "2 things need you",
+      text: "A bank connection stopped", severity: "bad", more: 0,
+      to: "/alerts" });
+    assert.equal(m.todayNextThing({ ...quiet, alerts: [warn] }).lead,
+                 "1 thing needs you");
+    // the cash ask alone goes where it always went
+    assert.deepEqual(
+      m.todayNextThing({ ...quiet, cashAsk: { kind: "balance" } }), {
+        kind: "cash", lead: "Cash forecast is waiting on your balance",
+        text: "Set today's checking balance on Accounts", severity: "info",
+        more: 0, to: "/accounts" });
+    assert.deepEqual(
+      m.todayNextThing({ ...quiet, cashAsk: { kind: "checking" } }), {
+        kind: "cash", lead: "No checking account linked",
+        text: "Link your checking account on Accounts", severity: "info",
+        more: 0, to: "/accounts" });
+    assert.deepEqual(m.todayNextThing({ ...quiet,
+      cashAsk: { kind: "ask", text: "Add your paycheck to see cash ahead" } }),
+      { kind: "cash", lead: "", text: "Add your paycheck to see cash ahead",
+        severity: "info", more: 0, to: "/bills" });
+    // setup alone: one slim line, and the whole checklist is its own
+    // screen — never a card above the number
+    assert.deepEqual(m.todayNextThing({ ...quiet,
+      setup: { wizardDone: true, left: 3 } }), {
+        kind: "setup", lead: "3 setup steps left", text: "",
+        severity: "info", more: 0, to: "/needs-you" });
+    assert.equal(m.todayNextThing({ ...quiet,
+      setup: { wizardDone: true, left: 1 } }).lead, "1 setup step left");
+    // an unfinished wizard is the one door back into it
+    assert.deepEqual(m.todayNextThing({ ...quiet,
+      setup: { wizardDone: false, left: 4 } }), {
+        kind: "setup", lead: "Resume setup", text: "", severity: "info",
+        more: 0, to: "/welcome" });
+    // setup is a now-fact: a past day shows none
+    assert.equal(m.todayNextThing({ ...quiet, isToday: false,
+      setup: { wizardDone: true, left: 3 } }), null);
+    // several at once: still ONE row — the most serious first, one
+    // count of the rest, and one tap target that lists them all
+    assert.deepEqual(m.todayNextThing({ isToday: true, alerts: [warn, bad],
+      cashAsk: { kind: "balance" }, setup: { wizardDone: true, left: 2 } }), {
+        kind: "alerts", lead: "", text: "A bank connection stopped",
+        severity: "bad", more: 3, to: "/needs-you" });
+    assert.deepEqual(m.todayNextThing({ ...quiet,
+      cashAsk: { kind: "checking" }, setup: { wizardDone: true, left: 2 } }), {
+        kind: "cash", lead: "No checking account linked",
+        text: "Link your checking account on Accounts", severity: "info",
+        more: 1, to: "/needs-you" });
+    // cash about to run out outranks an alert that is only news; an
+    // alert that is a warning or worse still leads. The row's edge is
+    // the colour of what it says.
+    const info = { severity: "info", message: "A new account was found" };
+    const good = { severity: "good", message: "Your trip is funded" };
+    const short = { kind: "ask", state: "critical",
+                    text: "Checking runs short on 06/19 — add your paycheck" };
+    assert.deepEqual(m.todayNextThing({ ...quiet, alerts: [info, good],
+      cashAsk: short }), {
+        kind: "cash", lead: "", text: short.text, severity: "bad",
+        more: 2, to: "/needs-you" });
+    assert.equal(m.todayNextThing({ ...quiet, alerts: [info],
+      cashAsk: { ...short, state: "bad" } }).kind, "cash");
+    assert.equal(m.todayNextThing({ ...quiet, alerts: [info, warn],
+      cashAsk: short }).kind, "alerts");
+    assert.equal(m.todayNextThing({ ...quiet, alerts: [info],
+      cashAsk: { ...short, state: "tight" } }).kind, "alerts");
+    assert.equal(m.todayNextThing({ ...quiet, alerts: [info],
+      cashAsk: { kind: "balance" } }).kind, "alerts");
+    assert.equal(m.todayNextThing({ ...quiet, cashAsk: short }).severity,
+                 "bad");
+    assert.equal(m.todayNextThing({ ...quiet,
+      cashAsk: { ...short, state: "tight" } }).severity, "warn");
+    assert.equal(m.nextThingMore(0), "");
+    assert.equal(m.nextThingMore(3), "· 3 more");
+    // the row ends in one arrow, so no lead brings its own
+    for (const setup of [{ wizardDone: false, left: 4 },
+                         { wizardDone: true, left: 2 }])
+      assert.doesNotMatch(m.todayNextThing({ ...quiet, setup }).lead, /[→›]/);
+  });
+
+  test(`detail opens goals, budget and cash from rows (${client})`, () => {
+    const goal = (over = {}) => ({ name: "Trip", plan_only: false,
+      monthly_plan: 100, target: 1200, target_date: "2027-06-01",
+      on_pace: true, pct: 40, ...over });
+    const base = {
+      isToday: true, noPlan: false, mayEdit: true,
+      goals: [goal(), goal({ name: "Roof", on_pace: false }),
+              goal({ name: "Cushion", target_date: null, on_pace: null })],
+      budget: { remaining: 340, monthWords: "of the month's $900 left · 9 days left",
+                oneHeadline: null },
+      cash: { shown: true, balanceUnreliable: false, noChecking: false,
+              low: { min: 1200, min_date: "2026-06-19" },
+              recentFrom: "2026-06-21" },
+    };
+    const rows = m.todayDetailRows(base, dollars, mmddOf);
+    assert.deepEqual(rows, [
+      { key: "goals", title: "Savings goals", detail: "1 of 2 on track",
+        to: m.TODAY_SCREENS.goals },
+      { key: "budget", title: "Monthly budget",
+        detail: "$340 of the month's $900 left · 9 days left",
+        to: m.TODAY_SCREENS.budget },
+      { key: "cash", title: "Cash timeline",
+        detail: "low point $1,200 on 06/19", to: m.TODAY_SCREENS.cash },
+    ]);
+    const row = (over, key) => m.todayDetailRows({ ...base, ...over },
+      dollars, mmddOf).find((r) => r.key === key);
+    // a funded goal with a date is on pace; goals with no date are not
+    // counted, and with none dated the row is just its name
+    assert.equal(row({ goals: [goal({ on_pace: null, pct: 100 })] },
+                     "goals").detail, "1 of 1 on track");
+    assert.equal(row({ goals: [goal({ target_date: null })] },
+                     "goals").detail, "");
+    // no goals at all: whoever may add one is invited to, on Budget;
+    // someone who may not sees no row
+    assert.deepEqual(row({ goals: [] }, "goals"), {
+      key: "goals", title: "Savings goals",
+      detail: "none yet, add one", to: "/budget" });
+    assert.equal(row({ goals: [], mayEdit: false }, "goals"), undefined);
+    // the row stands for the card: only plan-only goals with no account
+    // to ask for showed no card, so they show no row — and are never
+    // counted
+    const planOnly = goal({ name: "Someday", plan_only: true,
+                            on_pace: null });
+    assert.equal(m.goalsCardShown([planOnly]), false);
+    assert.equal(row({ goals: [planOnly] }, "goals"), undefined);
+    assert.equal(m.goalsCardShown(
+      [{ ...planOnly, needs_account: true }]), true);
+    assert.equal(row({ goals: [{ ...planOnly, needs_account: true }] },
+                     "goals").detail, "");
+    assert.equal(row({ goals: [goal(), planOnly] }, "goals").detail,
+                 "1 of 1 on track");
+    assert.equal(m.goalsCardShown([]), false);
+    // a spent month says over, as the hero's month line did
+    assert.equal(row({ budget: { remaining: -45,
+      monthWords: "over the month's $900 · 9 days left", oneHeadline: null } },
+      "budget").detail, "$45 over the month's $900 · 9 days left");
+    // one number: the month in its own sentence
+    assert.equal(row({ budget: { remaining: 410, monthWords: null,
+      oneHeadline: "$410 of $1,300 left this month" } }, "budget").detail,
+      "$410 of $1,300 left this month");
+    // no budget saved: no bars to open
+    assert.equal(row({ noPlan: true }, "budget"), undefined);
+    // the cash row mirrors the card's own states
+    const cash = (over) => row({ cash: { ...base.cash, ...over } }, "cash");
+    assert.equal(cash({ balanceUnreliable: true, low: null }).detail,
+                 "waiting on your balance");
+    assert.equal(cash({ noChecking: true, low: null }).detail,
+                 "link checking to see it");
+    assert.equal(cash({ low: null }).detail, "");
+    assert.equal(cash({ shown: false }), undefined);
+    // a past day's row opens that day's activity: the card's own
+    // recent window, never the low point of a forecast made today
+    assert.deepEqual(row({ isToday: false, date: "2026-06-08",
+      cash: { ...base.cash, recentFrom: "2026-06-07" } }, "cash"), {
+        key: "cash", title: "Cash timeline", detail: "activity 06/07–06/08",
+        to: m.TODAY_SCREENS.cash + "?date=2026-06-08" });
+    assert.equal(row({ isToday: false, date: "2026-06-08",
+      cash: { ...base.cash, shown: false } }, "cash"), undefined);
+    // same titles on both clients, each with its own routes
+    assert.deepEqual(m.TODAY_SCREEN_TITLES, { needs: "What needs you",
+      goals: "Savings goals", budget: "Monthly budget",
+      cash: "Cash timeline" });
+    assert.deepEqual(m.TODAY_SCREENS, client === "phone"
+      ? { needs: "/needs-you", goals: "/today-goals",
+          budget: "/today-budget", cash: "/today-cash" }
+      : { needs: "/needs-you", goals: "/goals-progress",
+          budget: "/month-budget", cash: "/cash-timeline" });
+    // the viewed day rides along, so a past day opens that day's card
+    assert.equal(m.todayScreenHref("goals", null), m.TODAY_SCREENS.goals);
+    assert.equal(m.todayScreenHref("budget", "2026-06-08"),
+                 m.TODAY_SCREENS.budget + "?date=2026-06-08");
+    assert.equal(row({ isToday: false, date: "2026-06-08" }, "goals").to,
+                 m.TODAY_SCREENS.goals + "?date=2026-06-08");
+    assert.equal(row({ isToday: false, date: "2026-06-08", goals: [] },
+                     "goals").to, "/budget");
+  });
+}
+
+test("a server ask carries the cash notice's state to the next-thing row", () => {
+  const d = { runway: { checking: 1200 },
+              cash_notice: { state: "critical", ask: "Add your paycheck" } };
+  assert.deepEqual(webToday.cashAskOf(d),
+    { kind: "ask", text: "Add your paycheck", state: "critical" });
+  assert.match(srcOf("../src/components/today-cards.tsx"),
+    /\{ kind: "ask", text: note\.ask, state: note\.state \}/);
+  // a balance to set is never urgent on the strength of a forecast
+  // drawn from the balance in doubt
+  assert.deepEqual(webToday.cashAskOf({ ...d,
+    runway: { checking: 1200, balance_unreliable: true } }),
+    { kind: "balance" });
+});
+
+test("the hero's sentence opens the month's budget for the day on view", () => {
+  const phone = srcOf("../src/app/(tabs)/index.tsx");
+  const web = srcOf("../../webapp/src/pages/Today.tsx");
+  assert.match(phone, /sentence: \(\) => \([\s\S]{0,800}router\.push\(\s*todayScreenHref\("budget", dayOnView\)/);
+  assert.match(web, /<Link to=\{todayScreenHref\("budget", dayOnView\)\}\s+className="hero-sentence"/);
+});
+
+test("a member with no plan is told why on the web as on the phone", () => {
+  const web = srcOf("../../webapp/src/pages/Today.tsx");
+  assert.match(web, /"no-plan": \(\) => \([\s\S]{0,160}\{PLAN_NOT_SET_UP\}/);
+});
+
+test("what needs you colours each row's edge and a day with no budget rows says so", () => {
+  const phone = srcOf("../src/app/needs-you.tsx");
+  assert.match(phone, /borderLeftColor: sevColor\(alertRow\.severity\)/);
+  assert.match(phone, /borderLeftColor: sevColor\(cashRow\.severity\)/);
+  const web = srcOf("../../webapp/src/pages/NeedsYou.tsx");
+  assert.ok(!web.includes('className="needsrow info"'));
+  assert.match(web, /needsrow \$\{sevClass\(cashRow\.severity\)\}/);
+  for (const path of ["../src/app/today-budget.tsx",
+                      "../../webapp/src/pages/MonthBudget.tsx"])
+    assert.ok(srcOf(path).includes("Nothing to show for this day yet."), path);
+  // the goals screens show the card exactly when Today shows its row
+  for (const path of ["../src/app/today-goals.tsx",
+                      "../../webapp/src/pages/GoalsProgress.tsx"])
+    assert.ok(srcOf(path).includes("goalsCardShown("), path);
+});
+
+test("today's screens exist on both clients and Today no longer carries their cards", () => {
+  const phone = srcOf("../src/app/(tabs)/index.tsx");
+  const web = srcOf("../../webapp/src/pages/Today.tsx");
+  // the checklist is a screen: Today holds neither the card nor its picker
+  assert.ok(!phone.includes("PrimaryCheckingPick"));
+  assert.ok(!phone.includes("checklistSteps("));
+  assert.ok(!web.includes("<Onboarding"));
+  // the Detail cards moved whole onto their own screens
+  for (const src of [phone, web]) {
+    assert.ok(!src.includes("<MoneyMap"));
+    assert.ok(src.includes("todayBlocks("));
+    assert.ok(src.includes("todayNextThing("));
+    assert.ok(src.includes("todayDetailRows("));
+  }
+  for (const name of ["needs-you", "today-goals", "today-budget", "today-cash"]) {
+    assert.ok(existsSync(new URL(`../src/app/${name}.tsx`, import.meta.url)), name);
+    assert.ok(srcOf("../src/app/_layout.tsx").includes(`name="${name}"`), name);
+  }
+  const app = srcOf("../../webapp/src/App.tsx");
+  for (const path of ["/needs-you", "/goals-progress", "/month-budget",
+                      "/cash-timeline"])
+    assert.ok(app.includes(`path="${path}"`), path);
+});
+
+// ---- the mail list: taking a person off it and inviting them again ----
+
+for (const [side, x] of [["phone", phoneIdx], ["web", webIdx]]) {
+  test(`${side}: a person who signs in and is on the mail list can be taken off it and re-invited`, () => {
+    const st = (invite, delivery = null) =>
+      [{ email: "Partner@example.com", invite, delivery }];
+    // an invitation that expired, went unanswered or was never sent: the
+    // owner can send it again, and can always take the person off
+    assert.deepEqual(
+      x.listedMember(["partner@example.com", "gran@example.com"],
+                     "partner@example.com", st("expired")),
+      { listed: true, last: false, resend: "Resend" });
+    assert.equal(x.listedMember(["partner@example.com"],
+      "PARTNER@example.com ", st("invited")).resend, "Resend");
+    assert.equal(x.listedMember(["partner@example.com"],
+      "partner@example.com", st(null)).resend, "Invite");
+    // accepted and arriving: nothing to send; a decline is not re-sent
+    for (const inv of ["accepted", "declined"])
+      assert.deepEqual(x.listedMember(["partner@example.com"],
+        "partner@example.com", st(inv)),
+        { listed: true, last: true, resend: null });
+    // accepted but the mail is not arriving: re-inviting is the way out
+    assert.equal(x.listedMember(["partner@example.com"],
+      "partner@example.com", st("accepted", "bouncing")).resend, "Resend");
+    // the status not read yet: the person can still be taken off
+    assert.deepEqual(x.listedMember(["partner@example.com"],
+      "partner@example.com", undefined),
+      { listed: true, last: true, resend: null });
+    // mailed only because the list is empty: there is nothing to take off
+    assert.deepEqual(x.listedMember([], "partner@example.com", st("expired")),
+      { listed: false, last: false, resend: null });
+    assert.equal(x.TAKE_OFF_LIST, "Take off the list");
+  });
+
+  test(`${side}: taking the last person off the mail list says everyone is mailed again`, () => {
+    const one = x.confirmFor("unlistMember",
+      { name: "partner@example.com", last: false });
+    assert.equal(one.title, "Take partner@example.com off the mail list?");
+    assert.match(one.body, /stop getting[\s\S]*can still sign in/);
+    assert.equal(one.ok, x.TAKE_OFF_LIST);
+    const last = x.confirmFor("unlistMember",
+      { name: "partner@example.com", last: true });
+    assert.match(last.body, /everyone who can sign in gets[\s\S]*again/);
+    assert.ok(!/stop getting/.test(last.body));
+  });
+
+  test(`${side}: the mail list's line names a fixed list and who it leaves out`, () => {
+    const people = [{ email: "owner@example.com", me: true },
+                    { email: "partner@example.com" },
+                    { email: "teen@example.com" }];
+    assert.equal(x.mailListLine([], people), "everyone who can sign in");
+    assert.equal(x.mailListLine([], undefined), "everyone who can sign in");
+    // one outside address: the two who sign in get nothing
+    assert.equal(x.mailListLine(["books@example.com"], people),
+      "you and 1 listed address · 2 who can sign in are not on it");
+    // a member on the list is not an outside address, and the other
+    // member is still left out
+    assert.equal(x.mailListLine(["Partner@example.com"], people),
+      "you and 1 listed address · 1 who can sign in is not on it");
+    assert.equal(x.mailListLine(["partner@example.com", "teen@example.com",
+                                 "books@example.com"], people),
+      "you and 3 listed addresses");
+    // the owner's own address on the list adds nobody
+    assert.equal(x.mailListLine(["owner@example.com"], people),
+      "only you · 2 who can sign in are not on it");
+    // the roster unread: no claim about who is left out
+    assert.equal(x.mailListLine(["books@example.com"], null),
+      "you and 1 listed address");
+    for (const l of [x.mailListLine(["books@example.com"], people),
+                     x.mailListLine(["partner@example.com"], people)])
+      assert.ok(!/everyone who can sign in|outside/.test(l), l);
+  });
+
+  test(`${side}: a browser's row says where it connects from and when it expires`, () => {
+    const day = (iso) => iso.slice(5, 10);
+    assert.deepEqual(x.browserFacts(
+      { last_seen: "2026-03-04T10:00:00Z", created_at: "2026-02-01T10:00:00Z",
+        expires_at: "2026-04-01T10:00:00Z", ip: "203.0.113.9" }, day),
+      ["last used 03-04", "from 203.0.113.9", "expires 04-01"]);
+    // never seen since it signed in, and a server that sends no address
+    assert.deepEqual(x.browserFacts(
+      { last_seen: null, created_at: "2026-02-01T10:00:00Z", ip: null }, day),
+      ["signed in 02-01"]);
+    assert.deepEqual(x.browserFacts({}, day), []);
+  });
+
+  test(`${side}: a settings link carries its card as one value`, () => {
+    assert.equal(x.settingsPath("banks"), "/settings/banks");
+    assert.equal(x.settingsPath("banks", null), "/settings/banks");
+    assert.equal(x.settingsPath("advanced", "tokens"),
+                 "/settings/advanced?card=tokens");
+    // a card that arrived holding a query of its own stays a card
+    const to = x.settingsPath("banks", "x&find=password");
+    assert.equal(to, "/settings/banks?card=x%26find%3Dpassword");
+    const q = new URLSearchParams(to.split("?")[1]);
+    assert.deepEqual([...q.keys()], ["card"]);
+    assert.equal(q.get("card"), "x&find=password");
+  });
+}
+
+test("both clients draw a listed person's row with the shared actions", () => {
+  const web = srcOf("../../webapp/src/pages/Settings.tsx");
+  const phone = srcOf("../src/app/notifications.tsx");
+  for (const [side, src] of [["web", web], ["phone", phone]]) {
+    assert.ok(/const on = listedMember\(recipients, u\.email, (status|invites)\);/
+      .test(src), side);
+    // the confirm reads the list fresh first (a removal elsewhere can
+    // make this one the last), so it names the address it was handed
+    assert.ok(/confirmThen\("unlistMember",\s+\{ name: email, last: on\.last \}/
+      .test(src), side);
+    assert.ok(/const on = listedMember\(list, email, (status|st)\);/.test(src), side);
+    assert.ok(src.includes("{TAKE_OFF_LIST}"), side);
+    assert.ok(/\{resending \? "sending…" : listed\.resend\}/.test(src), side);
+    assert.ok(src.includes("listed?.listed"), side);
+  }
+  // the web's two rows share one resend; the phone's too
+  assert.equal(web.split("api.recipientInviteResend(").length - 1, 1);
+  assert.equal(phone.split("recipientInviteResend(").length - 1, 1);
+  // a list edit refreshes the roster on both, so the row reads what the
+  // edit made it
+  assert.ok(web.includes(
+    'if (recips) qc.invalidateQueries({ queryKey: ["members"] });'));
+  assert.ok(/seedSettings\(qc, v\);\s+\/\/ the roster's rows say who is on the list\s+qc\.invalidateQueries\(\{ queryKey: \["members"\] \}\);/.test(phone));
+  // the web settles a link's card through the shared builder
+  assert.ok(web.includes("const settingsTo = settingsPath;"));
+});
+
+test("the phone's mail-list row and saves follow the list as the server reads it", () => {
+  const phone = srcOf("../src/app/notifications.tsx");
+  assert.ok(/sub=\{settings\.data\s+\? mailListLine\(/.test(phone));
+  assert.ok(!phone.includes("outside address${"));
+  // the list's own saves take their turn with every other settings save
+  const at = phone.indexOf("const save = useMutation({");
+  assert.ok(at > 0);
+  assert.ok(phone.slice(at, phone.indexOf("onMutate", at))
+    .includes("scope: SETTINGS_SAVES"));
+});
+
+test("both clients draw a browser's row from the shared facts", () => {
+  assert.ok(srcOf("../../webapp/src/pages/Settings.tsx")
+    .includes("facts: browserFacts(x, (iso) => mmdd(localDayOf(iso))),"));
+  assert.ok(srcOf("../src/app/security.tsx")
+    .includes('when: browserFacts(r, mmddyy).join(" · "),'));
+});
+
+for (const [side, m] of [["phone", pureModule], ["web", webToday]]) {
+  test(`${side}: a member is not sent into setup, and is told why Today has no numbers`, () => {
+    assert.deepEqual(m.todayRole("owner"), { owner: true, viewer: false });
+    assert.deepEqual(m.todayRole("member"), { owner: false, viewer: false });
+    assert.deepEqual(m.todayRole("viewer"), { owner: false, viewer: true });
+    // not known yet, or a role this build has never heard of: nobody's
+    // setup, and nothing to change
+    for (const r of [undefined, null, "", "auditor"])
+      assert.deepEqual(m.todayRole(r), { owner: false, viewer: true });
+    const view = { isToday: true, recovery: false, face: "summary",
+                   oneNumber: false, noPlan: true, headline: false,
+                   nextThing: false, goalsRow: false, cashRow: false };
+    const member = m.todayBlocks(view, m.todayRole("member"));
+    assert.ok(member.includes("no-plan") && !member.includes("set-budget"));
+    assert.ok(member.includes("view-toggle"));
+    const owner = m.todayBlocks(view, m.todayRole("owner"));
+    assert.ok(owner.includes("set-budget") && !owner.includes("no-plan"));
+  });
+}
+
+test("the web and the phone give a member the same Today, and neither a way into setup", () => {
+  const view = { isToday: true, recovery: false, face: "detail",
+                 oneNumber: false, noPlan: true, headline: false,
+                 nextThing: false, goalsRow: true, cashRow: true };
+  for (const role of ["owner", "member", "viewer", undefined])
+    assert.deepEqual(webToday.todayBlocks(view, webToday.todayRole(role)),
+                     pureModule.todayBlocks(view, pureModule.todayRole(role)),
+                     String(role));
+  const today = srcOf("../../webapp/src/pages/Today.tsx");
+  assert.ok(today.includes("const runsSetup = todayRole(me.data?.role).owner;"));
+  assert.ok(today.includes("const setupOpen = runsSetup && !!ob.data"));
+  assert.ok(today.includes("{ owner: runsSetup, viewer: !mayEdit }"));
+  assert.ok(!today.includes("owner: mayEdit"));
+  const needs = srcOf("../../webapp/src/pages/NeedsYou.tsx");
+  assert.ok(needs.includes("const setupOpen = runsSetup && !!ob.data"));
+  assert.ok(!needs.includes("mayEdit"));
+  // the phone's rule, which the web now shares
+  assert.ok(srcOf("../src/app/(tabs)/index.tsx")
+    .includes("const setupOpen = owner && ob.data && checklistOpen(ob.data);"));
+  assert.ok(srcOf("../src/app/needs-you.tsx")
+    .includes("const setupOpen = owner && !!ob.data && checklistOpen(ob.data);"));
+});
+
+import { cardOf, rearmPendingTheme } from "../src/lib/settings-pure.ts";
+
+test("a screen opened at a card follows only a card it registered", () => {
+  const go = () => {};
+  const cards = { tokens: go };
+  assert.equal(cardOf(cards, "tokens"), go);
+  assert.equal(cardOf(cards, "webhooks"), undefined);
+  assert.equal(cardOf(cards, ""), undefined);
+  // names every object inherits are not cards: a link that carries one
+  // must find nothing to call
+  for (const name of ["__proto__", "constructor", "toString", "hasOwnProperty",
+                      "__defineGetter__", "__defineSetter__", "valueOf"])
+    assert.equal(cardOf(cards, name), undefined, name);
+  const kit = srcOf("../src/components/settings-kit.tsx");
+  assert.ok(kit.includes("cardOf(cards.current, want)?.("));
+  assert.ok(!kit.includes("cards.current[want]"));
+});
+
+test("a waiting theme pick whose save failed waits again only while it is still the latest pick", () => {
+  // nothing newer: it waits again
+  assert.equal(rearmPendingTheme("dark", null, "dark", false, false), true);
+  // the person picked again and that pick was saved: the old one is let go
+  assert.equal(rearmPendingTheme("dark", null, "light", false, false), false);
+  // a newer pick is itself waiting: it is not replaced by the older one
+  assert.equal(rearmPendingTheme("dark", "light", "light", false, false), false);
+  assert.equal(rearmPendingTheme("dark", "dark", "dark", false, false), false);
+});
+
+test("a waiting theme pick the server refused, or that already waited twice, does not wait again", () => {
+  // a refusal (read-only billing, a second factor owed, a rate limit)
+  // would be refused again on every refetch
+  assert.equal(rearmPendingTheme("dark", null, "dark", true, false), false);
+  // one second chance, not a loop
+  assert.equal(rearmPendingTheme("dark", null, "dark", false, true), false);
+  const save = srcOf("../src/lib/theme-save.ts");
+  assert.ok(save.includes("refused, waitedTwice === mode"));
+  assert.ok(/waitedTwice = mode;\s+setThemePendingPick\(mode\);/.test(save));
+});
+
+test("a waiting theme pick whose save met a restarting server or no answer gets its second chance", () => {
+  const save = srcOf("../src/lib/theme-save.ts");
+  // a gateway status (the proxy answering while the app restarts, or the
+  // app shedding load) is not the server refusing the pick, and neither is
+  // no answer at all: only any other answered status counts as refused
+  assert.ok(save.includes("const refused = e instanceof ApiError\n"
+    + "        && !TRY_AGAIN.has(e.status);"));
+  assert.ok(save.includes("const TRY_AGAIN = new Set([502, 503, 504]);"));
+  assert.ok(save.includes("rearmPendingTheme(mode, themePendingPick(), getThemeMode(),\n"
+    + "                               refused, waitedTwice === mode)"));
+});
+
+test("a sign-out while a waited theme save is in flight leaves nothing waiting", () => {
+  const save = srcOf("../src/lib/theme-save.ts");
+  // the save remembers which sign-in it was made under, and its failure
+  // re-arms the pick only while that sign-in is still the phone's
+  assert.ok(/const signIn = signInEpoch;/.test(save));
+  assert.ok(/if \(signIn !== signInEpoch\) return;/.test(save));
+  assert.ok(/export function forgetWaitingThemeSave\(\)[^}]*signInEpoch \+= 1;[^}]*waitedTwice = null;/.test(save));
+  // and the sign-out that clears the waiting pick moves the sign-in on
+  const sess = srcOf("../src/lib/session.tsx");
+  const lost = sess.slice(sess.indexOf("const credentialsLost = useCallback"),
+                          sess.indexOf("// the next login is a new device row"));
+  assert.ok(lost.includes("setThemePendingPick(null);")
+            && lost.includes("forgetWaitingThemeSave();"));
+});
+
+test("a theme pick settled at launch is saved the way the Theme card saves one", () => {
+  const save = srcOf("../src/lib/theme-save.ts");
+  // the cached settings carry the pick before the save goes out, and the
+  // save takes its turn in the settings queue
+  assert.ok(/patchQuery<SettingsView>\(qc, \["settings"\], \{ theme: mode \}\);\s+saveQueued\(\{ theme: mode \}\)/.test(save));
+  assert.ok(save.includes("useQueuedSettingsSave(qc, client)"));
+  // a failure about a pick already replaced changes nothing
+  assert.ok(/if \(getThemeMode\(\) !== mode\) return;/.test(save));
+  assert.ok(save.includes("rearmPendingTheme(mode, themePendingPick(), getThemeMode(),"));
+  const tabs = srcOf("../src/app/(tabs)/_layout.tsx");
+  assert.ok(/settlePendingTheme\(themePick\(me\.data\),\s+\(m\) => saveTheme\(m, \{ waited: true \}\)\);/.test(tabs));
+  // no theme save of its own, outside the queue, anywhere on the phone
+  for (const f of ["../src/app/(tabs)/_layout.tsx", "../src/app/settings.tsx",
+                   "../src/app/welcome.tsx"]) {
+    const src = srcOf(f);
+    assert.ok(!/settingsSave\(\{ theme/.test(src), f);
+    assert.ok(!/saveQueued\(\{ theme/.test(src), f);
+    assert.ok(src.includes("useHouseholdThemeSave(qc, client)"), f);
+  }
+});
+
+test("a browser forgets a theme picked for it whenever the sign-in is lost", () => {
+  const app = srcOf("../../webapp/src/App.tsx");
+  // an expired or revoked session, and another household signing in on a
+  // second tab, clear what an explicit sign-out clears
+  const lost = app.slice(app.indexOf("const onLost = () =>"),
+                         app.indexOf('addEventListener("oiko-auth-lost"'));
+  assert.ok(lost.includes("forgetLaunchHome()")
+            && lost.includes("forgetThemeChoice()"));
+  const reset = app.slice(app.indexOf("const reset = () =>"),
+                          app.indexOf('window.location.replace("/app/")'));
+  assert.ok(reset.includes("forgetLaunchHome()")
+            && reset.includes("forgetThemeChoice()"));
+});
+
+// ---- a budget the app guessed is called a guess, and the wizard's
+// budgets step saves what it shows. The web keeps the same rules in
+// webapp/src/todaylayout.ts and webapp/src/checklist.ts; both copies run
+// every case. ----
+import * as webWizard from "../../webapp/src/checklist.ts";
+import * as phoneWizard from "../src/components/wizard-logic.ts";
+import * as webMoneyMath from "../../webapp/src/moneymath.ts";
+
+const STARTING_WORDS =
+  "Starting budget, guessed from your spending before March 2031.";
+
+for (const [client, m] of [["phone", pureModule], ["web", webToday]]) {
+  test(`a starting budget's line is the server's words, with its two links (${client})`, () => {
+    const d = { budget_origin: "starting",
+                starting_budget: { text: STARTING_WORDS } };
+    assert.deepEqual(m.startingBudgetLine(d, { viewer: false, demo: false }),
+                     { text: STARTING_WORDS, links: true });
+    assert.equal(m.STARTING_BUDGET_REVIEW, "Review");
+    assert.equal(m.STARTING_BUDGET_ACCEPT, "Looks right");
+    assert.equal(m.PLANNER_SCREEN, "/budget");
+  });
+
+  test(`someone who may change nothing reads the starting sentence only (${client})`, () => {
+    const d = { budget_origin: "starting",
+                starting_budget: { text: STARTING_WORDS } };
+    assert.deepEqual(m.startingBudgetLine(d, { viewer: true, demo: false }),
+                     { text: STARTING_WORDS, links: false });
+    assert.deepEqual(m.startingBudgetLine(d, { viewer: false, demo: true }),
+                     { text: STARTING_WORDS, links: false });
+  });
+
+  test(`no starting line without the server's own field and words (${client})`, () => {
+    const who = { viewer: false, demo: false };
+    // an older server sends neither field: nothing new is drawn
+    assert.equal(m.startingBudgetLine({}, who), null);
+    assert.equal(m.startingBudgetLine(undefined, who), null);
+    // the household's own budget, or none
+    for (const origin of ["yours", "none", null])
+      assert.equal(m.startingBudgetLine(
+        { budget_origin: origin, starting_budget: null }, who), null);
+    // never a sentence composed on the client
+    assert.equal(m.startingBudgetLine(
+      { budget_origin: "starting", starting_budget: null }, who), null);
+    assert.equal(m.startingBudgetLine(
+      { budget_origin: "yours", starting_budget: { text: STARTING_WORDS } },
+      who), null);
+  });
+}
+
+test("after Looks right, every view that says Starting budget is fetched again", () => {
+  // the sentence, its pill and colour, the Month lens and the widget are
+  // the server's words over budget_origin: patching the field alone left
+  // them saying "Starting budget" until the next refetch
+  const accept = (src) => {
+    const at = src.indexOf("budgetStartingAccept()");
+    return src.slice(at, src.indexOf(".catch(", at));
+  };
+  const web = accept(srcOf("../../webapp/src/pages/Today.tsx"));
+  const phone = accept(srcOf("../src/app/(tabs)/index.tsx"));
+  for (const [name, src, lens] of [["web", web, '["lens-month"]'],
+                                   ["phone", phone, '["lens"]']]) {
+    assert.ok(src.includes('invalidateQueries({ queryKey: ["today"] })'),
+              name);
+    assert.ok(src.includes(`invalidateQueries({ queryKey: ${lens} })`),
+              name);
+  }
+});
+
+test("both Today pages draw the starting line from the shared rule and post the accept door", () => {
+  const web = srcOf("../../webapp/src/pages/Today.tsx");
+  const phone = srcOf("../src/app/(tabs)/index.tsx");
+  for (const [name, src] of [["web", web], ["phone", phone]]) {
+    assert.ok(src.includes("startingBudgetLine(d,"), name);
+    assert.ok(src.includes("budgetStartingAccept()"), name);
+    assert.ok(src.includes("{STARTING_BUDGET_REVIEW} ›"), name);
+    assert.ok(src.includes("{STARTING_BUDGET_ACCEPT}"), name);
+    // "Set your budget" opens the planner, not the wizard
+    assert.ok(!src.includes("setupTo"), name);
+    assert.ok(src.includes("PLANNER_SCREEN"), name);
+  }
+  // the Monthly budget card and the Budget screen carry the sentence
+  for (const f of ["../../webapp/src/components/TodayCards.tsx",
+                   "../src/components/today-cards.tsx",
+                   "../../webapp/src/pages/Budget.tsx",
+                   "../src/app/budget.tsx"])
+    assert.ok(srcOf(f).includes("startingBudgetLine(d,"), f);
+});
+
+const BLANK = { income: "", food: "", other: "" };
+
+for (const [client, m] of [["phone", phoneWizard], ["web", webWizard]]) {
+  test(`the budget step with no bank asks for two figures and continues (${client})`, () => {
+    // nothing connected: the words ask for two figures, and say nothing
+    // of pre-filled data or of coming back later
+    const words = m.budgetsStepBlurb({ mode: "auto", connected: false,
+                                       kept: false, history: null });
+    assert.equal(words, "Type what you spend each month on food and on "
+      + "everything else, or skip this until a bank is linked.");
+    assert.equal(m.budgetsStepBlurb({ mode: "manual", connected: false,
+                                      kept: false, history: null }), words);
+    // nothing stored, nothing typed: Continue waits, and says why
+    assert.deepEqual(
+      m.manualContinue({ stored: false, draft: BLANK, opened: BLANK }),
+      { action: "save", disabled: true,
+        hint: "Type a figure, or skip this step." });
+    assert.deepEqual(
+      m.manualContinue({ stored: false, opened: BLANK,
+                         draft: { income: "", food: "0", other: "$0" } }),
+      { action: "save", disabled: true,
+        hint: "Type a figure, or skip this step." });
+    // one figure typed: Continue saves what was typed, the blank one as
+    // none, so nothing is left to be filled in unseen
+    const draft = { income: "", food: "520", other: "" };
+    assert.deepEqual(
+      m.manualContinue({ stored: false, draft, opened: BLANK }),
+      { action: "save", disabled: false });
+    assert.deepEqual(
+      m.manualBudgetsBody(draft, {}, false, 0,
+                          m.manualTouched(draft, BLANK)).body,
+      { food_monthly: 520, other_monthly: 0 });
+    // the planner: a typed figure saves too, and $0/$0 never does
+    assert.deepEqual(
+      m.plannerContinue({ kept: false, dirty: true, hasFigure: true }),
+      { action: "save", disabled: false });
+    assert.deepEqual(
+      m.plannerContinue({ kept: false, dirty: false, hasFigure: false }),
+      { action: "save", disabled: true,
+        hint: "Type a figure, or skip this step." });
+  });
+
+  test(`the budget step's words follow what is really there (${client})`, () => {
+    const b = (over) => m.budgetsStepBlurb({ mode: "auto", connected: true,
+      kept: false, history: { not_enough_history: false,
+                              history_scaled: false }, ...over });
+    // whole months behind figures the planner filled in
+    assert.ok(b({}).startsWith(
+      "Your monthly plan, pre-filled from your real data:"));
+    // under a month of history: early figures, and never "tomorrow"
+    const early = b({ history: { history_scaled: true } });
+    assert.equal(early, "Your bank's history is still arriving. These are "
+      + "early figures — change them or type your own.");
+    // a bank linked and not one finished day yet
+    const none = b({ history: { not_enough_history: true,
+                                history_scaled: true } });
+    assert.ok(none.startsWith("Your bank's history is still arriving."));
+    // "pre-filled" only when figures really were: not on the hand-entry
+    // form, not over a saved plan, not before the history has answered
+    for (const words of [early, none, b({ mode: "manual" }),
+                         b({ kept: true }), b({ history: null }),
+                         b({ connected: null }), b({ connected: false })]) {
+      assert.ok(!words.includes("pre-filled"), words);
+      assert.ok(!/tomorrow/i.test(words), words);
+    }
+    // the closing line says what the daily number counts
+    for (const words of [b({}), b({ mode: "manual" }), b({ kept: true })])
+      assert.ok(words.endsWith(
+        "Your daily number counts everyday spending, not bills."), words);
+    for (const words of [b({}), early, none, b({ mode: "manual" }),
+                         b({ kept: true }), b({ connected: false })])
+      assert.ok(!/verdict|variable|bucket|pace|excess/i.test(words), words);
+  });
+
+  test(`Continue on the planner saves the plan on screen unless a kept one is unchanged (${client})`, () => {
+    // a kept plan nobody changed: leave, write nothing
+    assert.deepEqual(
+      m.plannerContinue({ kept: true, dirty: false, hasFigure: true }),
+      { action: "advance", disabled: false });
+    // a first run on the suggested figures, untouched: the whole save
+    // runs — figures the screen opened with never hold Continue shut
+    assert.deepEqual(
+      m.plannerContinue({ kept: false, dirty: false, hasFigure: true }),
+      { action: "save", disabled: false });
+    // a kept plan with edits: the edits are saved, never walked past
+    assert.deepEqual(
+      m.plannerContinue({ kept: true, dirty: true, hasFigure: true }),
+      { action: "save", disabled: false });
+    // a figure the save is worked out from has not loaded
+    assert.deepEqual(
+      m.plannerContinue({ kept: false, dirty: false, hasFigure: true,
+                          waits: "Loading your bills…" }),
+      { action: "save", disabled: true, hint: "Loading your bills…" });
+    // …which never holds an unchanged kept plan
+    assert.equal(
+      m.plannerContinue({ kept: true, dirty: false, hasFigure: false,
+                          waits: "Loading your bills…" }).action, "advance");
+  });
+
+  test(`Continue on an untouched planner leaves a plan saved meanwhile as it is (${client})`, () => {
+    // the screen opened on the suggestion with no plan kept, so Continue
+    // means the whole save. Read again at the tap, a plan is kept now
+    // (another member saved one): writing the suggestion would replace it
+    assert.equal(m.plannerContinueWrites({ dirty: false, keptNow: true }),
+                 false);
+    // still nothing kept: the suggestion is accepted, as before
+    assert.equal(m.plannerContinueWrites({ dirty: false, keptNow: false }),
+                 true);
+    // figures the person changed are theirs to save either way
+    assert.equal(m.plannerContinueWrites({ dirty: true, keptNow: true }),
+                 true);
+    assert.equal(m.plannerContinueWrites({ dirty: true, keptNow: false }),
+                 true);
+  });
+
+  test(`the hand-entry form's untouched box counts the figure stored now, not the one it opened with (${client})`, () => {
+    // the form opened on 600 / 400 / 5000; before this save another
+    // member stored 700 for food and 5200 for income. Only
+    // everything-else was changed here, so food and income are not sent
+    // and the stored ones stand: the Savings plan is worked out from those
+    const now = { food_monthly: 700, other_monthly: 400,
+                  budgeted_income_monthly: 5200 };
+    const r = m.manualBudgetsBody(
+      { income: "5000", food: "600", other: "450" }, now, true, 1000,
+      { income: false, food: false, other: true });
+    assert.deepEqual(r.body, { other_monthly: 450 });
+    assert.equal(r.monthlyPlan, 5200 - 1000 - 700 - 450);
+    // a changed box is sent and counted as typed
+    const t = m.manualBudgetsBody(
+      { income: "5000", food: "650", other: "400" }, now, true, 1000,
+      { income: true, food: true, other: false });
+    assert.deepEqual(t.body, { budgeted_income_monthly: 5000,
+                               food_monthly: 650 });
+    assert.equal(t.monthlyPlan, 5000 - 1000 - 650 - 400);
+    // an untouched box with no stored figure behind it counts what it
+    // shows
+    const n = m.manualBudgetsBody(
+      { income: "5000", food: "600", other: "450" }, { food_monthly: 700 },
+      true, 1000, { income: false, food: false, other: false });
+    assert.deepEqual(n.body, {});
+    assert.equal(n.monthlyPlan, 5000 - 1000 - 700 - 450);
+  });
+
+  test(`Continue on the hand-entry form keys on stored figures, not on who saved them (${client})`, () => {
+    const stored = { food_monthly: 600, other_monthly: 900,
+                     budgeted_income_monthly: 5000 };
+    // figures stored (the app's own seed counts) and nothing typed:
+    // leave, write nothing
+    assert.deepEqual(
+      m.manualContinue({ stored: true, draft: BLANK, opened: BLANK }),
+      { action: "advance", disabled: false });
+    // a saved plan opened in its boxes and left alone: the same
+    const shown = { income: "5000", food: "600", other: "900" };
+    assert.deepEqual(
+      m.manualContinue({ stored: true, draft: shown, opened: shown }),
+      { action: "advance", disabled: false });
+    // one box changed: only that box is sent; the others stand
+    const draft = { ...shown, food: "650" };
+    assert.deepEqual(
+      m.manualContinue({ stored: true, draft, opened: shown }),
+      { action: "save", disabled: false });
+    const r = m.manualBudgetsBody(draft, stored, true, 1000,
+                                  m.manualTouched(draft, shown));
+    assert.deepEqual(r.body, { food_monthly: 650 });
+    assert.equal(r.monthlyPlan, 5000 - 1000 - 650 - 900);
+    // over a stored seed the boxes open blank: one typed figure is sent
+    // alone, and the blank one keeps the stored figure
+    const one = { income: "", food: "", other: "700" };
+    assert.deepEqual(
+      m.manualBudgetsBody(one, stored, true, 1000,
+                          m.manualTouched(one, BLANK)).body,
+      { other_monthly: 700 });
+    // a box cleared over a stored figure keeps the figure
+    const cleared = { ...shown, other: "" };
+    assert.deepEqual(
+      m.manualBudgetsBody(cleared, stored, true, 1000,
+                          m.manualTouched(cleared, shown)).body, {});
+    // nothing stored: a household that skipped with nothing stored still
+    // has its blanks written as none, and an unchanged box is sent
+    assert.deepEqual(
+      m.manualBudgetsBody(shown, {}, false, 1000,
+                          m.manualTouched(shown, shown)).body,
+      { budgeted_income_monthly: 5000, food_monthly: 600,
+        other_monthly: 900 });
+    assert.deepEqual(
+      m.manualBudgetsBody({ income: "", food: "300", other: "" }, stored,
+                          false, 1000).body,
+      { food_monthly: 300, other_monthly: 0 });
+    // the form's own reason a save must wait
+    assert.deepEqual(
+      m.manualContinue({ stored: false, opened: BLANK,
+                         draft: { income: "", food: "300", other: "" },
+                         waits: "Loading your bills…" }),
+      { action: "save", disabled: true, hint: "Loading your bills…" });
+    // the protected figure follows stored figures, never who saved them
+    assert.equal(m.keptBudget(640, true), 640);
+    assert.equal(m.keptBudget(640, false), 0);
+  });
+
+  test(`the hand-entry form's words (${client})`, () => {
+    assert.deepEqual({ ...m.MANUAL_BUDGET_WORDS }, {
+      income: "Take-home pay per month", savings: "Left for savings",
+      savingsHelp: "Saved as your Savings goal." });
+    // "over income" only once income has a figure
+    assert.equal(m.manualOverIncome(0, -1500), null);
+    assert.equal(m.manualOverIncome(4000, -250), 250);
+    assert.equal(m.manualOverIncome(4000, 120), null);
+    assert.equal(m.manualOverIncome(4000, null), null);
+    // the bills step is named for what it sets up, and each answer says
+    // what it decides
+    assert.equal(m.BILLS_STEP_LABEL, "Bills & paychecks");
+    assert.equal(m.BILLS_STEP_QUESTION,
+                 "Bills & paychecks — how do you want to set them up?");
+    assert.deepEqual({ ...m.SETUP_CHOICE_TITLES }, {
+      auto: "Find them for me, I'll adjust",
+      manual: "I'll enter them myself — bills and budget start blank" });
+  });
+}
+
+test("both wizards' Continue saves through the form on screen, and both forms key on stored figures", () => {
+  const web = srcOf("../../webapp/src/pages/Welcome.tsx");
+  const phone = srcOf("../src/app/welcome.tsx");
+  for (const [name, src] of [["web", web], ["phone", phone]]) {
+    assert.ok(src.includes('if (budgetCont.action === "advance")'), name);
+    assert.ok(src.includes("run().then((ok) => { if (ok) advance(\"done\"); })"),
+              name);
+    assert.ok(src.includes("budgetsStepBlurb({"), name);
+    assert.ok(!src.includes("pre-filled from your real data"), name);
+    assert.ok(!src.includes("save budgets first"), name);
+  }
+  // the phone never assumes a save stored a budget
+  assert.ok(phone.includes("const onBudgetsSaved = async (set: boolean) =>"));
+  for (const f of ["../../webapp/src/components/ManualBudgets.tsx",
+                   "../src/components/wizard-budgets.tsx"]) {
+    const src = srcOf(f);
+    assert.ok(src.includes("const hasBudget = !!ob.data && !!ob.data.budgets_set;"), f);
+    assert.ok(src.includes("!!o.budgets_set, bills"), f);
+    assert.ok(src.includes("manualContinue({"), f);
+    assert.ok(!src.includes("Income (approved paychecks)"), f);
+    assert.ok(!src.includes("Savings (what's left)"), f);
+  }
+});
+
+test("the budget style's two lines are the same words on the phone and the web", () => {
+  assert.deepEqual({ ...pureModule.BUDGET_STYLE_LINES },
+                   { ...webMoneyMath.BUDGET_STYLE_LINES });
+  assert.deepEqual(Object.keys(pureModule.BUDGET_STYLE_LINES),
+                   ["one_number", "categories"]);
+  // the switch sits below the figures it changes, on both
+  const web = srcOf("../../webapp/src/pages/Budget.tsx");
+  assert.ok(web.indexOf("budget-style-label") > web.indexOf("<BudgetPlanner"));
+  const phone = srcOf("../src/app/budget.tsx");
+  assert.ok(phone.indexOf('<H>Budget style</H>')
+            > phone.indexOf("<Planner key="));
+  // no history is never "come back tomorrow"
+  for (const m of [pureModule, webMoneyMath])
+    assert.equal(m.historyBasisNote({ not_enough_history: true }),
+                 "No history yet — type your own figures.");
+});
+
+// ---- budgets say what they count; food words in the picker; everyday
+// shopping among the bill offers. The web keeps the same rules in
+// webapp/src/moneymath.ts; both copies run every case. ----
+const upperLabel = (c) => c.replace(/_/g, " ");
+
+for (const [client, m] of [["phone", pureModule], ["web", webMoneyMath]]) {
+  test(`a new budget must say which purchases it counts (${client})`, () => {
+    // added here, with a name and nothing chosen: refused, by name
+    assert.equal(
+      m.newBudgetRefusal([{ name: " Groceries ", isNew: true, purchases: 0 }]),
+      'Choose which purchases count in "Groceries".');
+    // a category or a merchant is enough
+    assert.equal(
+      m.newBudgetRefusal([{ name: "Groceries", isNew: true, purchases: 1 }]),
+      null);
+    // a budget the server already holds with nothing chosen (an older
+    // app, a restore, an earlier save) is kept and never refused
+    assert.equal(
+      m.newBudgetRefusal([{ name: "Hobbies", isNew: false, purchases: 0 }]),
+      null);
+    // a row with no name yet is not a budget to refuse
+    assert.equal(
+      m.newBudgetRefusal([{ name: "  ", isNew: true, purchases: 0 }]), null);
+    // the first one that needs an answer is the one named
+    assert.equal(
+      m.newBudgetRefusal([{ name: "Pets", isNew: true, purchases: 2 },
+                          { name: "Garden", isNew: true, purchases: 0 },
+                          { name: "Books", isNew: true, purchases: 0 }]),
+      'Choose which purchases count in "Garden".');
+    assert.equal(m.newBudgetRefusal([]), null);
+  });
+
+  test(`a budget's line is the server's words, or the warning that it counts nothing (${client})`, () => {
+    assert.deepEqual(
+      m.budgetCountsLine("Pet Care and Supplies, Larch Kennels",
+                         { purchases: 2 }),
+      { text: "Counts: Pet Care and Supplies, Larch Kennels", warn: false });
+    // a stored budget of the household's own with nothing chosen
+    assert.deepEqual(m.budgetCountsLine(null, { purchases: 0 }),
+      { text: "No purchases count here yet — choose ✎", warn: true });
+    // no words from the server and nothing known to be empty: no line,
+    // never a list composed here (an older server sends no words)
+    assert.equal(m.budgetCountsLine(undefined, { purchases: 3 }), null);
+    assert.equal(m.budgetCountsLine(null, null), null);
+    assert.equal(m.BUDGET_ADD, "+ Add a budget");
+    assert.equal(m.BUDGET_ASKS_PURCHASES, "Which purchases count here?");
+    assert.equal(m.BUDGET_COUNTS_TITLE, "What each budget counts");
+    assert.equal(m.BUDGET_COUNTS_NONE, "No purchases count here yet");
+    assert.equal(m.FOOD_REMOVE_CONFIRM, "Remove the Food budget? Food and "
+      + "Drink purchases will then have no budget of their own and will "
+      + "show as over budget.");
+  });
+
+  test(`typing groceries offers Food and Drink first (${client})`, () => {
+    const FOOD = ["FOOD_AND_DRINK"];
+    // every listed word, alone, in any case
+    for (const w of ["grocery", "groceries", "supermarket", "food",
+                     "restaurant", "dining", "eat", "takeout", "take-out",
+                     "coffee", "cafe", "fast food", "lunch", "dinner"]) {
+      assert.deepEqual(m.foodFirstCategories(w), FOOD, w);
+      assert.deepEqual(m.foodFirstCategories(` ${w.toUpperCase()} `), FOOD, w);
+    }
+    assert.deepEqual([...m.FOOD_WORDS], ["grocery", "groceries",
+      "supermarket", "food", "restaurant", "dining", "eat", "takeout",
+      "take-out", "coffee", "cafe", "fast food", "lunch", "dinner"]);
+    // as a whole word inside what was typed
+    assert.deepEqual(m.foodFirstCategories("Weekly groceries"), FOOD);
+    assert.deepEqual(m.foodFirstCategories("work lunch"), FOOD);
+    assert.deepEqual(m.foodFirstCategories("Fast Food runs"), FOOD);
+    // never on part of a word
+    for (const t of ["seat covers", "foodie", "eaten corners", "cafeteria",
+                     "great", "dinnerware", "fast", "", "  ", "Hardware"])
+      assert.deepEqual(m.foodFirstCategories(t), [], t);
+    // never when the text is about an animal's food
+    for (const t of ["pet food", "Dog food", "cat food", "food for pets",
+                     "dogs dinner"])
+      assert.deepEqual(m.foodFirstCategories(t), [], t);
+    // …but a word that merely contains those letters is not an animal
+    assert.deepEqual(m.foodFirstCategories("catering lunch"), FOOD);
+    // a category of the household's own that is exactly the typed text
+    // stays first; Food and Drink follows it
+    assert.deepEqual(
+      m.foodFirstCategories("groceries", ["Groceries", "Hobbies"]),
+      ["Groceries", "FOOD_AND_DRINK"]);
+    // one that only resembles it does not
+    assert.deepEqual(
+      m.foodFirstCategories("groceries", ["Groceries and more"]), FOOD);
+    // the standard category itself is never listed twice
+    assert.deepEqual(
+      m.foodFirstCategories("food and drink", ["FOOD_AND_DRINK"]), FOOD);
+    assert.equal(m.FOOD_CATEGORY, "FOOD_AND_DRINK");
+  });
+
+  test(`approve all counts and reports what is left as everyday shopping (${client})`, () => {
+    const offers = [{ id: "a" }, { id: "b", everyday_shopping: true },
+                    { id: "c", everyday_shopping: false }];
+    assert.deepEqual(m.bulkApprovable(offers).map((p) => p.id), ["a", "c"]);
+    assert.equal(
+      m.approveAllLeftWords({ approved: 4, failed: [], left_out: ["b", "d"] }),
+      "Approved 4. 2 everyday-shopping offers were left for you to decide.");
+    assert.equal(
+      m.approveAllLeftWords({ approved: 1, failed: [], left_out: ["b"] }),
+      "Approved 1. 1 everyday-shopping offer was left for you to decide.");
+    // nothing left out, or an older server that names none: as before
+    for (const r of [{ approved: 3, failed: [], left_out: [] },
+                     { approved: 3, failed: [] }])
+      assert.equal(m.approveAllLeftWords(r),
+                   m.approveAllWords({ approved: 3, failed: [] }));
+    // beside one that could not be applied, both are said
+    assert.equal(
+      m.approveAllLeftWords({ approved: 2, left_out: ["b"],
+        failed: [{ pid: "x", error: "bad amount" }] }),
+      "Approved 2; 1 could not be applied and stayed pending (bad amount). "
+      + "1 everyday-shopping offer was left for you to decide.");
+  });
+
+  test(`an envelope's category picker keeps a value it does not list (${client})`, () => {
+    const known = ["Pets", "FOOD_AND_DRINK", "MEDICAL", "Pets"];
+    // none first, each key once, printed by its label
+    assert.deepEqual(m.envelopeCategoryChoices(known, "MEDICAL", upperLabel), [
+      { value: "", label: "none" },
+      { value: "Pets", label: "Pets" },
+      { value: "FOOD_AND_DRINK", label: "FOOD AND DRINK" },
+      { value: "MEDICAL", label: "MEDICAL" }]);
+    // a stored value typed in an earlier version stays its own choice,
+    // by the exact stored value
+    const kept = m.envelopeCategoryChoices(known, "vet & groomer", upperLabel);
+    assert.deepEqual(kept[kept.length - 1],
+      { value: "vet & groomer", label: "Custom: vet & groomer" });
+    assert.equal(kept.length, 5);
+    // nothing stored: nothing added
+    for (const none of ["", null, undefined, "  "])
+      assert.equal(m.envelopeCategoryChoices(known, none, upperLabel).length, 4);
+
+    // an edit that does not touch the category sends nothing about it
+    const stored = { category: "vet & groomer", match_category: true };
+    assert.deepEqual(m.envelopeCategoryBody(
+      stored, { category: "vet & groomer", matchCat: true }), {});
+    assert.deepEqual(m.envelopeCategoryBody(
+      { category: null, match_category: false },
+      { category: "", matchCat: false }), {});
+    // a changed category sends its key and the switch
+    assert.deepEqual(m.envelopeCategoryBody(
+      stored, { category: "MEDICAL", matchCat: false }),
+      { category: "MEDICAL", match_category: false });
+    // cleared: null, and the switch off
+    assert.deepEqual(m.envelopeCategoryBody(
+      stored, { category: "", matchCat: true }),
+      { category: null, match_category: false });
+    // only the switch moved: only the switch is sent
+    assert.deepEqual(m.envelopeCategoryBody(
+      stored, { category: "vet & groomer", matchCat: false }),
+      { match_category: false });
+
+    for (const c of ["FOOD_AND_DRINK", "Food and Drink", "food  and drink"])
+      assert.ok(m.envelopeCategoryIsFood(c), c);
+    for (const c of ["", null, "MEDICAL", "Pet food"])
+      assert.ok(!m.envelopeCategoryIsFood(c), String(c));
+    assert.equal(m.ENVELOPE_FOOD_WARNING, "All food spending would then "
+      + "count as this bill instead of your Food budget.");
+    assert.equal(m.TRANSFERS_NOT_COUNTED, "Money sent by Venmo or Zelle and "
+      + "cash withdrawals are usually not counted as spending. To count "
+      + "one, open it and give it a spending category.");
+  });
+}
+
+test("the phone and the web hold the same food words and the same new words", () => {
+  for (const k of ["FOOD_WORDS", "NOT_FOOD_WORDS"])
+    assert.deepEqual([...pureModule[k]], [...webMoneyMath[k]], k);
+  for (const k of ["BUDGET_ADD", "BUDGET_ASKS_PURCHASES", "BUDGET_COUNTS_TITLE",
+                   "BUDGET_COUNTS_NONE", "BUDGET_COUNTS_CHOOSE",
+                   "FOOD_REMOVE_CONFIRM", "FOOD_CATEGORY",
+                   "ENVELOPE_FOOD_WARNING", "TRANSFERS_NOT_COUNTED"])
+    assert.equal(pureModule[k], webMoneyMath[k], k);
+  // one typed text, one answer, on both
+  for (const t of ["Groceries", "pet food", "Coffee & snacks", "take-out",
+                   "Hardware", "eat out", "fast food", "catfood"])
+    assert.deepEqual(pureModule.foodFirstCategories(t, ["Groceries"]),
+                     webMoneyMath.foodFirstCategories(t, ["Groceries"]), t);
+});
+
+test("both clients draw the new budget, picker and offer rules from the shared functions", () => {
+  const files = {
+    webPlanner: srcOf("../../webapp/src/components/BudgetPlanner.tsx"),
+    webRules: srcOf("../../webapp/src/components/BudgetFineTune.tsx"),
+    phoneBudget: srcOf("../src/app/budget.tsx"),
+  };
+  for (const [name, src] of Object.entries(files)) {
+    assert.ok(src.includes("newBudgetRefusal("), name);
+    assert.ok(src.includes("{BUDGET_ADD}"), name);
+    assert.ok(!src.includes("+ add category"), name);
+    assert.ok(!src.includes("+ add bucket"), name);
+    assert.ok(!src.includes("nothing matched yet"), name);
+    assert.ok(!src.includes("Bucket rules"), name);
+  }
+  for (const name of ["webPlanner", "phoneBudget"]) {
+    assert.ok(files[name].includes("budgetCountsLine("), name);
+    assert.ok(files[name].includes("FOOD_REMOVE_CONFIRM"), name);
+    assert.ok(files[name].includes("{BUDGET_ASKS_PURCHASES}"), name);
+  }
+  for (const name of ["webRules", "phoneBudget"])
+    assert.ok(files[name].includes("{BUDGET_COUNTS_TITLE}"), name);
+  // the picker lists Food and Drink first wherever a name can be typed
+  for (const f of ["../src/app/txn.tsx", "../src/app/bill-history.tsx",
+                   "../../webapp/src/api/client.ts"])
+    assert.ok(srcOf(f).includes("foodFirstCategories("), f);
+  // every bulk approve counts what it will approve and says what was left
+  for (const f of ["../../webapp/src/pages/Bills.tsx",
+                   "../../webapp/src/components/WizardBills.tsx",
+                   "../src/app/(tabs)/bills.tsx",
+                   "../src/components/wizard-bills.tsx"]) {
+    const src = srcOf(f);
+    assert.ok(src.includes("approveAllLeftWords(r)"), f);
+    assert.ok(/Approve all \$\{bulkApprovable\(/.test(src), f);
+    // the tag is the server's words, never composed here
+    assert.ok(src.includes("everyday_text"), f);
+    assert.ok(!src.includes("usually not a bill"), f);
+  }
+  // an envelope's category is picked, and an untouched one is not re-sent
+  for (const f of ["../../webapp/src/pages/Bills.tsx", "../src/app/bill.tsx"]) {
+    const src = srcOf(f);
+    assert.match(src, /envelopeCategoryBody\(\s*(was,|\{ category: was\.category)/, f);
+    assert.ok(src.includes("envelopeCategoryChoices("), f);
+    assert.ok(src.includes("{ENVELOPE_FOOD_WARNING}"), f);
+  }
+  // the Monthly budget card says which money is not counted
+  for (const f of ["../../webapp/src/components/TodayCards.tsx",
+                   "../src/components/today-cards.tsx"])
+    assert.ok(srcOf(f).includes("{TRANSFERS_NOT_COUNTED}"), f);
+});
+
+// ---- the verdict's words are the server's. One function there decides
+// them and their tone; a screen prints `verdict_label` and colours by
+// `verdict_tone`, and only a server from before those fields is read by
+// the words baked in here. The web keeps the same rule in
+// webapp/src/todaylayout.ts; both copies run every case. ----
+for (const [client, m] of [["phone", pureModule], ["web", webToday]]) {
+  test(`a verdict is shown in the server's words and tone (${client})`, () => {
+    for (const [label, tone] of [["On plan", "on"],
+                                 ["Over plan so far", "over"],
+                                 ["Under plan so far", "under"],
+                                 ["Over budget", "over"],
+                                 ["Heading over budget", "over"],
+                                 ["Within budget", "on"]])
+      assert.deepEqual(
+        m.verdictShown({ verdict: "ON BUDGET", verdict_label: label,
+                         verdict_tone: tone }, "ON PLAN"),
+        { label, tone });
+    // a spent month inside the stored verdict's tolerance: the words
+    // and the red are the server's, whatever the stored verdict reads
+    assert.deepEqual(
+      m.verdictShown({ verdict: "ON BUDGET", verdict_label: "Over budget",
+                       verdict_tone: "over" }, "ON PLAN"),
+      { label: "Over budget", tone: "over" });
+  });
+
+  test(`a starting budget is named in a neutral tone, never judged (${client})`, () => {
+    assert.deepEqual(
+      m.verdictShown({ verdict: "OVER BUDGET",
+                       verdict_label: "Starting budget",
+                       verdict_tone: "neutral" }, "OVER BUDGET"),
+      { label: "Starting budget", tone: "neutral" });
+  });
+
+  test(`an older server's verdict keeps the words the screen had (${client})`, () => {
+    // neither field: the old words, and the stored verdict's own tone
+    assert.deepEqual(m.verdictShown({ verdict: "OVER BUDGET" }, "OVER BUDGET"),
+                     { label: "OVER BUDGET", tone: "over" });
+    assert.deepEqual(m.verdictShown({ verdict: "UNDER BUDGET" }, "Under budget"),
+                     { label: "Under budget", tone: "under" });
+    assert.deepEqual(m.verdictShown({ verdict: "ON BUDGET",
+                                      verdict_label: null }, "ON PLAN"),
+                     { label: "ON PLAN", tone: "on" });
+    assert.deepEqual(m.verdictShown(undefined, "ON PLAN"),
+                     { label: "ON PLAN", tone: "on" });
+    // a tone with no words is not the server's verdict: never neutral
+    assert.deepEqual(m.verdictShown({ verdict: "OVER BUDGET",
+                                      verdict_tone: "neutral" }, "OVER BUDGET"),
+                     { label: "OVER BUDGET", tone: "over" });
+    // a tone this build does not know falls back to the stored verdict's
+    assert.deepEqual(m.verdictShown({ verdict: "OVER BUDGET",
+                                      verdict_label: "Over plan so far",
+                                      verdict_tone: "alarm" }, "x"),
+                     { label: "Over plan so far", tone: "over" });
+  });
+}
+
+test("the web and the phone keep the verdict rule word for word", () => {
+  const body = (src) => {
+    const from = src.indexOf("export function verdictShown(");
+    return src.slice(from, src.indexOf("\n}\n", from));
+  };
+  const web = body(srcOf("../../webapp/src/todaylayout.ts"));
+  assert.ok(web.length > 200);
+  assert.equal(web, body(srcOf("../src/lib/pure.ts")));
+});
+
+test("the widget says the server's verdict words and mutes a starting budget", () => {
+  const now = Date.parse("2026-01-15T10:00:00Z");
+  const face = (over) => glanceFace(
+    { glance: glance(over), fetched_at: now }, true, now);
+  let f = face({ verdict: "OVER BUDGET", verdict_label: "Over plan so far",
+                 verdict_tone: "over" });
+  assert.equal(f.verdict, "Over plan so far");
+  assert.equal(f.tone, "bad");
+  // the month's money gone inside the stored verdict's tolerance
+  f = face({ verdict: "ON BUDGET", verdict_label: "Over budget",
+             verdict_tone: "over" });
+  assert.equal(f.verdict, "Over budget");
+  assert.equal(f.tone, "bad");
+  f = face({ verdict: "OVER BUDGET", verdict_label: "Starting budget",
+             verdict_tone: "neutral" });
+  assert.equal(f.verdict, "Starting budget");
+  assert.equal(f.tone, "plain");
+  // an older server: the words the widget had
+  f = face({ verdict: "OVER BUDGET" });
+  assert.equal(f.verdict, "Over budget");
+  assert.equal(f.tone, "bad");
+});
+
+test("every verdict on both clients is drawn from the shared rule", () => {
+  for (const f of ["../../webapp/src/pages/Today.tsx",
+                   "../src/lib/verdict.ts", "../src/lib/glance-pure.ts"])
+    assert.ok(srcOf(f).includes("verdictShown("), f);
+  for (const f of ["../../webapp/src/pages/MonthLens.tsx",
+                   "../../webapp/src/pages/YearLens.tsx",
+                   "../src/app/month.tsx", "../src/app/year.tsx"]) {
+    const src = srcOf(f);
+    assert.ok(src.includes("verdictPill("), f);
+    // no screen keeps a verdict → words table of its own
+    assert.ok(!/VERDICT\[/.test(src), f);
+  }
+  // the home-screen widgets read the same two fields
+  const swift = srcOf("../targets/glance/index.swift");
+  assert.ok(swift.includes("g.verdict_label ?? heroLabel(g.verdict)"));
+  assert.ok(swift.includes('g.verdict_tone == "neutral"'));
+});
+
+// ---- plain words on rows: a row's `label` keeps its value for readers
+// that switch on it; the server's `title` is what a person reads and its
+// `key` what a new reader switches on. One rule each, the same in
+// webapp/src/moneymath.ts and src/lib/pure.ts; both copies run every case.
+for (const [side, m] of [["phone", pureModule], ["web", webMoneyMath]]) {
+  test(`${side}: a plan row is called by the server's title`, () => {
+    assert.equal(m.planRowTitle({ label: "Excess cash", title: "Spare" }),
+                 "Spare");
+    assert.equal(m.planRowTitle({ label: "Everything else",
+                                  title: "Everyday spending" }),
+                 "Everyday spending");
+    // a server from before the title: the label, as before
+    assert.equal(m.planRowTitle({ label: "Excess cash" }), "Excess cash");
+    assert.equal(m.planRowTitle({ label: "Bills", title: null }), "Bills");
+  });
+
+  test(`${side}: the Spare row is found by key, else by the old label`, () => {
+    assert.equal(m.isSpareRow({ label: "Excess cash", rowKey: "row:spare" }),
+                 true);
+    assert.equal(m.isSpareRow({ label: "Excess cash" }), true);
+    assert.equal(m.isSpareRow({ label: "Bills", rowKey: "bucket:fixed" }),
+                 false);
+    // the key decides: a household's own budget may carry any name
+    assert.equal(m.isSpareRow({ label: "Excess cash",
+                                rowKey: "bucket:custom:excess cash" }), false);
+    assert.equal(m.isSpareRow({ label: "Savings / Investment" }), false);
+  });
+
+  test(`${side}: the plan line closes "$900 spare" or "$200 short"`, () => {
+    assert.deepEqual(
+      m.planSpare({ text: "spare", tone: "pos", figure: "$900" }, "$900"),
+      { figure: "$900", text: "spare" });
+    // never a negative amount of spare
+    assert.deepEqual(
+      m.planSpare({ text: "short", tone: "neg", figure: "$200" }, "-$200"),
+      { figure: "$200", text: "short" });
+    // `text` is for a reader that prints the signed figure ("-$200
+    // planned excess"); the unsigned figure takes `word`
+    assert.deepEqual(
+      m.planSpare({ text: "planned excess", tone: "neg", figure: "$200",
+                    word: "short" }, "-$200"),
+      { figure: "$200", text: "short" });
+    assert.deepEqual(
+      m.planSpare({ text: "spare", tone: "pos", figure: "$900",
+                    word: "spare" }, "$900"),
+      { figure: "$900", text: "spare" });
+    // a server from before `figure`: the line's own signed figure
+    assert.deepEqual(
+      m.planSpare({ text: "planned excess", tone: "pos" }, "$900"),
+      { figure: "$900", text: "planned excess" });
+    // ...and from before the words at all
+    assert.deepEqual(m.planSpare(undefined, "-$200"),
+                     { figure: "-$200", text: "excess" });
+    assert.deepEqual(m.planSpare(null, "$5"), { figure: "$5", text: "excess" });
+  });
+
+  test(`${side}: a tight month prints the server's sentence`, () => {
+    const sent = "Tight month: after bills, income covers $1,520 of your "
+      + "$1,800 budgets.";
+    assert.equal(m.tightMonthLine({ text: sent }, "old words"), sent);
+    assert.equal(m.tightMonthLine({}, "old words"), "old words");
+    assert.equal(m.tightMonthLine({ text: null }, "old words"), "old words");
+    assert.equal(m.tightMonthLine(null, "old words"), null);
+    assert.equal(m.tightMonthLine(undefined, "old words"), null);
+  });
+}
+
+test("the row-word rules are the same text on both clients", () => {
+  const web = srcOf("../../webapp/src/moneymath.ts");
+  const phone = srcOf("../src/lib/pure.ts");
+  for (const name of ["planRowTitle", "isSpareRow", "planSpare",
+                      "tightMonthLine"]) {
+    const rule = new RegExp(`export function ${name}\\([\\s\\S]*?\\n}\\n`);
+    const w = rule.exec(web), p = rule.exec(phone);
+    assert.ok(w && p, name);
+    assert.equal(w[0], p[0], name);
+  }
+});
+
+test("both money maps show the title and fold Spare by its key", () => {
+  for (const f of ["../../webapp/src/components/MoneyMap.tsx",
+                   "../src/components/money-map.tsx"]) {
+    const src = srcOf(f);
+    assert.ok(src.includes("isSpareRow(r)"), f);
+    assert.ok(src.includes("planRowTitle(row)"), f);
+    assert.ok(!src.includes('label === "Excess cash"'), f);
+  }
+});
+
+test("the screens that name envelopes, spare money and a tight month "
+     + "use the same words", () => {
+  const pairs = [
+    ["Biggest spends:", "../../webapp/src/pages/Today.tsx",
+     "../src/app/(tabs)/index.tsx"],
+    ["Pinned bills", "../../webapp/src/pages/Today.tsx",
+     "../src/app/(tabs)/index.tsx"],
+    ['"Yearly envelope"', "../../webapp/src/pages/Bills.tsx",
+     "../src/app/(tabs)/bills.tsx"],
+    ["A cap for costs that vary.", "../../webapp/src/pages/Bills.tsx",
+     "../src/app/(tabs)/bills.tsx"],
+    ["spare at month end",
+     "../../webapp/src/components/SavingsGoalsCard.tsx",
+     "../src/app/budget.tsx"],
+    ["Shrink budgets when a month&apos;s income can&apos;t cover them",
+     "../../webapp/src/components/BudgetFineTune.tsx",
+     "../src/app/budget.tsx"],
+  ];
+  for (const [words, web, phone] of pairs) {
+    assert.ok(srcOf(web).includes(words), `${web}: ${words}`);
+    assert.ok(srcOf(phone).includes(words), `${phone}: ${words}`);
+  }
+  for (const f of ["../../webapp/src/pages/Bills.tsx",
+                   "../src/app/(tabs)/bills.tsx"])
+    assert.ok(!srcOf(f).includes('"Annual envelope"'), f);
+});
+
+test("the phone's older-server hero takes its words and colour from one "
+     + "source", () => {
+  const src = srcOf("../src/app/(tabs)/index.tsx");
+  assert.ok(src.includes("verdictShown(d, heroLabel(d.verdict))"));
+  // never the server's words in a colour read off the stored verdict
+  assert.ok(!/VERDICT\[d\.verdict\]/.test(src));
+  // the web's old lines mute a starting budget too
+  const web = srcOf("../../webapp/src/pages/Today.tsx");
+  assert.ok(web.includes('v.cls === "m" ? "mut" : "pos"'));
+});
+
+// The restart page: the countdown bar reads the broadcast's first line,
+// the page its paragraphs; the time left ends in "Almost done…", never a
+// negative count; the phone keeps the same words and facts as the web.
+import { backInLabel, mePollMs, restartPhase, splitBroadcast, warnPopupText, warnProgress } from "../src/lib/restart-page.ts";
+import * as restartPage from "../src/lib/restart-page.ts";
+import { RESTART_FACTS } from "../src/lib/restart-facts.ts";
+test("a restart broadcast splits into the bar's line and the page's paragraphs", () => {
+  assert.deepEqual(splitBroadcast("Oikonome is applying security patches\n\nFirst.\n\n  Second.  "),
+                   { head: "Oikonome is applying security patches", body: ["First.", "Second."] });
+  assert.deepEqual(splitBroadcast("Restarting for maintenance"), { head: "Restarting for maintenance", body: [] });
+  assert.deepEqual(splitBroadcast(""), { head: "", body: [] });
+});
+test("the restart page counts down to about a minute, then says almost done", () => {
+  assert.equal(backInLabel(60), "Back in about 1:00");
+  assert.equal(backInLabel(58.2), "Back in about 0:59");
+  assert.equal(backInLabel(0), "Almost done…");
+  assert.equal(backInLabel(-30), "Almost done…");
+});
+test("the restart pop-up titles with the bar's line and explains with the first paragraph", () => {
+  assert.deepEqual(warnPopupText("Oikonome is applying security patches", ["Why we patch.", "Second."]),
+                   { title: "Oikonome is applying security patches", message: "Why we patch." });
+  const plain = warnPopupText("", []);
+  assert.equal(plain.title, "Oikonome is restarting");
+  assert.equal(plain.message, "Routine maintenance on the server.");
+});
+test("the pop-up's bar fills over the 30-second countdown", () => {
+  assert.equal(warnProgress(30), 0);
+  assert.equal(warnProgress(15), 50);
+  assert.equal(warnProgress(0), 100);
+  assert.equal(warnProgress(90), 0);
+  assert.equal(warnProgress(30, 60), 50);   // a minute's countdown fills over the minute
+});
+test("the restart page covers the app only while the server is away", () => {
+  const D = "2026-12-16T23:26:00Z", at = (s) => Date.parse(D) + s * 1000;
+  assert.equal(restartPhase(null, at(0), true, null), "none");
+  assert.equal(restartPhase(D, at(-10), false, null), "warn");
+  assert.equal(restartPhase(D, at(5), false, null), "page");      // about to go down
+  assert.equal(restartPhase(D, at(100), true, null), "page");     // down
+  assert.equal(restartPhase(D, at(40), false, "back"), "none");      // back, the notice still stands
+  assert.equal(restartPhase(D, at(60), false, null), "none");     // called off: the server never went down
+  assert.equal(restartPhase(D, at(90), true, "back"), "page");       // went down again
+  assert.equal(restartPhase(D, at(3600), true, null), "none");    // an old notice saved on an offline phone
+  assert.equal(restartPhase(D, at(400), true, "out"), "page");     // a long outage this reader watched begin
+  assert.equal(restartPhase(D, at(400), false, "out"), "none");    // and its end
+  assert.equal(restartPhase(D, at(3600), true, "out"), "none");
+});
+test("a restart near or under way makes /me ask every 3 seconds, otherwise every 15", () => {
+  const D = "2026-12-16T23:26:27Z", at = (s) => Date.parse(D) + s * 1000;
+  assert.equal(mePollMs(D, at(-30)), 3_000);
+  assert.equal(mePollMs(D, at(60)), 3_000);
+  assert.equal(mePollMs(D, at(200)), 15_000);
+  assert.equal(mePollMs(null), 15_000);
+  assert.equal(mePollMs(undefined), 15_000);
+});
+test("the phone's restart page is the web's, word for word", () => {
+  const strip = (t) => t.replace(/^\/\/.*$/gm, "");
+  assert.equal(strip(readFileSync(new URL("../src/lib/restart-page.ts", import.meta.url), "utf8")),
+               strip(readFileSync(new URL("../../webapp/src/restartPage.ts", import.meta.url), "utf8")));
+  assert.equal(strip(readFileSync(new URL("../src/lib/restart-facts.ts", import.meta.url), "utf8")),
+               strip(readFileSync(new URL("../../webapp/src/restartFacts.ts", import.meta.url), "utf8")));
+  assert.ok(RESTART_FACTS.length >= 100 && RESTART_FACTS.every((f) => f.tag && f.title && f.body.length > 300));
+  assert.equal(new Set(RESTART_FACTS.map((f) => f.title)).size, RESTART_FACTS.length);
+});
+
+// ---- "which payee is this?": the question, the answer and a refusal ----
+//
+// The web keeps the same file as webapp/src/payeecheck.ts; both copies run
+// every case, so the opened charge reads the same in the browser and on
+// the phone. The server decides which charges are asked about; these only
+// word what it sent.
+
+import * as mobilePayee from "../src/lib/payee-check.ts";
+import * as webPayee from "../../webapp/src/payeecheck.ts";
+
+const payeeAsk = (over = {}) => ({
+  state: "ask", rule: "hold", bank_payee: "Fabrikam",
+  offered_payee: "Northwind Mailer", fp: "0123456789abcdef", ...over });
+
+for (const [side, m] of [["mobile", mobilePayee], ["web", webPayee]]) {
+  test(`${side}: an asked charge says where the bank filed it and what its hold said`, () => {
+    const c = payeeAsk();
+    assert.equal(m.PAYEE_QUESTION, "Which payee is this?");
+    assert.equal(m.payeeWords(c),
+      "The bank filed it under Fabrikam. While it was pending it said Northwind Mailer.");
+    assert.deepEqual(m.payeeChoices(c), [
+      { verdict: "other", label: "Northwind Mailer" },
+      { verdict: "bank", label: "Fabrikam" }]);
+    assert.equal(m.payeeAsked(c), true);
+    assert.equal(m.payeeCanChange(c), false);
+    assert.equal(m.payeeAnswerable(c, false, false), true);
+  });
+
+  test(`${side}: a charge asked because an earlier one was corrected says so`, () => {
+    assert.equal(m.payeeWords(payeeAsk({ rule: "repeat" })),
+      "The bank filed it under Fabrikam. You said an earlier charge like it was Northwind Mailer.");
+  });
+
+  test(`${side}: an answer "it is the other payee" shows both names and can be changed`, () => {
+    const c = payeeAsk({ state: "other" });
+    assert.equal(m.payeeWords(c),
+      "You said this is Northwind Mailer. The bank says Fabrikam.");
+    assert.equal(m.PAYEE_CHANGE, "Change");
+    assert.equal(m.payeeAsked(c), false, "no chip on an answered row");
+    assert.equal(m.payeeCanChange(c), true);
+    // the buttons come back only after "Change"
+    assert.equal(m.payeeAnswerable(c, false, false), false);
+    assert.equal(m.payeeAnswerable(c, true, false), true);
+    assert.deepEqual(m.payeeChoices(c).map((x) => x.verdict), ["other", "bank"]);
+  });
+
+  test(`${side}: an answer "the bank is right" names the bank's payee`, () => {
+    const c = payeeAsk({ state: "bank" });
+    assert.equal(m.payeeWords(c), "You said the bank is right: Fabrikam.");
+    assert.equal(m.payeeAsked(c), false);
+    assert.equal(m.payeeCanChange(c), true);
+  });
+
+  test(`${side}: an answer with nothing to change it with shows and offers no Change`, () => {
+    // a household whose questions are off sends no fp with a stored answer
+    const c = payeeAsk({ state: "other", fp: null });
+    assert.equal(m.payeeWords(c),
+      "You said this is Northwind Mailer. The bank says Fabrikam.");
+    assert.equal(m.payeeCanChange(c), false);
+    assert.equal(m.payeeAnswerable(c, true, false), false);
+  });
+
+  test(`${side}: a read-only member reads the question and is offered no answer`, () => {
+    assert.equal(m.payeeAnswerable(payeeAsk(), false, true), false);
+    assert.equal(m.payeeAnswerable(payeeAsk({ state: "bank" }), true, true), false);
+  });
+
+  test(`${side}: a row with no payee question shows nothing`, () => {
+    for (const none of [null, undefined]) {
+      assert.equal(m.payeeAsked(none), false);
+      assert.equal(m.payeeCanChange(none), false);
+      assert.equal(m.payeeAnswerable(none, true, false), false);
+    }
+  });
+
+  test(`${side}: a 409 carries the charge as it is now and the sentence to show`, () => {
+    const now = payeeAsk({ state: "other", fp: "fedcba9876543210" });
+    const body = { detail: "This charge changed since you opened it.",
+                   payee_check: now };
+    // the phone hands over the parsed body, the browser its JSON text
+    for (const sent of [body, JSON.stringify(body)]) {
+      const got = m.payeeConflict(409, sent);
+      assert.equal(got.changed, true);
+      assert.deepEqual(got.check, now);
+      assert.equal(got.text, "This charge changed since you opened it.");
+      assert.equal(got.text, m.PAYEE_CHANGED);
+    }
+  });
+
+  test(`${side}: a 409 with nothing left to answer clears the question and says why`, () => {
+    const got = m.payeeConflict(409, {
+      detail: "Payee questions are off for this household here",
+      payee_check: null });
+    assert.equal(got.check, null);
+    assert.equal(got.text, "Payee questions are off for this household here");
+    assert.equal(m.payeeConflict(409, { payee_check: null }).text,
+                 m.PAYEE_CHANGED);
+  });
+
+  test(`${side}: any other failure is not a payee refusal`, () => {
+    assert.equal(m.payeeConflict(400, { detail: "x", payee_check: null }), null);
+    assert.equal(m.payeeConflict(409, { detail: "busy, try again" }), null);
+    assert.equal(m.payeeConflict(409, "<html>bad gateway</html>"), null);
+    assert.equal(m.payeeConflict(null, "offline"), null);
+    assert.equal(m.payeeConflict(409, null), null);
+  });
+
+  test(`${side}: the browser's thrown error splits into status and body`, () => {
+    const body = JSON.stringify({ detail: "This charge changed since you opened it.",
+                                  payee_check: payeeAsk({ state: "bank" }) });
+    const [status, text] = m.statusAndBody(new Error(`409: ${body}`));
+    assert.equal(status, 409);
+    assert.equal(m.payeeConflict(status, text).check.state, "bank");
+    assert.deepEqual(m.statusAndBody(new Error("Failed to fetch")),
+                     [null, "Failed to fetch"]);
+  });
+}
+
+test("the two copies of the payee question's words are the same file", () => {
+  const web = readFileSync(
+    new URL("../../webapp/src/payeecheck.ts", import.meta.url), "utf8");
+  const mob = readFileSync(
+    new URL("../src/lib/payee-check.ts", import.meta.url), "utf8");
+  assert.notEqual(web.length, 0);
+  assert.equal(mob, web);
+});
+
+test("both clients word the question from the shared file and nothing else", () => {
+  const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8");
+  const surfaces = [
+    ["web", read("../../webapp/src/components/TxnTable.tsx")],
+    ["mobile", read("../src/app/txn.tsx")]];
+  for (const [side, src] of surfaces) {
+    for (const used of ["PAYEE_QUESTION", "PAYEE_CHANGE", "payeeWords(",
+                        "payeeChoices(", "payeeAnswerable(", "payeeCanChange(",
+                        "payeeConflict("])
+      assert.ok(src.includes(used), `${side} uses ${used}`);
+    // the sentences live in the shared file alone
+    for (const literal of ["Which payee", "The bank filed it under",
+                           "You said this is", "You said the bank is right"])
+      assert.ok(!src.includes(literal), `${side} spells out "${literal}"`);
+  }
+  // an asked row carries the chip in both lists; an answered one nothing
+  for (const [side, src] of [
+      ["web", surfaces[0][1]],
+      ["mobile", read("../src/components/txn-row.tsx")]]) {
+    assert.ok(src.includes("payeeAsked(t.payee_check)"), `${side} chip`);
+    assert.ok(src.includes("PAYEE_CHIP"), `${side} chip words`);
+  }
+});
+
+test("a payee alert is reviewed, and opens Transactions on its charge", () => {
+  assert.equal(alertCta("payee"), "Review");
+  assert.equal(alertRoute({
+    kind: "payee",
+    link: "/transactions?q=Fabrikam&date_from=2026-11-16&date_to=2026-11-16" }),
+    "/transactions?q=Fabrikam&date_from=2026-11-16&date_to=2026-11-16");
+  // a history row carries no link: the kind's page
+  assert.equal(alertRoute({ kind: "payee" }), "/transactions");
+  const web = readFileSync(
+    new URL("../../webapp/src/api/client.ts", import.meta.url), "utf8");
+  assert.match(web, /ALERT_REVIEW = new Set\(\[[^\]]*"payee"/);
+});
+
+// ---- the web's reload after a restart never takes a once-shown secret ----
+test("a reload waits while any once-shown secret is on screen", async () => {
+  const { holdReload, onReloadHold, reloadHeld } =
+    await import("../../webapp/src/reloadHold.ts");
+  let told = 0;
+  const off = onReloadHold(() => { told++; });
+  assert.equal(reloadHeld(), false);
+  const a = holdReload(), b = holdReload();
+  assert.equal(reloadHeld(), true);
+  a(); a();                              // letting go twice counts once
+  assert.equal(reloadHeld(), true);
+  b();
+  assert.equal(reloadHeld(), false);
+  assert.ok(told >= 2, "the app is told when the hold ends");
+  off();
+});
+test("every panel that shows a secret once holds the reload", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  const sheet = read("../../webapp/src/components/RecoverySheetButtons.tsx");
+  assert.match(sheet.slice(sheet.indexOf("export function RecoverySheetButtons")),
+               /useReloadHold\(\)/);
+  const settings = read("../../webapp/src/pages/Settings.tsx");
+  // passkeys, login email, password, authenticator
+  const panels = settings.split("{recovery && (").slice(1);
+  assert.equal(panels.length, 4);
+  for (const p of panels) assert.match(p.slice(0, 1200), /<RecoverySheetButtons codes=\{recovery\}/);
+  const from = (anchor, n) => {
+    const i = settings.indexOf(anchor);
+    assert.ok(i >= 0, anchor);
+    return settings.slice(i, i + n);
+  };
+  assert.match(from("function SecretOnce(", 300), /useReloadHold\(\)/);
+  assert.match(from("copy this token now", 120), /<ReloadHold \/>/);
+  assert.match(from("Share this one-time link", 60), /<ReloadHold \/>/);
+  // the shell asks the hold itself, and looks again when it ends
+  const app = read("../../webapp/src/App.tsx");
+  const effect = app.slice(app.indexOf("const restartSeen ="), app.indexOf("window.location.reload();"));
+  assert.match(effect, /if \(gateHeld \|\| reloadHeld\(\)\) return;/);
+  assert.match(app, /\}, \[gateHeld, secretShown, bcDeadline,/);
+});
+
+test("back after a restart, one missed answer is not another restart", () => {
+  const fails = restartPage.restartFailing;
+  assert.equal(fails(0, null), false);
+  assert.equal(fails(1, null), true);       // the first failure is the server going down
+  assert.equal(fails(1, "out"), true);
+  assert.equal(fails(1, "back"), false);
+  assert.equal(fails(2, "back"), false);
+  assert.equal(fails(3, "back"), true);     // it did go down again
+  assert.equal(fails(0, "back"), false);
+  for (const rel of ["../../webapp/src/App.tsx", "../src/app/(tabs)/_layout.tsx"])
+    assert.match(readFileSync(new URL(rel, import.meta.url), "utf8"),
+                 /const meFailing = restartFailing\(/, rel);
+});
+test("the web's restart pop-up says the page will reload over unsaved typing", () => {
+  const app = readFileSync(new URL("../../webapp/src/App.tsx", import.meta.url), "utf8");
+  const warn = app.slice(app.indexOf("function RestartWarning("), app.indexOf("function RestartPage("));
+  assert.match(warn, /Save anything you're typing/);
+});
+
+// ---- Manage accounts reads a connection's state as every other screen ----
+test("a connection's pill names the server's state and offers a fix only where one works", async () => {
+  const { connectionPill } = await import("../../webapp/src/connstate.ts");
+  const pill = (status, status_kind) => connectionPill({ status, status_kind });
+  assert.deepEqual(pill("ok", "ok"), { text: "connected", tone: "g", fix: false });
+  assert.deepEqual(pill(null, undefined), { text: "connected", tone: "g", fix: false });
+  // the bank's own outage: quiet, and no button that cannot help
+  assert.deepEqual(pill("error:INSTITUTION_DOWN", "retrying"),
+                   { text: "bank having trouble — retrying", tone: "a", fix: false });
+  assert.deepEqual(pill("stale", "retrying"), { text: "not synced recently", tone: "a", fix: false });
+  assert.deepEqual(pill("error:ITEM_LOGIN_REQUIRED", "reauth"),
+                   { text: "sign-in expired", tone: "r", fix: true });
+  assert.deepEqual(pill("new_accounts", "reauth"),
+                   { text: "new accounts to share", tone: "a", fix: true });
+  assert.deepEqual(pill("error:SOMETHING", "attention"), { text: "needs attention", tone: "r", fix: true });
+  assert.deepEqual(pill("error:ITEM_NOT_FOUND", "gone"), { text: "connection removed", tone: "r", fix: false });
+  // a server that sends no kind
+  assert.deepEqual(pill("error:SOMETHING", undefined), { text: "needs attention", tone: "r", fix: true });
+  for (const [status, kind] of [["error:X", "retrying"], ["error:X", "reauth"], ["error:X", "gone"], ["error:X", "attention"], ["restored", "gone"]])
+    assert.equal(pill(status, kind).text, pureModule.connectionStateWords({ status, status_kind: kind }));
+  const src = readFileSync(new URL("../../webapp/src/components/ManageAccounts.tsx", import.meta.url), "utf8");
+  assert.match(src, /connectionPill\(/);
+  assert.doesNotMatch(src, /"login_required"/);
+});
+
+// ---- a closed bank tab never leaves a web button waiting with no way out ----
+test("every web wait on a bank tab can be stopped", () => {
+  const read = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8");
+  for (const rel of ["pages/Accounts.tsx", "components/ManageAccounts.tsx",
+                     "components/ConnectHub.tsx", "components/BusinessWizard.tsx"]) {
+    const src = read(`../../webapp/src/${rel}`);
+    const calls = [...src.matchAll(/(?<!function )openPlaidHostedLink\(/g)];
+    assert.ok(calls.length, rel);
+    for (const c of calls)
+      assert.match(src.slice(c.index, c.index + 200), /cancelled:/, `${rel} @ ${c.index}`);
+    if (rel !== "components/BusinessWizard.tsx")
+      assert.match(src, /<StopWaiting wait=\{wait\} \/>/, rel);
+  }
+  // linking a removed bank again is a new link: the pending row with its
+  // cancel, which also frees the place it holds under the bank allowance
+  const hub = read("../../webapp/src/components/ConnectHub.tsx");
+  const fix = hub.slice(hub.indexOf("function HubFixButton("));
+  assert.match(fix.slice(0, fix.indexOf("\n}\n")), /startPlaidLink\(qc, \{ mode: "add", againFor: c\.id \}\)/);
+  assert.match(read("../../webapp/src/pages/Accounts.tsx"),
+               /startPlaidLink\(qcRows, \{ mode: "add", againFor: g\.itemId \}\)/);
+});
+
+test("a second restore in one visit refreshes the web's reads too", () => {
+  const src = readFileSync(new URL("../../webapp/src/pages/Import.tsx", import.meta.url), "utf8");
+  const card = src.slice(src.indexOf("function RestoreProgressCard("));
+  const effect = card.slice(card.indexOf("useEffect("), card.indexOf("}, [st"));
+  assert.match(effect, /key === null \? seenHere\.current : refreshedRestore === key/);
+  assert.doesNotMatch(card.slice(0, 1500), /seenDone/);
+});
+test("storing a tax document re-reads the stored list and the business tax estimate", () => {
+  for (const [rel, call] of [["../../webapp/src/pages/Import.tsx", "api.taxdocCommit("],
+                             ["../src/app/imports.tsx", "client!.taxdocCommit("]]) {
+    const src = readFileSync(new URL(rel, import.meta.url), "utf8");
+    const body = src.slice(src.indexOf(call), src.indexOf("onError", src.indexOf(call)));
+    for (const key of ['["taxdoc-stored"]', '["esttax"]'])
+      assert.ok(body.includes(`queryKey: ${key}`), `${rel}: ${key}`);
+  }
+});
+
+// ---- a bill's edit form sends what the person changed ----
+
+const billTerms = (over = {}) => ({ amount: "730", cadence: "MONTHLY:1",
+  days: null, cap: "2", pinned: false, ...over });
+
+test("a bill edit sends only the terms the person changed", () => {
+  const f = mobDays.changedTerms;
+  const due = "2031-04-03";
+  assert.deepEqual(f(billTerms(), billTerms(), due), {});
+  // the pin alone: a stale amount, cadence or cap in the form stays home
+  assert.deepEqual(f(billTerms(), billTerms({ pinned: true }), due),
+                   { show_today: true });
+  assert.deepEqual(f(billTerms(), billTerms({ amount: "790" }), due),
+                   { amount: "790" });
+  assert.deepEqual(f(billTerms(), billTerms({ cap: "" }), due), { cap: null });
+  assert.deepEqual(f(billTerms(), billTerms({ cadence: "WEEKLY:2" }), due),
+                   { cadence: "WEEKLY:2" });
+  // an interval past 240 always travels: an older server saves a bill that
+  // leaves it out as monthly
+  const yearOfDays = billTerms({ cadence: "DAILY:365" });
+  assert.deepEqual(f(yearOfDays, { ...yearOfDays, pinned: true }, due),
+                   { cadence: "DAILY:365", show_today: true });
+  assert.deepEqual(f(billTerms({ cadence: "MONTHLY:240" }),
+                     billTerms({ cadence: "MONTHLY:240" }), due), {});
+  // a cleared amount is a change, for the server to refuse
+  assert.deepEqual(f(billTerms(), billTerms({ amount: "" }), due),
+                   { amount: "" });
+  // an envelope has no occurrence cap to send
+  assert.deepEqual(f(billTerms(), billTerms({ cadence: "ENVELOPE:1", cap: "4" }),
+                     due), { cadence: "ENVELOPE:1" });
+});
+
+test("a bill edit names a several-day rule's days only when they changed", () => {
+  const f = mobDays.changedTerms, T = mobDays.TWICE_A_MONTH;
+  const two = billTerms({ cadence: T, days: [15, -1] });
+  assert.deepEqual(f(two, two, "2031-04-15"), {});
+  // a ledger fit's days under the same pick
+  assert.deepEqual(f(two, billTerms({ cadence: T, days: [1, 15] }), "2031-04-15"),
+                   { cadence: "MONTHLY:1", by_month_day: [1, 15] });
+  // two days left for one
+  assert.deepEqual(f(two, billTerms({ days: [15, -1] }), "2031-04-20"),
+                   { cadence: "MONTHLY:1", by_month_day: [20] });
+});
+
+test("both bill forms compare against the values they opened with", () => {
+  for (const f of ["../../webapp/src/pages/Bills.tsx", "../src/app/bill.tsx"]) {
+    const src = srcOf(f);
+    assert.ok(src.includes("changedTerms("), f);
+    // not against the bill as last refetched, which another edit may
+    // have moved under an untouched field
+    assert.ok(!/txnCat !== \(d!?\.txn_category/.test(src), f);
+  }
+});
+
+// ---- the transaction screen: a row read back behind other writes ----
+
+import { readBehindWrites, writesInOrder } from "../src/lib/read-back.ts";
+
+test("a row read back is asked again when a write lands while it is on its way", async () => {
+  const rows = readBehindWrites();
+  const replies = [];
+  const ask = () => new Promise((resolve) => replies.push(resolve));
+  const got = rows.read(ask);
+  rows.wrote();                       // a note saved meanwhile
+  replies[0]({ note: "old" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(replies.length, 2);    // the old answer is not used
+  replies[1]({ note: "new" });
+  assert.deepEqual(await got, { note: "new" });
+});
+
+test("of two read-backs only the later one answers", async () => {
+  const rows = readBehindWrites();
+  const replies = [];
+  const ask = () => new Promise((resolve) => replies.push(resolve));
+  const first = rows.read(ask), second = rows.read(ask);
+  replies[1]({ category: "GIFTS" });
+  assert.deepEqual(await second, { category: "GIFTS" });
+  replies[0]({ category: "TRAVEL" });
+  assert.equal(await first, undefined);
+  assert.equal(replies.length, 2);
+  // a failed read is the caller's to say
+  await assert.rejects(rows.read(() => Promise.reject(new Error("no"))), /no/);
+});
+
+test("of two category picks the later one speaks for the screen", () => {
+  const w = writesInOrder();
+  // both land, in order: the first settles nothing on screen
+  let a = w.begin("Before"), b = w.begin("A");
+  assert.equal(w.landed(a, "A"), false);
+  assert.equal(w.landed(b, "B"), true);
+  // the first is refused: the later pick's echo stays
+  a = w.begin("B"); b = w.begin("C");
+  assert.equal(w.failed(a), undefined);
+  // and when that one is refused too, back goes what the server holds,
+  // not the refused pick it was made over
+  assert.deepEqual(w.failed(b), { back: "B" });
+  a = w.begin("B"); b = w.begin("C");
+  assert.equal(w.landed(a, "C"), false);
+  assert.deepEqual(w.failed(b), { back: "C" });
+  assert.deepEqual(w.failed(w.begin(null)), { back: null });
+});
+
+test("a payee answer reads the open charge back for its category", () => {
+  const src = srcOf("../src/app/txn.tsx");
+  const m = src.slice(src.indexOf("const payeeAnswer = useMutation"));
+  const landed = m.slice(m.indexOf("onSuccess"), m.indexOf("onError"));
+  assert.ok(landed.includes("adoptServerRow()"));
+  for (const key of ["report", "lens"])
+    assert.ok(landed.includes(`queryKey: ["${key}"]`), key);
+});
+
+test("a transaction's category picks are sent one at a time", () => {
+  const src = srcOf("../src/app/txn.tsx");
+  const set = src.slice(src.indexOf("const setCat = useMutation"),
+                        src.indexOf("const splitLanded"));
+  assert.ok(set.includes("scope: { id: `txn-category-${txn?.id}` }"));
+  assert.ok(set.includes("catWrites.failed(ctx.write)"));
+});
+
+test("the transaction screen reads the row it shows, handed over or not", () => {
+  const src = srcOf("../src/app/txn.tsx");
+  // `initial` is null for a row opened by its id alone: it only seeds
+  // the row and gates the one-row read
+  assert.ok(!/initial[?!]*\./.test(src), "nothing is read off the hand-off");
+  assert.ok(src.includes('queryKey: ["receipts", txn?.id]'));
+  assert.ok(src.includes('queryKey: ["payee-history", txn?.payee, "all"]'));
+  // the phone's ledger key, never the web's
+  assert.ok(!src.includes('["txns"]'));
+  // every landed write counts against a read-back in flight, and a
+  // refused category puts back the category alone
+  assert.match(src, /const patchRow = [\s\S]{0,200}rowReads\.wrote\(\)/);
+  assert.ok(src.includes("rowReads.read("));
+  assert.ok(!src.includes("setTxn(ctx.before)"));
+});
+
+test("a refused write on a transaction's lower cards is said where the person is", () => {
+  const src = srcOf("../src/app/txn.tsx");
+  const lower = src.slice(src.indexOf("const upload = useAttachReceipt"),
+                          src.indexOf("const patchRow = "));
+  assert.ok(lower.length > 0);
+  assert.ok(!lower.includes("setErr("), "a receipt or entity refusal is an alert");
+  assert.ok(lower.includes('Alert.alert("Couldn\'t attach it", errText(e))'));
+});
+
+test("a viewer is offered no note editor and no business assignment", () => {
+  const src = srcOf("../src/app/txn.tsx");
+  assert.match(src, /\{!viewer && \(<>\s*<Text style=\{\[s\.mut, \{ marginTop: 10 \}\]\}>Note<\/Text>/);
+  assert.ok(src.includes("const mayAssign = !viewer && !demo;"));
+  assert.match(src, /\{mayAssign && txn\.biz_flag && \(entities\.data/);
+});
+
+test("a camera that is switched off is said, with the way to the setting", () => {
+  const cam = srcOf("../src/lib/camera.ts");
+  assert.ok(cam.includes("Linking.openSettings()"));
+  assert.ok(cam.includes("canAskAgain"));
+  for (const f of ["../src/app/txn.tsx", "../src/components/waiting-receipts.tsx"]) {
+    const src = srcOf(f);
+    assert.ok(src.includes("await cameraAllowed()"), f);
+    assert.ok(!src.includes("requestCameraPermissionsAsync"), f);
+  }
+});
+
+test("a pairing's answer is for the charge it was sent for", () => {
+  const src = srcOf("../src/app/reimburse.tsx");
+  const link = src.slice(src.indexOf("const link = useMutation"),
+                         src.indexOf("const unflag = useMutation"));
+  // everything comes from the request, never from the sheet as it is now
+  assert.ok(!link.includes("pairing!"));
+  assert.ok(!/chosen|partialPick/.test(link));
+  assert.ok(link.includes("onError:"));
+  // only the answered charge's own sheet closes
+  assert.ok(src.includes("setPairing((cur) => cur?.id === id ? null : cur)"));
 });

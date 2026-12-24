@@ -37,6 +37,13 @@ def verdict_phrase(verdict: str) -> str:
     return f"{(verdict or '').upper().replace(' BUDGET', '')} budget"
 
 
+def _by(amount: float) -> str:
+    """" by $45" — or nothing when the amount rounds to no whole dollar:
+    "Over budget by $0" says less than "Over budget"."""
+    from ..engine.reporting import whole_dollars
+    return f" by {_m(amount)}" if whole_dollars(amount) else ""
+
+
 def short_daily(d: dict, bucket_names: bool = True) -> str:
     """From report.gather()'s dict (the daily email's source).
 
@@ -67,20 +74,34 @@ def short_daily(d: dict, bucket_names: bool = True) -> str:
         elif one.get("note"):
             lines.append(f"{one['note']}.")
         return "\n".join(lines)
-    if verdict == "OVER BUDGET":
-        lines.append(f"Oikonome: OVER budget by {_m(variance)}.")
+    # the verdict's own short words lead (todayview.verdict_words), so a
+    # cut at the relay's cap never loses them
+    from ..web.todayview import verdict_words
+    words = verdict_words(d)
+    label = words["label"] if words else "On plan"
+    rem = d.get("month_remaining_paced")
+    if words and words["tone"] == "neutral":
+        # a starting budget is named, not judged
+        lines.append(f"Oikonome: {label}.")
+    elif words and words["tone"] == "over" and verdict != "OVER BUDGET":
+        # the month's money is gone inside the verdict's tolerance
+        lines.append(f"Oikonome: {label}{_by(-(rem or 0))}.")
+    elif verdict == "OVER BUDGET":
+        over_month = rem is not None and rem < 0
+        lines.append(f"Oikonome: {label}"
+                     f"{_by(-rem if over_month else variance)}.")
     elif verdict == "UNDER BUDGET":
-        lines.append(f"Oikonome: UNDER budget by {_m(abs(variance))}.")
+        lines.append(f"Oikonome: {label} by {_m(abs(variance))}.")
     else:
-        lines.append("Oikonome: ON budget.")
-    # the one top driver — the largest over-pace bucket, same source as
-    # the email's "Why" section
+        lines.append(f"Oikonome: {label}.")
+    # the one top driver — the budget furthest past its plan, same source
+    # as the email's "Why" section
     reasons = d.get("reasons") or []
     if reasons:
         r = max(reasons, key=lambda x: x.get("variance", 0))
         if (r.get("variance") or 0) > 0:
-            label = _BUCKET_LABELS.get(r["bucket"], r["bucket"])
-            lines.append(f"{label} {_sign(r['variance'])} vs pace.")
+            label_ = _BUCKET_LABELS.get(r["bucket"], r["bucket"])
+            lines.append(f"{label_}: {_m(r['variance'])} over plan so far.")
     # the number to hit: per-day allowance for the rest of the month, one
     # entry per Today tile. The tiles come from todayview.allowances — the
     # function the Today page, the email HTML and the plain text all render
@@ -161,7 +182,10 @@ def short_monthly(d: dict, label: str) -> str:
                    f"spent {_m(d.get('variable_actual'))} of "
                    f"{_m(d.get('variable_budget'))}")
                 + f".\nTotal out {_m(d.get('spend_total'))}.")
-    return (f"Oikonome, {label}: {verdict_phrase(verdict)} "
+    from ..web.todayview import verdict_words
+    words = verdict_words(d)
+    return (f"Oikonome, {label}: "
+            f"{words['label'] if words else verdict_phrase(verdict)} "
             f"({_sign(variance)}).\n"
             f"Variable {_m(d.get('variable_actual'))} of "
             f"{_m(d.get('variable_budget'))}; total out "
@@ -170,9 +194,11 @@ def short_monthly(d: dict, label: str) -> str:
 
 def short_yearly(d: dict, year: int) -> str:
     """From lenses.year_summary() — the annual email's source."""
+    # the months counted are the cells as they are worded: one that
+    # ended past its budget counts as over (todayview.keeps_budget)
+    from ..web.todayview import keeps_budget
     cells = [c for c in d.get("cells", []) if c.get("verdict")]
-    on = sum(1 for c in cells
-             if c["verdict"] in ("ON BUDGET", "UNDER BUDGET"))
+    on = sum(1 for c in cells if keeps_budget(c))
     t = d.get("totals") or {}
     lines = [f"Oikonome {year}: on budget {on} of {len(cells)} months."]
     if t.get("spend") is not None:

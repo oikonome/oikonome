@@ -100,12 +100,12 @@ export default function Merchants() {
   };
   const undo = useMutation({
     mutationFn: (id: number) => client!.merchantUndo(id),
-    onSuccess: (_r, id) => {
+    onSuccess: (r, id) => {
       // the journal entry leaves at once; the refetch restores the row
       removeFromList<MerchantCatalog, MerchantCatalog["recent"][number]>(
         qc, key, "recent", (r) => r.id === id);
       invalidate();
-      setDone("Change undone.");
+      setDone(["Change undone.", r.note].filter(Boolean).join(" "));
     },
     onError: (e) => Alert.alert("Couldn't undo", errText(e)),
   });

@@ -10,24 +10,53 @@ answer.
 ### database
 Container can't reach Postgres: check that the `postgres` service is
 healthy (`docker compose ps`). `OIKONOME_DSN` is **not** yours to set in
-`.env` — `compose.yaml` builds it from `OIKONOME_APP_PASSWORD` and
-overrides whatever `.env` says, so that is the variable to check. A
-password typed by hand must keep to letters, digits and `- _ . ~`: it is
-pasted into the connection URL as typed, and a `/`, `@`, `%`, `#`, `?` or
-space there reads as part of the address (the installer generates hex).
+`.env` — `compose.yaml` passes a connection URL with no password in it,
+and `OIKONOME_APP_PASSWORD` beside it; the app adds the password itself,
+so `OIKONOME_APP_PASSWORD` is the variable to check. A password typed by
+hand may hold any character (wrap one holding a `$` in single quotes); it
+is never pasted into the connection URL. Redis works the same way:
+`REDIS_URL` carries no password and `REDIS_PASSWORD` sits beside it.
 
 **Postgres major upgrade.** When a release moves the bundled Postgres to a
 new major version (16 → 18, say), `./oikonome.sh upgrade` migrates
 your data folder in place: it first builds the new major's database image
 (while the old server still runs — a failed build changes nothing), dumps
-everything with the old server, moves `data/postgres` aside as
-`data/postgres.pg<old>-<stamp>`, initialises the new major, checks the
-server that came up really is the new major, and reloads. Nothing is
-deleted — remove the old folder once you are happy. To roll back, put the
-old folder back (the upgrade prints the exact commands), check out the
-previous release and rebuild its database image (`docker compose build
-postgres` in `docker/`) before starting it, since the image now built is
-the new major. If the container logs show *"database files are incompatible
+everything with the old server from a copy of the folder
+(`data/postgres.pg<old>-reading`, deleted after the dump), initialises the
+new major in a folder of its own (`data/postgres.pg<new>-loading`), checks
+the server that came up really is the new major, serves that folder and has
+nothing in it, reloads, and compares the two databases: row counts, tables,
+indexes, constraints, row-level security and policies, grants, functions,
+triggers and sequence values. It needs free disk space of about one and a
+half times the database, and stops before the app does when there is less.
+Only then does it swap the folders: the old one becomes `data/postgres.pg<old>-<stamp>`
+and the new one `data/postgres`. Nothing is deleted — remove the old folder
+once you are happy. An upgrade that fails or is interrupted before the swap
+leaves `data/postgres` as it was, with the app stopped: fix what it named (a
+full disk, usually) and run `./oikonome.sh upgrade` again. Until then the
+app can be started as it was with `docker compose up -d` in `docker/`: the
+old database image is the one in use until the folders are swapped. When the new
+server refused the data, the dump it was loading is kept beside the data
+folder (`data/postgres.pg<old>-to-<new>-<stamp>.sql`, with a `.log`) so the
+cause can be looked up. It holds your whole database in plain text, readable
+only by you; the next upgrade that succeeds deletes it. To go back to the
+previous release after a finished upgrade, check it out, stop the stack, put
+the old folder back as `data/postgres`, and rebuild the database image
+(`docker compose build postgres` in `docker/`) before starting it, since the
+image then in use is the new major.
+**The data folder can't be a mount point itself**, because a mounted folder
+can't be renamed: the upgrade says so before it stops anything. Stop the
+app, move the database into a folder on that disk, point `OIKONOME_DATA_DIR`
+in `docker/.env` at that folder, and start the app again. **If the upgrade
+says the database server uses another folder,** an old database lies in the
+default place while `docker/compose.override.yaml` mounts the one you use:
+rename the leftover folder and run the upgrade again.
+**If the app opens empty after an interrupted upgrade** (it asks you to
+create an account, as on a new install), do not set it up again: your data
+is safe in a folder beside `data/postgres`. Run `./oikonome.sh upgrade`
+again. It recognises your database by its identifier, puts it in place, and
+keeps the empty one as `data/postgres.set-aside-<stamp>`.
+If the container logs show *"database files are incompatible
 with server"*, the migration did not run (e.g. `docker compose up` was run
 by hand instead of `./oikonome.sh upgrade`); run `./oikonome.sh upgrade` and
 it will. External/managed databases are untouched — upgrade those with your
@@ -54,6 +83,16 @@ failing connection has its own row below. The daily email row stays green
 on a day the worker deliberately sent nothing, and says why: no budget is
 set yet, or there is no confirmed, unmuted address to mail.
 
+To tell a live worker from a hung one without waiting for a heartbeat:
+the worker rewrites the Redis key `arq:queue:health-check` every minute
+and the key expires a second after the next write is due, so
+this, run in `docker/`, prints a number up to 61 while the worker is
+polling and `-2` (no such key) once it has stopped for more than a minute:
+
+```
+docker compose exec worker python -c "import redis; from oikonome.envurls import redis_url; print(redis.from_url(redis_url()).ttl('arq:queue:health-check'))"
+```
+
 ### <bank name> (<aggregator>)
 `error:*` status: the aggregator connection needs re-auth. SimpleFIN:
 check your bridge subscription. Plaid: re-link.
@@ -63,11 +102,13 @@ SimpleFIN bridge by connecting a new setup token; see the Accounts guide.
 
 ### token encryption
 `OIKONOME_MASTER_KEY` unset — tokens and TOTP seeds stored plaintext.
-Generate one (`python -m oikonome.db.crypto`), add to `.env`, restart.
+Generate one (`python -m oikonome.db.crypto`), add it to `docker/.env` and
+apply it: `cd docker && docker compose up -d` (a plain `restart` keeps the
+old values).
 Existing plaintext bank tokens and stored secrets are swept to
-ciphertext when the worker next starts (so restart the stack after adding
-the key — nothing waits for a connection to be re-saved); TOTP seeds are
-swept on restart the same way.
+ciphertext when the worker next starts, which applying the key does —
+nothing waits for a connection to be re-saved; TOTP seeds are swept the
+same way.
 
 ### SMTP
 `OIKONOME_SMTP_HOST` unset or wrong: the daily email can't send. Test
@@ -88,7 +129,7 @@ Check whether a budget is set (**Budget** → Food and Everything-else). The
 scheduled daily verdict is skipped while there is no plan to judge, since
 the only thing it could report is "on budget, $0 of $0". Suggested
 first-month figures do not count until you save them. **Send today's
-email now** (in the Daily email card under Settings → Email & Push) still sends
+email now** (its own card under Settings → Notifications, for the owner) still sends
 on demand if you want to see the message. Doctor's daily email row says
 *not sent: no budget is set yet* when this is the cause.
 
@@ -101,7 +142,7 @@ no verified number takes a text. The line then says why, for the
 channels that cadence uses: "daily 9am · nobody receiving it — your
 address is muted, an invite is not accepted yet", or "— no browser or
 phone takes its push" when only its push is on. **(no mail relay)** means no mail relay
-is set up, so no address receives mail at all (Settings → Email, or the
+is set up, so no address receives mail at all (Settings → Advanced → Email server (SMTP), or the
 instance's `OIKONOME_SMTP_*`); *mail relay held until you confirm it*
 means a relay saved in Settings is paused after a credential change until
 the owner presses the banner's resume, and *refused by the address
@@ -112,9 +153,18 @@ step promises a first email only when someone would receive it.
 ### someone you added isn't receiving it
 Adding an address invites it; it does not enrol it. The person is emailed
 once and starts receiving the daily summary only after they accept — until
-then **Settings → Email & Push** shows their row as *invite sent*, and nothing
+then **Settings → Notifications** shows their row as *invite sent*, and nothing
 else is ever sent to that address. If the invitation went astray, use
 **Resend** on the row (it rotates the link, so the old one stops working).
+Someone who signs in to the household has the same **Resend** on their
+row under *People who sign in*, and **Take off the list** there takes
+their address off the mail list without touching their login (removing
+the login is under Settings → Household). The question it asks is read
+from a fresh copy of the list: when theirs is the only address left, it
+says that with nobody on the list everyone who can sign in gets the
+household's email again. If it said others stay on the list but another
+device took them off meanwhile, nothing is changed and you are told so —
+read the list again before deciding.
 Restored backups are the other common case: invitations are control-plane
 state and don't travel in an export, so a restored recipient shows *not
 invited* and needs one click to be asked again.
@@ -122,12 +172,14 @@ invited* and needs one click to be asked again.
 ### mail that sends but never arrives
 A mistyped address is accepted by every check there is — `@gmaill.com`
 parses fine and is a real domain — so the only symptom is silence.
-**Settings → Email & Push** lists every recipient with whether the instance's mail reaches
+**Settings → Notifications** lists every recipient with whether the instance's mail reaches
 them. An address the mail server permanently refused is marked *not
 arriving*, with the reason it gave, and its scheduled sends are **paused**:
 mailing a dead address every morning is how a sender's reputation gets
 burned for everyone else on it. Confirming the corrected address restarts
-delivery.
+delivery. A fault of the relay itself (a rejected login, a From address it
+will not send for, a quota) marks nobody: the mail resumes by itself once the
+relay works again.
 
 Relays that suppress bad addresses (Postmark, SES, …) stop bouncing after
 the first failure and start refusing the send instead — so the app watches
@@ -136,6 +188,18 @@ for both. If your relay can post bounce webhooks, point it at
 `docker/.env.example`); without it the refused sends are still detected,
 just one send later. Nothing here is required — leave the token unset and
 the endpoint does not exist.
+
+### the email is dark (or plain text) when you expected otherwise
+Email follows the household's theme, not the device: only **Light** sends
+light email; **Auto** and **Dark** both send dark, because a mail client
+cannot be asked what the device prefers. An address whose **Plain-text
+email** box is ticked (Settings → Notifications, *Who gets household email and push*,
+or your own **My email and push** card) gets text only, with no formatting or
+charts — untick it for the designed email. A few messages (confirming an
+address, invitations, notices about an unconfirmed account) are always
+sent designed. A link in the designed email is one button; the address
+itself is in the message's text part, which is what a mail client that
+shows no buttons displays.
 
 ### ledger
 Zero transactions: connect a bank or import a file — see
@@ -153,15 +217,14 @@ counted until you answer that a matching transfer is the same money — see
 [the business guide](guides/business.md).
 
 ### merchant logos aren't showing
-Three ordinary reasons, in the order worth checking. **Show merchant
-logos** may be off (Settings → Merchants) — that hides them everywhere.
+Three ordinary reasons, in the order worth checking. **Show store
+logos** may be off (Settings → App & display) — that hides them everywhere.
 The merchant may not have been identified by an aggregator that supplies
 logos: file imports and SimpleFIN carry no merchant identity of their
 own, and rows fall back to a two-letter mark. Or the merchant is simply
 one the provider has no logo for. Imported rows *can* pick up a logo —
 either by matching a merchant a Plaid connection already identified, or
-through **Describe imported history with Plaid** under Settings →
-Connections (see the import-history guide). The logos themselves are
+through **Describe imported history with Plaid** under Settings → Banks & data (see the import-history guide). The logos themselves are
 fetched by the instance, not by your browser, so an instance with no
 outbound internet access shows monogram marks and nothing else.
 
@@ -171,11 +234,18 @@ Checking a password is deliberately memory-hard: each check holds about
 (`OIKONOME_ARGON2_CONCURRENCY`, default 3); the rest wait in line for up
 to `OIKONOME_ARGON2_WAIT` seconds (default 5) and are then answered
 **503** with a `Retry-After`, rather than the container running out of
-memory and restarting for everyone. The same 503 answers a signup or an
-email confirmation when the database has no free connection. Both clear
+memory and restarting for everyone. The same 503 answers any request when
+the database has no free connection, or when another change holds the same
+account (*"another change to this account is in progress"*). They clear
 on their own; submit again after a few seconds. On a machine with more
 memory and cores, raise the concurrency in `docker/.env`, keeping
 concurrency × 64 MiB well inside the app container's memory limit.
+
+### "the connection was lost while this was being saved" (504)
+The database connection broke while the app was saving, for example because
+the database restarted. The change may or may not have gone through, so look
+at the page again before you repeat it. A 503 is different: there nothing was
+saved, and you can simply try again.
 
 ### "server is busy" reading a receipt, or the Assistant refuses
 Both are deliberate limits, not failures. Reading a receipt photo and
@@ -194,7 +264,9 @@ slot while another waits; a household on its own can use them all. On a big mach
 `OIKONOME_RECEIPT_PARSE_CONCURRENCY`, `OIKONOME_RECEIPT_PARSE_WAIT_S`,
 `OIKONOME_RECEIPT_READ_SLOTS`, `OIKONOME_RECEIPT_READ_WAIT_S`
 and `OIKONOME_ASSISTANT_CONCURRENCY` in `docker/.env`; the defaults suit
-a small container.
+a small container. Each photo being decoded is a process of its own that
+may use up to 384 MB, so raise the app container's memory limit along with
+`OIKONOME_RECEIPT_PARSE_CONCURRENCY`.
 
 ### a page says "This page did not load"
 Something on that page failed while it was drawing; the menu still
@@ -215,8 +287,8 @@ the worker takes two fewer jobs at once. Each running job holds about one
 database connection, so raise `OIKONOME_WORKER_POOL_MAX` in `docker/.env`
 (as far as your database's connection limit allows — on a managed
 database, less the slots the provider reserves for its own agents, which
-its plan states) and restart the
-worker; the thread count follows it. At most
+its plan states) and apply it with
+`docker compose up -d`; the thread count follows it. At most
 `OIKONOME_FIRST_SYNC_CONCURRENCY` (default 3) new banks pull their first
 history at once, so a burst of new links waits its turn rather than
 crowding out ordinary syncs.
@@ -224,7 +296,7 @@ crowding out ordinary syncs.
 ### an upload is refused or times out
 Uploads are the one request shape that costs an instance real memory
 before anything has decided whether to accept it, so they are bounded at
-the door. Four refusals you may meet, none of them a fault:
+the door. Five refusals you may meet, none of them a fault:
 
 - **"too many uploads — try again later"** (429) — more than 60 uploads
   from your address in a minute. A person importing a folder never
@@ -234,9 +306,14 @@ the door. Four refusals you may meet, none of them a fault:
   your address is holding its share of them. Retry; the slot frees as
   soon as one finishes arriving.
 - **"upload timed out — the body stopped arriving"** (408) — the
-  connection went quiet mid-upload. A genuinely slow link is fine (the
-  clock measures progress, not total time), but a dropped Wi-Fi
-  connection loses the slot. Re-send the file.
+  connection went quiet for 20 seconds mid-upload, as a dropped Wi-Fi
+  connection does. Re-send the file.
+- **"upload timed out — the file was still arriving when its time ran
+  out"** (408) — an upload has five minutes to arrive, and an export ZIP
+  you restore on its own has up to thirty, as long as it keeps moving at
+  about 1 Mbit/s or better (a full 500 MB needs a little over 2). Send it
+  from a faster connection, or from a computer on the server's own
+  network.
 - **"these files total more than 60 MB — import the folder in smaller
   batches"** (413) — a folder analyze is sent as one request, so the
   whole folder counts against one limit. Select part of the folder,
@@ -283,9 +360,9 @@ settings. The messages:
   upload the transcript, W-2 or return itself rather than a bundle.
 
 Running the server outside the provided container image? These checks
-need **pypdf 6.11 or newer** (`server/pyproject.toml` pins it); with an
-older pypdf, PDF imports fail with an import error naming
-`LimitReachedError` — upgrade it, or reinstall the server package.
+need **pypdf 7.2 or newer, below 8** (`server/pyproject.toml` pins it).
+An older pypdf can be made to use far more memory by a crafted PDF —
+upgrade it, or reinstall the server package.
 
 ### the daily email's "Needs you" section has no buttons
 The buttons link back to your instance, and recurring mail only carries
@@ -308,14 +385,15 @@ Try the door by hand:
 A refusal is always a JSON reason, never the sign-in page. `401`: the
 token is missing, mistyped or revoked — a password or email change
 revokes every script token, so mint a new one. `403 … push-scoped`: the
-token came from Settings → Connections (a collector's); integrations need
-one from Settings → Integrations. `429`: a read token gets 600 requests
+token is a script token (Settings → Advanced → Script tokens, a
+collector's); integrations need an integration token (Settings →
+Advanced → Integration tokens). `429`: a read token gets 600 requests
 an hour per address; scrape less often. If `curl` works but the scraper
 does not, look at the reverse proxy — an auth layer in front of the whole
 site swallows the bearer header (see [reverse-proxy.md](reverse-proxy.md)).
 
 ### a webhook stopped firing
-Settings → Integrations → the webhook's **deliveries** shows the last
+Settings → Advanced → Webhooks → the webhook's **deliveries** shows the last
 twenty and what the receiver said. Failed deliveries retry for about
 fifteen hours; thirty failed attempts in a row switch the webhook off,
 and Settings says so. Fix the receiver, press **Send a test**, then tick
@@ -356,7 +434,7 @@ Because of that, an account with a **second factor** (an authenticator
 app or a passkey) is asked for one of the recovery codes you saved when
 you set it up — on this link as much as on the emailed one: removing the
 factor has to prove something besides access to the host or the inbox.
-If you can still sign in, regenerate the codes under Settings → Security
+If you can still sign in, regenerate the codes under Settings → Your account
 before you need them; if the codes are gone too, see the next section.
 
 ### lost the password, the authenticator AND the recovery codes
@@ -450,6 +528,38 @@ the container, which means you already control the host. The console's own
 remove the last key while the console is passkey-only or
 `OIKONOME_ADMIN_REQUIRE_PASSKEY` is set; with an operator token that can
 still sign in, the last key may go.
+
+### an upgrade stops with "another backup/restore/reset is still running"
+
+Under Podman, older versions left the maintenance lock with the containers
+they started, so their own `./oikonome.sh install` waits ten minutes for a
+lock nobody is using and stops before it fetches the new version. Fetch it
+yourself; the new version recognises such a lock and takes it back. In the
+install folder:
+
+```
+git pull
+./oikonome.sh install
+```
+
+If it still stops, first make sure that no backup, restore, reset or upgrade
+is running (`ps aux | grep -E 'oikonome.sh|backup.sh|pg-major-migrate'` shows
+none but the `grep`; look for a scheduled one and for one started from the
+admin console too). Moving the lock away under a running one can cost you the
+database. With nothing running:
+
+```
+mv .maintenance.lock .maintenance.lock.old
+./oikonome.sh install
+```
+
+Backups were being skipped all that time, so take one now and check that it
+is listed:
+
+```
+./oikonome.sh backup
+./oikonome.sh status
+```
 
 ## Still stuck?
 Open a GitHub issue with the **diagnostic bundle** from /doctor attached

@@ -15,9 +15,11 @@ function useBusy() {
 import { Link, useSearchParams } from "react-router";
 import BusinessWizard from "../components/BusinessWizard";
 import { bizDefaultTaxYear, bizTaxYears,
-  bizShownBucket, bizNeedsLine, bizUnchosen, numberFieldsPatch,
-  numberDraft, bizMemberDoorMissing, bizPairingAnswers, bizPairingQuestion,
-  bizQuestionsNote } from "../bizmath";
+  bizShownBucket, bizNeedsLine, bizUnchosen, changedText, memberPatch,
+  numberFieldsPatch,
+  numberDraft, percentDraft, bizMemberDoorMissing, bizPairingAnswers,
+  bizPairingQuestion,
+  bizQuestionsNote, bizLoanWords, bizPrincipalLines } from "../bizmath";
 import { EMPTY_LINES, failLine, figureGreyed, householdDay, kindWords, knownOr,
          localYmd,
          UNKNOWN_FIGURE, bizViewWithout }
@@ -57,6 +59,16 @@ const afterAccountsMoved = (qc: ReturnType<typeof useQueryClient>,
   // top holdings leaves a business account's positions out of the
   // personal view
   qc.invalidateQueries({ queryKey: ["holdings"] });
+};
+
+// Every figure a cost's bucket, line or interest part is in, beside the
+// transactions list itself: the profit and loss, the review queue, the
+// estimate, and the capital account with the two places that print it.
+const costFiguresMoved = (qc: ReturnType<typeof useQueryClient>,
+                          entityId: string) => {
+  for (const k of ["pnl", "biz-suggestions", "esttax", "balancesheet",
+                   "equity", "entity"])
+    qc.invalidateQueries({ queryKey: [k, entityId] });
 };
 
 // business-entity management ----------------------------------------
@@ -171,11 +183,14 @@ function AddEntity({ onDone, onCancel }:
 
 function EditEntityForm({ entity, onDone, onCancel }:
   { entity: Entity; onDone: () => void; onCancel: () => void }) {
-  const [f, setF] = useState({
+  // what the fields held when the form opened: only one changed since is
+  // sent, so a save never undoes a change made elsewhere meanwhile
+  const [loaded] = useState({
     name: entity.name, structure: entity.structure, state: entity.state || "",
-    ein: "", formation_date: entity.formation_date || "",
+    formation_date: entity.formation_date || "",
     business_start_date: entity.business_start_date || "",
     owner: entity.owner ?? "unknown" });
+  const [f, setF] = useState({ ...loaded, ein: "" });
   // whose business it is, with the server's labels; an older server sends
   // no choices, and then nothing is drawn or sent
   const owners = entity.owner_options ?? [];
@@ -186,13 +201,11 @@ function EditEntityForm({ entity, onDone, onCancel }:
   const save = async () => {
     setBusy(true); setErr("");
     try {
-      const body: Record<string, unknown> = {
-        name: f.name.trim(), structure: f.structure, state: f.state || null,
-        formation_date: f.formation_date || null,
-        business_start_date: f.business_start_date || null };
-      if (f.ein.trim()) body.ein = f.ein.trim();   // EIN is write-only; only send if changing
-      if (owners.length) body.owner = f.owner;
-      await api.entityUpdate(entity.id, body);
+      // the EIN is write-only and opens blank, so it goes out only when typed
+      const { ein, ...draft } = f;
+      const body = changedText(draft, loaded);
+      if (ein.trim()) body.ein = ein.trim();
+      if (Object.keys(body).length) await api.entityUpdate(entity.id, body);
       onDone();
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
@@ -332,6 +345,10 @@ function TaxSetAside({ entity }: { entity: Entity }) {
         </div>
         )}
       </div>
+      {/* the estimate counts loan payments whole: the server's sentence */}
+      {tax.data.principal_note && (
+        <p className="sub" style={{ marginBottom: 0 }}>
+          {tax.data.principal_note}</p>)}
       {stale && (
         <div className="note" style={{ marginTop: ".5rem" }}>
           The account nominated as this business's tax reserve is no longer
@@ -496,8 +513,7 @@ function ReviewQueue({ entity, ro }: { entity: Entity; ro?: boolean }) {
       old && { ...old,
                suggestions: old.suggestions.filter((x) => x.txn_id !== txnId),
                unclassified: Math.max(0, old.unclassified - 1) });
-    qc.invalidateQueries({ queryKey: ["biz-suggestions", entity.id] });
-    qc.invalidateQueries({ queryKey: ["pnl", entity.id] });
+    costFiguresMoved(qc, entity.id);
     qc.invalidateQueries({ queryKey: ["biz-txns", entity.id] });
   };
 
@@ -647,6 +663,11 @@ function OverviewSection({ entity }: { entity: Entity }) {
                  : attention ? "unclassified transactions"
                  : "nothing outstanding"} />
     </div>
+    {/* a tile that counts loan payments whole, principal included, says
+        so: the server's sentence for each figure */}
+    {bizPrincipalLines(pnl.data, tax.data).map((line) => (
+      <p key={line} className="sub" style={{ margin: ".4rem 0 0" }}>
+        {line}</p>))}
     {/* each read the tiles come from says so in place when it failed */}
     {pnl.data === undefined && pnl.isError && (
       <FailedLine q={pnl} what="this year's profit and cash" />)}
@@ -719,7 +740,8 @@ function EntityDetail({ entity, flaggedUnassigned, onChange, tab,
           {entity.ein_last4 ? ` · EIN •••••${entity.ein_last4}` : ""}
           {entity.business_start_date
             ? ` · operating since ${mmdd(entity.business_start_date)}` : ""}</span>
-        {ro && <span className="pill m">archived · read-only</span>}
+        {entity.status !== "active" &&
+          <span className="pill m">archived · read-only</span>}
         <label className="sub" style={{ marginLeft: "auto", display: "flex",
               gap: ".35rem", alignItems: "center" }}
               title="show business + personal together in every view">
@@ -923,6 +945,9 @@ function EntityDetail({ entity, flaggedUnassigned, onChange, tab,
       <TaxReservePicker entity={entity} accounts={assigned} ro={ro} />
 
       <h4 style={{ marginBottom: ".3rem" }}>Members</h4>
+      {/* unread members are not "none" */}
+      {full.data === undefined && full.isError && (
+        <FailedLine q={full} what="the members" />)}
       <MemberList entityId={entity.id} members={full.data?.members || []}
                   editable={!ro && isOwner(meQ)} />
       {/* ownership shares split the tax estimate, so adding a member is
@@ -1087,6 +1112,8 @@ function EquitySection({ entityId, readOnly }:
   return (
     <>
       <h4 id="owner-equity" style={{ marginBottom: ".3rem" }}>Owner equity</h4>
+      {q.data === undefined && q.isError && (
+        <FailedLine q={q} what="the owner equity" />)}
       {cap && (
         <p className="mut" style={{ marginTop: 0, fontSize: ".9rem" }}>
           Capital account:{" "}
@@ -1106,6 +1133,13 @@ function EquitySection({ entityId, readOnly }:
           {bizQuestionsNote(cap.questions) &&
             <>{" "}<a href="#owner-questions">
               {bizQuestionsNote(cap.questions)}</a></>}
+          {/* records the bank's withdrawal left out, which no question
+              asks about: the server's sentence (none from an older one) */}
+          {cap.withdrawn_note && <>{" · "}{cap.withdrawn_note}</>}
+          {/* its retained earnings count loan payments whole */}
+          {cap.principal_note && (
+            <span style={{ display: "block", fontSize: ".82rem" }}>
+              {cap.principal_note}</span>)}
         </p>
       )}
       {(q.data?.movements || []).length > 0 && (
@@ -1226,6 +1260,36 @@ const BUCKETS: [string, string][] = [
 const CLEAR_LINE = "__clear__";
 const BOOKS_PAGE = 100;
 
+/** The interest part of one loan payment, read off the lender's statement:
+ *  only that much of the payment is a cost. Blank forgets it. The text
+ *  goes to the server as typed, which reads and judges it. */
+function InterestBox({ entityId, txn, onSaved }:
+  { entityId: string; txn: BizTxn; onSaved: () => void }) {
+  const stored = txn.interest_amount != null
+    ? txn.interest_amount.toFixed(2) : "";
+  const [v, setV] = useState(stored);
+  const [busy, run] = useBusy();
+  const changed = v.trim() !== stored;
+  return (
+    <form style={{ display: "flex", gap: ".3rem", alignItems: "center",
+                   marginTop: 2, fontSize: ".82rem" }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (changed && !busy)
+              run(api.bizClassify(entityId, txn.id,
+                { bucket: txn.bucket ?? bizShownBucket(txn),
+                  interest_amount: v.trim() })
+                .then(onSaved).catch(toastErr));
+          }}>
+      <label className="mut">Interest{" "}
+        <input inputMode="decimal" value={v} style={{ width: "5.5rem" }}
+               aria-label={`Interest part of the payment to ${txn.payee}`}
+               onChange={(e) => setV(e.target.value)} /></label>
+      {changed && <button disabled={busy}>save</button>}
+    </form>
+  );
+}
+
 function BooksSection({ entityId, readOnly }:
   { entityId: string; readOnly: boolean }) {
   const qc = useQueryClient();
@@ -1286,10 +1350,9 @@ function BooksSection({ entityId, readOnly }:
   // years' list would cost a full-history read per page, so that list is
   // left as patched and only what derives from the bucket refreshes.
   const refresh = () => {
-    qc.invalidateQueries({ queryKey: ["pnl", entityId] });
+    costFiguresMoved(qc, entityId);
     qc.invalidateQueries({ queryKey: ["biz-txns", entityId],
       predicate: (q) => q.queryKey[3] !== "pages" });
-    qc.invalidateQueries({ queryKey: ["biz-suggestions", entityId] });
   };
   // the select is bound to the cached row, so it snaps back to the old
   // bucket until the list refetches — write the choice into the row first;
@@ -1309,6 +1372,13 @@ function BooksSection({ entityId, readOnly }:
       qc.invalidateQueries({ queryKey: ["biz-txns", entityId] });
       toastErr(e);
     });
+  };
+  // A loan payment's interest moves every figure its cost is in, and the
+  // server words the row, so nothing is patched here: all of them are read
+  // again, the paged list too.
+  const interestSaved = () => {
+    costFiguresMoved(qc, entityId);
+    qc.invalidateQueries({ queryKey: ["biz-txns", entityId] });
   };
   // a row bucketed here with no line stays in Schedule C review; the
   // line is offered on the row too, from the same closed list (and the
@@ -1334,8 +1404,10 @@ function BooksSection({ entityId, readOnly }:
       patchList<{ transactions: BizTxn[] }, BizTxn>(
         qc, ["biz-txns", entityId, year], "transactions",
         (x) => x.id === t.id, { sched_c_line: line });
+    // on a loan payment the line decides whether it is said to include
+    // principal (a lease does not), which the other figures repeat
     api.bizClassify(entityId, t.id, { bucket, sched_c_line: line })
-      .then(refresh).catch((e) => {
+      .then(t.loan_payment ? interestSaved : refresh).catch((e) => {
         qc.invalidateQueries({ queryKey: ["biz-txns", entityId] });
         toastErr(e);
       });
@@ -1392,6 +1464,10 @@ function BooksSection({ entityId, readOnly }:
                 Estimates — confirm the tax treatment with your CPA.</div>
             </div>
           )}
+          {/* loan payments counted whole, in the server's sentence */}
+          {p.principal_note && (
+            <div style={{ marginTop: ".25rem", fontSize: ".82rem" }}>
+              {p.principal_note}</div>)}
         </div>
       )}
       {/* a failed P&L or list is said in place, never just left out */}
@@ -1417,7 +1493,14 @@ function BooksSection({ entityId, readOnly }:
               <td className="mut" style={{ whiteSpace: "nowrap" }}>
                 {t.date ? mmdd(t.date) : ""}</td>
               <td>{t.payee}{t.note && <div className="mut" style={{ fontSize: 11,
-                fontStyle: "italic" }}>📝 {t.note}</div>}</td>
+                fontStyle: "italic" }}>📝 {t.note}</div>}
+                {bizLoanWords(t, (v) => money(v, true)) &&
+                  <div className="mut" style={{ fontSize: ".82rem" }}>
+                    {bizLoanWords(t, (v) => money(v, true))}</div>}
+                {!readOnly && t.loan_payment &&
+                  <InterestBox key={t.interest_amount ?? ""}
+                    entityId={entityId} txn={t} onSaved={interestSaved} />}
+              </td>
               <td className="num">{money(t.amount)}</td>
               <td>{readOnly ? bizShownBucket(t)
                   + (bizUnchosen(t) ? " (not chosen)" : "") : (
@@ -1642,7 +1725,7 @@ function TaxSection({ entity, readOnly }:
     try {
       patch = numberFieldsPatch({
         income_tax_rate: { draft: rate, loaded: loaded.rate,
-                           label: "tax rate" },
+                           label: "tax rate", percent: true },
         home_office_sqft: { draft: sqft, loaded: loaded.sqft,
                             label: "home office size" } });
     } catch (e) { toastErr(e); return; }
@@ -1666,6 +1749,8 @@ function TaxSection({ entity, readOnly }:
   return (
     <>
       <h4 style={{ marginBottom: ".3rem" }}>Estimated taxes</h4>
+      {e === undefined && est.isError && (
+        <FailedLine q={est} what="the tax estimate" />)}
       {e && (
         <p className="mut" style={{ marginTop: 0, fontSize: ".9rem" }}>
           On {money(e.net_profit)} net
@@ -1713,6 +1798,10 @@ function TaxSection({ entity, readOnly }:
           {e.loss_note && (
             <span style={{ display: "block", fontSize: ".82rem" }}>
               {e.loss_note}</span>)}
+          {/* loan payments counted whole, in the server's sentence */}
+          {e.principal_note && (
+            <span style={{ display: "block", fontSize: ".82rem" }}>
+              {e.principal_note}</span>)}
           {/* which W-2 wages the SE tax's Social Security part starts
               after, and whose business that assumes, in the server's
               words (an older server sends none) */}
@@ -1752,10 +1841,10 @@ function TaxSection({ entity, readOnly }:
         <div style={{ display: "flex", gap: ".4rem", flexWrap: "wrap",
           alignItems: "center", fontSize: ".9rem" }}>
           <label className="mut">income-tax rate %
-            <input type="number" value={rate} style={{ width: "5rem" }}
+            <input inputMode="decimal" value={rate} style={{ width: "5rem" }}
               onChange={(ev) => setRate(ev.target.value)} /></label>
           <label className="mut">home-office sq ft
-            <input type="number" value={sqft} style={{ width: "5rem" }}
+            <input inputMode="decimal" value={sqft} style={{ width: "5rem" }}
               onChange={(ev) => setSqft(ev.target.value)} /></label>
           <button onClick={save} disabled={busy}>save</button>
         </div>
@@ -1785,12 +1874,20 @@ function MileageSection({ entityId, readOnly }:
     queryFn: () => api.mileageList(entityId) });
   const [f, setF] = useState({ date: localYmd(useHouseholdDay()),
     miles: "", purpose: "" });
-  const refresh = () => qc.invalidateQueries({ queryKey: ["mileage", entityId] });
+  // the estimate deducts the miles, so it moves with every trip
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["mileage", entityId] });
+    qc.invalidateQueries({ queryKey: ["esttax", entityId] });
+  };
   const [busy, run] = useBusy();
-  const add = () => run(api.mileageAdd(entityId, { date: f.date,
-    miles: Number(f.miles), purpose: f.purpose || undefined }).then(() => {
-      setF({ ...f, miles: "", purpose: "" }); refresh();
-    }).catch(toastErr));
+  const add = () => {
+    const miles = numberDraft(f.miles);
+    if (miles == null) { toast("The miles are not a number"); return; }
+    run(api.mileageAdd(entityId, { date: f.date, miles,
+      purpose: f.purpose || undefined }).then(() => {
+        setF({ ...f, miles: "", purpose: "" }); refresh();
+      }).catch(toastErr));
+  };
   // one DELETE per click; the trip leaves the list as the server agrees
   const [deleting, setDeleting] = useState<string | null>(null);
   const del = (id: string) => {
@@ -1810,6 +1907,8 @@ function MileageSection({ entityId, readOnly }:
   return (
     <>
       <h4 style={{ marginBottom: ".3rem" }}>Mileage</h4>
+      {q.data === undefined && q.isError && (
+        <FailedLine q={q} what="the mileage log" />)}
       {s && <p className="mut" style={{ marginTop: 0, fontSize: ".9rem" }}>
         {s.miles} mi {mileageRateLabel(s)} ={" "}
         <b className="pos">{money(s.deduction)}</b> deduction
@@ -1840,7 +1939,7 @@ function MileageSection({ entityId, readOnly }:
           marginTop: ".3rem" }}>
           <input aria-label="Trip date" type="date" value={f.date}
             onChange={(e) => setF({ ...f, date: e.target.value })} />
-          <input aria-label="Miles" type="number" value={f.miles} placeholder="miles"
+          <input aria-label="Miles" inputMode="decimal" value={f.miles} placeholder="miles"
             style={{ maxWidth: "6rem" }}
             onChange={(e) => setF({ ...f, miles: e.target.value })} />
           <input aria-label="Purpose" value={f.purpose} placeholder="purpose"
@@ -1857,7 +1956,13 @@ function BalanceSheetSection({ entityId }: { entityId: string }) {
   const q = useQuery({ queryKey: ["balancesheet", entityId],
     queryFn: () => api.balanceSheet(entityId) });
   const b = q.data;
-  if (!b) return null;
+  if (!b)
+    return !q.isError ? null : (
+      <>
+        <h4 style={{ marginBottom: ".3rem" }}>Balance sheet</h4>
+        <FailedLine q={q} what="the balance sheet" />
+      </>
+    );
   const empty = b.assets.length === 0 && b.liabilities.length === 0;
   return (
     <>
@@ -1877,6 +1982,11 @@ function BalanceSheetSection({ entityId }: { entityId: string }) {
         {b.household_capital != null && b.household_share_pct != null &&
           <>{"  ·  "}your capital account ({b.household_share_pct}% owner){" "}
             {money(b.household_capital)}</>}
+        {/* the capital account's retained earnings count loan payments
+            whole */}
+        {b.principal_note && (
+          <span style={{ display: "block", fontSize: ".82rem" }}>
+            {b.principal_note}</span>)}
         {/* why capital and net differ, in the server's sentences */}
         {(b.reconcile ?? []).map((line) => (
           <span key={line} style={{ display: "block", fontSize: ".82rem" }}>
@@ -1899,14 +2009,16 @@ function VendorSection({ entityId, year, readOnly }:
   // failure refetches the truth back
   // a toggle leaves the TIN out (the door keeps the one on file, read
   // under its own lock); only the TIN field sends one, "" clearing it
-  const mark = (v: Vendor, reportable: boolean,
+  // and the TIN field leaves the mark out the same way
+  const mark = (v: Vendor, reportable: boolean | undefined,
                 tin_last4?: string | null) => {
     const merchant = v.merchant;
     setTouched((t) => t.includes(merchant) ? t : [...t, merchant]);
-    const tin = tin_last4 === undefined ? {} : { tin_last4 };
+    const body = { ...(reportable === undefined ? {} : { reportable }),
+                   ...(tin_last4 === undefined ? {} : { tin_last4 }) };
     patchList<{ vendors: Vendor[] }, Vendor>(qc, ["vendors", entityId, year],
-      "vendors", (x) => x.merchant === merchant, { reportable, ...tin });
-    api.vendorMark(entityId, { merchant, reportable, ...tin }).then(() =>
+      "vendors", (x) => x.merchant === merchant, body);
+    api.vendorMark(entityId, { merchant, ...body }).then(() =>
       qc.invalidateQueries({ queryKey: ["vendors", entityId] })).catch((e) => {
       qc.invalidateQueries({ queryKey: ["vendors", entityId] });
       toastErr(e);
@@ -1929,7 +2041,7 @@ function VendorSection({ entityId, year, readOnly }:
   const saveTin = (v: Vendor) => {
     const draft = tinDraft[v.merchant];
     if (draft == null || draft === (v.tin_last4 ?? "")) return;
-    mark(v, v.reportable, draft || null);
+    mark(v, undefined, draft || null);
   };
   return (
     <>
@@ -2094,7 +2206,7 @@ function AddMember({ entityId, onDone }:
   const [busy, run] = useBusy();
   const add = () => {
     // a share that is not a number would go out as no share at all
-    const share = numberDraft(pct);
+    const share = percentDraft(pct);
     if (share === undefined) { toast("The ownership share is not a number");
                                return; }
     run(api.entityAddMember(entityId, { member_name: name.trim(),
@@ -2141,6 +2253,8 @@ function MemberList({ entityId, members, editable }:
   const [editing, setEditing] = useState<string | null>(null);
   const [f, setF] = useState({ name: "", pct: "", manager: false,
                                household: false });
+  // what the fields held when the edit opened: only one changed is sent
+  const [opened, setOpened] = useState(f);
   const [busy, run] = useBusy();
   const key = ["entity", entityId];
   const refused = (e: unknown) => {
@@ -2155,18 +2269,17 @@ function MemberList({ entityId, members, editable }:
   };
   const start = (m: Member) => {
     setEditing(m.id);
-    setF({ name: m.member_name,
-           pct: m.ownership_pct != null ? String(m.ownership_pct) : "",
-           manager: !!m.is_manager, household: !!m.is_household });
+    const now = { name: m.member_name,
+                  pct: m.ownership_pct != null ? String(m.ownership_pct) : "",
+                  manager: !!m.is_manager, household: !!m.is_household };
+    setF(now); setOpened(now);
   };
   const save = (m: Member) => {
-    const share = numberDraft(f.pct);
-    if (share === undefined) { toast("The ownership share is not a number");
-                               return; }
-    if (!f.name.trim()) { toast("A member needs a name"); return; }
-    run(api.entityUpdateMember(entityId, m.id, { member_name: f.name.trim(),
-      ownership_pct: share, is_manager: f.manager,
-      is_household: f.household }).then((saved) => {
+    let patch: ReturnType<typeof memberPatch>;
+    try { patch = memberPatch(f, opened); }
+    catch (e) { toastErr(e); return; }
+    if (!Object.keys(patch).length) { setEditing(null); return; }
+    run(api.entityUpdateMember(entityId, m.id, patch).then((saved) => {
         qc.setQueryData<Entity>(key, (old) => old && { ...old,
           members: (old.members ?? []).map((x) =>
             x.id === m.id ? { ...x, ...saved } : x) });
@@ -2354,7 +2467,9 @@ function EntitiesSection({ tab }: { tab: BizTab }) {
         </div>
       )}
       {wiz && (
-        <BusinessWizard
+        /* keyed by the business picked, not by the one in hand: a run that
+           creates its business must not restart when the list learns of it */
+        <BusinessWizard key={sel ?? "first"}
           resume={entity ? { id: entity.id, name: entity.name,
                              business_start_date: entity.business_start_date }
                          : undefined}
@@ -2371,7 +2486,10 @@ function EntitiesSection({ tab }: { tab: BizTab }) {
         </p>
       )}
 
-      {entity && <EntityDetail entity={entity} tab={tab}
+      {/* keyed by the business: everything the page holds for one (an open
+          form, a typed name, a draft) ends with the switch to another, and
+          a save already sent finishes on the business it was made for */}
+      {entity && <EntityDetail key={entity.id} entity={entity} tab={tab}
         combined={s.combined} combining={combining} onCombine={(v) => {
           if (combining) return;
           setCombining(true);
@@ -2429,10 +2547,12 @@ function EntitiesSection({ tab }: { tab: BizTab }) {
             ))}
           </tbody></table>
           {nuking && isOwner(meQ) && archived.some(e => e.id === nuking) && (
-            <DeleteForeverCard
+            <DeleteForeverCard key={nuking}
               entity={archived.find(e => e.id === nuking)!}
-              onDone={() => { setNuking(null);
-                if (sel === nuking) setSel(null); refresh();
+              onDone={() => {
+                // only its own card and view: another may be open by now
+                setNuking((n) => n === nuking ? null : n);
+                setSel((x) => x === nuking ? null : x); refresh();
                 // its accounts return to personal, and top holdings with them
                 qc.invalidateQueries({ queryKey: ["holdings"] }); }}
               onCancel={() => setNuking(null)} />

@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import math
 
-from ..engine.compat import MAX_AMOUNT, as_date, jsonb, strip_nul
+from ..engine.compat import (MAX_AMOUNT, as_date, jsonb, key_fits,
+                             strip_nul)
 
 MAX_RECEIPTS = 10_000
 RECEIPT_TYPES = ("warehouse", "gas", "online")
@@ -43,6 +44,8 @@ def import_receipts(conn, receipts: list[dict]) -> dict:
             if not isinstance(r, dict):
                 continue
             if not r.get("dedup_key") or not r.get("date"):
+                continue
+            if not key_fits(r["dedup_key"]):
                 continue
             # parse once, skip junk: a malformed date or a non-numeric
             # amount from a scripted caller must skip ITS row, never 500

@@ -25,10 +25,11 @@ What these protect:
 import datetime as dt
 import unittest
 
+from oikonome.engine import budget, entities
 from oikonome.engine.compat import jsonb
 from oikonome.sync import adopt
 
-from .util import make_db
+from .util import make_db, write_config
 
 D = dt.date
 
@@ -95,6 +96,36 @@ class RestoredRetypedTwin(unittest.TestCase):
             "SELECT account_id FROM transactions WHERE id='old-pre'"
         ).fetchone()["account_id"], "live-card")
         self.assertFalse(any("twice" in n for n in notes))
+
+    def test_a_live_account_that_joins_a_business_is_no_longer_the_pin(self):
+        """A business account cannot be the household's primary checking: a
+        pin left on it makes both account editors refuse every change."""
+        for combined in (False, True):
+            with self.subTest(combined=combined):
+                conn = self.conn
+                old, live = f"old-{combined}", f"live-{combined}"
+                # each merge retires the connection it emptied
+                conn.execute("UPDATE items SET status = 'restored'"
+                             " WHERE id = 'old-item'")
+                mask = "5151" if combined else "6161"
+                _account(conn, old, "old-item", mask, type_="depository",
+                         feed_type="depository")
+                _account(conn, live, "new-item", mask, type_="depository",
+                         feed_type="depository")
+                ent = entities.create_entity(
+                    conn, name=f"Invented Studio {combined}",
+                    structure="single_member_llc")["id"]
+                entities.assign_account(conn, old, str(ent))
+                write_config(conn, checking_account_id=live,
+                             combine_entities=combined)
+                merged, notes = adopt.merge_restored_onto_live(conn, [old])
+                self.assertEqual([m["account_id"] for m in merged], [live])
+                self.assertEqual(
+                    budget.load_config(conn).get("checking_account_id"),
+                    live if combined else None)
+                self.assertEqual(
+                    any("primary checking" in n for n in notes),
+                    not combined)
 
     def test_a_retyped_card_never_merges_onto_a_checking_sharing_its_mask(self):
         self._restored_card()

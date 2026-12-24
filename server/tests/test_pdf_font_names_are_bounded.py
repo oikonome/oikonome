@@ -14,7 +14,8 @@ from unittest import mock
 
 from oikonome.sync import pdf_sandbox, pdfimport
 
-from .test_pdfimport import _layout_statement, assemble_pdf
+from .test_pdfimport import (_layout_statement, assemble_pdf,
+                             double_flate_stream, page_pdf)
 from .test_restore_bounds_each_archive_row import cpu_seconds
 
 # one bfrange line mapping every two-byte code, starting at 'a'
@@ -97,6 +98,16 @@ def deep_shared_resources_pdf(depth: int, names: int) -> bytes:
     return assemble_pdf(objs)
 
 
+def font_program_pdf(names: int, key: bytes) -> bytes:
+    """`names` names of one Type 1 font with a 3.9 MB embedded program."""
+    shared = b" ".join(b"/N%d 6 0 R" % i for i in range(names))
+    return page_pdf(fonts=b"/F1 4 0 R " + shared, objs=(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+        b"/FontDescriptor 7 0 R >>",
+        b"<< /Type /FontDescriptor /FontName /Helvetica /%s 8 0 R >>" % key,
+        double_flate_stream(3_900_000)))
+
+
 class FontNamesAreBoundedTests(unittest.TestCase):
 
     def _bounded(self, fn, pdf, seconds=2.0, peak_mb=60.0):
@@ -176,6 +187,22 @@ class FontNamesAreBoundedTests(unittest.TestCase):
         pdf = deep_shared_resources_pdf(1, 2)
         reader = pdfimport.PdfReader(io.BytesIO(pdf))
         self.assertTrue(pdfimport._charge_font_names(reader.pages[0], {}))
+
+    def test_an_embedded_font_program_is_charged_once_per_name(self):
+        """pypdf reads a Type 1 font's encoding out of its program for
+        every name. 3.9 MB under six names fits the page's data budget and
+        under seven does not; the program itself is stored once."""
+        for key in (b"FontFile", b"FontFile3"):
+            for names, fits in ((6, True), (7, False)):
+                with self.subTest(key=key, names=names):
+                    pdf = font_program_pdf(names, key)
+                    self.assertLess(len(pdf), 20_000)
+                    if fits:
+                        self.assertIn("Total 12.00",
+                                      pdfimport.extract_text(pdf))
+                        continue
+                    with self.assertRaisesRegex(ValueError, "size limit"):
+                        pdfimport.extract_text(pdf)
 
     def test_a_handful_of_full_range_maps_still_reads(self):
         """A generator that writes one full-range map per font is real; a

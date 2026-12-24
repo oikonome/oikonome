@@ -1,4 +1,4 @@
-// The wizard's "Bills & budgets" step, in its three panes — the web's:
+// The wizard's "Bills & paychecks" step, in its three panes — the web's:
 // the question (find them for me / I'll enter them myself), then either
 // the finder's proposals with an Adjust form on each, or a hand-entry
 // form with the bills added so far. Both write through the same doors the
@@ -12,16 +12,18 @@ import type { BillsData, Proposal } from "../lib/api";
 import { removeFromList } from "../lib/cache";
 import { onSeveralDays, severalDaysWords, TWICE_A_MONTH, withSeveralDays } from "../lib/monthdays";
 import { cadenceChoices, cadenceWords, localYmd, money, parseMoneyDraft,
-         proposalSuperseded, SAVE_WAITS_LOADING } from "../lib/pure";
+         proposalSuperseded, SAVE_WAITS_LOADING, approveAllLeftWords,
+         bulkApprovable } from "../lib/pure";
 import { useSession } from "../lib/session";
 import { C, mmddyy } from "../lib/theme";
 import { useOwner, useViewer } from "../lib/viewer";
 import Select from "./select";
 import { FailedLine } from "./loaded";
 import { Pill, Note } from "./ui";
-import { adjustOf, type AdjustForm, billLine, cadenceTakesDueDay, dueDayOf,
-         MANUAL_CADENCES, manualTally, nextDueForDay, parseDueDay,
-         proposalAdjustable, proposalCadenceValue } from "./wizard-logic";
+import { adjustOf, type AdjustForm, billLine, cadenceTakesDueDay,
+         dueDayFields, dueDayOf, MANUAL_CADENCES, manualTally, parseDueDay,
+         proposalAdjustable, proposalCadenceValue, SETUP_CHOICE_TITLES }
+  from "./wizard-logic";
 import { OptionCard, PillRow, TAP, ws } from "./wizard-ui";
 import { fieldA11y } from "./field";
 
@@ -48,13 +50,13 @@ export function BillsQuestion({ value, onPick, disabled }: {
     );
   return (
     <View style={ws.body} accessibilityRole="radiogroup">
-      <OptionCard title="Find them for me, I'll adjust" tag="RECOMMENDED"
+      <OptionCard title={SETUP_CHOICE_TITLES.auto} tag="RECOMMENDED"
         caption={"The finder proposes every bill and paycheck it can prove "
           + "from your ledger and pre-fills the budget from real months. "
           + "Nothing counts until you approve it; edit or dismiss anything."}
         selected={value === "auto"} disabled={disabled}
         onPress={() => onPick("auto")} />
-      <OptionCard title="I'll enter them myself"
+      <OptionCard title={SETUP_CHOICE_TITLES.manual}
         caption={"Start with an empty bills list and blank budgets. "
           + "Detection stays available later from Bills → \"Find bills & "
           + "income\" and still never adds a bill without your approval."}
@@ -138,9 +140,8 @@ export function ProposalsInline() {
   const approveAll = useMutation({
     mutationFn: (pids: string[]) => client!.billsApproveAll(pids),
     onSuccess: (r) => {
-      setNotice((r.failed.length
-        ? `Approved ${r.approved}; ${r.failed.length} stayed pending.`
-        : `Approved all ${r.approved} proposal${r.approved === 1 ? "" : "s"}.`)
+      // the Bills tab's words, with what was left as everyday shopping
+      setNotice(approveAllLeftWords(r)
         + (r.notes?.length
           ? ` — ${r.notes.map((n) => `${n.payee}: ${n.note}`).join("; ")}` : ""));
       setApproved((n) => n + r.approved);
@@ -149,7 +150,8 @@ export function ProposalsInline() {
       qc.setQueryData<BillsData>(["bills"], (old) => old && {
         ...old,
         proposals: old.proposals.filter(
-          (p) => r.failed.some((f) => f.pid === p.id)),
+          (p) => r.failed.some((f) => f.pid === p.id)
+            || (r.left_out ?? []).includes(p.id)),
       });
       refetch(true);
     },
@@ -175,7 +177,9 @@ export function ProposalsInline() {
         </Text>
       ) : (
         <>
-          {!viewer && props.length > 1 && (
+          {/* the count leaves out everyday-shopping offers: the server
+              leaves them out of the approve too (bulkApprovable) */}
+          {!viewer && props.length > 1 && bulkApprovable(props).length > 0 && (
             <Pressable accessibilityRole="button" style={[ws.btn, { alignSelf: "flex-start",
                                          marginTop: 6 },
                                busyAny && { opacity: 0.5 }]}
@@ -183,7 +187,7 @@ export function ProposalsInline() {
                        onPress={() => approveAll.mutate(props.map((x) => x.id))}>
               <Text style={ws.btnText}>
                 {approveAll.isPending ? "Approving…"
-                  : `Approve all ${props.length}`}
+                  : `Approve all ${bulkApprovable(props).length}`}
               </Text>
             </Pressable>
           )}
@@ -216,6 +220,11 @@ export function ProposalsInline() {
                     {x.kind === "merchant" && x.bill_payee ? (
                       <Text style={ws.mut}>add to bill “{x.bill_payee}”</Text>) : null}
                   </View>
+                  {/* the server's words for a store the household shops
+                      at; "Approve all" leaves it for the person */}
+                  {x.everyday_text ? (
+                    <Text style={[ws.mut, { color: C.warn }]}>
+                      {x.everyday_text}</Text>) : null}
                   {/* the Bills tab's line: the server's cadence, the next
                       date (never one already past), the tag, the evidence */}
                   <Text style={ws.mut}>
@@ -381,8 +390,7 @@ function AddBillForm() {
       const day = parseDueDay(due);
       return client!.billsSave({
         payee: name.trim(), amount: amount.trim(), cadence, income,
-        ...(day ? { next_due: nextDueForDay(day, localYmd(new Date())) }
-                : {}) });
+        ...(day ? dueDayFields(cadence, day, localYmd(new Date())) : {}) });
     },
     onSuccess: (r, income) => {
       setMsg({ text: `${r?.restored ? "Restored" : "Added"} ${name.trim()}`

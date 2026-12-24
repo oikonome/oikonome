@@ -46,6 +46,7 @@ class RestoreOperatorKnobTests(unittest.TestCase):
         cfg = restore.scrub_config({
             "merchant_strip_cities": ["x" * 500] * 5000,
             "merchant_cities_seen": ["Stone Creek"],
+            "taxdocs_consent_env": "planted",
             "theme": "dark",
         })
         self.assertEqual(cfg, {"theme": "dark"})

@@ -116,6 +116,9 @@ class IntegrationSummary(Shape):
     date: str
     version: str
     verdict: str
+    verdict_label: str | None = None
+    """`verdict` in the words Today prints ("On plan", "Over plan so
+    far", "Over budget", …); `verdict` itself keeps its three values"""
     budget_mode: str = "categories"
     """categories, or one_number: `pace` is then the one-number sentence"""
     pace: str

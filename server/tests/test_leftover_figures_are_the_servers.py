@@ -35,7 +35,7 @@ class RowStatusTests(unittest.TestCase):
                           "text": "over by $20", "tone": "neg"})
         self.assertEqual(todayview.row_status(_row(450, 400, 500)),
                          {"kind": "ahead", "amount": 50, "pending": 0.0, "vs_pace": None,
-                          "text": "$50 over pace so far", "tone": "neg"})
+                          "text": "$50 over plan so far", "tone": "neg"})
         self.assertEqual(todayview.row_status(_row(300, 400, 500)),
                          {"kind": "left", "amount": 200, "pending": 0.0, "vs_pace": None,
                           "text": "$200 left", "tone": "pos"})

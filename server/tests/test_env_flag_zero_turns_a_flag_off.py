@@ -194,6 +194,69 @@ class AutoRebootTests(unittest.TestCase):
                     "disabled", worker._nightly_reboot_check(),
                     f"OIKONOME_AUTO_REBOOT={off!r} left auto-reboot on")
 
+    def test_an_enabled_reboot_that_cannot_happen_says_why(self):
+        # the flag alone reboots nothing: without the host's report the
+        # check has no way to know a reboot is pending
+        import tempfile
+
+        from oikonome.jobs import worker
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["OIKONOME_STATE_DIR"] = d
+            os.environ["OIKONOME_AUTO_REBOOT"] = "1"
+            with self.assertLogs(worker.log, "WARNING") as got:
+                worker._nightly_reboot_check()
+            self.assertIn("host-health.sh", got.output[0])
+            os.environ["OIKONOME_AUTO_REBOOT"] = "0"
+            with self.assertNoLogs(worker.log, "WARNING"):
+                worker._nightly_reboot_check()
+
+    def test_a_report_that_stopped_being_written_reboots_nothing(self):
+        """The host's reporter is a cron line; once it stops, a "reboot
+        required" left in the file must not restart the host every night:
+        neither long after, nor on the night after the reboot it asked
+        for."""
+        import datetime as dt
+        import json
+        import tempfile
+        import time
+        from unittest import mock
+
+        from oikonome.jobs import worker
+
+        def ago(**kw):
+            return (dt.datetime.now(dt.timezone.utc)
+                    - dt.timedelta(**kw)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        long_up = time.time() - 90 * 86400
+        with tempfile.TemporaryDirectory() as d:
+            ops = Path(d) / "ops"
+            ops.mkdir()
+            os.environ["OIKONOME_STATE_DIR"] = d
+            os.environ["OIKONOME_AUTO_REBOOT"] = "1"
+            for at, booted, want in (
+                    (ago(days=3), long_up, "stale-host-health"),
+                    # written before the boot it asked for
+                    (ago(hours=2), time.time() - 3600, "stale-host-health"),
+                    # current: goes on to the next check (no watcher here)
+                    (ago(minutes=20), long_up, "no-cmd-dir"),
+                    # an unreadable stamp falls back to the file's own time
+                    ("not a time", long_up, "no-cmd-dir")):
+                with self.subTest(at=at, want=want), \
+                        mock.patch.object(worker, "_host_boot_time",
+                                          return_value=booted):
+                    (ops / "host-health.json").write_text(json.dumps(
+                        {"reboot_required": True, "generated_at": at}))
+                    self.assertEqual(worker._nightly_reboot_check(), want)
+            # an old "nothing pending" is no answer either, and says so
+            for at, want in ((ago(days=3), "stale-host-health"),
+                             (ago(minutes=20), "not-needed")):
+                with self.subTest(at=at, required=False), \
+                        mock.patch.object(worker, "_host_boot_time",
+                                          return_value=long_up):
+                    (ops / "host-health.json").write_text(json.dumps(
+                        {"reboot_required": False, "generated_at": at}))
+                    self.assertEqual(worker._nightly_reboot_check(), want)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -272,6 +272,25 @@ class BackendRoutingApi(unittest.TestCase):
         self.assertFalse(j["llm_extra_body_set"])
         self._save({"llm_url": ""})                         # clean up
 
+    def test_extra_body_sent_alone_is_stored_kept_cleared_or_refused(self):
+        """It can hold a credential, so "saved" is never answered for a
+        value that was dropped."""
+        self._save({"llm_url": "http://cfg-mask.test:9090",
+                    "llm_model": "m"})
+        r = self._save({"llm_extra_body": '{"org": "made-up"}'})
+        self.assertTrue(r.json()["llm_extra_body_set"])
+        self.assertTrue(self._save({"llm_extra_body": ""})
+                        .json()["llm_extra_body_set"])
+        self.assertEqual(self.client.post(
+            "/api/settings", json={"llm_extra_body": "[1]"}).status_code, 400)
+        r = self._save({"llm_extra_body": None})
+        self.assertFalse(r.json()["llm_extra_body_set"])
+        self._save({"llm_url": ""})
+        # no single endpoint for it to ride to
+        self.assertEqual(self.client.post(
+            "/api/settings",
+            json={"llm_extra_body": '{"org": "x"}'}).status_code, 400)
+
     def test_taxdocs_consent_saves_without_the_legacy_url_group(self):
         """The tax-document parser refuses a remote model until this
         consent is on, and names the setting in the error it raises. Both
@@ -300,6 +319,49 @@ class BackendRoutingApi(unittest.TestCase):
         finally:
             conn.close()
         self._save({"llm_backends": [], "llm_roles": {}})    # clean up
+
+    def test_the_ai_card_says_only_what_changed_and_where_it_goes(self):
+        """A card left open must not send its old vision model over one
+        saved on another device; a yes ticked for an endpoint is sent again
+        only for the one now drafted; and the install's own backend is
+        called local only when it is."""
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        for rel in ("webapp/src/pages/Settings.tsx",
+                    "mobile/src/app/settings.tsx"):
+            src = (root / rel).read_text(encoding="utf-8")
+            with self.subTest(card=rel):
+                self.assertRegex(
+                    src, r"bundledVision\.trim\(\) !== "
+                         r"\(basis\??\.llm_vision_model \?\? \"\"\)\)\s+"
+                         r"\? \{ llm_vision_model:")
+                self.assertRegex(
+                    src, r"taxOk && routeMoved \? "
+                         r"\{ taxdocs_allow_remote_llm: \"1\" \}")
+                self.assertNotIn("Bundled Ollama</b>", src)
+                self.assertNotIn("(no model)\"} · local", src)
+                self.assertIn("bundledName(", src)
+
+    def test_a_save_of_something_else_never_gives_the_consent_back(self):
+        """An import can withdraw the consent while the AI card is open.
+        Both cards send it only when it was changed there, and a save that
+        leaves it out keeps the stored answer."""
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        for rel in ("webapp/src/pages/Settings.tsx",
+                    "mobile/src/app/settings.tsx"):
+            with self.subTest(card=rel):
+                self.assertRegex(
+                    (root / rel).read_text(encoding="utf-8"),
+                    r"\(taxOk !== !!basis\??\.taxdocs_allow_remote_llm\s+"
+                    r"\? \{ taxdocs_allow_remote_llm:")
+        rows = {"llm_backends": [], "llm_roles": {}}
+        for sent, held in (("1", True), ("", False)):
+            with self.subTest(stored=held):
+                self._save({**rows, "taxdocs_allow_remote_llm": sent})
+                r = self._save(rows)
+                self.assertEqual(
+                    bool(r.json().get("taxdocs_allow_remote_llm")), held)
 
     def test_legacy_extra_body_is_encrypted_at_rest_like_the_api_key(self):
         """The single-endpoint config is the one most self-host installs
@@ -466,6 +528,50 @@ class BackendRoutingApi(unittest.TestCase):
         finally:
             conn.close()
         self._save({"llm_backends": [], "llm_roles": {}})
+
+    def test_removing_the_custom_endpoint_removes_it(self):
+        """The card shows the single endpoint as a row of a list that has
+        none of its own, and removing the row sends a blank address with
+        the list: kept, its key stays stored, it answers every unrouted
+        task, and the row comes back. A vision model for the install's own
+        backend, sent in the same save, is kept."""
+        one = {"llm_url": "http://cfg.test:9090", "llm_model": "gemma3",
+               "llm_api_key": "sk-legacy-secret",
+               "llm_extra_body": '{"organization": "o"}'}
+        new = {"id": "n1", "name": "New", "url": "http://new.test:9090",
+               "model": "m"}
+        for rows in ([], [new]):
+            with self.subTest(rows=rows):
+                self._save(one)
+                self._save({"food_monthly": 612})        # names no list
+                self.assertEqual(self.client.get("/api/settings").json()
+                                 ["llm_url"], one["llm_url"])
+                j = self._save({"llm_backends": rows, "llm_roles": {},
+                                "llm_url": "",
+                                "llm_vision_model": "seer"}).json()
+                self.assertIsNone(j["llm_url"])
+                self.assertEqual(j["llm_vision_model"], "seer")
+                self.assertFalse(j["llm_api_key_set"])
+                self.assertFalse(j["llm_extra_body_set"])
+                conn = _tenant_conn_of(self.client)
+                try:
+                    self.assertNotIn("cfg.test", llm_categorize._backend(
+                        conn, role="categorize")["url"] or "")
+                finally:
+                    conn.close()
+                self._save({"llm_backends": [], "llm_roles": {},
+                            "llm_vision_model": ""})
+
+    def test_an_endpoint_the_card_never_showed_is_not_removed(self):
+        """Beside a stored list the single endpoint is not drawn, so a
+        list without it says nothing about it."""
+        named = {"id": "n1", "name": "New", "url": "http://new.test:9090",
+                 "model": "m"}
+        self._save({"llm_backends": [named], "llm_roles": {}})
+        self._save({"llm_url": "http://cfg.test:9090", "llm_model": "g"})
+        j = self._save({"llm_backends": [named], "llm_roles": {}}).json()
+        self.assertEqual(j["llm_url"], "http://cfg.test:9090")
+        self._save({"llm_url": "", "llm_backends": [], "llm_roles": {}})
 
     def test_folding_the_legacy_endpoint_keeps_every_task_on_it(self):
         """Before the fold, every task with no route resolves to the

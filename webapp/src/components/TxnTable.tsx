@@ -11,11 +11,14 @@ import { Link, useNavigate } from "react-router";
 import ReceiptPanel from "./ReceiptPanel";
 import SplitPanel from "./SplitPanel";
 import PeoplePanel, { PeopleChip } from "./PeoplePanel";
-import { api, BULK_CHUNK, BULK_MAX, errText, mmdd, money as money$, type Entity, type RowPeople, type Txn, catKey, catLabel, isMovedMoney, promptCategoryName, rowCategoryLabel } from "../api/client";
+import { api, BULK_CHUNK, BULK_MAX, errText, mmdd, money as money$, type Entity, type RowPeople, type Txn, cardPaymentNote, cardPaymentsNote, catKey, catLabel, isMovedMoney, promptCategoryName, rowCategoryLabel } from "../api/client";
 import { invalidateRollups, patchQueries } from "../api/cache";
 import MerchantAvatar from "./MerchantAvatar";
 import { isViewer } from "../role";
 import { spendPickerGroups } from "../moneymath";
+import { PAYEE_CHANGE, PAYEE_CHIP, PAYEE_QUESTION, payeeAnswerable,
+         payeeAsked, payeeCanChange, payeeChoices, payeeConflict, payeeWords,
+         statusAndBody, type PayeeVerdict } from "../payeecheck";
 const money = (v: number | null | undefined) => money$(v, true);  // cents on transaction/recurring surfaces
 
 // ---- day dividers -------------------------------------------------------
@@ -154,6 +157,9 @@ type RowProps = {
   onRetire: (id: string) => void;
   onNoteDone: (id: string, note?: string) => void;
   onPayee: (t: Txn) => void;
+  /** the row's "which payee is this?" is being answered */
+  payeeSaving: boolean;
+  onPayeeAnswer: (t: Txn, verdict: PayeeVerdict) => void;
 };
 
 /** Everything the aggregator knows about the row, plus WHY it has the
@@ -207,11 +213,53 @@ function TxnDetail({ t }: { t: Txn }) {
 }
 
 
+/** The payee question on an opened row, and the answer once given:
+ *  the server's question in the server's names (payeecheck.ts words it,
+ *  the same on the phone). Two buttons while it is asked or after
+ *  "Change"; a read-only member reads the lines and answers nothing. */
+function PayeeQuestion({ check, viewer, saving, onAnswer }: {
+  check: NonNullable<Txn["payee_check"]>; viewer: boolean; saving: boolean;
+  onAnswer: (v: PayeeVerdict) => void;
+}) {
+  const [changing, setChanging] = useState(false);
+  // a new state from the server (answered, or changed under this tab)
+  // closes the picker "Change" opened
+  useEffect(() => { setChanging(false); }, [check.state, check.fp]);
+  const asked = check.state === "ask";
+  return (
+    <div className="note" style={{ display: "block", marginBottom: ".5rem" }}>
+      {asked ? <div style={{ marginBottom: ".25rem" }}>
+        <b>{PAYEE_QUESTION}</b></div> : null}
+      <div>
+        {payeeWords(check)}
+        {!viewer && payeeCanChange(check) && !changing ? (<>
+          {" "}
+          <button type="button" className="linklike"
+                  style={{ background: "none", border: "none",
+                           cursor: "pointer", padding: 0 }}
+                  onClick={() => setChanging(true)}>{PAYEE_CHANGE}</button>
+        </>) : null}
+      </div>
+      {payeeAnswerable(check, changing, viewer) ? (
+        <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap",
+                      marginTop: ".5rem" }}>
+          {payeeChoices(check).map((c) => (
+            <button key={c.verdict} type="button" disabled={saving}
+                    className={asked && c.verdict === "other" ? "pri" : undefined}
+                    onClick={() => onAnswer(c.verdict)}>{c.label}</button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+
 const Row = memo(function Row({ t, viewer, showAccount, picked, armed,
   saving, bizPending, canRetire, retiring, menuOpen, noteOpen, receiptOpen,
   splitOpen, peopleOpen, activeEntities, catGroups, splitCatGroups, knownCats, onArm, onPick, onRecat,
   onMenu, onNote, onReceipt, onSplit, onPeople, onPeopleDone, onBiz, onRetire, onNoteDone,
-  onPayee }: RowProps) {
+  onPayee, payeeSaving, onPayeeAnswer }: RowProps) {
   const xfer = isMovedMoney(t.category, t.amount, t.category_detailed);
   const expandCols = (showAccount ? 6 : 5) + (viewer ? 0 : 1);
   const pills = (<>
@@ -252,6 +300,13 @@ const Row = memo(function Row({ t, viewer, showAccount, picked, armed,
         style={{ marginLeft: 6, cursor: "pointer" }}
         title="say whom this check paid, so it can be categorised"
         onClick={() => onPayee(t)}>who was this to?</button> : null}
+    {/* the bank files this charge under one payee while its own hold, or
+        an earlier answer, says another: asked until someone answers, in
+        the row's detail. Nothing on an answered row. */}
+    {payeeAsked(t.payee_check) ? <button type="button" className="pill a"
+        style={{ marginLeft: 6, cursor: "pointer" }}
+        aria-expanded={menuOpen}
+        onClick={() => onMenu(t.id)}>{PAYEE_CHIP}</button> : null}
     {t.payment_processor ? <span className="pill m" style={{ marginLeft: 6 }}
         title={`paid through ${t.payment_processor}`}>via {t.payment_processor}</span> : null}
     {t.payment_channel === "online" ? <span className="pill m" style={{ marginLeft: 6 }}
@@ -424,6 +479,11 @@ const Row = memo(function Row({ t, viewer, showAccount, picked, armed,
     </tr>
     {menuOpen && (
       <tr className="tr-expand"><td className="c-expand" colSpan={expandCols}>
+        {t.payee_check ? (
+          <PayeeQuestion check={t.payee_check} viewer={viewer}
+                         saving={payeeSaving}
+                         onAnswer={(v) => onPayeeAnswer(t, v)} />
+        ) : null}
         <TxnDetail t={t} />
         <div className="row-actions">
           {!viewer && (
@@ -687,6 +747,8 @@ export default memo(function TxnTable({ rows, showAccount = true,
       const bits = [`${r.applied} updated`];
       if (r.flow) bits.push(`${r.flow} of them were transfers or income and `
         + `now count as spending`);
+      const cards = cardPaymentsNote(r.card_payments);
+      if (cards) bits.push(cards);
       if (r.missing) bits.push(`${r.missing} no longer exist`);
       window.dispatchEvent(new CustomEvent("oiko-toast",
         { detail: bits.join(" · ") }));
@@ -827,7 +889,8 @@ export default memo(function TxnTable({ rows, showAccount = true,
   // point: "Check Paid" and a named person's transfer are not one category,
   // and a single edit must not pin either of them merchant-wide.
   const [scopeAsk, setScopeAsk] = useState<
-    { id: string; category: string; payee: string } | null>(null);
+    { id: string; category: string; payee: string;
+      detailed?: string | null } | null>(null);
 
   // react-query's mutate is identity-stable; depending on it (not the
   // mutation result object, which is new every render) keeps these
@@ -841,12 +904,13 @@ export default memo(function TxnTable({ rows, showAccount = true,
   // can't be read (it is owner-only; a member's write still goes through as
   // it always did) the write proceeds without the warning.
   const [flowAsk, setFlowAsk] = useState<
-    { flow_rows: number; skipped_override: number } | null>(null);
+    { flow_rows: number; skipped_override: number;
+      card_payments: number } | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const applyAll = useCallback(async () => {
     if (!scopeAsk) return;
     const { id, category, payee } = scopeAsk;
-    let flow_rows = 0, skipped_override = 0;
+    let flow_rows = 0, skipped_override = 0, card_payments = 0;
     if (payee) {
       setPreviewing(true);
       try {
@@ -857,6 +921,7 @@ export default memo(function TxnTable({ rows, showAccount = true,
                                                     { family: false });
         flow_rows = p.flow_rows ?? 0;
         skipped_override = p.skipped_override ?? 0;
+        card_payments = p.card_payments ?? 0;
       } catch {
         // advisory off the demo — but on the demo instance a refusal here
         // IS the write guard, and proceeding would only 403 after it
@@ -869,7 +934,10 @@ export default memo(function TxnTable({ rows, showAccount = true,
       }
       finally { setPreviewing(false); }
     }
-    if (flow_rows > 0) { setFlowAsk({ flow_rows, skipped_override }); return; }
+    if (flow_rows > 0 || card_payments > 0) {
+      setFlowAsk({ flow_rows, skipped_override, card_payments });
+      return;
+    }
     recatMutate({ id, category, scope: "all" });
     setScopeAsk(null);
   }, [scopeAsk, recatMutate, demo]);
@@ -920,7 +988,8 @@ export default memo(function TxnTable({ rows, showAccount = true,
       return;
     }
     if (category === "__customcat__") {
-      const name = promptCategoryName();
+      const name = promptCategoryName(qc.getQueryData<{
+        categories?: string[] }>(["categories"])?.categories ?? []);
       if (!name) return;
       category = name;
     }
@@ -931,7 +1000,8 @@ export default memo(function TxnTable({ rows, showAccount = true,
     }
     const row = rowsRef.current.find((r) => r.id === id);
     setFlowAsk(null);
-    setScopeAsk({ id, category, payee: row?.payee || "" });
+    setScopeAsk({ id, category, payee: row?.payee || "",
+                  detailed: row?.category_detailed });
   }, [navigate, equityMutate, recatMutate]);
   const biz = useMutation({
     mutationFn: ({ id, on }: { id: string; on: boolean }) =>
@@ -1000,6 +1070,33 @@ export default memo(function TxnTable({ rows, showAccount = true,
       { detail: errText(e) })));
   }, [patchRows, invalidate]);
 
+  // The payee question answered. The server judges the charge again
+  // under its lock: its answer goes onto the cached row at once, and the
+  // lists and figures refetch (the charge has moved merchants, and its
+  // category may have followed). A charge that changed since this tab
+  // read it comes back 409 with what it is now, which is shown instead.
+  const [payeeSaving, setPayeeSaving] = useState<string | null>(null);
+  const onPayeeAnswer = useCallback((t: Txn, verdict: PayeeVerdict) => {
+    const fp = t.payee_check?.fp;
+    if (!fp) return;
+    setPayeeSaving(t.id);
+    api.payeeAnswer(t.id, verdict, fp).then((r) => {
+      patchRows((x) => x.id === t.id, { payee_check: r.payee_check });
+      invalidate();
+      // the server cleared this charge's alert with the answer: the
+      // Alerts page and the bell's count read the list again
+      qc.invalidateQueries({ queryKey: ["alertsHistory"] });
+    }, (e) => {
+      const refused = payeeConflict(...statusAndBody(e));
+      if (refused) {
+        patchRows((x) => x.id === t.id, { payee_check: refused.check });
+        invalidate();
+      }
+      window.dispatchEvent(new CustomEvent("oiko-toast",
+        { detail: refused ? refused.text : errText(e) }));
+    }).finally(() => setPayeeSaving(null));
+  }, [patchRows, invalidate, qc]);
+
   // The prompt renders UNDER the row it concerns, not above the table: a
   // note pinned to the table top is off screen from row 300 of a long
   // ledger (and on desktop it would slide under the fixed top bar), so
@@ -1016,6 +1113,11 @@ export default memo(function TxnTable({ rows, showAccount = true,
         <div style={{ marginBottom: ".5rem" }}>
           Apply <b>{catLabel(scopeAsk.category)}</b> to…
         </div>
+        {cardPaymentNote(scopeAsk.detailed, scopeAsk.category) && (
+          <div style={{ marginBottom: ".5rem" }}>
+            {cardPaymentNote(scopeAsk.detailed, scopeAsk.category)}
+          </div>
+        )}
         <div style={{ display: "flex", gap: ".5rem", flexWrap: "wrap" }}>
           <button className="pri" onClick={() => {
             recatM.mutate({ id: scopeAsk.id, category: scopeAsk.category,
@@ -1040,12 +1142,18 @@ export default memo(function TxnTable({ rows, showAccount = true,
           // same copy as Bills → "Apply to whole merchant": name the
           // consequence before the write, never after
           <div className="note" style={{ marginTop: ".5rem", display: "block" }}>
-            <div><b>{flowAsk.flow_rows}</b> of these row
-              {flowAsk.flow_rows === 1 ? " is" : "s are"} labelled by your
-              bank as a transfer, income or loan payment and <b>will</b> move
-              too — your merchant rule outranks that label (a Venmo or Zelle
-              payment to a person is a transfer to the bank and whatever you
-              say it is to you). They start counting as spending.</div>
+            {!!flowAsk.flow_rows && (
+              <div><b>{flowAsk.flow_rows}</b> of these row
+                {flowAsk.flow_rows === 1 ? " is" : "s are"} labelled by your
+                bank as a transfer, income or loan payment and <b>will</b> move
+                too — your merchant rule outranks that label (a Venmo or Zelle
+                payment to a person is a transfer to the bank and whatever you
+                say it is to you). They start counting as spending.</div>
+            )}
+            {!!flowAsk.card_payments && (
+              <div style={{ marginTop: flowAsk.flow_rows ? ".3rem" : 0 }}>
+                {cardPaymentsNote(flowAsk.card_payments)}</div>
+            )}
             {!!flowAsk.skipped_override && (
               <div style={{ marginTop: ".3rem" }}>
                 <b>{flowAsk.skipped_override}</b> row
@@ -1187,7 +1295,9 @@ export default memo(function TxnTable({ rows, showAccount = true,
                onMenu={onMenu} onNote={onNote} onReceipt={onReceipt}
                onSplit={onSplit}
                onBiz={onBiz} onRetire={onRetire} onNoteDone={onNoteDone}
-               onPayee={onPayee} />
+               onPayee={onPayee}
+               payeeSaving={payeeSaving === t.id}
+               onPayeeAnswer={onPayeeAnswer} />
           {scopeAsk?.id === t.id && (
             <tr className="tr-expand" data-scope-ask>
               <td className="c-expand"

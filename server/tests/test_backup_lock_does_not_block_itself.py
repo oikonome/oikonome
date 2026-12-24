@@ -24,7 +24,7 @@ class BackupLockTests(unittest.TestCase):
         for fn in ("cmd_restore", "cmd_reset", "cmd_uninstall"):
             i = src.index(fn + "() {")
             self.assertIn("maint_lock", src[i:i + 600], fn)
-        self.assertIn("flock -w", (APP / "scripts/backup.sh").read_text())
+        self.assertIn("maint_acquire ", (APP / "scripts/backup.sh").read_text())
 
     def test_a_held_lock_makes_backup_sh_refuse_instead_of_racing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -116,7 +116,10 @@ class MajorMigrationTakesTheLockTests(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn("still running", r.stderr)
             self.assertNotIn("Migrating", r.stdout)
-            self.assertEqual(log.read_text(), "", "the migration touched "
+            # it looks for a reader that a killed upgrade left, and no more
+            self.assertEqual([x for x in log.read_text().splitlines()
+                              if not x.startswith("ps ")], [],
+                             "the migration touched "
                              "the stack while a backup held the lock")
 
     def test_a_caller_that_holds_the_lock_is_not_waited_on(self):

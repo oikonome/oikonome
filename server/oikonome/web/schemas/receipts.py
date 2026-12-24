@@ -184,8 +184,11 @@ class WaitingReceipts(Shape):
 
 
 class ReceiptSnapped(WaitingReceipts):
-    """POST /api/receipts: the new receipt's id and the waiting list."""
+    """POST /api/receipts: the receipt's id, the charge it is already on when
+    the file was sent before and has met it (null: it waits), and the
+    waiting list."""
     id: str
+    txn_id: str | None
 
 
 class ReceiptMatched(WaitingReceipts):
@@ -205,7 +208,8 @@ class ReceiptMatch(Shape):
 
 
 class ReceiptDetails(Shape):
-    """The total and date a person typed in; a null merchant clears it."""
+    """The total and date a person typed in; a return slip's total is
+    negative; a null merchant clears it."""
     total: float | str
     date: str
     merchant: str | None = None

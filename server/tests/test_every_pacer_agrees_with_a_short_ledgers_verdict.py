@@ -323,15 +323,18 @@ class HeroAgreesWithTheTilesTests(unittest.TestCase):
                 st["variable_budget_paced"],
                 3100.0 * (31 - (TODAY.day - 9) + 1) / 31, 2)
             _s, plain, html = report.build(st)
-            # the month figure names the month (todayview.hero_face)
-            hero = (f"${st['month_remaining_paced']:,.0f} of the month's "
-                    f"${st['variable_budget_paced']:,.0f} left · "
-                    f"{days_left} days left")
+            # the month figure names the month, in the hero's one
+            # sentence (todayview.headline)
+            hero = (f"${st['month_remaining_paced']:,.0f} of this month's "
+                    f"${st['variable_budget_paced']:,.0f} left, "
+                    f"{days_left} days to go.")
             self.assertIn(hero, plain)
+            # the HTML says the same two figures in the hero's one
+            # sentence (todayview.headline)
             flat = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
-            self.assertIn(f"${st['month_remaining_paced']:,.0f} of the "
+            self.assertIn(f"${st['month_remaining_paced']:,.0f} of this "
                           f"month&#39;s ${st['variable_budget_paced']:,.0f} "
-                          "left", flat)
+                          f"left, {days_left} days to go", flat)
         finally:
             conn.close()
 

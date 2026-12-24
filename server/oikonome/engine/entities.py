@@ -332,12 +332,15 @@ def set_status(conn, entity_id: str, status: str) -> dict | None:
     """active | archived. Archiving is the non-destructive 'delete' — the
     entity and its assignments stay, but it goes read-only. archived_at
     tracks when the business was closed and clears on restore, so a
-    restored-then-archived-again entity carries the latest closing date."""
+    restored-then-archived-again entity carries the latest closing date.
+    Archiving one that is already archived (a page loaded before it was
+    closed) keeps the date it has."""
     if status not in ("active", "archived"):
         raise ValueError("status must be active or archived")
     r = conn.execute(
         "UPDATE business_entity SET status = %s, "
-        "archived_at = CASE WHEN %s = 'archived' THEN now() END, "
+        "archived_at = CASE WHEN %s <> 'archived' THEN NULL "
+        "WHEN status = 'archived' THEN archived_at ELSE now() END, "
         "updated_at = now() WHERE id = %s RETURNING *",
         (status, status, entity_id)).fetchone()
     return _row(r) if r else None
@@ -475,7 +478,8 @@ def _is_archived(conn, entity_id) -> bool:
     return bool(r) and r["status"] != "active"
 
 
-def assign_account(conn, account_id: str, entity_id: str | None) -> bool:
+def assign_account(conn, account_id: str, entity_id: str | None,
+                   *, move: bool = True) -> bool:
     """Assign a whole account to an entity (all its transactions become
     business), or None to return it to personal. entity_id (when set) must
     exist — the FK enforces it.
@@ -484,13 +488,17 @@ def assign_account(conn, account_id: str, entity_id: str | None) -> bool:
     elsewhere takes every transaction on it out of the archived books, so
     that is refused (ValueError) the same as assigning into one.
 
+    With `move` false, an account another business holds is refused too:
+    the web door asks for the caller's word before it takes one business's
+    transactions into another's books.
+
     Assigning the household's pinned primary checking into a business also
     drops the pin unless the household combines entities: the forecast
     already ignores a business account there, and a pin left behind makes
     both account editors refuse every later change to the account (they
     re-send the pin, and pinning a business account is refused)."""
     from . import budget
-    with budget.config_txn(conn) as cfg:
+    with budget.account_config_txn(conn) as cfg:
         row = conn.execute(
             "SELECT entity_id FROM accounts WHERE id = %s FOR UPDATE",
             (account_id,)).fetchone()
@@ -500,6 +508,14 @@ def assign_account(conn, account_id: str, entity_id: str | None) -> bool:
         if cur != (str(entity_id) if entity_id else None):
             if _is_archived(conn, cur) or _is_archived(conn, entity_id):
                 raise ValueError(_ARCHIVED)
+            if cur and entity_id and not move:
+                held = conn.execute(
+                    "SELECT name FROM business_entity WHERE id = %s",
+                    (cur,)).fetchone()
+                raise ValueError(
+                    f"that account belongs to "
+                    f"{held['name'] if held else 'another business'}: "
+                    "unassign it there first")
         conn.execute("UPDATE accounts SET entity_id = %s WHERE id = %s",
                      (entity_id, account_id))
         if entity_id and not cfg.get("combine_entities") \

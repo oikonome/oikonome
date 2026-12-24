@@ -90,11 +90,8 @@ class EveryAnswerFailsClosedTests(unittest.TestCase):
         "on_demo_household", "export_exclusions", "machinery_tables",
         "demo_keep_tables", "inventory", "nightly", "audit_noise",
         "mail_kinds", "console_context", "tenant_context", "health",
-        "on_tenant_restored", "accounts_used", "accounts_used_guarded",
+        "accounts_used", "accounts_used_guarded",
         "capacity_message",
-        # a verification stamp is never refused: the person proved their
-        # mailbox, and a broken add-on must not strand them unverified
-        "on_email_verified",
         # only says WHY the cap is 0; the fail-closed cap of 0 already
         # closes every add-a-bank door, and "confirm your email" would be
         # the wrong reason to give
@@ -143,6 +140,10 @@ class EveryAnswerFailsClosedTests(unittest.TestCase):
 
     def test_nothing_is_reported_released_or_archived(self):
         self.assertNotEqual(self.g.on_tenant_delete_scheduled("t"), "n/a")
+        self.assertIn(self.g.on_tenant_restored("t"), ext.RESTORE_UNFINISHED)
+        self.assertIsNone(ext.Gate().require_available("an erasure"))
+        with self.assertRaises(ext.GateUnavailable):
+            self.g.require_available("an erasure")
         with self.assertRaises(ext.GateUnavailable):
             self.g.release_tenant("any-tenant")
         with self.assertRaises(ext.GateUnavailable):

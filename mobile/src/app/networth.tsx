@@ -13,7 +13,7 @@ import Sparkline from "../components/sparkline";
 import { FailedLine, NoAccountsLine, StaleLine, useNoAccounts }
   from "../components/loaded";
 import { Card, H, HelpLink, KV, Skeleton, Note } from "../components/ui";
-import { errText, ManualAsset, PLRow, RingFigures } from "../lib/api";
+import { errText, ManualAsset, RingFigures } from "../lib/api";
 import { SETTINGS_SAVES, saveSettings } from "../lib/cache";
 import { overTimeWindow } from "../lib/networth-pure";
 import { changeWords, DEFAULT_TREND_RANGE, overCaption, signedPct,

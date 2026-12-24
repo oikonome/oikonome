@@ -52,8 +52,8 @@ def create(conn, source: str, account_id: str | None,
     # banks name exports after the full account number, and this record
     # rides /export and the portability archive: keep the last four only,
     # whatever separates the groups ("Visa_4000_…"), as an account's slug
-    # reads them
-    filename = card_number.cut_as_slug_reads(filename)
+    # reads them, and of an SSN or EIN a file is named after
+    filename = card_number.cut_file_name(filename)
     conn.execute(
         "INSERT INTO import_batches (id, source, account_id, filename) "
         "VALUES (%s,%s,%s,%s)", (bid, source, account_id, filename))
@@ -129,8 +129,8 @@ def tag(conn, txns: list, batch_id: str) -> list:
 def recent(conn, limit: int = 10) -> list:
     """The latest batches, each with `annotations`: what a person has since
     attached to this batch's rows — receipts, notes, reimbursement
-    pairings, business tags, a booking to a business with its movement
-    (one each), category overrides (a bare "use automatic" pin too), whose
+    pairings, answers about the payee, business tags, a booking to a
+    business with its movement (one each), category overrides (a bare "use automatic" pin too), whose
     the charge is (its people and the older per-row owner together as
     one), hand splits (one each, however many parts). A rollback hard-deletes
     the rows and everything cascades with them; the confirm has to be
@@ -175,6 +175,8 @@ def recent(conn, limit: int = 10) -> list:
                 + (SELECT count(*) FROM business_txn_class c WHERE c.txn_id = o.id)
                 + (SELECT count(*) FROM manual_categories k
                     WHERE k.transaction_id = o.id)
+                + (SELECT count(*) FROM payee_answers p
+                    WHERE p.txn_id = o.id)
                 + CASE WHEN EXISTS (SELECT 1 FROM transaction_splits s
                                      WHERE s.txn_id = o.id) THEN 1 ELSE 0 END
                 + CASE WHEN o.entity_id IS NOT NULL
@@ -437,7 +439,7 @@ def annotated(conn, ids: list[str]) -> set[str]:
     business tags and classes, a booking to a business or an owner's
     movement naming the row, category overrides (a bare "use automatic"
     pin too), whose the charge is (its people, the older per-row owner),
-    hand splits."""
+    which payee it is, hand splits."""
     if not ids:
         return set()
     return {r["id"] for r in conn.execute(
@@ -464,6 +466,8 @@ def annotated(conn, ids: list[str]) -> set[str]:
                            WHERE c.txn_id = t.id)
                OR EXISTS (SELECT 1 FROM manual_categories k
                            WHERE k.transaction_id = t.id)
+               OR EXISTS (SELECT 1 FROM payee_answers p
+                           WHERE p.txn_id = t.id)
                OR EXISTS (SELECT 1 FROM transaction_splits s
                            WHERE s.txn_id = t.id))""",
         (list(ids),)).fetchall()}

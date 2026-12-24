@@ -205,8 +205,8 @@ class RestoredTransactionAmountTests(unittest.TestCase):
             _Txn("new-acct", dt.date(2026, 5, 31), 7.0, "BAKERY", id="p-2")])
         self.assertEqual([t.id for t in kept], ["p-2"])
         # the id carry and the restored/live merge read the same cells
-        adopt._Absorbed(conn, "new-acct", dt.date(2026, 5, 29),
-                        dt.date(2026, 6, 1), dt.date(2026, 6, 1))
+        adopt._Absorbed(conn, "new-acct", [dt.date(2026, 6, 1)],
+                        dt.date(2026, 6, 1))
         conn.execute(
             "INSERT INTO accounts (id, item_id, name, type, mask) "
             "VALUES ('live-acct','new-item','Checking','depository','9876')")

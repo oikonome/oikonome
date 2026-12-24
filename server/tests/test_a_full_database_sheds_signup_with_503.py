@@ -95,6 +95,39 @@ class FullDatabaseShedsTests(unittest.TestCase):
             "email": "fault-db@example.dev", "password": PW})
         self.assertEqual(r.status_code, 500, r.text)
 
+    def test_a_save_whose_connection_broke_is_not_called_busy(self):
+        """503 promises that nothing was written, and a client keeps what it
+        holds on the strength of it. A connection that broke under a commit
+        cannot promise that."""
+        class Shutdown(psycopg.OperationalError):
+            sqlstate = "57P01"
+
+        for exc in (psycopg.OperationalError(
+                        "consuming input failed: server closed the connection "
+                        "unexpectedly"), Shutdown("terminating connection")):
+            with self.subTest(exc=str(exc)):
+                self._refuse_connect(exc)
+                r = self.client.post("/api/signup", data={
+                    "email": "lost-db@example.dev", "password": PW})
+                self.assertEqual(r.status_code, 504, r.text)
+                self.assertIn("check whether", r.json()["detail"])
+
+    def test_a_connection_that_was_never_made_is_busy(self):
+        for text in ("connection failed: connection refused",
+                     "connection is bad: no such file",
+                     "failed to resolve host 'postgres'"):
+            with self.subTest(text=text):
+                self._refuse_connect(psycopg.OperationalError(text))
+                r = self.client.post("/api/signup", data={
+                    "email": "no-db@example.dev", "password": PW})
+                self.assertEqual(r.status_code, 503, r.text)
+
+    def test_a_read_whose_connection_broke_is_only_busy(self):
+        self._refuse_connect(psycopg.OperationalError(
+            "consuming input failed: server closed the connection"))
+        r = self.client.get("/verify-email?token=whatever")
+        self.assertEqual(r.status_code, 503, r.text)
+
     def test_admin_connect_bounds_its_wait(self):
         with mock.patch.object(tenancy.psycopg, "connect") as connect:
             tenancy.admin_connect("postgresql://x@localhost/db")

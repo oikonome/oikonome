@@ -7,7 +7,9 @@
   <p style="margin-top:0">Put the account back on <b>{{ old_email }}</b>? Its sign-in
     email is now <b>{{ shown }}</b>.</p>
   <p class="sub">This signs every browser and device out and sends a password reset to
-    {{ old_email }}. Nothing else about the account changes.</p>
+    {{ old_email }}. It also cancels the account's pending invitations,{% if removes_members %} removes members
+    who joined through its invitations since the change was asked for,{% endif %} ends script tokens and support
+    access, and pauses webhooks.</p>
   <form method="post" action="/account/email-revert">
     <input type="hidden" name="token" value="{{ token }}">
     <button class="pri">Put it back</button>

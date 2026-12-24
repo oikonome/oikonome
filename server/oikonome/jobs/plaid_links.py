@@ -697,6 +697,19 @@ def apply_account_selection(conn, client, token, item_id: str) -> None:
         _links.set_shadow_scope(conn)
 
 
+def _clear_answered_warning(conn, item_id: str) -> None:
+    """The person signed in again, so a warning that the consent expires or
+    is about to end has been answered. Plaid sends it once and no sync
+    clears it, so a re-auth it reports with a public token would leave the
+    bank asking for the sign-in it just had. The new-accounts prompt is not
+    a sign-in's to answer (_finish_checklist_session)."""
+    conn.execute(
+        "UPDATE items SET webhook_status = NULL, webhook_status_at = NULL "
+        "WHERE id=%s AND webhook_status IN ('pending_expiration', "
+        "'pending_disconnect') AND COALESCE(status,'') != 'archived'",
+        (item_id,))
+
+
 def _finish_checklist_session(conn, sess: dict, client) -> None:
     """A shared-accounts session Plaid answered with a public token: the same
     finish the update path gives it. The session could have shared the
@@ -1058,6 +1071,8 @@ def _finished(sess, names, err, several, pending, add_results, settled,
         == sess["item_id"] for _, r in add_results)
     if own:
         reply["kind"] = "update"
+        if refuse is None:
+            _clear_answered_warning(conn, sess["item_id"])
         if sess.get("manage_accounts") and refuse is None:
             _finish_checklist_session(conn, sess, client)
     if pending:
@@ -1144,6 +1159,34 @@ def exited(sess: dict, link_token: str, sessions: list,
     return mark_done(sess, link_token,
                      {"done": True, "kind": "exited",
                       "institution": sess.get("institution")})
+
+
+def update_finished(sess: dict, sessions: list,
+                    now: float | None = None) -> bool | None:
+    """Whether the person FINISHED an update session Plaid stamped
+    finished: True, or False when they left Link without finishing (the
+    stamp is put on both). None while Plaid has not said which: its word
+    can lag the stamp by a beat, so it is waited for EXIT_GRACE_S, and one
+    that never comes is not a success.
+
+    The word is what Link's own callbacks would have carried: a result or
+    the HANDOFF event for a finish, `exit` or the EXIT event for leaving.
+    A link opened twice was finished if either window was."""
+    ended = False
+    for s in sessions:
+        names = {ev.get("event_name") for ev in s.get("events") or []
+                 if isinstance(ev, dict)}
+        if s.get("on_success") or "HANDOFF" in names \
+                or (s.get("results") or {}).get("item_add_results"):
+            return True
+        if s.get("exit") or s.get("on_exit") or "EXIT" in names:
+            ended = True
+    if ended:
+        return False
+    now = now if now is not None else time.time()
+    if now - sess.setdefault("finished_empty_at", now) <= EXIT_GRACE_S:
+        return None
+    return False
 
 
 def hand_back_open_sessions(tenant_id, transport=None) -> dict:

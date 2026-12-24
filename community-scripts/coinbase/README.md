@@ -78,7 +78,7 @@ through the **container-exec door** using the app's own
    |----------|---------|---------|
    | `OIKONOME_COINBASE_KEYS` | `~/.config/oikonome-scripts/coinbase` | key-file directory |
    | `OIKONOME_COINBASE_STATE` | `~/.local/state/oikonome-scripts/coinbase/payload.json` | pull→push handoff file |
-   | `OIKONOME_APP_CONTAINER` | `oikonome-app-1` | app container (podman-compose names it `oikonome_app_1`) |
+   | `OIKONOME_APP_CONTAINER` | `oikonome-8042_app_1` (podman), `oikonome-8042-app-1` (docker), or `oikonome-app-1` of a stack started by hand if that is the one running; names joined with `-` and with `_` are both found under either engine | app container. The first part is `COMPOSE_PROJECT_NAME` in the install's `docker/.env` (`oikonome-<port>`), so set this for an install on another port |
    | `OIKONOME_CONTAINER_ENGINE` | `podman` | or `docker` |
    | `OIKONOME_TENANT_ID` | — | only needed with >1 active tenant |
 
@@ -117,8 +117,11 @@ systemctl --user enable --now oikonome-coinbase.timer
 - Coinbase accounts land **budget-excluded**: `type=investment`,
   `subtype=crypto`, every transaction `TRANSFER_IN/OUT` — crypto never
   touches spend math. Net worth comes from the account balance (wallet
-  quantities × spot price, computed at pull time).
-- The balance computation is **all-or-nothing**: if any held coin has no
+  quantities × spot price, computed at pull time). Cash in another
+  currency than the dollar is converted at its spot rate.
+- The payload file holds your whole transaction history and stays on disk
+  between runs, readable by you alone.
+- The balance computation is **all-or-nothing**: if anything held has no
   `/v2/prices/<code>-USD/spot` quote, the pull fails rather than publish
   a partial total.
 - Unlike the native connector, this script does **not** maintain the

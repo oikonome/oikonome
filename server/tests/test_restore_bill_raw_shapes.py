@@ -42,6 +42,15 @@ class CleanBillRawTests(unittest.TestCase):
             self.assertEqual(restore.clean_bill_raw(bad), {})
             self.assertEqual(restore._raw_dict(bad), {})
 
+    def test_a_kind_that_is_not_text_is_dropped(self):
+        """The clients print a bill's kind; an object there takes the whole
+        screen down."""
+        got = restore.clean_bill_raw({"bill_type": {"a": 1},
+                                      "source": ["manual"], "memo": "m"})
+        self.assertEqual(got, {"memo": "m"})
+        kept = {"bill_type": "envelope", "source": "manual"}
+        self.assertEqual(restore.clean_bill_raw(dict(kept)), kept)
+
     def test_a_malformed_owner_list_lands_owned_by_nobody(self):
         """A row with no owner list is owned by its latest import batch, so
         dropping a malformed list would hand the row to that batch and let

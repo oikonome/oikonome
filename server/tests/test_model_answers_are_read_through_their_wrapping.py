@@ -132,7 +132,7 @@ class ReceiptParse(unittest.TestCase):
         self.assertEqual(out["status"], "failed")
         self.assertEqual(row["status"], "failed")
         self.assertEqual(row["error"], receipts.PROSE_ERROR)
-        self.assertIn("Settings → AI", row["error"])
+        self.assertIn("Settings → Advanced → AI", row["error"])
         for rec in logs.records:
             if secret in rec.getMessage():
                 self.assertEqual(rec.levelno, logging.DEBUG)

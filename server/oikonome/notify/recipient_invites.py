@@ -378,25 +378,19 @@ def resend(tenant_id, email: str, *, invited_by=None,
     return {"sent": False, "reason": reason}
 
 
-def _delivery_check_body(inviter: str | None) -> tuple[str, str]:
-    import html as _html
+def _delivery_check_message(inviter: str | None):
+    from . import mailkit
     who = inviter or "A household"
-    plain = (
-        f"{who} asked Oikonome to check that mail reaches this address.\n\n"
-        f"You agreed to receive their daily summary, and recent messages "
-        f"to you did not arrive, so it was paused. This message arriving "
-        f"means it can start again. There is nothing to do.\n\n"
-        f"To stop receiving the summary, ask them to remove you.\n")
-    w = _html.escape(who)
-    htm = (
-        f"<p><b>{w}</b> asked Oikonome to check that mail reaches this "
-        f"address.</p>"
-        f"<p>You agreed to receive their daily summary, and recent messages "
-        f"to you did not arrive, so it was paused. This message arriving "
-        f"means it can start again. There is nothing to do.</p>"
-        f"<p style=\"color:#666\">To stop receiving the summary, ask them to "
-        f"remove you.</p>")
-    return plain, htm
+    return mailkit.Message(
+        heading="Checking that mail reaches you",
+        paragraphs=[
+            [mailkit.bold(who), " asked Oikonome to check that mail "
+             "reaches this address."],
+            "You agreed to receive their daily summary, and recent "
+            "messages to you did not arrive, so it was paused. This "
+            "message arriving means it can start again. There is nothing "
+            "to do."],
+        not_you="To stop receiving the summary, ask them to remove you.")
 
 
 def _send_delivery_check(tenant_id, email: str, inviter) -> dict:
@@ -415,8 +409,8 @@ def _send_delivery_check(tenant_id, email: str, inviter) -> dict:
     one an operator or the provider decided on). A complaint is never
     cleared, including one that arrived after resend() first looked."""
     from ..web import report, spamdefense
-    from ..web.app import _tenant_smtp, smtp_unresolved
-    from . import delivery
+    from ..web.app import _household_cfg, _tenant_smtp, smtp_unresolved
+    from . import delivery, mailkit, mailstyle
     if spamdefense.recipient_blocked(email):
         return {"sent": False, "reason": "blocked"}
     smtp = _tenant_smtp(tenant_id)
@@ -438,12 +432,17 @@ def _send_delivery_check(tenant_id, email: str, inviter) -> dict:
         # the row now says what the provider says; the send path's own
         # clear on success then has nothing left to lift upstream
         delivery.mark_reactivated(email)
-    plain, htm = _delivery_check_body(inviter)
+    # the household's designed face, or text alone when this address
+    # asked for it there
+    cfg = _household_cfg(tenant_id)
+    plain, htm = mailkit.render(_delivery_check_message(inviter),
+                                mailstyle.theme_face(cfg))
     subject = (f"{inviter} is checking that their Oikonome summary reaches "
                f"you" if inviter else
                "Checking that your Oikonome summary reaches you")
     try:
-        res = report.send_each(subject, plain, htm, [email], smtp=smtp)
+        res = report.send_each(subject, plain, htm, [email], smtp=smtp,
+                               cfg=cfg)
     except Exception:                                    # noqa: BLE001
         log.exception("delivery check to %s failed", email)
         res = None

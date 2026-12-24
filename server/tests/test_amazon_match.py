@@ -200,6 +200,17 @@ class AmazonItemSearchTests(unittest.TestCase):
         self.assertEqual(az, {"count": 2, "sum": 82.5, "unpriced": 0})
         self.assertIn(t1, [r["id"] for r in rows])
 
+    def test_a_price_too_long_to_be_one_counts_as_unpriced(self):
+        from oikonome.web import data
+        self._matched_order("o1", 55.0, [
+            {"title": "Zebra Lamp", "price": "9" * 400},
+            {"title": "Zebra Lamp Shade", "price": "9" * 140_000},
+            {"title": "Zebra Lamp Cord", "price": "0." + "1" * 20_000},
+            {"title": "Zebra Lamp Bulb", "price": 19.990000000000002}])
+        _, _, _, az, _, _hits = data.search_transactions(self.conn,
+                                                         "zebra lamp")
+        self.assertEqual(az, {"count": 4, "sum": 19.99, "unpriced": 3})
+
     def test_priceless_items_are_counted_but_flagged(self):
         """An item with no (or unparsable) price is IN the count but cannot
         be in the sum — the result must say how many, or '$40 on 2 items'

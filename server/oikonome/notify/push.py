@@ -41,6 +41,19 @@ PUSH_HOST_SUFFIXES = (
 )
 
 
+def _log_undelivered(endpoint: str, e: Exception, code=None) -> None:
+    """Say a push did not go out, naming the push service and the error's
+    kind. The endpoint's path is what lets anyone holding it address that
+    browser, and the errors of the libraries underneath quote it (requests
+    prints the URL it could not reach), so their text goes to DEBUG only,
+    marked to stay out of the support bundle."""
+    from urllib.parse import urlsplit
+    log.warning("push delivery to %s failed (%s)", urlsplit(endpoint).hostname,
+                f"{type(e).__name__}, {code}" if code else type(e).__name__)
+    log.debug("push delivery failure detail: %s", e,
+              extra={"no_capture": True})
+
+
 def endpoint_allowed(endpoint) -> bool:
     """Is this a push endpoint on an allowlisted host — read the same way
     by every parser that will touch it?
@@ -346,10 +359,10 @@ def send_tenant(conn, tenant_id: str, title: str, body: str,
             else:
                 # a 5xx or a 429 is the push service's passing trouble;
                 # the subscription is tried again next time
-                log.warning("push delivery failed (%s): %s", code, e)
+                _log_undelivered(s["endpoint"], e, code)
         except requests.RequestException as e:
             # the network or the push service, not the subscription
-            log.warning("push delivery failed: %s", e)
+            _log_undelivered(s["endpoint"], e)
         except Exception as e:                   # noqa: BLE001
             # A failure inside this process — decoding the keys, the
             # encryption — retires the row when its keys are unusable: it
@@ -358,7 +371,7 @@ def send_tenant(conn, tenant_id: str, title: str, body: str,
             if not keys_usable(s["p256dh"], s["auth"]):
                 gone.append(s["id"])
             else:
-                log.warning("push delivery failed: %s", e)
+                _log_undelivered(s["endpoint"], e)
     if gone:
         try:
             with db_handle(conn, connect) as c:

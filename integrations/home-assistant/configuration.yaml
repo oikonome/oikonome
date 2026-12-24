@@ -1,5 +1,6 @@
 # Oikonome → Home Assistant. Replace money.example.lan and oik_… — the
-# token is an INTEGRATION token (read scope) from Settings → Integrations.
+# token is an INTEGRATION token (read scope) from Settings → Advanced →
+# Integration tokens.
 
 rest:
   - resource: https://money.example.lan/api/integrations/summary

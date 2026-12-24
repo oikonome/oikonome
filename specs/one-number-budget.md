@@ -62,8 +62,11 @@ fields are unchanged.
 
 A paycheck still due, or late inside the grace, is counted at the size
 of the series' regular check (`budget.regular_check_amount`): its latest
-deposit less any bonus that deposit carried, as the cash forecast tells a
-bonus from a check (`forecast.check_overages`). A household paid $2,000
+deposit less any bonus that deposit carried (`forecast.next_check_overages`:
+the cash forecast's rule for telling a bonus from a check, without its
+steadiness test — a strong month in a varying series is still not the
+size of the next check, even where the forecast will not project it as a
+bonus). A household paid $2,000
 every other week whose first check of the month came with a $900 bonus
 has $2,900 in and one $2,000 check still due: $4,900, not $5,800. Two
 checks in a row at a new pay are a raise, and the next one is expected

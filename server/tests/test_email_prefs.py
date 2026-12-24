@@ -254,6 +254,13 @@ class DoorTests(unittest.TestCase):
                          [self.owner_email]["alerts"])
 
     def test_two_boxes_changed_from_two_copies_both_land(self):
+        # a switch belongs to an address on the household's mail
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            with budget.config_txn(conn) as cfg:
+                cfg["email_recipients"] = ["a@example.dev", "b@example.dev"]
+        finally:
+            conn.close()
         self._set(self.owner, "a@example.dev", "daily", False)
         self._set(self.owner, "b@example.dev", "daily", False)
         self.assertEqual(self._stored(),

@@ -173,5 +173,94 @@ class AnUnreadableNativeAmountIsSkipped(unittest.TestCase):
             reporting._unarrived_withdrawals(self.conn, self.today))
 
 
+class ARecordThatNeverWentThroughMovesNoMoney(unittest.TestCase):
+    """Coinbase lists a failed, canceled or expired deposit, trade or
+    withdrawal beside the real ones, for good, with its full amount. None
+    of them moved a dollar or a coin."""
+
+    DEAD = ("failed", "canceled", "expired")
+
+    def setUp(self):
+        self.conn = make_db()
+        self.addCleanup(self.conn.close)
+        write_config(self.conn)
+        x = self.conn.execute
+        x("INSERT INTO items (id, aggregator, institution_name, access_token)"
+          " VALUES ('cb','coinbase','Coinbase','t')")
+        x("INSERT INTO accounts (id,item_id,name,type,subtype,balance_current)"
+          " VALUES ('wal','cb','Invented Wallet','investment','crypto',900)")
+        self.today = reporting._household_today(self.conn)
+
+    def _store(self, day, raw, status="completed"):
+        n = self.conn.execute(
+            "SELECT count(*) AS n FROM transactions").fetchone()["n"]
+        self.conn.execute(
+            """INSERT INTO transactions (id, account_id, date, amount, name,
+                                         raw, pending, removed)
+               VALUES (%s,'wal',%s,%s,'row',%s,%s,0)""",
+            (f"coinbase:{n}", day, -float(raw["native_amount"]["amount"]),
+             jsonb({**raw, "status": status}),
+             0 if status == "completed" else 1))
+
+    def test_a_deposit_that_failed_and_was_retried_is_cash_in_once(self):
+        for status in self.DEAD:
+            self._store(self.today, _leg("fiat_deposit", 700, coin=False),
+                        status)
+            self._store(self.today, _leg("sell", -200), status)
+        self._store(self.today, _leg("fiat_deposit", 700, coin=False))
+        (row,) = reporting._coinbase_pl(self.conn)
+        self.assertEqual((row["cash_in"], row["cash_out"], row["pl"]),
+                         (700.0, 0.0, 200.0))
+
+    def test_a_withdrawal_that_failed_is_not_awaited_at_the_bank(self):
+        for status in self.DEAD:
+            self._store(self.today, _leg("fiat_withdrawal", -350, coin=False),
+                        status)
+        self.assertIsNone(
+            reporting._unarrived_withdrawals(self.conn, self.today))
+        self._store(self.today, _leg("fiat_withdrawal", -150, coin=False))
+        self.assertTrue(reporting._unarrived_withdrawals(
+            self.conn, self.today).startswith("$150 withdrawn"))
+
+    def test_the_trend_walks_no_coins_of_a_record_that_failed(self):
+        today = dt.date(2026, 9, 15)
+        self.conn.execute(
+            "INSERT INTO crypto_holdings (account_id, currency, quantity, "
+            "native_usd) VALUES ('wal','BTC',0.03,900)")
+        coin = {"type": "send",
+                "amount": {"amount": "0.03", "currency": "BTC"},
+                "native_amount": {"amount": "900.00", "currency": "USD"}}
+        self._store(dt.date(2026, 2, 3), coin)
+        for status in self.DEAD:
+            self._store(dt.date(2026, 6, 3), coin, status)
+            self._store(dt.date(2026, 6, 4), {
+                "type": "fiat_deposit",
+                "amount": {"amount": "15000.00", "currency": "USD"},
+                "native_amount": {"amount": "15000.00",
+                                  "currency": "USD"}}, status)
+        cash = sum(-r["b"] if r["type"] == "credit" else r["b"]
+                   for r in self.conn.execute(
+                       "SELECT type, balance_current AS b FROM accounts "
+                       "WHERE id <> 'wal'").fetchall())
+        got = {round(v - cash, 2) for _m, v in reporting._reconstruct_trend(
+            self.conn, cash + 900, today=today)}
+        self.assertEqual(got, {900.0})
+
+    def test_a_record_with_a_damaged_type_or_trade_id_never_fails_the_page(
+            self):
+        native = {"native_amount": {"amount": "5.00", "currency": "USD"}}
+        self._store(self.today, _leg("fiat_deposit", 700, coin=False))
+        for raw in ({"type": ["buy"]}, {"type": {"a": 1}}):
+            self._store(self.today, {**raw, **native})
+        self._store(self.today, _leg("fiat_deposit", 30, coin=False),
+                    ["failed"])
+        for trade in (["x"], {"x": 1}):
+            self._store(self.today, {"type": "buy", "buy": {"id": trade},
+                                     **native})
+        (row,) = reporting._coinbase_pl(self.conn)
+        # a buy with no usable trade id is a row on its own
+        self.assertEqual((row["cash_in"], row["cash_out"]), (740.0, 0.0))
+
+
 if __name__ == "__main__":
     unittest.main()

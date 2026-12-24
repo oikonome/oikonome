@@ -827,6 +827,10 @@ def propose(cands: list[dict], cities: list[str],
 
 # ---- loaders ---------------------------------------------------------------
 
+# A row a person pinned to another payee (merchant_sql.PINNED) is never one
+# of a merchant's rows here: its bank line and its raw entity are the payee
+# the person overruled, and read as evidence they would argue for merging
+# the two.
 _ROWS_SQL = f"""
     SELECT {{key}} AS key, t.merchant_id::text AS merchant_id,
            {merchant_sql.RAW_KEY} AS raw_key,
@@ -837,6 +841,7 @@ _ROWS_SQL = f"""
       FROM transactions t
      WHERE t.removed = 0 AND t.amount > 0
        AND {merchant_sql.RAW_KEY} IS NOT NULL
+       AND {merchant_sql.NOT_PINNED}
 """
 
 
@@ -924,7 +929,9 @@ def _live_names(conn) -> list[dict]:
                            WHERE t.merchant_id = m.id AND t.removed = 0
                              AND t.amount > 0
                              AND """ + merchant_sql.RAW_KEY + """
-                                 IS NOT NULL)""").fetchall()
+                                 IS NOT NULL
+                             AND """ + merchant_sql.NOT_PINNED + """)"""
+    ).fetchall()
 
 
 def _neighbourhood(names: list[dict], ids: set[str]) -> list[str]:
@@ -1146,6 +1153,19 @@ def run(conn, *, limit: int = 25, only_ids: list[str] | None = None) -> dict:
     # decided pair is never touched. The offer keeps `turned`, so an
     # approve that does not name the survivor it was shown is refused
     # rather than carried out the other way round (decide).
+    #
+    # An offer an approval moved onto the survivor keeps the id a client
+    # may be holding (decide), so a pair is looked up by its two merchants
+    # and its id is only what a new row is given.
+    stored = {frozenset((r["f"], r["i"])): r["id"] for r in conn.execute(
+        "SELECT id, from_merchant_id::text AS f, into_merchant_id::text AS i"
+        "  FROM merchant_merge_proposals"
+        " ORDER BY (status = 'pending'), created_at, id").fetchall()}
+
+    def _id_of(p):
+        a, b = str(p["from"]["id"]), str(p["into"]["id"])
+        return stored.get(frozenset((a, b)), _sig(a, b))
+
     for p in props:
         stats["turned"] = stats.get("turned", 0) + conn.execute(
             """UPDATE merchant_merge_proposals
@@ -1153,8 +1173,7 @@ def run(conn, *, limit: int = 25, only_ids: list[str] | None = None) -> dict:
                       evidence = %s::jsonb || '{"turned": true}'::jsonb
                 WHERE id = %s AND status = 'pending'
                   AND from_merchant_id = %s AND into_merchant_id = %s""",
-            (p["from"]["id"], p["into"]["id"], _stored(p),
-             _sig(p["from"]["id"], p["into"]["id"]),
+            (p["from"]["id"], p["into"]["id"], _stored(p), _id_of(p),
              p["into"]["id"], p["from"]["id"])).rowcount
     for p in props[:limit]:
         cur = conn.execute(
@@ -1162,8 +1181,7 @@ def run(conn, *, limit: int = 25, only_ids: list[str] | None = None) -> dict:
                    (id, from_merchant_id, into_merchant_id, evidence, status)
                VALUES (%s, %s, %s, %s, 'pending')
                ON CONFLICT (tenant_id, id) DO NOTHING""",
-            (_sig(p["from"]["id"], p["into"]["id"]), p["from"]["id"],
-             p["into"]["id"], _stored(p)))
+            (_id_of(p), p["from"]["id"], p["into"]["id"], _stored(p)))
         stats["inserted"] += cur.rowcount
     return stats
 
@@ -1583,8 +1601,25 @@ def decide(conn, pid: str, action: str, *, bulk: bool = False,
             return {"error": "unknown or already-decided proposal",
                     "conflict": bulk}
         if action == "reject":
-            conn.execute("UPDATE merchant_merge_proposals SET status='rejected', "
-                         "decided_at=now() WHERE id=%s", (pid,))
+            # The no is about the two merchants, not this row. An offer an
+            # earlier approval moved here still has the id of the pair it
+            # was made for, so the answer is written under this pair's own
+            # id too, and onto any other offer of the same two.
+            pair = [p["from_merchant_id"], p["into_merchant_id"]]
+            conn.execute(
+                "UPDATE merchant_merge_proposals SET status='rejected', "
+                "decided_at=now() WHERE id=%s OR (status='pending' AND "
+                "from_merchant_id = ANY(%s) AND into_merchant_id = ANY(%s))",
+                (pid, pair, pair))
+            conn.execute(
+                "INSERT INTO merchant_merge_proposals (id, from_merchant_id,"
+                " into_merchant_id, evidence, status, created_at, decided_at)"
+                " SELECT %s, from_merchant_id, into_merchant_id, evidence,"
+                "        'rejected', created_at, now()"
+                "   FROM merchant_merge_proposals WHERE id=%s"
+                " ON CONFLICT (tenant_id, id) DO UPDATE"
+                "    SET status='rejected', decided_at=now()",
+                (_sig(*map(str, pair)), pid))
             # rejecting the last offer empties the queue as surely as a merge
             settle_alert(conn)
             return {"rejected": pid}
@@ -1659,6 +1694,10 @@ def decide(conn, pid: str, action: str, *, bulk: bool = False,
             merchant_dedup.rename(conn, into, brand)
             into = brand
         moved = merchant_dedup.rename(conn, frm, into)
+        if not moved["raws"]:
+            # the bank gave its last charges another name just now
+            return {"error": "this pair changed since it was listed — "
+                             "check it again", "conflict": True}
         conn.execute("UPDATE merchant_merge_proposals SET status='approved', "
                      "decided_at=now() WHERE id=%s", (pid,))
         # the survivor's row may have been folded into another (a rename
@@ -1713,6 +1752,18 @@ def decide(conn, pid: str, action: str, *, bulk: bool = False,
             "UPDATE merchant_merge_proposals SET status='stale', "
             "decided_at=now() WHERE status='pending' "
             "AND from_merchant_id = into_merchant_id")
+        # nor has one that now names two merchants already told apart
+        conn.execute(
+            "UPDATE merchant_merge_proposals p SET status='stale', "
+            "decided_at=now() WHERE p.status='pending' "
+            "AND %s IN (p.from_merchant_id::text, p.into_merchant_id::text) "
+            "AND EXISTS (SELECT 1 FROM merchant_merge_proposals r "
+            "             WHERE r.status='rejected' "
+            "               AND r.from_merchant_id IN (p.from_merchant_id, "
+            "                                          p.into_merchant_id) "
+            "               AND r.into_merchant_id IN (p.from_merchant_id, "
+            "                                          p.into_merchant_id))",
+            (str(survivor),))
         # now that the offer is decided the queue may be empty
         settle_alert(conn)
         return {"approved": pid, "from": frm, "into": into, **moved}

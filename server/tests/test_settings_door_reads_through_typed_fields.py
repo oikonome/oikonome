@@ -46,6 +46,7 @@ STORED = object()     # stands for "the section as the page read it"
 # literal key missing here
 KEYS = """
 password totp_code recovery_code llm_backends smtp_host llm_url list_versions
+only_if_plan_unsaved only_if_budget_unset only_if_recipients_remain
 food_monthly other_monthly budgeted_income_monthly dynamic_variable_budget
 plaid_enrich_cap wizard_done wizard_steps biz_wizard_steps ret_wizard_steps
 ret_wizard_answers ret_wizard_ssage ret_wizard_roth_mo ret_answers_v email_schedule

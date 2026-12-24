@@ -23,7 +23,7 @@ class MerchantDrillKeepsItsWindow(unittest.TestCase):
         self.assertIn('sp.get("window")', web)
         self.assertIn('RANGES.includes(linked) ? linked : "all"', web)
         mob = (_MOB / "app" / "bill-history.tsx").read_text()
-        self.assertIn("window: linked", mob)
+        self.assertIn("const linked = routeText(sp.window)", mob)
         self.assertIn('? linked as TrendRange : "all"', mob)
 
 

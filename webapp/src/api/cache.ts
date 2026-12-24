@@ -163,12 +163,30 @@ export function saveSettings(
  *  rest of the change, and the notify card refetches so it shows the pause
  *  instead of a stale "verified". Empty when nothing was paused. */
 export function smsPauseNote(
-  qc: QueryClient, r: { sms_number_needs_verify?: boolean } | null | undefined,
+  qc: QueryClient, r: {
+    sms_number_needs_verify?: boolean;
+    email_change_withdrawn?: string | null } | null | undefined,
 ): string {
-  if (!r?.sms_number_needs_verify) return "";
+  const ended = emailWithdrawnNote(qc, r);
+  if (!r?.sms_number_needs_verify) return ended;
   qc.invalidateQueries({ queryKey: ["notify"] });
   return " Texts to the household's number are paused until you confirm "
-    + "it again (Settings → Daily email).";
+    + "it again (Settings → Notifications → Text messages)." + ended;
+}
+
+/** The same change also ends a sign-in email change still waiting for its
+ *  new mailbox — even one the person asked for a minute ago, when the app
+ *  then demanded the second factor. The mailed link is dead, so the
+ *  message says to ask again, and the email card drops its pending line. */
+function emailWithdrawnNote(
+  qc: QueryClient, r: { email_change_withdrawn?: string | null }
+    | null | undefined,
+): string {
+  if (!r?.email_change_withdrawn) return "";
+  qc.invalidateQueries({ queryKey: ["me"] });
+  return ` The sign-in email change to ${r.email_change_withdrawn} was `
+    + "withdrawn, so the link mailed there no longer works. Ask for it "
+    + "again in Settings.";
 }
 
 /** A credential rotation (password, login address, a first second factor)

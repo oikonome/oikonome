@@ -7,6 +7,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router";
+import { savedPercent } from "../bizmath";
 import { failLine, failureStatus, parseMoneyDraft, rebaseFields, rebaseKeyed }
   from "../moneymath";
 import { FailedLine, NoAccountsLine, useNoAccounts } from "../components/Loaded";
@@ -55,15 +56,16 @@ export const span = (months: number | null) => {
   return parts.join(" ");
 };
 
-function Fld({ label, value, step = "1", w = "6rem", ph, onChange }: {
-  label: string; value: number | string; step?: string; w?: string;
+// a text box: a number box reads "1,000" as empty in some browsers
+function Fld({ label, value, w = "6rem", ph, onChange }: {
+  label: string; value: number | string; w?: string;
   ph?: string; onChange: (v: string) => void;
 }) {
   return (
     <label style={{ display: "flex", flexDirection: "column", fontSize: 12,
                     color: "var(--mut)", gap: ".15rem" }}>
       {label}
-      <input type="number" value={value} step={step} min="0" placeholder={ph}
+      <input inputMode="decimal" value={value} placeholder={ph}
              style={{ width: w }} onChange={(e) => onChange(e.target.value)} />
     </label>
   );
@@ -115,6 +117,8 @@ export default function Debt() {
                             mine: Draft; base: Draft }) => {
       const fresh: WithOverrides = await api.debtPlan();
       const plan = rebaseFields(v.plan, v.planBase, fresh.saved);
+      const nameOf = (id: string) =>
+        fresh.debts.find((x) => x.id === id)?.name ?? "Debt";
       const debts = rebaseKeyed(v.mine, v.base, draftOf(fresh.debts));
       return api.debtPlanSave({
         method: plan.method, extra_monthly: plan.extra_monthly,
@@ -122,7 +126,8 @@ export default function Debt() {
         // of one off it (paid to zero, excluded) rides along untouched, or
         // this save would erase it
         debts: { ...keptOverrides(fresh.overrides, debts), ...Object.fromEntries(Object.entries(debts).map(([id, x]) => [id, {
-          apr: x.apr === "" ? null : x.apr,
+          // refused here by the debt's name; blank is "back to the default"
+          apr: savedPercent(x.apr, `${nameOf(id)} APR`),
           min_payment: x.min_payment === "" ? null : x.min_payment,
           skip: x.skip,
         }])) },
@@ -183,6 +188,12 @@ export default function Debt() {
   // debts walked at a linked bill's pace rather than their minimum
   const byBill = live.filter((d) => d.payment_source === "bills");
   const extraStr = extra ?? String(r.extra_monthly);
+  // a typed "1,000" compares equal to the stored 1000 and "12,50" reads
+  // as twelve-fifty, as the server reads it; text that is not a number
+  // goes out as typed so the server's refusal names it
+  const extraN = extraStr.replace(/[$\s]/g, "") === "" ? 0
+    : parseMoneyDraft(extraStr) ?? NaN;
+  const extraSent = Number.isFinite(extraN) ? String(extraN) : extraStr;
   const d = draft ?? draftOf(r.debts);
   const unsaved = method !== r.saved.method || r.extra_monthly !== r.saved.extra_monthly
     || draft !== null;
@@ -192,18 +203,13 @@ export default function Debt() {
 
   const recalc = (e: React.FormEvent) => {
     e.preventDefault();
-    setParams({ method, extra: extraStr === "" ? "0" : extraStr });
+    setParams({ method, extra: extraSent });
   };
-  const pick = (m: DebtMethod) => setParams({ method: m, extra: extraStr === "" ? "0" : extraStr });
+  const pick = (m: DebtMethod) => setParams({ method: m, extra: extraSent });
   const setRow = (id: string, patch: Partial<Draft[string]>) => {
     if (draft === null) setOpened(d);
     setDraft({ ...d, [id]: { ...d[id], ...patch } });
   };
-  // a typed "1,000" compares equal to the stored 1000 and "12,50" reads
-  // as twelve-fifty, as the server reads it; text that is not a number
-  // goes out as typed so the server's refusal names it
-  const extraN = extraStr.replace(/[$\s]/g, "") === "" ? 0
-    : parseMoneyDraft(extraStr) ?? NaN;
   const persist = () => save.mutate({
     plan: { method,
             extra_monthly: Number.isFinite(extraN) ? extraN : extraStr },
@@ -327,7 +333,7 @@ export default function Debt() {
           <SegmentedControl label="Payoff method" value={method} onChange={pick}
             options={(["avalanche", "snowball"] as DebtMethod[]).map((m) => (
               { value: m, label: NAMES[m] }))} />
-          <Fld label="extra $/mo" value={extraStr} step="25" w="6rem"
+          <Fld label="extra $/mo" value={extraStr} w="6rem"
                onChange={setExtra} />
           <button className="pri" type="submit">Recalculate</button>
           {!viewer && (
@@ -411,7 +417,7 @@ export default function Debt() {
                   <td className="num c-bal">{money(x.balance)}</td>
                   <td className="num c-apr">
                     {viewer ? x.apr.toFixed(2) : (
-                      <input type="number" step="0.01" min="0" max="100" value={row.apr}
+                      <input inputMode="decimal" value={row.apr}
                              placeholder={x.apr_default.toFixed(2)}
                              aria-label={`APR for ${x.name}`}
                              style={{ width: "5rem" }}
@@ -424,7 +430,7 @@ export default function Debt() {
                   </td>
                   <td className="num c-min">
                     {viewer ? money(x.min_payment) : (
-                      <input type="number" step="1" min="0" value={row.min_payment}
+                      <input inputMode="decimal" value={row.min_payment}
                              placeholder={x.min_default.toFixed(2)}
                              aria-label={`Minimum payment for ${x.name}`}
                              style={{ width: "5.5rem" }}

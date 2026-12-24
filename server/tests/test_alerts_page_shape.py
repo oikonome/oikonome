@@ -121,4 +121,4 @@ class AssistantShapeTests(unittest.TestCase):
         """Hosted instances have no LLM, and the old copy told those users to
         'run the bundled model' — which is not a thing they can do."""
         self.assertNotIn("or run the bundled model", self.src)
-        self.assertIn('to="/settings/ai"', self.src)
+        self.assertIn('to="/settings/advanced?card=ai"', self.src)

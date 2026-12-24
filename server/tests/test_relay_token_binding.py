@@ -65,6 +65,16 @@ class RelayTokenBindingTests(unittest.TestCase):
         self.assertEqual(r.json()["sent"], 1)
         self.assertEqual(len(sends), 1)
 
+    def test_a_newline_after_the_path_still_needs_the_key(self):
+        # the router serves "/v1/push%0A" as the push door: its pattern's
+        # "$" matches before a final newline
+        body = {"notifications": [{"token": TOKEN, "platform": "fcm",
+                                   "event": "alert"}]}
+        with mock.patch.object(self.relay.fcm, "send") as send:
+            r = self.client.post("/v1/push%0A", json=body)
+        self.assertEqual(r.status_code, 401, r.text)
+        send.assert_not_called()
+
     def test_another_key_cannot_push_a_registered_token(self):
         self._push("key-one", TOKEN)
         r, sends = self._push("key-two", TOKEN)
@@ -156,6 +166,40 @@ class RelayTokenBindingTests(unittest.TestCase):
         self.assertEqual(r.status_code, 401, r.text)
         self.assertEqual(sends, [])
         self.assertEqual(len(self.relay._owners), 0)
+
+    def test_a_relay_mounted_under_a_prefix_still_needs_the_key(self):
+        body = {"notifications": [{"token": TOKEN, "platform": "fcm",
+                                   "event": "alert"}]}
+        client = TestClient(self.relay.app, root_path="/relay")
+        with mock.patch.object(self.relay.fcm, "available",
+                               return_value=True), \
+                mock.patch.object(self.relay.fcm, "send",
+                                  return_value="ok") as send:
+            for path in ("/relay/v1/push", "/v1/push", "/relay/v1/push%0A"):
+                r = client.post(path, json=body)
+                self.assertEqual(r.status_code, 401, f"{path}: {r.text}")
+            send.assert_not_called()
+            r = client.post("/relay/v1/push", json=body,
+                            headers={"X-Relay-Key": "key-one"})
+            self.assertEqual(r.status_code, 200, r.text)
+            with mock.patch.object(self.relay, "RATE_LIMIT_PER_MIN", 1):
+                r = client.post("/relay/v1/push", json=body,
+                                headers={"X-Relay-Key": "key-one"})
+            self.assertEqual(r.status_code, 429, r.text)
+
+    def test_a_push_the_gate_did_not_identify_is_refused(self):
+        """A request that reaches the handler with no identity was neither
+        checked nor counted: it is not an open relay's caller."""
+        from fastapi import HTTPException
+        from starlette.requests import Request
+        req = Request({"type": "http", "method": "POST", "headers": [],
+                       "path": "/v1/push"})
+        with mock.patch.object(self.relay.fcm, "send") as send, \
+                self.assertRaises(HTTPException) as cm:
+            self.relay.push(req, {"notifications": [
+                {"token": TOKEN, "platform": "fcm", "event": "alert"}]})
+        self.assertEqual(cm.exception.status_code, 401)
+        send.assert_not_called()
 
     def test_the_rate_limits_still_bound_a_keyed_sender(self):
         """Binding is an extra check, not a replacement: the per-key window

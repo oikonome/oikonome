@@ -699,10 +699,12 @@ def _run_one(work, tenant_id: str, decision: dict, name: str, data: bytes,
 
     from .. import erasure
     from ..sync import heartbeat
+    from ..sync.base import reading_file
     from ..web import pages
     from ..web.bulk_import import (_stem, hold_ledger_write_locks,
                                    import_named, importer_waits_unbounded,
-                                   moved_account, remember_choice)
+                                   moved_account, refuse_if_held,
+                                   remember_choice, remember_tax_file)
     _watch = heartbeat.AUTO_WATCH.set(via == "token")
     _via = heartbeat.PUSH_VIA.set(via)
     sign = str(decision.get("amount_sign") or "bank")
@@ -749,8 +751,11 @@ def _run_one(work, tenant_id: str, decision: dict, name: str, data: bytes,
                         raise _Refused("needs an account")
                     # the account the name fills, or the earlier one that
                     # already holds this file's rows
-                    account_id, (result, mapping) = import_named(
-                        work, new_name.strip(), sign, run)
+                    with reading_file(keep=True) as reading:
+                        account_id, (result, mapping) = import_named(
+                            work, new_name.strip(), sign, run)
+                    if account_id and decision.get("compare"):
+                        refuse_if_held(work, reading.rows, account_id)
                 if mapping is not None:
                     raise _Refused("CSV columns not recognized — import it "
                                    "alone to map them")
@@ -763,6 +768,8 @@ def _run_one(work, tenant_id: str, decision: dict, name: str, data: bytes,
                     # statement of that card is not asked again; a file
                     # refused, failed or still to be mapped settles nothing
                     remember_choice(work, _stem(name), account_id)
+                if account_id:
+                    remember_tax_file(work, name, account_id)
         except _Refused as e:
             out = {"ok": False, "error": str(e)}
             if e.stop:

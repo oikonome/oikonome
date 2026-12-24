@@ -3,11 +3,11 @@
 Two ways in, both in [`configuration.yaml`](configuration.yaml):
 
 - **REST sensors** poll `/api/integrations/summary` with an integration
-  token (Settings → Integrations → Integration tokens) — dollars left
+  token (Settings → Advanced → Integration tokens) — dollars left
   today, the verdict, bills due this week, net worth, and one balance per
   account.
 - **A webhook trigger** receives `transactions.new` (or any event) from a
-  webhook you add in Settings → Integrations, pointed at
+  webhook you add in Settings → Advanced → Webhooks, pointed at
   `https://<home-assistant>/api/webhook/oikonome`. The example automation
   notifies your phone about any charge over $200.
 

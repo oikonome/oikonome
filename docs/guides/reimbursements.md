@@ -76,11 +76,16 @@ pick) says how far ahead it came — "9 days before the charge"; **show
 more** pages back, and **find a pair by merchant…** searches either side,
 so an older pair can still be undone.
 
+Restoring an older backup never changes the matches you have now: where a
+charge or a deposit has been matched another way since, the backup's match
+is left out and the restore summary says so. A match you no longer have
+comes back.
+
 To start from the charge itself: on the web, **↔ mark reimbursed…** in
 a row's category menu flags the charge (if it isn't already) and opens
 the Reimburse page with that charge's candidates showing. In the app,
 flag the charge from its transaction screen, then **mark reimbursed —
-pick the deposit** takes you to the Reimburse screen, where the charge
+pick the deposit** takes you to the Reimbursements screen, where the charge
 waits on the awaiting list.
 
 The deposits offered come from **every checking and savings account**

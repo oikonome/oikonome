@@ -11,6 +11,8 @@ such row, or two.
 import datetime as dt
 import unittest
 
+from psycopg.types.json import Jsonb
+
 from oikonome.sync import base, reanchor
 
 from .util import TODAY, add_txn, make_db, write_config
@@ -81,6 +83,28 @@ class StrandedChildrenTests(unittest.TestCase):
                          "Home Improvement")
         # nothing is left stranded
         self.assertEqual(reanchor.stranded(self.conn), [])
+
+    def test_a_stated_interest_follows_its_loan_payment(self):
+        """The interest a person typed exists nowhere else: it moves with
+        the class, and one that differs from the live row's stays on the
+        retired row instead of being deleted as a copy."""
+        def pair(tag, live_interest):
+            ids = [add_txn(self.conn, TODAY - dt.timedelta(days=d), 480.0,
+                           f"{tag} LENDING", txn_id=f"{tag}_{d}")
+                   for d in (3, 2)]
+            for tid, interest in zip(ids, (61.0, live_interest)):
+                if interest is not None:
+                    self.conn.execute(
+                        "INSERT INTO business_txn_class (txn_id, bucket, "
+                        "interest_amount) VALUES (%s, 'operating', %s)",
+                        (tid, interest))
+            base.mark_removed(self.conn, ids[:1])
+            return [r and float(r["interest_amount"]) for r in (
+                _one(self.conn, "SELECT interest_amount FROM "
+                     "business_txn_class WHERE txn_id=%s", t) for t in ids)]
+        self.assertEqual(pair("ALDER", None), [None, 61.0])
+        self.assertEqual(pair("BIRCH", 61.0), [None, 61.0])
+        self.assertEqual(pair("CEDAR", 58.0), [61.0, 58.0])
 
     def test_two_look_alikes_are_ambiguous_and_nothing_moves(self):
         old = add_txn(self.conn, TODAY - dt.timedelta(days=3), 5.0, "COFFEE", txn_id="c_old")
@@ -209,6 +233,53 @@ class StrandedChildrenTests(unittest.TestCase):
         self.assertEqual((out["moved"], out["no_twin"]), (0, 1))
         self.assertIsNone(_one(self.conn, "SELECT 1 FROM transaction_notes "
                                           "WHERE txn_id=%s", later))
+
+    def _coffee(self, tid, days_ago, pending=False, at=None):
+        base.upsert_transactions(self.conn, [base.Transaction(
+            id=tid, account_id="chk", date=TODAY - dt.timedelta(days=days_ago),
+            amount=4.5, name="NORTHWIND CAFE", pending=pending,
+            raw={"transacted_at": at} if at else {})])
+
+    def _note_on(self):
+        return [r["txn_id"] for r in self.conn.execute(
+            "SELECT txn_id FROM transaction_notes").fetchall()]
+
+    def test_a_hold_gone_before_it_posts_leaves_yesterdays_purchase_alone(self):
+        """The feed can drop a hold a sync before its charge arrives, or
+        for good. Yesterday's coffee at the same price is not that charge:
+        the note waits on the hold, and goes to the charge when it posts."""
+        self._coffee("yesterday", 3)
+        self._coffee("hold", 2, pending=True)
+        _note(self.conn, "hold", "client meeting")
+        base.mark_removed(self.conn, ["hold"])
+        self.assertEqual(self._note_on(), ["hold"])
+        # posted under a new id and no link to its hold: the only purchase
+        # since, though yesterday's looks just the same
+        self._coffee("posted", 1)
+        self.assertEqual(reanchor.reanchor_stranded(self.conn)["moved"], 1)
+        self.assertEqual(self._note_on(), ["posted"])
+
+    def test_a_hold_dated_a_day_late_by_the_clock_still_finds_its_charge(self):
+        """A feed that dates a hold by the clock reads an evening purchase
+        as the next day's. The charge, dated by the bank's own day, comes
+        out a day earlier and names the same instant."""
+        self._coffee("other", 3, at=1790000000)
+        self._coffee("hold", 2, pending=True, at=1790050000)
+        _note(self.conn, "hold", "client meeting")
+        base.mark_removed(self.conn, ["hold"])
+        self.assertEqual(self._note_on(), ["hold"])
+        self._coffee("posted", 3, at=1790050000)
+        reanchor.reanchor_stranded(self.conn)
+        self.assertEqual(self._note_on(), ["posted"])
+
+    def test_a_posted_charge_renumbered_a_day_earlier_is_still_found(self):
+        """Only a hold looks forward: a posted row given a new id may be
+        dated a day either side by the new link."""
+        self._coffee("old", 2)
+        _note(self.conn, "old", "client meeting")
+        self._coffee("new", 3)
+        base.mark_removed(self.conn, ["old"])
+        self.assertEqual(self._note_on(), ["new"])
 
     def test_a_hold_a_person_retired_by_hand_keeps_its_own_work(self):
         """Retiring a stuck hold says "this is not a charge", and it is
@@ -359,6 +430,103 @@ class StrandedChildrenTests(unittest.TestCase):
                                              "WHERE transaction_id=%s", line))
         self.assertIsNone(_one(self.conn, "SELECT 1 FROM manual_categories "
                                           "WHERE transaction_id=%s", named))
+
+    def test_the_category_a_link_set_aside_survives_two_linked_copies(self):
+        """Both copies of a charge were linked to their deposit, and only
+        the retired one remembers the category the person had chosen first:
+        undoing the link on the survivor puts it back."""
+        from oikonome.web import data
+        day = TODAY - dt.timedelta(days=4)
+        for tid in ("lk_old", "lk_new"):
+            add_txn(self.conn, day, 80.0, "GARDEN CENTRE", txn_id=tid)
+            add_txn(self.conn, day, -80.0, "SHARED COSTS BACK",
+                    txn_id=tid + "_dep")
+        data.set_category(self.conn, "lk_old", "Groceries")
+        for tid in ("lk_old", "lk_new"):
+            data.link_reimbursement(self.conn, tid, tid + "_dep")
+        for tid in ("lk_old", "lk_old_dep"):
+            self.conn.execute("UPDATE transactions SET removed=1 WHERE id=%s",
+                              (tid,))
+        self.assertIsNotNone(reanchor.carry(self.conn, "lk_old", "lk_new"))
+        reanchor.carry(self.conn, "lk_old_dep", "lk_new_dep")
+        self.assertIsNone(_one(self.conn, "SELECT 1 FROM manual_categories "
+                                          "WHERE transaction_id='lk_old'"))
+        self.assertTrue(data.unlink_reimbursement(
+            self.conn, "lk_new", "lk_new_dep"))
+        self.assertEqual(_one(self.conn, "SELECT category FROM "
+                              "manual_categories WHERE "
+                              "transaction_id='lk_new'")["category"],
+                         "Groceries")
+
+
+class SettledHoldsLetGo(unittest.TestCase):
+    """What a posted charge took from its hold is the posted charge's from
+    then on: cleared there, it stays cleared, whether the feed sends the
+    charge again or the nightly sweep looks over retired rows."""
+
+    def setUp(self):
+        self.conn = make_db()
+        write_config(self.conn)
+        self.addCleanup(self.conn.close)
+        self.eid = _one(self.conn, "INSERT INTO business_entity (name, "
+                        "structure) VALUES ('Side work', 'sole_prop') "
+                        "RETURNING id")["id"]
+
+    def _send(self, tid, pending, names=None):
+        base.upsert_transactions(self.conn, [base.Transaction(
+            id=tid, account_id="chk", date=TODAY, amount=25.0,
+            name="PRINT SHOP", pending=pending,
+            raw={"pending_transaction_id": names} if names else {})])
+
+    def _row(self, tid):
+        return dict(_one(
+            self.conn, """SELECT t.entity_id, t.people_override,
+                      t.owner_override, n.note
+                 FROM transactions t
+                 LEFT JOIN transaction_notes n ON n.txn_id = t.id
+                WHERE t.id = %s""", tid))
+
+    def _settle_then_clear(self):
+        self._send("h1", True)
+        self.conn.execute(
+            "UPDATE transactions SET entity_id=%s, owner_override='A', "
+            "people_override=%s WHERE id='h1'", (self.eid, Jsonb({"m": 1})))
+        _note(self.conn, "h1", "flyers")
+        self._send("p1", False, "h1")
+        self.assertEqual(self._row("p1"), {
+            "entity_id": self.eid, "people_override": {"m": 1},
+            "owner_override": "A", "note": "flyers"})
+        self.conn.execute(
+            "UPDATE transactions SET entity_id=NULL, owner_override=NULL, "
+            "people_override=NULL WHERE id='p1'")
+        self.conn.execute("DELETE FROM transaction_notes WHERE txn_id='p1'")
+
+    CLEARED = {"entity_id": None, "people_override": None,
+               "owner_override": None, "note": None}
+
+    def test_the_sweep_brings_nothing_back(self):
+        self._settle_then_clear()
+        reanchor.reanchor_stranded(self.conn)
+        self.assertEqual(self._row("p1"), self.CLEARED)
+
+    def test_the_charge_sent_again_brings_nothing_back(self):
+        self._settle_then_clear()
+        self._send("p1", False, "h1")
+        self.assertEqual(self._row("p1"), self.CLEARED)
+
+    def test_an_answer_the_posted_charge_did_not_take_stays_on_the_hold(self):
+        self._send("h1", True)
+        self.conn.execute("UPDATE transactions SET owner_override='A' "
+                          "WHERE id='h1'")
+        _note(self.conn, "h1", "flyers")
+        self._send("p1", False)
+        self.conn.execute("UPDATE transactions SET owner_override='B' "
+                          "WHERE id='p1'")
+        _note(self.conn, "p1", "posters")
+        self._send("p1", False, "h1")
+        self.assertEqual(self._row("p1")["owner_override"], "B")
+        self.assertEqual(self._row("h1")["owner_override"], "A")
+        self.assertEqual(self._row("h1")["note"], "flyers")
 
 
 if __name__ == "__main__":

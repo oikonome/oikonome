@@ -109,10 +109,32 @@ decided in ONE function, `budget.budgets_saved_by_user`:
     sparse category's figure came from its one active month). History's other categories stay
     as the "+ name ~$X/mo" chips. A plan seeded from history shows no hint:
     its figures are the hints.
-11. **Unsaved edits hold Continue.** While the planner holds typed figures,
-    Continue waits ("save or discard the changes first"); otherwise it
-    would keep the stored plan while the screen showed another, and Done
-    would report a figure the step did not show last.
+11. **Continue saves what the step shows.** Continue runs the form's own
+    whole save when the screen holds changes or no plan is kept yet
+    (`budgetsStepKept` false), and leaves once that save has stored a
+    budget; it writes nothing only on a kept plan nobody changed. It is
+    held shut only when there is no figure to save ("Type a figure, or
+    skip this step.") or a figure the save is worked out from has not
+    loaded. The rules are `plannerContinue` and `manualContinue`
+    (`checklist.ts`, `wizard-logic.ts`). The hand-entry form protects
+    stored figures by `budgets_set`, whoever stored them, and over
+    stored figures sends only the boxes that were changed.
+
+    Both of those reads are as old as their answers, so each write that
+    rests on one carries its condition to the server, which judges it
+    under the settings row lock. The planner's untouched Continue, which
+    writes the suggestion the screen opened on, sends
+    `only_if_plan_unsaved`: a plan kept by then (`budgets_saved_by_user`
+    and `budgets_set`) is left as it is, nothing is written, and the
+    reply is 409 `plan_saved_meanwhile` — the client re-seeds from the
+    stored plan and moves on. The hand-entry form's save built while no
+    budget was stored (a blank box filled with zero, every box sent)
+    sends `only_if_budget_unset`: a budget stored by then (`budgets_set`)
+    is never zeroed, nothing is written, and the reply is 409
+    `budget_set_meanwhile` — the client builds its body once more from a
+    fresh read, where a blank box keeps the stored figure. Neither flag is
+    stored. A body without them (an older client, the Save button) saves
+    as it always did.
 12. **Older client, stale tab, restore.** An older client ignores
     `unallocated_monthly` and `budgets_saved_by_user` and still seeds from
     what it read before — the
@@ -122,3 +144,41 @@ decided in ONE function, `budget.budgets_saved_by_user`:
     lists (mergePlannerBuckets), so a stale seed cannot erase a sibling's
     rows. A restore brings back the stored row, and `budgets_set` and
     `budgets_saved_by_user` follow it ("Who saved the plan").
+
+## A starting budget is called one
+
+The first-run seed is stored once a month has closed ("Who saved the
+plan"), and from then on every reader counts the month against it. A
+household that skipped the budget step therefore has a budget it never
+chose, and it must be told so without any figure moving.
+
+- **The marker.** The one place that stores the seed (`_load_config`'s
+  persist branch) also stores `budget_seeded_on`, the household's local
+  date, and only when the seed itself supplied at least one of
+  `food_monthly` / `other_monthly` — a figure another writer stored
+  first is not a guess. A provisional seed is neither stored nor marked,
+  and a save made beside one stores no marker. The key is never written
+  by a client; it is exported, and a restore keeps it when it is an ISO
+  date and drops it otherwise.
+- **`budget.budget_origin`** is the one function that names where the
+  budget came from: `none` (`budgets_set` false), `yours` (no marker —
+  every household from before it; or the plan carries the saved-by-user
+  mark, one-number budgeting, a category budget of its own or a typed
+  income), else `starting`. It reads stored settings only and changes no
+  figure, no gate and no checklist: `budgets_set` and
+  `budgets_saved_by_user` mean what they meant.
+- **What clients read.** `/api/today/full` carries `budget_origin` and,
+  for a live day whose origin is `starting`, `starting_budget` with the
+  server's sentence. Clients draw that sentence or nothing
+  (`startingBudgetLine`); an older client ignores both fields, and a
+  client on an older server draws nothing new. The daily email prints
+  the sentence's email form in the html and the plain part.
+- **Looks right.** `POST /api/budget/starting/accept` sets the
+  saved-by-user mark under the settings lock when, and only when, the
+  origin is `starting`; any other state is answered ok and writes
+  nothing, so a second tap or a stale tab is harmless. Owners and
+  members may; a viewer and a demo are refused. The activity log records
+  the one change. Saving the plan by any existing door has the same
+  effect through the mark it already sets.
+- **Restore.** The marker and the mark both travel in the stored row, so
+  a restored household reads the same origin it was exported with.

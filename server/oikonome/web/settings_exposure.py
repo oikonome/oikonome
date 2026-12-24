@@ -76,7 +76,10 @@ TABLE: dict[str, Exposure] = {
         "bill_detection_auto", "biz_wizard_steps", "ret_wizard_steps",
         "income_scenarios", "active_scenario", "savings_goals",
         "outbound_paused", "demo_read_only",
-        "ret_wizard_answers")},
+        "ret_wizard_answers",
+        # the day the first-run budget seed was stored (never sent by the
+        # settings read; the Today reply carries what it means)
+        "budget_seeded_on")},
     # ---- the household's setup, the owner's to read as well as to write
     # where its mail goes and when, which AI endpoint
     # reads its transactions, which bank-connection keys and billed

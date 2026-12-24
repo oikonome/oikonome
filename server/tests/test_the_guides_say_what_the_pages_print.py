@@ -1,11 +1,9 @@
 """The help guides say what the pages print, and the ? opens the right one.
 
-The money map guide said a Today row reads "$X more than planned" while
-Today prints "$X over pace"; the Today guide said every money figure is
-positive beside a Biggest transactions list printed with minus signs; the
-Alerts guide listed two anomaly signals when there are three and named no
-merchant-pair alert; and the ? on the Month and Year views opened the
-Today guide.
+Each guide quotes the wording its page prints, says where minus signs
+appear, lists every alert signal, and the ? on each view opens that view's
+guide. A guide that drifts from its page sends the reader looking for words
+that are not there.
 """
 import pathlib
 import shutil
@@ -22,10 +20,10 @@ def _guide(name):
 
 
 class GuideWordsTests(unittest.TestCase):
-    def test_the_money_map_guide_says_today_reads_against_its_pace(self):
+    def test_the_monthly_budget_guide_says_today_reads_against_the_plan(self):
         g = _guide("money-map")
-        self.assertIn("On Today a spending row reads against today's pace: "
-                      "`$X over pace`", g)
+        self.assertIn("On Today a spending row reads against the plan by "
+                      "today: `$X over plan so far`", g)
 
     def test_no_guide_says_every_figure_is_positive(self):
         for name in ("today", "lenses"):

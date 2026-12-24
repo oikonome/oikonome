@@ -160,12 +160,14 @@ class NoCredentialReachesAViewer(unittest.TestCase):
         self.assertEqual(owner["plaid_client_id"], "client-id-public")
         self.assertEqual(owner["email_recipients"], ["a@household.example"])
 
-    def test_every_owner_only_write_but_timezone_is_owner_read(self):
+    def test_every_owner_only_write_but_the_clock_and_the_theme_is_owner_read(
+            self):
         # the save's owner-only list and the read agree: a key only the
-        # owner may change is one only the owner reads, but the clock
+        # owner may change is one only the owner reads, but the theme
+        # (every device follows the household's) and the clock
         readable = sorted(k for k in permissions.OWNER_ONLY_SETTINGS
                           if k in se.TABLE and se.TABLE[k].read == "viewer")
-        self.assertEqual(readable, ["timezone"])
+        self.assertEqual(readable, ["theme", "timezone"])
 
 
 class NoCredentialRidesTheExport(unittest.TestCase):

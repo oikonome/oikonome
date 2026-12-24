@@ -3,7 +3,11 @@
 Both clients worked "this year's cost" out as `ytd ? ytd.net : 0`. The
 reply now carries `paid_ytd` — the year's interest and fees less refunds,
 $0 with nothing charged — which the tile prints; a year whose refunds
-passed its charges reads "refunded $12", never "paid −$12"."""
+passed its charges reads "refunded $12", never "paid −$12".
+
+It also names the year that figure is for (`year`): every January, and all
+year for a household that stopped paying fees, no charge row carries it, and
+the tile printed this year's $0 under the last charged year."""
 
 import datetime as dt
 import unittest
@@ -29,6 +33,9 @@ class CashCostsPaidThisYear(unittest.TestCase):
         r = reporting.compute_cash_costs(self.conn, TODAY)
         self.assertIsNone(r["ytd"])
         self.assertEqual(r["paid_ytd"], 0.0)
+        # not the last year that had a charge
+        self.assertEqual(r["year"], "2026")
+        self.assertEqual(r["by_year"][0]["year"], "2025")
 
     def test_this_years_cost_is_the_ytd_net(self):
         add_txn(self.conn, dt.date(2026, 3, 5), 30.0, "INTEREST CHARGE",

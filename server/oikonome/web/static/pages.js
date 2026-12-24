@@ -591,6 +591,22 @@
         return "The server is restarting — try again in " + inWait(retryAfter);
       }
 
+      // A 429: the app's own words when it sent any. They carry the real
+      // wait (an account lock grows to hours) and the way out of it, which
+      // a fixed "a few minutes" would hide. Otherwise the Retry-After.
+      function tooManyText(own, detail, retryAfter) {
+        var d = own ? String(detail || "").trim() : "";
+        if (d && d.charAt(0) !== "{" && d.charAt(0) !== "[") {
+          return d.charAt(0).toUpperCase() + d.slice(1)
+            + (/[.!?]$/.test(d) ? "" : ".");
+        }
+        var mins = Math.ceil(parseInt(retryAfter || "", 10) / 60);
+        var wait = !(mins > 0) ? "later"
+          : mins < 120 ? "in about " + mins + " minute" + (mins === 1 ? "" : "s")
+          : "in about " + Math.ceil(mins / 60) + " hours";
+        return "Too many attempts — try again " + wait + ".";
+      }
+
       // Whether a refusal's body is the app's own words: JSON, or plain
       // text that is not a markup document. The proxy labels its page
       // text/html, but an edge in front can rewrite the content-type, so a
@@ -627,6 +643,7 @@
           } catch (ignore) { /* plain text */ }
           return { ok: r.ok, status: r.status, detail: String(detail),
                    retryAfter: r.headers.get("Retry-After"),
+                   own: appBody(r.headers.get("Content-Type"), t),
                    restarting: proxyAnswered(
                      r.status, r.headers.get("Content-Type"), t) };
         });
@@ -688,7 +705,7 @@
           return;
         }
         if (res.status === 429) {
-          showErr("Too many failed attempts — try again in a few minutes.");
+          showErr(tooManyText(res.own, res.detail, res.retryAfter));
           return;
         }
         // A 503 in the app's own words = the server is shedding load (too

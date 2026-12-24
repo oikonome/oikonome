@@ -140,7 +140,7 @@ export default function Feedback() {
         <div className="card">
           <p style={{ margin: 0 }}>Feedback and bug reports are <b>turned
             off</b> on this instance. The owner can turn them back on under{" "}
-            <Link to="/settings/data">Settings › Data</Link>.</p>
+            <Link to="/settings/display?card=feedback">Settings → App &amp; display</Link>.</p>
         </div>
       </>
     );

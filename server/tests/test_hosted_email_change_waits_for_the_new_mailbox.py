@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 
 from oikonome.db import tenancy
 
-from .util import _ensure_db
+from .util import _ensure_db, clear_totp_burn
 
 PW = "correct-horse-battery"
 
@@ -94,6 +94,18 @@ class _HostedChange(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         return r.json(), self.confirms[-1][1]
 
+    def _authenticator(self, c) -> str:
+        """Set one up on this account; returns a code it will take next."""
+        from oikonome.auth import totp
+        secret = c.post("/api/totp/enroll",
+                        data={"password": PW}).json()["secret"]
+        clear_totp_burn()
+        r = c.post("/api/totp/confirm", data={
+            "secret": secret, "code": totp.code_now(secret), "password": PW})
+        self.assertEqual(r.status_code, 200, r.text)
+        clear_totp_burn()
+        return totp.code_now(secret)
+
     def _new(self):
         return f"new-{uuid.uuid4().hex[:10]}@example.dev"
 
@@ -113,6 +125,31 @@ class HostedEmailChangeTests(_HostedChange):
         self.assertEqual([a[0] for a in self.confirms], [new])
         self.assertEqual(self.notices, [], "nothing moved, nothing to undo")
         self.assertEqual(c.get("/api/me").json()["pending_email"], new)
+
+    def test_asking_tells_the_address_the_account_still_signs_in_with(self):
+        """Asking already signs everything else out, removes passkeys and
+        may replace the recovery sheet. Withdrawn straight after, it leaves
+        nothing pending to see, so the account hears of it when it is
+        asked for — and that its old codes are dead, when they are."""
+        for reissue, change in (("", "email_change_requested"),
+                                ("1", "email_change_requested_reissued")):
+            with self.subTest(change=change):
+                c, old = self._signup()
+                code = self._authenticator(c) if reissue else ""
+                told = []
+                with mock.patch.object(self.appmod, "_notify_security_change",
+                                       lambda u, ch: told.append(
+                                           (u["email"], ch))):
+                    r = c.post("/api/email/change", data={
+                        "new_email": self._new(), "password": PW,
+                        "totp_code": code, "reissue_codes": reissue})
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertEqual(bool(r.json()["recovery_codes"]),
+                                     bool(reissue))
+                    self.assertEqual(c.post(
+                        "/api/email/change/cancel").status_code, 200)
+                self.assertEqual(told, [(old, change)])
+                self.assertIn(change, self.appmod._SECURITY_CHANGES)
 
     def test_a_pending_change_never_tells_an_app_to_reverify_the_address_it_keeps(
             self):
@@ -224,6 +261,78 @@ class HostedEmailChangeTests(_HostedChange):
         r = TestClient(self.appmod.app).post("/account/email-change",
                                              data={"token": token})
         self.assertEqual(r.status_code, 400)
+        self.assertEqual(self._user(uid)["email"], old)
+
+    def test_changing_the_password_from_the_browser_that_asked_ends_the_request(
+            self):
+        """A copied cookie and its owner are one session. The owner who
+        suspects it changes the password from that same session, and a
+        request made with the copy must not outlive that."""
+        c, old = self._signup()
+        uid = self._user(email=old)["id"]
+        _, token = self._ask(c, self._new())
+        r = c.post("/api/password/change", json={
+            "current_password": PW, "new_password": "a-brand-new-passphrase"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(c.get("/api/me").json()["pending_email"])
+        r = TestClient(self.appmod.app).post("/account/email-change",
+                                             data={"token": token})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(self._user(uid)["email"], old)
+
+    def test_a_factor_that_ends_the_request_names_the_address(self):
+        """An address change can leave the account with no second factor;
+        the app then demands an enrolment, and that ends the change like
+        any other factor change (the owner's request and one made with a
+        copy of their cookie look the same). The reply says so, or the
+        person presses a dead link with no idea why."""
+        from oikonome.auth import totp
+        c, old = self._signup()
+        uid = self._user(email=old)["id"]
+        new = self._new()
+        asked, token = self._ask(c, new)
+        self.assertIsNone(asked["email_change_withdrawn"])
+        secret = c.post("/api/totp/enroll",
+                        data={"password": PW}).json()["secret"]
+        clear_totp_burn()
+        r = c.post("/api/totp/confirm", data={
+            "secret": secret, "code": totp.code_now(secret), "password": PW})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["email_change_withdrawn"], new)
+        r = TestClient(self.appmod.app).post("/account/email-change",
+                                             data={"token": token})
+        self.assertEqual(r.status_code, 400, r.text)
+        # asked for again, it now goes through: a factor stays behind
+        clear_totp_burn()
+        r = c.post("/api/email/change", data={
+            "new_email": new, "password": PW,
+            "totp_code": totp.code_now(secret)})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(r.json()["email_change_withdrawn"])
+        self.assertFalse(c.get("/api/me").json()["needs_2fa"])
+        r = TestClient(self.appmod.app).post(
+            "/account/email-change", data={"token": self.confirms[-1][1]},
+            follow_redirects=False)
+        self.assertLess(r.status_code, 400, r.text)
+        self.assertEqual(self._user(uid)["email"], new)
+
+    def test_a_change_with_nothing_waiting_names_no_address(self):
+        c, _ = self._signup()
+        r = c.post("/api/password/change", json={
+            "current_password": PW, "new_password": "a-brand-new-passphrase"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(r.json()["email_change_withdrawn"])
+
+    def test_signing_out_everywhere_else_ends_the_request(self):
+        c, old = self._signup()
+        uid = self._user(email=old)["id"]
+        _, token = self._ask(c, self._new())
+        r = c.post("/api/sessions/revoke", json={"all_others": True,
+                                                 "password": PW})
+        self.assertEqual(r.status_code, 200, r.text)
+        r = TestClient(self.appmod.app).post("/account/email-change",
+                                             data={"token": token})
+        self.assertEqual(r.status_code, 400, r.text)
         self.assertEqual(self._user(uid)["email"], old)
 
     def test_a_request_dies_when_the_account_leaves_the_address_it_was_made_from(
@@ -696,11 +805,84 @@ class TheResendDoorTests(_CappedMail):
                          "still capped")
         self._age_mail(victim, 2)          # the hour's mail has aged out
         other = self._second_session(email)
-        r = c.post("/api/email/change/resend")
+        told = []
+        with mock.patch.object(self.appmod, "_notify_security_change",
+                               lambda u, ch: told.append((u["email"], ch))):
+            r = c.post("/api/email/change/resend")
         self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(told, [(email, "email_change_requested")])
         self.assertEqual(self.confirms[-1][0], victim)
         self.assertEqual(other.get("/api/me").status_code, 401,
                          "the rotation the withheld request skipped ran now")
+
+
+class UndoingAMoveReachesBackToTheRequestTests(_CappedMail):
+    """Whoever asks for the change keeps their session while it waits for
+    the new mailbox. A member they invite in that gap joined after the
+    owner's last say, so the undo takes them out; one who was there before
+    the change was asked for stays."""
+
+    def _join(self, c, name):
+        """A member who came through an invite of this signed-in owner."""
+        from oikonome.auth import invites
+        me = self._user(email=c.get("/api/me").json()["email"])
+        email = f"{name}-{uuid.uuid4().hex[:8]}@example.dev"
+        admin = tenancy.admin_connect()
+        try:
+            tid = admin.execute("SELECT tenant_id FROM users WHERE id=%s",
+                                (me["id"],)).fetchone()["tenant_id"]
+            inv = invites.create(admin, tid, me["id"], role="member",
+                                 label=email)
+        finally:
+            admin.close()
+        r = TestClient(self.appmod.app).post("/api/invite/claim", json={
+            "token": inv["token"], "email": email, "password": PW})
+        self.assertEqual(r.status_code, 200, r.text)
+        return email
+
+    def _moved_and_undone(self, resend):
+        c, old = self._signup()
+        self._verified(old)
+        before = self._join(c, "before")
+        # joined well before: past the reach of the request's own rotation
+        admin = tenancy.admin_connect()
+        try:
+            admin.execute(
+                "UPDATE users SET created_at = created_at - interval "
+                "'30 days' WHERE email=%s", (before,))
+            admin.execute(
+                "UPDATE invites SET used_at = used_at - interval '30 days' "
+                "WHERE used_at IS NOT NULL AND tenant_id = "
+                "(SELECT tenant_id FROM users WHERE email=%s)", (before,))
+        finally:
+            admin.close()
+        self.assertEqual(self._ask_from(c, self._new()).status_code, 200)
+        planted = self._join(c, "planted")
+        if resend:
+            r = c.post("/api/email/change/resend")
+            self.assertEqual(r.status_code, 200, r.text)
+        anon = TestClient(self.appmod.app)
+        minted = []
+        from oikonome.auth import email_revert
+        real = email_revert.create
+        with mock.patch.object(
+                email_revert, "create",
+                lambda *a: minted.append(real(*a)) or minted[-1]):
+            r = anon.post("/account/email-change",
+                          data={"token": self.confirms[-1][1]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNotNone(self._user(email=planted))
+        r = anon.post("/account/email-revert", data={"token": minted[0]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNotNone(self._user(email=old))
+        return before, planted
+
+    def test_a_member_planted_while_the_change_waited_is_removed(self):
+        for resend in (False, True):
+            with self.subTest(resend=resend):
+                before, planted = self._moved_and_undone(resend)
+                self.assertIsNone(self._user(email=planted))
+                self.assertIsNotNone(self._user(email=before))
 
 
 if __name__ == "__main__":

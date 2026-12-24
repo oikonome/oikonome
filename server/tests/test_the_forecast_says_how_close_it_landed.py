@@ -478,6 +478,49 @@ class TheDoors(unittest.TestCase):
         for i in pay:
             self.assertAlmostEqual(i["amount"], part["diff"], places=2)
 
+    def test_a_payee_with_parentheses_in_its_name_is_read_whole(self):
+        """Two bills told apart only by what is in parentheses, both paid
+        in the window, and a paycheck named the same way: nothing is said
+        to be unpaid, and a third one left unpaid is said by its name."""
+        conn = _household()
+        try:
+            for payee, amt in (("ELMWOOD COVER (AUTO)", 150.0),
+                               ("ELMWOOD COVER (HOME)", 220.0),
+                               ("ELMWOOD COVER (BOAT)", 90.0)):
+                add_bill(conn, payee, amt, next_due=D(2026, 7, 18),
+                         last_seen=D(2026, 6, 18))
+            add_bill(conn, "OAKFIELD (ROBIN)", 1500.0, income=True,
+                     next_due=D(2026, 7, 17), last_seen=D(2026, 6, 17))
+            add_txn(conn, D(2026, 6, 17), -1500.0, "OAKFIELD (ROBIN)",
+                    account="chk", primary="INCOME",
+                    detailed="INCOME_WAGES")
+            forecast.forget_learned()
+            conn._memo = None
+            self.assertTrue(fs.record(conn, TODAY))
+            add_txn(conn, D(2026, 7, 18), 150.0, "ELMWOOD COVER (AUTO)",
+                    account="chk", txn_id="cover-auto")
+            add_txn(conn, D(2026, 7, 18), 220.0, "ELMWOOD COVER (HOME)",
+                    account="chk", txn_id="cover-home")
+            add_txn(conn, D(2026, 7, 17), -1500.0, "OAKFIELD (ROBIN)",
+                    account="chk", primary="INCOME",
+                    detailed="INCOME_WAGES", txn_id="pay-robin")
+            later = TODAY + dt.timedelta(days=7)
+            forecast.forget_learned()
+            conn._memo = None
+            self.assertTrue(fs.record(conn, later))
+            out = fs.miss(conn, later, 7, later + dt.timedelta(days=1))
+        finally:
+            conn.close()
+        said = [(i["text"], i["amount"]) for i in out["items"]
+                if "ELMWOOD" in i["text"] or "OAKFIELD" in i["text"]]
+        self.assertEqual(said, [("ELMWOOD COVER (BOAT) had not been paid by "
+                                 "07/22.", 90.0)])
+
+    def test_only_the_forecasts_own_words_come_off_a_label(self):
+        for payee in ("Rent (Elm St)", "Corner Water"):
+            for suffix in ("", *forecast.ESTIMATE_SUFFIXES):
+                self.assertEqual(fs._payee_of(payee + suffix), payee)
+
     def test_a_row_lands_with_the_bill_the_matcher_gave_it(self):
         """Two bills sharing a word: the payment of one is that bill's,
         as the bill matcher decides, never the other's because a word

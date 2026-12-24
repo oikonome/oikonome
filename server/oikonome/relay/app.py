@@ -73,7 +73,7 @@ from .. import logsafe
 # the socket peer is a trusted proxy, then take the rightmost untrusted hop)
 # is exactly what keeps the per-address limiter from being sidestepped by a
 # forged header on a direct-to-container hit.
-from ..web.security import client_ip
+from ..web.security import client_ip, route_path
 from . import apns, fcm
 
 log = logging.getLogger("oikonome.relay")
@@ -95,16 +95,64 @@ logsafe.install()
 KEY_HEADER = "x-relay-key"
 
 
+def _split_keys(raw: str) -> tuple[str, ...]:
+    return tuple(k.strip() for k in re.split(r"[,\n]", raw) if k.strip())
+
+
+# A keys file is a few short lines; anything larger is not one.
+_KEYS_FILE_MAX_BYTES = 64 * 1024
+
+
+def _key_config() -> tuple[bool, tuple[str, ...]]:
+    """(whether a key is required, the keys accepted).
+
+    `OIKONOME_RELAY_KEYS_FILE` names a file holding the keys, separated by
+    commas or newlines, so they can be mounted as a secret instead of
+    sitting in the container's environment. Once that variable is set the
+    operator has said "this relay is keyed": the file is the only source,
+    and a file that is missing, unreadable, empty or blank yields no keys
+    with a key still required — every sender is refused. Falling back to
+    the inline value, or to an open relay, would turn a failed mount into
+    a relay anyone can push through.
+
+    The variable being present is what counts, not its value: set to
+    nothing, or to spaces, it names no file and every sender is refused.
+    A templated value that rendered empty is the same failed deployment as
+    a mount that did not happen. To run without a keys file, leave the
+    variable out.
+    """
+    named = os.environ.get("OIKONOME_RELAY_KEYS_FILE")
+    if named is not None:
+        path = named.strip()
+        if not path:
+            return True, ()
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(_KEYS_FILE_MAX_BYTES + 1)
+            if len(raw) > _KEYS_FILE_MAX_BYTES:
+                return True, ()
+            return True, _split_keys(raw.decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError):
+            return True, ()
+    keys = _split_keys(os.environ.get("OIKONOME_RELAY_KEYS") or "")
+    return bool(keys), keys
+
+
 def _keys() -> tuple[str, ...]:
-    raw = os.environ.get("OIKONOME_RELAY_KEYS") or ""
-    return tuple(k.strip() for k in raw.split(",") if k.strip())
+    return _key_config()[1]
 
 
 def _announce_key_posture() -> None:
-    """Said once, when the process comes up, so an open relay is a line in
-    the startup log rather than a surprise."""
-    if _keys():
+    """Said once, when the process comes up, so an open relay — or one
+    whose keys file gave it nothing — is a line in the startup log rather
+    than a surprise."""
+    required, keys = _key_config()
+    if required and keys:
         log.info("relay: instance key required on /v1/push")
+    elif required:
+        log.error("relay: OIKONOME_RELAY_KEYS_FILE is set but names no "
+                  "file, or the file is missing, unreadable or holds no "
+                  "key — every push is REFUSED until it does.")
     else:
         log.warning("relay: OIKONOME_RELAY_KEYS is not set — /v1/push is "
                     "OPEN to any sender. Fine for a relay serving only your "
@@ -136,15 +184,16 @@ def _fingerprint(key: str) -> str:
 
 def _key_identity(request: Request) -> str | None:
     """Who is calling: a key fingerprint, `_OPEN` when the relay has no
-    keys configured, or None when the caller is refused.
+    keys configured, or None when the caller is refused (which is every
+    caller when a keys file is configured but gave no key).
 
     Every configured key is compared even after a match, in constant
     time, so neither timing nor the returned identity reveals where in
     the list a key sits — the fingerprint is of the key that matched,
     derived after the loop.
     """
-    keys = _keys()
-    if not keys:
+    required, keys = _key_config()
+    if not required:
         return _OPEN
     given = (request.headers.get(KEY_HEADER) or "").strip()
     matched = None
@@ -378,8 +427,11 @@ class _EdgeGate:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        is_push = scope.get("path") == "/v1/push"
+        # as the router reads it: the "$" its pattern ends in also matches
+        # before a final newline, so "/v1/push%0A" is this door as well,
+        # and a prefix the relay is mounted under is taken off first
         request = Request(scope)
+        is_push = route_path(request).removesuffix("\n") == "/v1/push"
         identity = None
         if is_push:
             # Key first, before the size check and before the bucket is
@@ -471,7 +523,12 @@ def push(request: Request, body: dict = Body(...)):
     # The instance key, the source-address and per-key rate limits, and
     # the body ceiling were all settled by _EdgeGate before FastAPI read
     # a byte of `body` — by the time this runs, the caller is known.
-    identity = request.scope.get(_SCOPE_KEY, _OPEN)
+    # No identity means the gate did not take this request for a push: it
+    # was neither checked nor counted, so it is refused, never read as the
+    # caller of an open relay.
+    identity = request.scope.get(_SCOPE_KEY)
+    if identity is None:
+        raise HTTPException(401, "instance key required")
     items = body.get("notifications")
     if not isinstance(items, list) or not items:
         raise HTTPException(400, "notifications: non-empty list required")

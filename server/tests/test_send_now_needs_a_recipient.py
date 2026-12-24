@@ -14,6 +14,9 @@ from oikonome.db import tenancy
 from oikonome.engine import budget
 from oikonome.jobs import worker
 from oikonome.web import api, report
+# the app module is imported before setUp turns the hosted switch on: a first
+# import under it refuses to start without a billing add-on
+from oikonome.web import app as _app  # noqa: F401
 from .util import TEST_DB, _admin_dsn, make_db, write_config
 
 

@@ -251,6 +251,16 @@ def clear_split(conn, txn_id: str) -> str | None:
     return src
 
 
+def _same_parts(conn, a: str, b: str) -> bool:
+    """Whether two rows are split into the same categories and amounts."""
+    got = {a: [], b: []}
+    for r in conn.execute(
+            "SELECT txn_id, category, amount FROM transaction_splits "
+            "WHERE txn_id = ANY(%s)", ([a, b],)):
+        got[r["txn_id"]].append((r["category"], _cents(r["amount"])))
+    return sorted(got[a]) == sorted(got[b])
+
+
 def move_split(conn, old_id: str, new_id: str) -> int:
     """Hand `old_id`'s split to `new_id` — the same charge under the id it
     lives on — when the row it hangs on is retired. Returns the parts moved.
@@ -259,9 +269,13 @@ def move_split(conn, old_id: str, new_id: str) -> int:
     together, so it never lands beside, or over, parts `new_id` already
     has. What stays on `old_id` is deleted only when it is exactly the
     split `new_id` holds; a differing one is somebody's answer and stays
-    put for the re-anchor sweep to count, not to destroy. A move onto a
-    row of another amount is left to `drop_stale`, which judges the parts
-    against the row that counts.
+    put, people and all, for the re-anchor sweep to count, not to destroy.
+    The people a person named on a part are part of that answer: between
+    two rows split the same way they move onto the live row's own part
+    where nobody has said whose it is there (on the part or on the
+    charge), and otherwise stay. A move onto a row of another amount is
+    left to `drop_stale`, which judges the parts against the row that
+    counts.
 
     Rank decides first: a person's split (source 'user') outranks a
     store's, which is only its matcher's reading of a receipt and is
@@ -282,19 +296,34 @@ def move_split(conn, old_id: str, new_id: str) -> int:
             WHERE txn_id = %s AND NOT EXISTS
                   (SELECT 1 FROM transaction_splits WHERE txn_id = %s)""",
         (new_id, old_id, new_id)).rowcount
-    conn.execute(
-        """DELETE FROM transaction_splits
-            WHERE txn_id = %s AND NOT EXISTS (
-                  (SELECT category, amount FROM transaction_splits
-                    WHERE txn_id = %s
-                   EXCEPT SELECT category, amount FROM transaction_splits
-                    WHERE txn_id = %s)
-                  UNION ALL
-                  (SELECT category, amount FROM transaction_splits
-                    WHERE txn_id = %s
-                   EXCEPT SELECT category, amount FROM transaction_splits
-                    WHERE txn_id = %s))""",
-        (old_id, old_id, new_id, new_id, old_id))
+    if _same_parts(conn, old_id, new_id):
+        # each part's people move to its twin and leave the retired part:
+        # left behind, the next sweep would hand them over again after a
+        # person cleared the live line
+        conn.execute(
+            """UPDATE transaction_splits s SET people = o.people
+                 FROM transaction_splits o, transactions tn, transactions told
+                WHERE s.txn_id = %s AND o.txn_id = %s
+                  AND o.category = s.category AND o.amount = s.amount
+                  AND s.source = 'user' AND o.source = 'user'
+                  AND s.people IS NULL AND o.people IS NOT NULL
+                  AND tn.id = s.txn_id AND told.id = o.txn_id
+                  AND (tn.people_override IS NULL
+                       OR tn.people_override = told.people_override)""",
+            (new_id, old_id))
+        conn.execute(
+            """UPDATE transaction_splits o SET people = NULL
+                 FROM transaction_splits s
+                WHERE o.txn_id = %s AND s.txn_id = %s
+                  AND s.category = o.category AND s.amount = o.amount
+                  AND s.people = o.people""",
+            (old_id, new_id))
+        conn.execute(
+            """DELETE FROM transaction_splits
+                WHERE txn_id = %s AND NOT EXISTS (
+                      SELECT 1 FROM transaction_splits
+                       WHERE txn_id = %s AND people IS NOT NULL)""",
+            (old_id, old_id))
     return n
 
 

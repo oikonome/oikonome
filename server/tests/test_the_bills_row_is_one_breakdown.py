@@ -205,7 +205,9 @@ class TheBreakdownAddsUpTests(unittest.TestCase):
         # the daily email's plain text and the monthly email print it,
         # and no table
         self.assertIn(text, r.plain)
-        self.assertNotIn("Under plan", r.plain)
+        # (the verdict's own "Under plan so far" is not the table's row)
+        self.assertNotIn("Under plan",
+                         r.plain.replace("Under plan so far", ""))
         self.assertIn(text, r.mail_bills["note"])
         self.assertNotIn("under plan", r.mail_bills["note"])
         # the mail's bar is posted against the month's plan
@@ -528,7 +530,7 @@ class AnEnvelopeIsNotOnTheBillsRowTests(unittest.TestCase):
                           ybars["Hobby Pool"]["plan"]), (90.0, 240.0))
         self.assertEqual(ybars["Envelopes"]["plan"], 660.0)
         self.assertNotIn("Envelopes", [b["label"] for b in ybars.values()
-                                       if b["bar"] == "#e0695d"])
+                                       if b["bar"] == "var(--red)"])
 
     def test_a_month_with_a_pool_and_a_bill_not_paid(self):
         _pool(self.conn, spent=[(dt.date(2026, 6, 8), 660.0)])

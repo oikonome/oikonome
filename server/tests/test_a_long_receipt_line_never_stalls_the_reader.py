@@ -33,7 +33,8 @@ class TenderTestIsLinear(unittest.TestCase):
     def test_the_word_test_is_linear_even_unclipped(self):
         # the guard beside the pattern must not be the only thing keeping
         # it fast: the pattern itself is linear on a long input
-        for unit in ("payment ", "visa ", "debit " * 3 + "payment "):
+        for unit in ("payment ", "visa ", "debit " * 3 + "payment ",
+                     "card", "x", "#"):
             self._fast(receipts._is_tender_unclipped,
                        unit * (1_000_000 // len(unit)))
 
@@ -61,7 +62,7 @@ class TenderVerdictsUnchanged(unittest.TestCase):
         "Cardigan payment plan": False,
         "Paymentcard": False,
         "Bread": False,
-        "Visa gift wrap": True,
+        "Visa gift wrap": False,    # bought, whatever the first word
         "Gift wrap visa": False,
         "Payment card": True,
         "web payment": True,

@@ -61,7 +61,7 @@ class LlmEndpointUrlCredentialsMaskedTests(unittest.TestCase):
         self.assertNotIn(SECRET, r.text)
         masked = r.json()["llm_url"]
         self.assertIn("cfg.test:9090", masked)
-        self.assertEqual("http://someone:***@cfg.test:9090/v1",
+        self.assertEqual("http://***@cfg.test:9090/v1",
                          r.json()["llm_effective"]["categorize"]["url"])
         # the client sends back exactly what it was shown
         r = self.client.post("/api/settings", json={
@@ -70,10 +70,28 @@ class LlmEndpointUrlCredentialsMaskedTests(unittest.TestCase):
         self.assertEqual(url, self._stored()["llm_url"])
         # a mask on a different host has nothing to restore from
         r = self.client.post("/api/settings", json={
-            "llm_url": "http://someone:***@other.test:9090/v1",
+            "llm_url": "http://***@other.test:9090/v1",
             "llm_model": "gemma3"})
         self.assertEqual(r.status_code, 400, r.text)
         self.assertEqual(url, self._stored()["llm_url"])
+
+    def test_a_key_given_as_the_username_is_masked(self):
+        """Many gateways take the key as the Basic-auth username, with an
+        empty or dummy password: no part of the userinfo is shown."""
+        from oikonome.engine.llm_categorize import redact_url, unredact_url
+        for userinfo in (f"{SECRET}:", f"{SECRET}:x", SECRET,
+                         f"someone:{SECRET}"):
+            url = f"https://{userinfo}@gw.test/v1"
+            self.assertEqual(redact_url(url), "https://***@gw.test/v1")
+            self.assertEqual(unredact_url(redact_url(url), [url]), url)
+
+    def test_an_archive_that_kept_the_username_still_finds_its_url(self):
+        from oikonome.engine.llm_categorize import unredact_url
+        url = f"https://someone:{SECRET}@gw.test/v1?tier=a"
+        self.assertEqual(
+            unredact_url("https://someone:***@gw.test/v1?tier=a", [url]), url)
+        with self.assertRaises(ValueError):
+            unredact_url("https://other:***@gw.test/v1?tier=a", [url])
 
     def test_backend_url_query_key_is_masked_and_round_trips(self):
         url = f"http://cfg.test:9091/v1?api_key={QKEY}&tier=a"

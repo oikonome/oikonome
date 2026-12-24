@@ -5,15 +5,22 @@ table (`income_annual`) plus itemized documents (W-2 box detail). The Cash
 Flow report uses it for years before your bank history starts, and
 retirement analysis reads the earnings spine. SSA records and IRS
 transcripts are parsed on your instance and never leave it. W-2s and 1040s
-are read by the AI model set up under **Settings → AI** (the vision
+are read by the AI model set up under **Settings → Advanced → AI** (the vision
 model): with a local model — the bundled Ollama, or one on your own
 network — they stay on your machines too. If that model is a **remote**
 service, a W-2 or 1040 is only read after the owner turns on **allow
-sensitive documents to be sent to my remote model** in Settings → AI, and
+sensitive documents to be sent to my remote model** in Settings → Advanced → AI, and
 then the whole W-2 image, or up to 12,000 characters of the 1040's text,
 **Social Security number included**, goes to that service. Without the
 switch, the upload is refused and you enter the figures by hand. The same
-switch also lets check images in receipts go to the remote model.
+switch also lets check images in receipts go to the remote model. Your yes
+is for the model in use when you gave it: when you change the address of
+the model that reads documents, or hand that task (or categorization, which
+is sent a check's payee and memo) to another one, the switch goes off and
+you turn it on again if you want the new one to have them. While your own
+AI settings are paused after a password or sign-in change, these documents
+are not sent to a remote model at all until you press **These are mine —
+resume** in Settings.
 
 Every import shows a **preview table first**: edit any figure, untick
 years you don't want, then save. Existing years merge column-by-column —
@@ -45,7 +52,9 @@ When you import a whole folder (or pick several files), each photo in it
 is listed with a **Read as tax document** button. Press it on the photo
 that is your W-2 and it opens under **Tax & income document**; a photo
 you don't press is skipped — it is not read, uploaded to the reader or
-sent to any AI model.
+sent to any AI model. Every PDF row in the plan has the same button:
+pressing it sends that PDF to the reader instead of importing it as a
+statement.
 
 ## Where to get each document
 
@@ -60,7 +69,7 @@ sent to any AI model.
 
 - SSA XML and IRS transcripts parse **exactly** — no LLM involved.
 - 1040 PDFs (as text) and W-2 images/PDFs are both read through the
-  **vision model**'s backend (Settings → AI → Vision model —
+  **vision model**'s backend (Settings → Advanced → AI → Vision model —
   `./oikonome.sh llm vision` sets one up on the bundled Ollama).
   Always check the preview against the paper before saving.
 - SSA marks the current year `-1` until it's recorded — that year is

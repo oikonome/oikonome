@@ -166,6 +166,25 @@ class RawIdentifierTests(unittest.TestCase):
         self.assertEqual(restore.scrub_transaction_raw(
             {"acct": FULL, "amount": 1.0, "cc": False})["acct"], "2222")
 
+    def test_an_enriched_file_row_is_cut_on_the_way_in(self):
+        """An enrichment pass merges the aggregator's objects into a file
+        row's raw. The row is still the file's, by its id, so its source
+        columns are cut; an aggregator's own row is not."""
+        raw = {"Date": "03/04/2026", "Description": "INVENTED PAPER GOODS",
+               "Amount": "-61.00", "Account Number": FULL,
+               "_enriched_at": "2026-03-05T00:00:00+00:00",
+               "personal_finance_category": {"primary": "GENERAL_MERCHANDISE"},
+               "counterparties": [{"name": "Invented Paper"}]}
+        from oikonome.sync import landers
+        row = {"id": "csv:0123456789abcdef", "name": "INVENTED PAPER GOODS",
+               "raw": json.dumps(raw)}
+        ctx = landers.Ctx(noted_accounts=set())
+        got = landers._txn_raw(row, ctx)
+        self.assertEqual(got["Account Number"], "2222")
+        self.assertEqual(got["counterparties"], raw["counterparties"])
+        feed = landers._txn_raw({**row, "id": "invented-feed-id"}, ctx)
+        self.assertEqual(feed["Account Number"], FULL)
+
     def test_the_importer_rule_and_the_migration_cut_the_same_values(self):
         """Text and numbers under an identifier header are cut; a flag, a
         list or an object is not, by the Python rule and the SQL alike."""

@@ -108,11 +108,63 @@ class SweepSurplusTests(unittest.TestCase):
                        2)
         self.assertEqual(st["sweep_available"], expect)
         self.assertGreater(st["sweep_available"], 0)
+        # part of it moved already: that part is not available again
+        add_txn(self.conn, TODAY - dt.timedelta(days=90), 10.0, "Old Store")
+        add_txn(self.conn, TODAY - dt.timedelta(days=3), -200.0,
+                "TRANSFER TO SAVINGS", primary="TRANSFER_IN", account="sav")
+        st = budget.month_status(self.conn, TODAY)
+        self.assertEqual(st["sweep_posted"], 200.0)
+        self.assertEqual(st["sweep_available"], round(expect - 200.0, 2))
         # a month that did NOT work out: no income to budget against
         write_config(self.conn, savings_goals=[_goal()])
         st = budget.month_status(self.conn, TODAY)
         self.assertIsNone(st["plan_surplus"])
         self.assertIsNone(st["sweep_available"])
+
+    def test_money_over_a_goals_plan_is_not_offered_to_another(self):
+        # one goal took more than its plan, the other nothing: all of it
+        # left the month's surplus, though the plan is still not met
+        self.conn.execute(
+            "INSERT INTO accounts (id,item_id,name,type,subtype,"
+            "balance_current) VALUES ('sav2','it1','Second Savings',"
+            "'depository','savings',0)")
+        goals = [_goal(name="Roof", monthly_plan=300),
+                 _goal(name="Trip", monthly_plan=200, account_id="sav2")]
+        add_txn(self.conn, TODAY - dt.timedelta(days=90), 10.0, "Old Store")
+        for mode in ({}, {"budget_mode": "one_number"}):
+            with self.subTest(**mode):
+                self._cfg(savings_goals=goals, **mode)
+                self.conn.execute("DELETE FROM transactions WHERE id='over'")
+                before = budget.month_status(self.conn, TODAY)
+                self.assertGreater(before["sweep_available"], 800.0)
+                add_txn(self.conn, TODAY - dt.timedelta(days=3), -800.0,
+                        "TRANSFER TO SAVINGS", primary="TRANSFER_IN",
+                        account="sav", txn_id="over")
+                st = budget.month_status(self.conn, TODAY)
+                self.assertEqual(st["sweep_posted"], 300.0)
+                self.assertEqual(st["sweep_available"], round(
+                    before["sweep_available"] - 800.0, 2))
+
+    def test_money_over_a_fixed_goals_plan_is_not_offered_either(self):
+        # the plan itself is already out of the surplus; the rest left it
+        self.conn.execute(
+            "INSERT INTO accounts (id,item_id,name,type,subtype,"
+            "balance_current) VALUES ('sav2','it1','Second Savings',"
+            "'depository','savings',0)")
+        goals = [_goal(name="Roof", monthly_plan=300, mode="monthly"),
+                 _goal(name="Trip", monthly_plan=9000, account_id="sav2")]
+        add_txn(self.conn, TODAY - dt.timedelta(days=90), 10.0, "Old Store")
+        self._cfg(savings_goals=goals)
+        for amount, gone in ((300.0, 0.0), (800.0, 500.0)):
+            with self.subTest(amount=amount):
+                self.conn.execute("DELETE FROM transactions WHERE id='over'")
+                before = budget.month_status(self.conn, TODAY)
+                add_txn(self.conn, TODAY - dt.timedelta(days=3), -amount,
+                        "TRANSFER TO SAVINGS", primary="TRANSFER_IN",
+                        account="sav", txn_id="over")
+                st = budget.month_status(self.conn, TODAY)
+                self.assertEqual(st["sweep_available"], round(
+                    before["sweep_available"] - gone, 2))
 
 
 class SweepForecastTests(unittest.TestCase):
@@ -159,6 +211,30 @@ class SweepForecastTests(unittest.TestCase):
         for _, amt, label in swp["pace_stmt"]["sweep_events"]:
             self.assertLessEqual(-amt, PLAN + 0.01)
             self.assertIn("(sweep savings)", label)
+
+    def test_a_fixed_goals_extra_leaves_the_month_ends_sweep(self):
+        self.conn.execute(
+            "INSERT INTO accounts (id,item_id,name,type,subtype,"
+            "balance_current) VALUES ('sav2','it1','Second Savings',"
+            "'depository','savings',0)")
+        self.conn.execute("UPDATE accounts SET balance_available=60000,"
+                          " balance_current=60000 WHERE id='chk'")
+        goals = [_goal(name="Roof", monthly_plan=300, mode="monthly"),
+                 _goal(name="Trip", monthly_plan=30000, account_id="sav2")]
+        add_txn(self.conn, TODAY - dt.timedelta(days=90), 10.0, "Old Store")
+
+        def swept():
+            events = self._build(goals)["pace_stmt"]["sweep_events"]
+            return -min(events)[1]
+        room = swept()
+        self.assertGreater(room, 500.0)
+        for amount, gone in ((300.0, 0.0), (800.0, 500.0)):
+            with self.subTest(amount=amount):
+                self.conn.execute("DELETE FROM transactions WHERE id='over'")
+                add_txn(self.conn, TODAY - dt.timedelta(days=3), -amount,
+                        "TRANSFER TO SAVINGS", primary="TRANSFER_IN",
+                        account="sav", txn_id="over")
+                self.assertAlmostEqual(room - swept(), gone, 2)
 
     def test_sweep_is_never_more_pessimistic_than_the_fixed_plan(self):
         fixed = self._build([_goal(mode="monthly")])
@@ -280,6 +356,40 @@ class SweepForecastTests(unittest.TestCase):
         self.assertEqual(p["mode"], "sweep")
         self.assertEqual(p["swept_this_month"], PLAN)
         self.assertTrue(p["sweep_satisfied"])
+
+
+    def _this_month(self, f):
+        month_end = TODAY.replace(day=31).isoformat()
+        return round(-sum(a for d, a, _l in f["pace_stmt"]["sweep_events"]
+                          if d <= month_end), 2)
+
+    def _surplus(self):
+        st = budget.month_status(self.conn, TODAY)
+        return round(st["plan_surplus"] - (st["variance"] or 0), 2)
+
+    def test_money_already_swept_comes_out_of_the_months_surplus(self):
+        # a plan larger than the surplus, part of it transferred: what is
+        # left to sweep is the surplus less what already went
+        add_txn(self.conn, TODAY - dt.timedelta(days=3), -1300.0,
+                "TRANSFER TO SAVINGS", primary="TRANSFER_IN", account="sav")
+        left = self._this_month(self._build([_goal(monthly_plan=9000.0)]))
+        self.assertLess(self._surplus(), 9000.0)
+        self.assertAlmostEqual(left, self._surplus() - 1300.0, 2)
+
+    def test_one_goals_transfer_leaves_less_for_its_sibling(self):
+        # the surplus is one pool: a goal already swept in full took its
+        # money from what the next goal may take
+        self.conn.execute(
+            "INSERT INTO accounts (id,item_id,name,type,subtype,"
+            "balance_current) VALUES ('sav2','it1','Test Savings Two',"
+            "'depository','savings',0)")
+        first = _goal(name="First", monthly_plan=1300.0)
+        second = _goal(name="Second", monthly_plan=9000.0,
+                       account_id="sav2")
+        add_txn(self.conn, TODAY - dt.timedelta(days=3), -1300.0,
+                "TRANSFER TO SAVINGS", primary="TRANSFER_IN", account="sav")
+        left = self._this_month(self._build([first, second]))
+        self.assertAlmostEqual(left, self._surplus() - 1300.0, 2)
 
 
 class MultipleSweepGoalTests(unittest.TestCase):

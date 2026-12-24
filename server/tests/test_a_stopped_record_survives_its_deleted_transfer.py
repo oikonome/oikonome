@@ -31,6 +31,9 @@ from .util import add_txn, make_db, seed_accounts
 D = dt.date
 MIGRATION = (Path(migrate.__file__).parent / "migrations"
              / "248_a_stopped_record_is_kept_stopped.sql")
+LATEST_LINK_TRIGGER = (
+    Path(migrate.__file__).parent / "migrations"
+    / "251_a_record_whose_transfer_was_deleted_waits_for_it.sql")
 MIGRATION_249 = (Path(migrate.__file__).parent / "migrations"
                  / "249_a_withdrawn_transfers_record_comes_back.sql")
 
@@ -866,6 +869,10 @@ class RecordsDeletedWithTheirRowComeBackStopped(_Stopped):
 
     def _backfill(self):
         self.admin.execute(MIGRATION.read_text())
+        # the file also defines the link trigger as it stood then; a later
+        # migration replaced it, and the database is shared with every
+        # module after this one, so the current definition goes back
+        self.admin.execute(LATEST_LINK_TRIGGER.read_text())
 
     def test_the_backfill_brings_back_what_was_deleted_and_moves_no_figure(
             self):
@@ -996,7 +1003,15 @@ class ATransfersRecordTheWithdrawalDeletedComesBack(
 
         before = self._cap()
         self._backfill()
-        self.assertEqual(self._cap(), before)
+        landed = self._cap()
+        # the record written back onto the withdrawn row is named beside
+        # capital, as one waiting on a transfer the bank withdrew
+        after = dict(landed)
+        self.assertEqual(after.pop("withdrawn"), before.pop("withdrawn") + 1)
+        after.pop("withdrawn_note")
+        before.pop("withdrawn_note")
+        self.assertEqual(after, before)
+        before = landed
         got = self._movements()
         m = got.get(linked)
         self.assertIsNotNone(m)

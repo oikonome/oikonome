@@ -15,6 +15,7 @@ import unittest
 import uuid
 import zipfile
 
+from oikonome.engine import activity
 from oikonome.sync import restore
 
 from .util import make_db, write_config
@@ -51,6 +52,17 @@ class RestoredActivityBoundsTests(unittest.TestCase):
         return self.conn.execute(
             "SELECT target, detail FROM activity_log WHERE id = %s::uuid",
             (rid,)).fetchone()
+
+    def test_a_detail_with_no_list_of_parts_still_reads(self):
+        ids = []
+        for kind, parts in (("split", 12), ("category", True),
+                            ("rule", "x"), ("split", {"a": 1})):
+            r = _row(kind=kind, action="set",
+                     detail=json.dumps({"parts": parts}))
+            restore.restore_zip(self.conn, _activity_zip(r))
+            ids.append(r["id"])
+        rows = activity.list_activity(self.conn)["rows"]
+        self.assertEqual({r["id"] for r in rows}, set(ids))
 
     def test_a_huge_detail_is_dropped_and_a_huge_target_clipped(self):
         r = _row(target="x" * 1_000_000,

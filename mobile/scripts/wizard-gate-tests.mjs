@@ -53,22 +53,64 @@ test("the web wizard opens its gates on an error only with nothing read", () => 
             "backfillReady opens on a bare isError");
 });
 
+test("Continue on an untouched planner reads the plan again before it writes", () => {
+  // the screen's "nothing kept" is as old as its last read: a plan saved
+  // since by someone else must not be replaced by the suggestion
+  const planner = read("../../webapp/src/components/BudgetPlanner.tsx");
+  const web = planner.slice(planner.indexOf("saveRef.current = async"));
+  assert.ok(/if \(!dirty\) \{[\s\S]{0,400}await api\.onboarding\(\)/.test(web),
+            "the web planner reads onboarding fresh when nothing changed");
+  assert.ok(web.indexOf("plannerContinueWrites(") >= 0
+            && web.indexOf("plannerContinueWrites(")
+               < web.indexOf("save.mutateAsync("),
+            "the web planner decides before its save runs");
+  const phone = read("../src/app/budget.tsx");
+  const cont = phone.slice(phone.indexOf("continueRef.current = async"));
+  assert.ok(/!wizard\.dirty\) \{[\s\S]{0,400}await client!\.onboarding\(\)/
+              .test(cont),
+            "the phone planner reads onboarding fresh when nothing changed");
+  assert.ok(cont.indexOf("plannerContinueWrites(") >= 0
+            && cont.indexOf("plannerContinueWrites(")
+               < cont.indexOf("save.mutateAsync("),
+            "the phone planner decides before its save runs");
+  assert.ok(/dirty: budgetDirty, onKept: onPlanKept/
+              .test(read("../src/app/welcome.tsx")),
+            "the phone wizard tells the planner whether it holds edits");
+});
+
+test("the web planner's untouched Continue asks the server to keep a plan saved meanwhile", () => {
+  // the fresh read above is as old as its answer: the save itself carries
+  // only_if_plan_unsaved, judged under the settings lock, and a refusal
+  // (plan_saved_meanwhile) re-seeds from the stored plan instead of failing
+  const planner = read("../../webapp/src/components/BudgetPlanner.tsx");
+  const web = planner.slice(planner.indexOf("saveRef.current = async"));
+  assert.ok(/save\.mutateAsync\(\{\s*rows: rowsNow\.current,\s*onlyIfUnsaved: true\s*\}\)/
+              .test(web),
+            "the untouched Continue sends its rows with onlyIfUnsaved");
+  assert.ok(/if \(!Array\.isArray\(v\)\) body\.only_if_plan_unsaved = true/
+              .test(planner),
+            "the save puts the server's flag on the body");
+  assert.ok(/planSavedMeanwhile\(e\)[\s\S]{0,200}keep\(/.test(web),
+            "a plan saved meanwhile is kept, not shown as an error");
+});
+
 test("both wizards read who saved the plan, never budgets_set alone", () => {
   // the server stores its first-run seed once a month has closed, so
-  // budgets_set holds with nothing saved: the seeding choice and Continue
-  // read budgets_saved_by_user (planSaved / budgetsStepKept)
+  // budgets_set holds with nothing saved: the seeding choice and whether
+  // Continue may leave without saving read budgets_saved_by_user
+  // (planSaved / budgetsStepKept)
   const phone = read("../src/app/welcome.tsx");
   assert.ok(/saved: plannerSaved \|\| planSaved\(ob\.data\)/.test(phone),
             "the phone planner seeds from planSaved");
-  assert.ok(/disabled: !d \|\| !budgetsStepKept\(d\) \|\| budgetDirty/
-              .test(phone), "the phone's Continue reads budgetsStepKept");
+  assert.ok(/kept: budgetsStepKept\(d\), dirty: budgetDirty/.test(phone),
+            "the phone's Continue reads budgetsStepKept");
   assert.ok(!/!d\?\.budgets_set/.test(phone));
   const web = read("../../webapp/src/pages/Welcome.tsx");
-  assert.ok(/disabled: !d \|\| !budgetsStepKept\(d\) \|\| budgetDirty/
-              .test(web), "the web's Continue reads budgetsStepKept");
   assert.ok(!/!d\?\.budgets_set/.test(web));
   const planner = read("../../webapp/src/components/BudgetPlanner.tsx");
   assert.ok(/: planSaved\(od\);/.test(planner),
             "the web planner seeds from planSaved");
+  assert.ok(/kept: budgetsStepKept\(ob\.data\), dirty,/.test(planner),
+            "the web's Continue reads budgetsStepKept");
   assert.ok(!/od\.budgets_set/.test(planner));
 });

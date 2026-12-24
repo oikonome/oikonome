@@ -15,7 +15,7 @@ from ..engine.categories import display_label
 from ..engine.reporting import (INCOME_INCOMPLETE as _INCOMPLETE,
                                 income_incomplete_note, shown_dollars,
                                 shown_shares, whole_dollars, year_dollars)
-from ..notify.render import verdict_phrase
+from ..notify import mailkit
 from . import lenses
 
 
@@ -27,12 +27,19 @@ def _money(v) -> str:
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-# the strip's cell colours: the pill palette the inliner uses, by verdict
-_TONES = {"UNDER": ("rgba(92,181,107,.16)", "#5cb56b"),
-          "ON": ("rgba(240,180,41,.16)", "#f0b429"),
-          "OVER": ("rgba(224,105,93,.16)", "#e0695d"),
-          "net": ("rgba(139,152,163,.16)", "#8b98a3"),
-          "future": ("#232c38", "#8b98a3")}
+# the strip's cell colours: the pill palette the inliner uses, by verdict.
+# The inks are the stylesheet's variables, so the mail's face decides them
+# when the styles are inlined (todayview._vars); the washes are the pills'.
+_TONES = {"UNDER": ("rgba(92,181,107,.16)", "var(--green)"),
+          "ON": ("rgba(240,180,41,.16)", "var(--amber)"),
+          "OVER": ("rgba(224,105,93,.16)", "var(--red)"),
+          "net": ("rgba(139,152,163,.16)", "var(--mut)"),
+          "future": ("var(--hover)", "var(--mut)")}
+
+
+def _keeps(cell: dict) -> bool:
+    from . import todayview
+    return todayview.keeps_budget(cell)
 
 
 def _signed(v) -> str:
@@ -96,7 +103,7 @@ def _budget_rows(bills_posted: float, bills_planned: float, bills_note: str,
         rows.append({"label": label, "actual": actual, "plan": plan,
                      "actual_text": _money(actual), "plan_text": _money(plan),
                      "frac": round(frac * 100, 1),
-                     "bar": "#e0695d" if over else "#5cb56b",
+                     "bar": "var(--red)" if over else "var(--green)",
                      "note": note if note is not None else (
                                       f"{_money(diff)} over" if over else
                                       f"{_money(-diff)} under" if diff < -0.5
@@ -320,14 +327,17 @@ def _legacy_pinned(envs: list[dict], *, year: bool) -> list[dict]:
     return out
 
 
-def _verdict_words(verdict: str) -> tuple[str, str]:
-    """('under budget', 'pos') — the words and tone for a verdict."""
-    v = (verdict or "").upper()
-    key = next((k for k in ("UNDER", "ON", "OVER") if v.startswith(k)), "")
-    text = {"UNDER": "under budget", "ON": "on budget",
-            "OVER": "over budget"}.get(key, "no verdict")
-    tone = {"UNDER": "pos", "ON": "warn", "OVER": "neg"}.get(key, "warn")
-    return text, tone
+def _verdict_words(view: dict) -> tuple[str, str]:
+    """('under budget', 'pos') — a month's verdict in the words every
+    face prints (todayview.verdict_words), lower-cased for the middle of
+    a sentence, and the mail's tone class for them: on or under budget is
+    green, over is red."""
+    from . import todayview
+    words = todayview.verdict_words(view)
+    if words is None:
+        return "no verdict", "warn"
+    return (words["label"].lower(),
+            {"over": "neg", "neutral": ""}.get(words["tone"], "pos"))
 
 
 def _variable_line(va, vb, variance, tolerance, final=True, tail="") -> str:
@@ -395,7 +405,9 @@ def month_mail_context(d: dict, year: dict, y: int, m: int,
         counted += 1
         if v:
             judged += 1
-            if v.startswith(("UNDER", "ON")):
+            # counted as the cell is worded: a month that ended past its
+            # budget is over (todayview.keeps_budget)
+            if _keeps(c):
                 kept += 1
     plural = "s" if counted != 1 else ""
     # by the month, as the Year lens totals: the net sums the months whose
@@ -414,7 +426,7 @@ def month_mail_context(d: dict, year: dict, y: int, m: int,
 
     # ---- the month's verdict and net ----
     status = d.get("status") or "final"
-    verdict_text, verdict_tone = _verdict_words(verdict)
+    verdict_text, verdict_tone = _verdict_words(d)
     if net is None:
         sentence = ("Income is not known for this month (no bank account "
                     "feeds it), so there is no net.")
@@ -458,8 +470,9 @@ def month_mail_context(d: dict, year: dict, y: int, m: int,
                      "compares it against the current budget, applied "
                      "retroactively.")
     if d.get("variable_scale"):
-        notes.append(f"Heavy bill month: variable budgets auto-scaled from "
-                     f"{_money(d['variable_scale']['static_total'])}.")
+        from . import todayview
+        notes.append(d["variable_scale"].get("text")
+                     or todayview.tight_month_text(d["variable_scale"]))
 
     # ---- the budget bars ----
     bills = d.get("bills") or {}
@@ -612,29 +625,38 @@ def _plain(ctx: dict) -> str:
         lines.append(f"{ctx['pie_title']} ({ctx['cat_total_text']}): "
                      + ", ".join(f"{display_label(c['label'])} {c['pct']}% {c['amount_text']}"
                                  for c in ctx["cats"]))
-    return "\n".join(lines)
+    return mailkit.text_lines(lines)
 
 
 def month_mail_plain(ctx: dict) -> str:
     return _plain(ctx)
 
 
-def _render(heading: str, ctx: dict) -> str:
+def _render(heading: str, ctx: dict, face: str = "dark") -> str | None:
+    """The designed body in the colours of `face` (dark or light), ring
+    included. None for "plain": that reader gets the text mirror alone,
+    so neither the body nor the picture is built."""
+    if face == "plain":
+        return None
     from . import todayview
     if ctx["cat_slices"]:
         # rasterised for the mail only (clients strip SVG); report.send
         # turns the data: URI into an inline image part
         from . import emailchart
-        png = emailchart.pie(ctx["cat_slices"])
+        png = emailchart.pie(ctx["cat_slices"], face=face)
         ctx["cat_pie"] = todayview._data_uri(png) if png else None
-    return todayview.render_mail(heading, "report_body.html", ctx=ctx)
+    return todayview.render_mail(heading, "report_body.html", face, ctx=ctx)
 
 
-def build_monthly(conn, today: dt.date) -> tuple[str, str, str]:
+def build_monthly(conn, today: dt.date, face: str = "dark"
+                  ) -> tuple[str, str, str | None]:
     """The monthly report card: the previous month read the way the Month
     lens reads it — the year strip it sits in with the running total,
     the month's net, every budget item, spending by category. Both payloads are the lens pages' own, so the email
-    and the pages cannot disagree."""
+    and the pages cannot disagree.
+
+    `face` is the designed face of the HTML (dark or light); "plain"
+    returns no HTML. The subject and the text mirror do not depend on it."""
     prev_last = today.replace(day=1) - dt.timedelta(days=1)
     y, m = prev_last.year, prev_last.month
     d = lenses.month_summary(conn, y, m, today=today)
@@ -649,11 +671,11 @@ def build_monthly(conn, today: dt.date) -> tuple[str, str, str]:
                       else f"spent {_money(d.get('variable_actual') or 0)} "
                            f"of {_money(d.get('variable_budget') or 0)}"))
     else:
-        subject = (f"{ctx['label']} report card: {verdict_phrase(verdict)} "
+        subject = (f"{ctx['label']} report card: {ctx['verdict_text']} "
                    f"({'+' if variance >= 0 else ''}{_money(variance)})")
     if ctx["flow"]["net"] is not None:
         subject += f" · net {ctx['flow']['net_text']}"
-    html = _render(f"{ctx['label']} — report card", ctx)
+    html = _render(f"{ctx['label']} — report card", ctx, face)
     return subject, _plain(ctx), html
 
 
@@ -695,7 +717,9 @@ def year_mail_context(d: dict, year: int) -> dict:
         counted += 1
         if v:
             judged += 1
-            if v.startswith(("UNDER", "ON")):
+            # counted as the cell is worded: a month that ended past its
+            # budget is over (todayview.keeps_budget)
+            if _keeps(c):
                 kept += 1
             else:
                 over_months.append(_MONTHS[cm - 1])
@@ -915,10 +939,12 @@ def year_mail_context(d: dict, year: int) -> dict:
                        f"their categories, an envelope under its name."}
 
 
-def build_yearly(conn, today: dt.date) -> tuple[str, str, str]:
+def build_yearly(conn, today: dt.date, face: str = "dark"
+                 ) -> tuple[str, str, str | None]:
     """The year in review: the previous CALENDAR year (sent on Jan 1),
     read the way the monthly is — the Year lens's own payload with the
-    mail's detail, so the email and the page cannot disagree."""
+    mail's detail, so the email and the page cannot disagree. `face` as
+    for the monthly."""
     year = today.year - 1
     d = lenses.year_summary(conn, year, today=today, with_detail=True)
     ctx = year_mail_context(d, year)
@@ -930,5 +956,5 @@ def build_yearly(conn, today: dt.date) -> tuple[str, str, str]:
             subject += f" ({_INCOMPLETE})"
     if ctx["judged"]:
         subject += f" · on or under budget {ctx['kept']} of {ctx['judged']} months"
-    html = _render(f"{year} — the year in review", ctx)
+    html = _render(f"{year} — the year in review", ctx, face)
     return subject, _plain(ctx), html

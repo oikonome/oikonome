@@ -499,5 +499,94 @@ class ALargeHouseholdsDayIsOneRow(unittest.TestCase):
             conn.close()
 
 
+class AWriteDuringThePagesReads(unittest.TestCase):
+    """The Today page and the daily mail read the bills and the ledger
+    before they build the forecast. A bill edited on another connection in
+    between is not in what they read, so what they built is never kept as
+    the edited schedule's: the next page reads the edit."""
+
+    def test_a_past_charge_refiled_mid_build_is_in_the_next_forecast(self):
+        # the closed months are read for the pace, then again for the
+        # heavier month; a write between the two moves the month's stamp,
+        # not the rows this build already holds
+        from oikonome.db import tenancy
+        conn = _household()
+        self.addCleanup(conn.close)
+        past = TODAY.replace(day=1) - dt.timedelta(days=12)
+        add_txn(conn, past, 330.0, "BIG BASKET", primary="FOOD_AND_DRINK",
+                txn_id="refiled")
+        page, other = (tenancy.tenant_connect(_tenant(conn), _dsn())
+                       for _ in "ab")
+        self.addCleanup(page.close)
+        self.addCleanup(other.close)
+        forecast.forget_learned()
+        real = forecast.heavy_month_factor
+        written = []
+
+        def write_then_read(*a, **k):
+            if not written:
+                written.append(other.execute(
+                    "UPDATE transactions SET category_override ="
+                    " 'TRANSFER_OUT' WHERE id = 'refiled'").rowcount)
+            return real(*a, **k)
+        with mock.patch.object(forecast, "heavy_month_factor",
+                               write_then_read):
+            forecast.build(page, today=TODAY, memo={})
+        self.assertEqual(written, [1])
+        after = tenancy.tenant_connect(_tenant(conn), _dsn())
+        self.addCleanup(after.close)
+        kept = forecast.build(after, today=TODAY, memo={})
+        forecast.forget_learned()
+        after.execute("DELETE FROM forecast_learned")
+        after._memo = None
+        self.assertEqual(_as_json(kept), _as_json(
+            forecast.build(after, today=TODAY, memo={})))
+
+    def test_a_bill_edited_mid_page_is_in_the_next_pages_forecast(self):
+        from oikonome.db import tenancy
+        from oikonome.engine import bills
+        from oikonome.web import report
+        conn = _household()
+        self.addCleanup(conn.close)
+        tid = _tenant(conn)
+        page, other = (tenancy.tenant_connect(tid, _dsn()) for _ in "ab")
+        self.addCleanup(page.close)
+        self.addCleanup(other.close)
+        forecast.forget_learned()
+        real = forecast.next_paycheck
+        edited = []
+
+        def edit_then_read(*a, **k):
+            # the page has read the month and its bills by now
+            if not edited:
+                edited.append(bills.save_bill(
+                    other, payee="MAPLE RENTALS", amount=1710.0,
+                    frequency="MONTHLY", interval=1))
+            return real(*a, **k)
+
+        def rent(f):
+            return {a for _d, a, p in f["pace_usual"]["checking_events"]
+                    if p == "MAPLE RENTALS"}
+        with mock.patch.object(forecast, "next_paycheck", edit_then_read):
+            report.gather(page, TODAY)
+        self.assertTrue(edited)
+        # nothing learned from the old schedule was stored as the new one's
+        stamp = forecast.history_stamp(
+            other, budget.load_config(other), TODAY)[1]
+        row = _row(other)
+        if row is not None:
+            self.assertNotEqual(row["stamp"], forecast._stored_stamp(stamp))
+        after = tenancy.tenant_connect(tid, _dsn())
+        self.addCleanup(after.close)
+        kept = report.gather(after, TODAY)["forecast"]
+        self.assertEqual(rent(kept), {-1710.0})
+        # and it equals a forecast that kept nothing
+        forecast.forget_learned()
+        after.execute("DELETE FROM forecast_learned")
+        after._memo = None
+        self.assertEqual(_as_json(kept),
+                         _as_json(forecast.build(after, today=TODAY)))
+
+
 if __name__ == "__main__":
     unittest.main()

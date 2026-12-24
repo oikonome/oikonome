@@ -17,12 +17,13 @@ never slow or fail a request.
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from collections import deque
 
 from starlette.middleware.base import BaseHTTPMiddleware
+
+from .security import route_path
 
 REDIS_KEY = "oikonome:req-metrics"
 KEY_TTL = 180          # seconds — stale summaries expire into honest NULLs
@@ -37,8 +38,8 @@ _last_publish = 0.0
 
 def _redis():
     import redis as _r
-    return _r.from_url(os.environ.get("REDIS_URL",
-                                      "redis://localhost:6379/0"),
+    from ..envurls import redis_url
+    return _r.from_url(redis_url(),
                        socket_connect_timeout=2, socket_timeout=2)
 
 
@@ -135,7 +136,7 @@ class RequestTimingMiddleware(BaseHTTPMiddleware):
     static/SPA asset serving would only dilute it."""
 
     async def dispatch(self, request, call_next):
-        if not request.url.path.startswith("/api"):
+        if not route_path(request).startswith("/api"):
             return await call_next(request)
         t0 = time.perf_counter()
         try:

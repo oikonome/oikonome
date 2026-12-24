@@ -29,7 +29,7 @@ class PaceLabelTests(unittest.TestCase):
                                     today=TODAY)["pace_label"]
 
     def test_the_month_in_progress_labels_todays_pace(self):
-        self.assertEqual(self._label(7), "today's pace")
+        self.assertEqual(self._label(7), "planned by today")
 
     def test_a_closed_month_has_no_pace_label(self):
         self.assertIsNone(self._label(6))

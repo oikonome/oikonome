@@ -71,6 +71,7 @@ def _row(conn, mid, day, amount, raw):
 class AStoredOneWordOfferIsNotShown(unittest.TestCase):
     def setUp(self):
         self.conn = make_db()
+        self.addCleanup(self.conn.close)
         write_config(self.conn)
         self.ids = {}
         for name in ("Juniper Tavern", "Juniper Pub",

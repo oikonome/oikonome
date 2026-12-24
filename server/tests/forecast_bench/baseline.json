@@ -535,8 +535,13 @@
    "model": "w15",
    "why": "w15: the part of a check clearly above its own size counts as a bonus paid inside the check; the six sentinels do not move",
    "worse": []
+  },
+  {
+   "model": "w18",
+   "why": "Each usual payment of a carried card has its own day and amount and is taken once: one made early counts for its next usual day. Earlier model numbers are caught up; no persona's figures move.",
+   "worse": []
   }
  ],
  "long": {},
- "model": "w15"
+ "model": "w18"
 }

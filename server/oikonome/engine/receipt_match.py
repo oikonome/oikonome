@@ -22,6 +22,14 @@ What counts as the charge, in order:
   window has closed, so a charge from the right store arriving a day later
   is not beaten to the receipt by a stranger that happened to cost the
   same.
+* **Not yesterday's.** A charge from before the receipt's printed day is an
+  earlier purchase, most often the same coffee the day before. It never
+  rivals one from the day or after, and alone it is taken only after
+  OWN_CHARGE_DAYS; the same wait holds for a charge with no store to
+  compare, unless it is of the receipt's own day. The store's only charge
+  of that price, dated the day before, waits just the receipt's own day:
+  some banks date every charge a day early. Once paired, a receipt stays
+  where it is unless a person moves it.
 * **Near amount.** A charge within the tolerance band (a tip added after
   the receipt printed, a foreign-currency conversion) matches only when its
   merchant also matches the receipt's, and only when exactly one does. It
@@ -52,6 +60,7 @@ import logging
 import math
 import re
 
+from .categories import FLOW_SQL
 from .merchant_sql import DISPLAY_MERCHANT, MC_JOIN
 
 log = logging.getLogger("oikonome.receipts")
@@ -63,6 +72,12 @@ log = logging.getLogger("oikonome.receipts")
 # zone or a restaurant's end-of-day batch.
 AUTO_DAYS_BEFORE = 2
 AUTO_DAYS_AFTER = 7
+
+# How long after its date a receipt waits for its own charge while the only
+# one there is probably another purchase: one from before the receipt, or
+# one at no known store. Longer waits kept receipts waiting without pairing
+# more of them right (specs/receipts.md, "Which charge a receipt takes").
+OWN_CHARGE_DAYS = 2
 
 # The wider window hand-match candidates are offered from.
 OFFER_DAYS_BEFORE = 7
@@ -108,6 +123,20 @@ DATE_MAX = dt.date(2999, 12, 31)
 
 _WORD = re.compile(r"[^\W_]+")
 
+# Money moving, not a purchase, over `t` and its account `a`: a transfer, a
+# loan or card payment, a row of a loan or an investment account. Such a row
+# that happens to cost what a receipt says is no receipt's charge, unless it
+# names the store. The categories are the merchant matcher's own flow set.
+# A loan or card payment is none even then: a store's own card is paid to
+# the store, by name.
+_MONEY_MOVING_SQL = f"""(
+    COALESCE(t.category_override, t.category_primary, '') IN {FLOW_SQL}
+    OR COALESCE(a.type, '') IN ('investment', 'loan')
+    OR COALESCE(a.subtype, '') = 'crypto')"""
+_REPAYING_SQL = """(
+    COALESCE(t.category_override, t.category_primary, '') = 'LOAN_PAYMENTS'
+    OR COALESCE(a.type, '') = 'loan')"""
+
 
 # ---- receipt facts ----------------------------------------------------------
 
@@ -142,6 +171,7 @@ def _household_tz(conn):
 
 def facts(row: dict, tz=None) -> dict:
     """The three things the matcher reads off a receipt: total, date, store.
+    A negative total is a return slip's: money back.
 
     The date is the one printed on the receipt when it is a plausible one —
     not after the day it was snapped (a misread year), not more than a year
@@ -165,13 +195,19 @@ def facts(row: dict, tz=None) -> dict:
     merchant = parsed.get("merchant")
     merchant = str(merchant).strip() if merchant else ""
     return {"total": round(total, 2)
-            if total is not None and 0 < total <= MAX_TOTAL else None,
+            if total is not None and 0 < abs(total) <= MAX_TOTAL else None,
             "date": printed or snapped,
+            # the paper's own day, not the day it was photographed
+            "dated": printed is not None,
             "merchant": merchant or None}
 
 
 def band(total: float) -> tuple[float, float]:
-    """The amounts a charge may carry and still be this receipt."""
+    """The amounts a charge may carry and still be this receipt. A return
+    slip's refund carries no tip, only a currency conversion."""
+    if total < 0:
+        fx = max(FX_FLOOR, -total * FX_FRACTION)
+        return round(total - fx, 2), round(min(total + fx, -0.01), 2)
     lo = total - max(FX_FLOOR, total * FX_FRACTION)
     hi = total + max(TIP_FLOOR, total * TIP_FRACTION)
     return round(lo, 2), round(hi, 2)
@@ -251,7 +287,8 @@ def candidates(conn, row: dict, *, before: int = OFFER_DAYS_BEFORE,
                after: int = OFFER_DAYS_AFTER) -> list[dict]:
     """Charges this receipt could be, best first.
 
-    Money out on a counted account, live, not carrying a receipt already,
+    Money out on a counted account (money in, for a return slip), live,
+    not carrying a receipt already,
     not one a person took this receipt off, inside the amount band and the
     date window. Ranked: exact cents first, then the merchant evidence,
     then the days between the receipt and the posting, then how far the
@@ -267,7 +304,8 @@ def _safe_facts(row: dict, tz=None) -> dict:
         # keeps one unreadable row from failing the list it sits in
         log.warning("receipt %s has unreadable facts", row.get("id"),
                     exc_info=True)
-        return {"total": None, "date": None, "merchant": None}
+        return {"total": None, "date": None, "dated": False,
+                "merchant": None}
 
 
 def candidates_for(conn, rows: list[dict], *,
@@ -302,6 +340,8 @@ def candidates_for(conn, rows: list[dict], *,
                    AS q(k, lo, hi, dfrom, dto, skip)
              CROSS JOIN LATERAL (
                 SELECT t.id, t.date, t.amount, t.name, t.pending,
+                       t.authorized_date, {_MONEY_MOVING_SQL} AS moving,
+                       {_REPAYING_SQL} AS repaying,
                        COALESCE(t.merchant_name, t.name) AS mname,
                        {DISPLAY_MERCHANT} AS payee,
                        a.name AS account,
@@ -355,6 +395,7 @@ def candidates_for(conn, rows: list[dict], *,
         posted = _as_date(r["date"])
         if posted is None:
             continue
+        bought = _as_date(r["authorized_date"]) or posted
         out[i].append({
             "txn_id": r["id"], "date": posted, "amount": float(r["amount"]),
             "payee": r["payee"] or r["mname"] or r["name"],
@@ -364,6 +405,14 @@ def candidates_for(conn, rows: list[dict], *,
             "merchant_match": merchant_match(
                 f["merchant"], (r["payee"], r["mname"], r["name"])),
             "day_gap": (posted - f["date"]).days,
+            # the day it was bought, where the bank says it, else the
+            # day it posted. Snapped with no date read, a receipt may be
+            # days older than its photo, and no charge is "before" it
+            "before": f["dated"] and bought < f["date"],
+            "same_day": bought == f["date"],
+            "moving": bool(r["moving"]),
+            "repaying": bool(r["repaying"]),
+            "refund": f["total"] < 0,
             "refused_twin": _refused_twin(
                 float(r["amount"]), (r["payee"], r["mname"], r["name"]),
                 r["refused_holds"]),
@@ -377,11 +426,22 @@ def candidates_for(conn, rows: list[dict], *,
     return out
 
 
+def _only_moving(c: dict) -> bool:
+    """Money moving rather than a purchase: a loan or card payment
+    whoever it names, any other such row unless it names the store."""
+    return bool(c.get("repaying") or (
+        c.get("moving") and c["merchant_match"] != "same"))
+
+
 def _precedence(c: dict) -> int:
     """The order `decide` prefers charges in, so the one it would choose
     is among the first OFFER_LIMIT a person is shown: an exact charge not
     at another store, then the receipt's own store off by a tip, then an
-    exact charge under another name, then the rest."""
+    exact charge under another name, then the rest (money moving under
+    another name and a loan or card payment among them: the rules never
+    take either)."""
+    if _only_moving(c):
+        return 3
     if c["exact"]:
         return 0 if c["merchant_match"] != "different" else 2
     return 1 if c["merchant_match"] == "same" else 3
@@ -440,13 +500,39 @@ def window_closed(receipt_date: dt.date | None,
     return today > receipt_date + dt.timedelta(days=AUTO_DAYS_AFTER)
 
 
-def decide(cands: list[dict], *, closed: bool = True
+def own_charge_due(receipt_date: dt.date | None, today: dt.date,
+                   cands: list[dict] = ()) -> bool:
+    """Is the receipt's own charge still expected, beside these? For
+    OWN_CHARGE_DAYS, but only through the receipt's own day when the store
+    has exactly one charge of its cents in reach and that one is dated the
+    day before: a bank that dates charges early looks like this at every
+    visit, and waiting longer gives the receipt the NEXT visit's charge."""
+    if receipt_date is None:
+        return False
+    own = [c["day_gap"] for c in cands if c["exact"]
+           and c["merchant_match"] == "same" and _in_reach(c)]
+    days = 0 if own == [-1] else OWN_CHARGE_DAYS
+    return today <= receipt_date + dt.timedelta(days=days)
+
+
+def _in_reach(c: dict) -> bool:
+    """May the rules pair this candidate on their own? In the window, not
+    the settlement of a hold a person refused, not money moving
+    (`_only_moving`), and not a refund: a return slip's is offered, for the
+    person to pick."""
+    return (-AUTO_DAYS_BEFORE <= c["day_gap"] <= AUTO_DAYS_AFTER
+            and not c.get("refused_twin") and not c.get("refund")
+            and not _only_moving(c))
+
+
+def decide(cands: list[dict], *, closed: bool = True, due: bool = False
            ) -> tuple[str | None, str]:
     """(txn id, reason) — the one charge to attach, or None and why not.
 
     Pure: takes candidates as `candidates` returns them, keeps the ones in
     the automatic window, and applies the rules in the module docstring.
-    `closed` says whether the window has passed (`window_closed`)."""
+    `closed` says whether the window has passed (`window_closed`), `due`
+    whether the receipt's own charge is still expected (`own_charge_due`)."""
     # A charge that is likely the settled form of a HOLD a person took this
     # receipt off (same account, inside a week, the same cents or the same
     # store inside the hold's tip band, and the refused row a pending hold
@@ -458,9 +544,7 @@ def decide(cands: list[dict], *, closed: bool = True
     # stays on offer: a person may still choose it. A refused charge that
     # is itself posted and live is its own purchase, and says nothing about
     # an identical one the next day (the same coffee, bought again).
-    auto = [c for c in cands
-            if -AUTO_DAYS_BEFORE <= c["day_gap"] <= AUTO_DAYS_AFTER
-            and not c.get("refused_twin")]
+    auto = [c for c in cands if _in_reach(c)]
     exact = [c for c in auto if c["exact"]]
     near = [c for c in auto
             if not c["exact"] and c["merchant_match"] == "same"]
@@ -469,8 +553,19 @@ def decide(cands: list[dict], *, closed: bool = True
         top = [c for c in exact
                if _MERCHANT_RANK[c["merchant_match"]] == best]
         if top[0]["merchant_match"] != "different":
+            # a charge from before the receipt is an earlier purchase, most
+            # often yesterday's of the same thing: it is no rival to one
+            # from the day or after, and alone it is taken only once the
+            # receipt's own charge has had its days to arrive. A charge at
+            # no known store has only its cents to speak for it, so unless
+            # it is of the receipt's own day it waits as long
+            top = [c for c in top if not c.get("before")] or top
             if len(top) > 1:
                 return None, "tie"
+            if due and (top[0].get("before")
+                        or (top[0]["merchant_match"] == "unknown"
+                            and not top[0].get("same_day"))):
+                return None, "early"
             return top[0]["txn_id"], ("exact" if len(exact) == 1
                                       else "exact+merchant")
         # the only exact charges are at other stores: the receipt's own
@@ -535,6 +630,12 @@ def _attach(conn, receipt_id: str, txn_id: str, method: str,
             RETURNING id""", params).fetchone() is not None
 
 
+def _decide_on(cands: list[dict], receipt_date: dt.date | None,
+               today: dt.date) -> tuple[str | None, str]:
+    return decide(cands, closed=window_closed(receipt_date, today),
+                  due=own_charge_due(receipt_date, today, cands))
+
+
 def _household_day(conn) -> dt.date:
     from .. import localtime
     return localtime.household_day(conn)
@@ -545,8 +646,8 @@ def _try_one(conn, row: dict, cands: list[dict],
     if (row["kind"] != "receipt" or row["status"] != "parsed"
             or row.get("match_method") is not None):
         return None
-    txn_id, _why = decide(cands, closed=window_closed(
-        facts(row, _household_tz(conn))["date"], today))
+    txn_id, _why = _decide_on(cands, facts(row, _household_tz(conn))["date"],
+                              today)
     if txn_id and _attach(conn, str(row["id"]), txn_id, "auto",
                           require_free=True):
         return txn_id
@@ -777,9 +878,7 @@ def release_stranded(conn) -> int:
 
 def _auto_eligible(c: dict) -> bool:
     """Could `decide` ever pick this candidate on its own?"""
-    return (-AUTO_DAYS_BEFORE <= c["day_gap"] <= AUTO_DAYS_AFTER
-            and not c.get("refused_twin")
-            and (c["exact"] or c["merchant_match"] == "same"))
+    return _in_reach(c) and (c["exact"] or c["merchant_match"] == "same")
 
 
 def _closer_claims(every: list[list[dict]]) -> list[set]:
@@ -981,8 +1080,7 @@ def waiting(conn, today: dt.date | None = None, *,
         f = _safe_facts(r, tz)
         cands = by_id.get(r["id"], [])
         try:
-            why = (decide(cands, closed=window_closed(f["date"], today))[1]
-                   if cands else "none")
+            why = _decide_on(cands, f["date"], today)[1] if cands else "none"
             # several charges fit is its own sentence ("pick the right
             # one"); "no charge has matched" beside it says two things
             stale = bool(why != "tie" and f["date"]

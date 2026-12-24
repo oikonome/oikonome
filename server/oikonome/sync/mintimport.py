@@ -27,8 +27,8 @@ from . import flowmap
 from .base import (FileRowCount, FileImportIds, Transaction, check_split_accounts,
                    drop_before_history, ensure_split_account, split_former,
                    tally_split, upsert_transactions)
-from .csvimport import (bounded_dict_reader, date_order, parse_money_text,
-                        scrub_identifiers)
+from .csvimport import (bounded_dict_reader, date_order, left_out_warnings,
+                        lowered, parse_money_text, scrub_identifiers)
 from .rowcap import capped
 from .dedup import Deduper
 
@@ -120,6 +120,12 @@ CATEGORY_MAP = {
     "Bonus": "INCOME", "Reimbursement": "INCOME", "Rental Income": "INCOME",
     "Returned Purchase": "INCOME", "Credit Card Cashback": "INCOME",
 }
+# The taxes on what a person earns. The business books keep the owner's own
+# tax off the P&L, and count it as tax already paid, by this detail alone
+# (books._is_owner_tax), as they do for a bank feed's row. Property and sales
+# tax are costs and get no such label.
+TAX_PAYMENT = "GOVERNMENT_AND_NON_PROFIT_TAX_PAYMENT"
+_INCOME_TAX = frozenset({"Taxes", "Federal Tax", "State Tax", "Local Tax"})
 # card settlements + transfer-ish strings map through the SHARED flow map
 # (sync.flowmap) so every importer excludes them from spend identically
 
@@ -151,18 +157,27 @@ def import_mint(conn, account_id: str, text: str,
     # comma, an unquoted comma in a memo) — dropped, not fatal to the file
     rows = [{k: v for k, v in row.items() if k is not None}
             for row in capped(reader, what="transactions")]
-    lows = [{k.strip().lower(): (v or "") for k, v in row.items()}
-            for row in rows]
+    lows = lowered(rows)
     order = date_order(low.get("date", "") for low in lows)
+    left_out = undirected = 0
     for row, low in zip(rows, lows):
-        if not low.get("date") or not low.get("amount"):
+        if not low.get("date", "").strip() or not low.get(
+                "amount", "").strip():
+            left_out += any(v.strip() for v in low.values())
             continue
         date = _date(low["date"], order)
         # the CSV rule, so a decimal-comma cell is not read 100x too large
         amt = abs(parse_money_text(low["amount"]))
         # debit = money out = engine positive; credit = in = negative
-        amount = amt if low.get("transaction type", "").lower() == "debit" else -amt
-        name = (low.get("original description") or low.get("description") or "?").strip()
+        way = low.get("transaction type", "").strip().lower()
+        if way not in ("debit", "credit"):
+            # Mint's amounts carry no sign: only this column says which way
+            # the money went, and a guess books a purchase as income
+            undirected += 1
+            continue
+        amount = amt if way == "debit" else -amt
+        name = (low.get("original description", "").strip()
+                or low.get("description", "").strip() or "?")
         merchant = (low.get("description") or "").strip() or None
         cat_raw = low.get("category", "").strip()
         acct = (low.get("account name") or "").strip()
@@ -182,14 +197,17 @@ def import_mint(conn, account_id: str, text: str,
     # corrupts transfers, balances, and spend. Same split as the other
     # importers: one Mint account → the user's pick (unchanged); several → each gets its own stable,
     # re-import-safe manual account, with per-account counts reported.
+    warnings = left_out_warnings(left_out) + left_out_warnings(
+        undirected, "the Transaction Type does not say debit or credit")
     mint_accounts = {p[5] for p in parsed if p[5]}
     if len(mint_accounts) <= 1:
-        return _import_into(conn, account_id, parsed, batch_id=batch_id)
+        return {**_import_into(conn, account_id, parsed, batch_id=batch_id),
+                "warnings": warnings}
     by_acct: dict[str, list[tuple]] = {}
     for p in parsed:
         by_acct.setdefault(p[5] or "?", []).append(p)
     total = {"imported": 0, "matched": 0, "rows": 0, "skipped_duplicates": 0,
-             "split_accounts": {}}
+             "split_accounts": {}, "warnings": warnings}
     check_split_accounts(by_acct)
     run_ids: dict = {}          # one FileImportIds per target across the run
     for mint_name in sorted(by_acct):
@@ -223,13 +241,17 @@ def _import_into(conn, account_id: str, parsed: list[tuple], *,
     else:
         ids.also_former(former)
     skipped_dupes = 0
-    for date, amount, name, merchant, cat_raw, _acct, raw in parsed:
-        if deduper.claim(date, amount, name, merchant):
+    covered = deduper.covered([p[:4] for p in parsed])
+    for (date, amount, name, merchant, cat_raw, _acct, raw), held in zip(
+            parsed, covered):
+        if held:
             skipped_dupes += 1
             continue
         primary, detailed = flowmap.flow_category(cat_raw, amount)
         if primary is None:
-            primary, detailed = CATEGORY_MAP.get(cat_raw), None
+            primary = CATEGORY_MAP.get(cat_raw)
+            if cat_raw in _INCOME_TAX and amount > 0:
+                detailed = TAX_PAYMENT
         tid = ids.id_for(date, amount, name)
         txns.append(Transaction(
             id=tid, account_id=account_id, date=date, amount=amount,
@@ -237,6 +259,17 @@ def _import_into(conn, account_id: str, parsed: list[tuple], *,
             category_primary=primary, category_detailed=detailed,
             raw={**raw, "_mint_category": cat_raw}))
     txns = ids.resolve(conn, txns)
+    # a row somebody filed under a category of their own is not relabeled by
+    # importing its file again: the label would take it off the business
+    # books, whatever they called it
+    taxed = [t.id for t in txns if t.category_detailed == TAX_PAYMENT]
+    theirs = {r["id"] for r in conn.execute(
+        "SELECT id FROM transactions WHERE id = ANY(%s)"
+        " AND category_override IS NOT NULL", (taxed,)).fetchall()
+        } if taxed else set()
+    for t in txns:
+        if t.id in theirs:
+            t.category_detailed = None
     # the household's history window (Settings → how far back): rows
     # dated before it are left out and counted, never written
     txns, skipped_older = drop_before_history(conn, txns)

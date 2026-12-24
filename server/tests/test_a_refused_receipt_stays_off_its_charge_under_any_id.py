@@ -177,12 +177,14 @@ class RefusedChargesTwinIsNotPairedTests(unittest.TestCase):
 
     def test_a_refused_hold_that_was_its_own_purchase_lets_the_next_go(self):
         # Monday's coffee is a pending hold the matcher paired the receipt
-        # with; the person took it off — the receipt is Tuesday's
+        # with, no charge of its own having come; the person took it off —
+        # the receipt is Tuesday's
         tue = DAY
         mon = DAY - dt.timedelta(days=1)
         rid = _snap(self.conn, "Corner Cafe", 4.50, date=tue)
         _post(self.conn, "mon-hold", 4.50, "CORNER CAFE", pending=True,
               date=mon)
+        receipt_match.match_waiting(self.conn, today=CLOSED)
         self.assertEqual(_attached(self.conn, rid), ("mon-hold", "auto"))
         self.assertEqual(receipt_match.unmatch(self.conn, rid), "mon-hold")
         # Tuesday's own charge arrives while Monday's hold is still open:
@@ -205,6 +207,7 @@ class RefusedChargesTwinIsNotPairedTests(unittest.TestCase):
         rid = _snap(self.conn, "Corner Cafe", 4.50, date=tue)
         _post(self.conn, "mon-hold2", 4.50, "CORNER CAFE", pending=True,
               date=mon)
+        receipt_match.match_waiting(self.conn, today=CLOSED)
         self.assertEqual(receipt_match.unmatch(self.conn, rid), "mon-hold2")
         _post(self.conn, "mon-post2", 4.50, "CORNER CAFE", date=mon)
         sync_base.mark_removed(self.conn, ["mon-hold2"])

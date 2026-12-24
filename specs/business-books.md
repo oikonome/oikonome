@@ -25,15 +25,21 @@ Shared rules (as in `specs/today-figures.md`):
 
 | role           | what it is                                              |
 |----------------|---------------------------------------------------------|
-| `cost`         | money out the P&L counts (any bucket)                   |
+| `cost`         | money out the P&L counts (any bucket); how much of it: `cost_amount`, below |
 | `revenue`      | money in counted as gross receipts                      |
-| `refund`       | money in that reverses a cost                           |
+| `refund`       | money in that reverses a cost, a returned loan payment included |
 | `owner_in`     | a transfer INTO a business account from outside it      |
 | `owner_out`    | a transfer OUT of a business account to outside it      |
 | `owner_side`   | the owner's personal leg of such a transfer (a row on a personal account booked to the business) |
 | `internal`     | a transfer between two of the business's own accounts   |
 | `card_payment` | paying the business card — the charges were the costs   |
 | `owner_tax`    | the owner's income or self-employment tax               |
+| `loan_in`      | a loan's proceeds paid into the business (the aggregator's LOAN_DISBURSEMENTS): borrowed, so neither gross receipts nor offered as a contribution |
+
+The two legs of an `internal` move can fall in two years (out on December
+31, in on January 2). A year's rows take the roles the business's whole
+history gives them, so both years' ledgers say "Transfer between business
+accounts"; the leg in the other year enters no list and no sum.
 
 Beside it, `paid_personally` (the row sits on an account that is not the
 business's) and `owner_recorded` (the equity movement already written for
@@ -60,6 +66,7 @@ null).
   prints `books.ledger_line(row)` — the line for an operating cost,
   "Organizational cost (§248)" / "Start-up cost (§195)" for a capitalized
   one (never its stored line too, so a preparer cannot deduct it twice),
+  " (includes principal)" after either for a loan payment counted whole,
   and the role's words for every other row ("Owner contribution", "Owner
   money in — not yet recorded as a contribution", "Transfer between
   business accounts", …). No row reads "Unclassified".
@@ -68,9 +75,135 @@ null).
 
 `operating_by_line` keys are Schedule C lines only. An operating cost with
 no line is summed under one key, `books.UNLINED` ("Uncategorized — needs a
-line"); a raw ledger category never becomes a line. The CSVs print the
+line"); a raw ledger category never becomes a line, even one spelled like
+one. The CSVs print the
 keys as sent. An older client prints the keys it is sent, so it shows the
 new key too.
+
+`books._count_lines` decides the line once and puts it on the row as
+`counted_line`; the P&L sums by it and the ledger prints it, so the ledger
+rows of a line, by "Counted as cost", add up to that line. A row's own
+line comes first. A refund with none takes the line of the cost it
+reverses (unless the person gave the refund its own bucket), else the
+newest line that payee's charges of the refund's own year were filed under,
+so a year's lines and all the years' lines agree.
+
+## A loan payment: only the interest is a cost: `books.cost_amount`
+
+The rest of a loan payment pays the debt down. No feed says how a
+payment on a business loan splits, so the owner enters the interest
+(`business_txn_class.interest_amount`, migration 253) and until then the
+whole payment counts and every figure that holds it says so. It is never
+derived from a balance, a rate or a bill: a guess on a tax figure is
+worse than the flag. For a mortgage the owner enters the deductible part.
+
+**Which row.** `books.is_loan_payment`: a cost whose interest was stated,
+whatever its category is now; else one filed under LOAN_PAYMENTS, or that
+the bank filed there when something other than the person's word on that
+one row (`override_source` is not `'user'`) rewrote its category. A card
+payment, a transfer and a loan's proceeds never are.
+
+**How much of it.** `books.cost_amount` is the ONE function.
+`entity_transactions` puts its answer on every cost and refund row as
+`cost_amount`, and the P&L (lines and vehicle costs included), the
+§195/§248 scan and the estimate read that field:
+
+| Row | Counts |
+|---|---|
+| any cost with stated interest | the interest, never more than the row's net amount |
+| any other cost | its net amount |
+| a refund that returns loan payments | for each, what it counted × the part back ÷ payment (together never more than it counted), plus in full what no payment has room for |
+| any other refund | its net amount |
+
+A $1,250.00 payment with $210.00 of interest costs $210.00; when it comes
+back, $210.00 is reversed, and $500.00 of it coming back reverses $84.00.
+
+**Which payment a refund returns.** `books._match_returns` decides it once,
+over the business's whole history (so a year and all years agree), oldest
+refund first. The row says it, and the totals read the row and never match
+again: `returned_payments` (each payment given back, how much of it, and
+the cost that reverses), `unmatched_return` (the part no payment has room
+for) and `unfiled_return` (below). The bucket and line are the first
+payment's. In order, within a year before the refund:
+
+1. the payee's charge of exactly this amount (for a refund filed as a loan
+   payment, a loan payment before any other charge);
+2. only for a refund filed as a loan payment: the payee's latest loan
+   payment with room, the rest carried to the one before it, and so on;
+   else a loan payment of exactly this amount on the same account,
+   because a bank often names a returned payment after itself. A charge
+   of the payee's that is no loan payment (a late fee in the lender's
+   name) does not end the search.
+
+A payment is returned at most once: each return uses up its amount. So
+every dollar of a return filed as a loan payment is either a part of a
+payment or unmatched, and the note says the unmatched part. A refund under
+half a cent is skipped. A late fee the lender credits reverses in full. A
+pre-opening payment that was all principal is no cost and never dates the
+month the business began.
+
+Money in that is not filed as a loan payment is never matched by account
+and amount: a bank files many a client's payment under a spending
+category, and one may equal a loan payment. When such a refund looks like
+the lender's or the bank's own (the lender's name, one name beginning with
+the other, or filed as a bank fee) and equals a loan payment that has not
+come back, it reverses in full and the note asks the person to file it as
+one. A category the person chose on that row is their answer.
+
+The matching runs on every read of the P&L, so each cost is met at most
+once per list it is in, and a payee's charges are searched by halving:
+the work grows with the rows, not with rows × refunds.
+
+What the row **moved** is unchanged: the owner's contribution for a
+payment made personally (`personally_paid`) and the 1099 totals read the
+whole payment. A 1099 total (`selfemploy.vendor_totals`) is one calendar
+year's payments to the payee, less only what the payee itself sent back
+in that same year, linked as a reimbursement or not: a January refund of a
+December payment leaves December's year as it was paid.
+
+**Said beside the figure.** `books.principal_unknown(rows, buckets)` sums
+the payments counted whole in a figure: `{amount, count,
+capitalized_amount, unmatched_returns, unfiled_returns}`, net of the ones that came back
+(only where the payment itself is in the figure: the return of October's
+payment hides nothing of November's),
+null when nothing is left. A payment on the line "Rent or lease" (a lease
+the bank calls a loan) is not among them; one on "Interest" with no
+amount is. `principal_note` is the server's sentence for it, printed as
+sent; clients compute nothing:
+
+> Includes $9,600.00 of loan payments, principal included. Only the
+> interest is deductible: enter each payment's interest under Books.
+
+- The P&L: its own rows, operating and capitalized apart. This month's
+  profit: its operating rows.
+- The estimate: the year's operating rows; the capitalized ones of any
+  year while a start-up or organizational deduction is taken; last
+  year's when the estimate or the next payment stands on last year; and
+  those of the person's other businesses that share the wage base. The
+  sentence then says how much belongs to which.
+- The capital account and the balance sheet, whose net income contains
+  the profit.
+- The part of a returned loan payment that matches no payment reverses in
+  full, and the sentence says how much; a refund that may be a returned
+  payment but is not filed as one is asked about.
+- The CSVs, the package and its README print the same sentences. Both
+  ledgers end with a "Counted as cost" column, which is what the P&L's
+  expenses add up; it is last so a reader by position still finds the
+  older columns.
+
+**The door.** `POST …/transactions/{id}/class` takes `interest_amount`:
+0 to the row's amount, on a row that `is_loan_payment`; null or "" forgets
+it on any row; absent keeps it. With the field present the stored bucket
+wins over the one sent, and a row with no line lands on "Interest", both
+decided under the row's lock. A pending payment whose amount changes
+keeps the statement, capped at the new amount.
+
+**Older client** sends no such field, so it can never clear a statement;
+it shows the right totals and no sentence. **Older server** (a current
+phone): the fields are absent, so there is no box and no sentence.
+**Restore**: the column travels with the class; an archive from before it
+lands not said, and so does a value the page would refuse (negative, not
+a number, past the column).
 
 ## Suggested lines: `books.suggest_lines`
 
@@ -126,7 +259,9 @@ rows dated on or before the year end.
 - the part of capital that is costs paid personally;
 - when net assets and capital differ by a cent or more: by how much, the
   part that is owner transfers not yet recorded as contributions or draws,
-  and the rest, which the books cannot see (balances from before the
+  the loan principal the books know was paid (`books.known_principal`)
+  when no loan account on the sheet shows that debt going down, and the
+  rest, which the books cannot see (balances from before the
   ledger begins, money moved outside linked accounts).
 
 `capital_gap` is the difference itself (net less capital). Older clients
@@ -391,12 +526,20 @@ Known limit: this is the release's doing, so a live row deleted by a
 writer that runs no release (a bare cascade) leaves both records
 counting; the trigger acts only on rows already off the ledger.
 
-Known limit: a hand record that loses the transfer it covered in a
-delete is free to pair again, and may then read as a repeat of another recorded
-transfer of the same amount on another account of the business. While
-that question waits the other transfer's record is the one left out, so
-the figure drops by that amount until the person answers "No, other
-money". Nothing is lost and the question says what is counted once.
+**A hand record whose open transfer is deleted:
+`equity_movement.cover_lost_at`.** A hand record taken to be an open
+transfer (nothing recorded on it) counts on its own. When the release
+sees that transfer among the rows about to go, it stamps the record
+`cover_lost_at`: its transfer was deleted. The record goes on counting,
+and while the stamp is set it pairs only with an OPEN transfer — the
+deleted one coming back, when its account is linked again or its import
+is made again — and is asked about there; it is never read as a repeat
+of another transfer already recorded, which would leave that transfer's
+record out of capital until answered. So capital reads the same before
+and after the delete. The link clears the stamp (the same trigger that
+binds the answer to the link); "No, other money" leaves the record
+standing alone, where it never pairs. An archive from before the column
+lands every record unstamped, pairing as it did.
 
 **When the transfer comes back.** A stopped record is an ordinary
 candidate for the pairing above, in the later rounds. Paired, the
@@ -418,6 +561,20 @@ took back is called the bank's doing. The page and the phone show it as
 one muted line under the kind and grey the row; an older client shows
 the row plainly and the figures are right regardless, because they come
 from the server.
+
+**A record the bank's withdrawal left with nothing to ask.** A
+contribution, draw or distribution linked to a transfer the bank feed
+withdrew (not the record of a cost paid personally) is kept and not
+counted; a re-numbered twin carries the link and it counts again. When
+no twin comes, nothing asks about it: a linked record never pairs. So
+`capital.withdrawn` counts them (`equity.withdrawn_records`) and
+`capital.withdrawn_note` is the sentence the page and the phone print
+beside the questions, and the balance sheet adds to its `reconcile`
+lines: "1 record's transfer was withdrawn by the bank — delete it, or
+record the money again when it arrives." The record stays uncounted
+either way. A row a person retired is not called the bank's doing and
+is not counted here. An older client reads neither field and shows the
+record's own `not_counted` line, as before.
 
 **Restore.** `stopped_at` travels with `equity_movement`. It lands only
 on a record that lands unlinked: a link that lands is never stopped (the
@@ -582,7 +739,8 @@ year's W-2 is stored and confirmed it replaces that figure (`source:
   outsized deposit — a bonus or a reimbursement run through payroll — is
   left out), dated January 1 to `today` (never projected forward), less
   money paid back to the same payer into the same account this year (a
-  reversed paycheck), floored at 0. What is guaranteed is that pay still
+  reversed paycheck: a transfer or payment back, never a purchase at the
+  employer — `reporting.payer_flows_between`), floored at 0. What is guaranteed is that pay still
   to come, an unanswered series, a "no" series and a series that reads
   as two people's never count; a regular check is take-home pay, which
   is box 3 less withholding for an ordinary payroll, but the app cannot

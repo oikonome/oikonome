@@ -4,7 +4,7 @@ the request bound behind a restore (specs/person-attribution.md, "Locks").
 The order is storage, pairing, identity, the people lock, then rows, then
 the settings row. A person's door takes the people lock through
 people.lock_for_request, which waits at most reanchor.REQUEST_LOCK_WAIT_MS
-and then answers 409 "busy": a restore holds the lock for its whole
+and then answers 503 "busy": a restore holds the lock for its whole
 transaction, minutes on a large archive, and a door queued behind it
 unbounded would pin one of the instance's few pooled connections. A
 charge's door takes the pairing lock before the people lock, as the
@@ -214,7 +214,7 @@ class BehindARestore(_SignedUp):
                 t0 = time.monotonic()
                 r = door()
                 took = time.monotonic() - t0
-                self.assertEqual(r.status_code, 409, (label, r.text))
+                self.assertEqual(r.status_code, 503, (label, r.text))
                 self.assertEqual(r.json().get("error"), "busy", label)
                 self.assertEqual(r.headers.get("retry-after"), "2", label)
                 self.assertLess(took, DOOR_BOUND_S, (label, took))
@@ -286,7 +286,7 @@ class AMergeBehindThePeopleLock(_SignedUp):
             r = self.c.post("/api/merchants/rename",
                             json={"display": display, "to": target})
             took = time.monotonic() - t0
-        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.status_code, 503, r.text)
         self.assertEqual(r.json().get("error"), "busy")
         self.assertLess(took, DOOR_BOUND_S)
         self.assertEqual(self._merchant_of(conn, "CORNER GYM"), mid)

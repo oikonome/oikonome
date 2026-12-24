@@ -8,6 +8,7 @@ import { api, errText, releasedHoldDays, type Account, type AccountRemoveMode,
   from "../api/client";
 import { patchList, removeFromList } from "../api/cache";
 import { sharedLock } from "../sharedlogin";
+import Note from "./Note";
 
 export const KINDS: [string, string][] = [
   ["depository/checking", "checking"],
@@ -30,7 +31,8 @@ export const KINDS: [string, string][] = [
 // the slot.
 export type Moved = "accounts" | "settings" | "connections" | "today"
   | "calendar" | "me" | "holdings";
-export type DoneFn = (msg: string, moved?: Moved[]) => void;
+/** `bad`: the message is a failure. */
+export type DoneFn = (msg: string, moved?: Moved[], bad?: boolean) => void;
 type AccountsData = { accounts: Account[] };
 
 /** The keys a completed removal can have moved. A disconnect archives its
@@ -70,11 +72,23 @@ export function accountRemoveMoved(mode: AccountRemoveMode): Moved[] {
  *  `force_kept`. Mobile's twin is `keptRowsQuestion` in
  *  mobile/src/lib/pure.ts. */
 export function keptRowsQuestion(e: unknown): string | null {
+  return askedFirst(e, "kept_rows_unconfirmed");
+}
+
+/** The question adding a deleted bank back asks when the same bank is
+ *  connected another way, or null for any other error; a yes re-sends with
+ *  `second_copy`. Mobile's twin is `secondCopyQuestion` in
+ *  mobile/src/lib/pure.ts. */
+export function secondCopyQuestion(e: unknown): string | null {
+  return askedFirst(e, "bank_already_connected");
+}
+
+function askedFirst(e: unknown, error: string): string | null {
   const m = /^409:\s*([\s\S]*)$/.exec(e instanceof Error ? e.message : "");
   if (!m) return null;
   try {
     const b = JSON.parse(m[1]);
-    return b?.error === "kept_rows_unconfirmed" && typeof b.detail === "string"
+    return b?.error === error && typeof b.detail === "string"
       ? b.detail : null;
   } catch { return null; }
 }
@@ -92,6 +106,12 @@ export function keptRowsNote(e: unknown): string | null {
       ? b.detail : null;
   } catch { return null; }
 }
+
+/** An account a collector script pushes to: nothing here stops the script.
+ *  Mobile's twin is SCRIPT_FED in mobile/src/lib/pure.ts. */
+const SCRIPT_FED = "A script feeds this account and creates it again on its "
+  + "next run. To delete it for good, stop the script or revoke its token "
+  + "first.";
 
 export function RemoveAccountPanel({ a, liveConn, onDone, onCancel }: {
   a: Account; liveConn: boolean;
@@ -121,6 +141,7 @@ export function RemoveAccountPanel({ a, liveConn, onDone, onCancel }: {
   // chosen mode follows it rather than the initial default
   const effMode: AccountRemoveMode = lockedMode(mode) ? "hide" : mode;
 
+  const [err, setErr] = useState<string | null>(null);
   const remove = useMutation({
     mutationFn: async () => {
       try {
@@ -162,7 +183,15 @@ export function RemoveAccountPanel({ a, liveConn, onDone, onCancel }: {
       }
       onDone(accountRemoveNote(r), accountRemoveMoved(r.mode));
     },
-    onError: (e) => onDone(errText(e)),
+    // the panel stays, with the choice made in it: onDone closes the
+    // editor it sits in. A disconnect can land before the delete behind it
+    // fails, so the lists are read again.
+    onMutate: () => setErr(null),
+    onError: (e) => {
+      setErr(errText(e));
+      for (const k of accountRemoveMoved(effMode))
+        void qc.invalidateQueries({ queryKey: [k] });
+    },
   });
 
   const opts: { mode: AccountRemoveMode; label: string; detail: string }[] = [];
@@ -196,7 +225,9 @@ export function RemoveAccountPanel({ a, liveConn, onDone, onCancel }: {
       mode: "purge",
       label: "Delete account and its transactions",
       detail: "Permanently deletes this account and its transaction history. "
-        + "Cannot be undone.",
+        + (a.script ? "Unless the script is stopped first, its next run "
+                      + "brings both back without your changes."
+                    : "Cannot be undone."),
     });
     if (!a.user_removed_at) {
       opts.push({
@@ -217,7 +248,7 @@ export function RemoveAccountPanel({ a, liveConn, onDone, onCancel }: {
         {liveConn
           ? "Bank connections are per institution — disconnect releases the "
             + "whole login (Plaid Item), not a single sub-account."
-          : "This account is not actively syncing."}
+          : a.script ? SCRIPT_FED : "This account is not actively syncing."}
       </div>
       {atCap && (
         <div style={{ color: "var(--amber)", marginBottom: ".5rem" }}>
@@ -242,6 +273,7 @@ export function RemoveAccountPanel({ a, liveConn, onDone, onCancel }: {
             {o.detail}</div>
         </label>
       ))}
+      {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}
       <div style={{ display: "flex", gap: ".5rem", marginTop: ".5rem" }}>
         <button type="button" className="pri"
                 style={{ background: "var(--red, #c44)", borderColor: "transparent" }}
@@ -252,6 +284,7 @@ export function RemoveAccountPanel({ a, liveConn, onDone, onCancel }: {
                     ? `Disconnect ${inst} and DELETE all its local data? This cannot be undone.`
                     : effMode === "purge"
                       ? `Permanently delete ${a.name} and its transactions?`
+                        + (a.script ? ` ${SCRIPT_FED}` : "")
                       : effMode === "disconnect"
                         ? `Disconnect ${inst}? Syncing stops; history is kept.`
                         : `Hide ${a.name} from active accounts?`;

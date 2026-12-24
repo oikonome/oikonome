@@ -106,7 +106,8 @@ category the month's income would read $5,800 where $4,900 is coming.
 
 - **The one function**: `budget._month_income_parts` sizes each check
   still due at `budget.regular_check_amount` — the series' latest
-  deposit less the part `forecast.check_overages` calls a bonus, the
+  deposit less the part `forecast.next_check_overages` calls a bonus
+  (the forecast's rule without its steadiness test), the
   planned amount for a series with no deposit. Nothing else sizes a due
   check: `month_status` (`income`, `income_expected`, the one number's
   income leg), `budget.expected_income_remaining` (the ledger header and
@@ -455,7 +456,13 @@ paycheck, and a card's payment labelled by the card's nickname and
   "full".
 - **Bill history**: "edit with these values" is offered only when the
   ledger's values differ from the bill's (`health.fit_diverges`); the
-  envelope fit reads "3 charges a month", or "2–4 charges a month".
+  envelope fit reads "3 charges a month", or "2–4 charges a month". The
+  fit's `next_due` is a real date (a day cut to its month's length) and
+  `by_month_day` the day or days it stands for. A form sends a single day
+  only beside the fit's own date, and not when the bill is due that date
+  already, so a short month never becomes the bill's day. An older client
+  ignores a single day and saves the date's. A dismissed hint is compared
+  on several days only: a single day does not raise it again.
 - **Envelope editor**: each envelope row carries `charges_category`, the
   category this month's charges carry most; when it is not the envelope's
   own category the "count all <category> spending" box says "— its
@@ -726,7 +733,10 @@ and the holdings detail is dated and hidden once it is old.
 - **Functions**: `reporting._brokerage_pl` (and through it
   `_retirement_combined`) and `reporting._coinbase_pl` take each
   account's `balance_current` as `value`. Coinbase's profit is that
-  value against the bank-side flows. A brokerage's profit is taken at ONE
+  value against the bank-side flows; both are stored by the same pull, so
+  while a coin's price lookup fails the coins held now are valued at the
+  last price known rather than left at the balance before the new money. A
+  brokerage's profit is taken at ONE
   moment — the holdings' value against their cost basis — because the
   basis comes from the holdings and an old basis against today's balance
   read every deposit since the snapshot (and cash the feed does not list
@@ -786,7 +796,10 @@ out the money that went back to it, one leg each.
   whatever the two legs leave over: the difference is the trade's fee,
   money that never reached the bank. So cash in and cash out are bank
   money only, and a fee lowers `pl` (value + cash out − cash in) through
-  the value it took, never raises it as cash out.
+  the value it took, never raises it as cash out. A record Coinbase
+  closed as failed, canceled or expired moved nothing (`_crypto_void`):
+  it counts in neither column, is not a withdrawal still awaited at the
+  bank, and moves no coins in the trend. One still pending counts.
 - **Clients**: the web and the phone print `cash_in`, `cash_out`, `pl`
   and `pct` as sent; neither adds or divides. **Older phone / stale
   tab**: the same fields with the new values. **Older server**: every

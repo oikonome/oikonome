@@ -91,7 +91,7 @@ class YearMailContextTests(unittest.TestCase):
         self.assertEqual(len(strip), 12)
         self.assertEqual([c["text"] for c in strip][:3],
                          ["+$640", "−$310", "+$1,120"])
-        self.assertEqual(strip[1]["fg"], "#e0695d")
+        self.assertEqual(strip[1]["fg"], "var(--red)")
         self.assertEqual(strip[11]["text"], "+$450")
         self.assertFalse(any(c["current"] for c in strip))
 
@@ -114,7 +114,7 @@ class YearMailContextTests(unittest.TestCase):
                          ("$60,600", "$59,000"))
         self.assertIn("253 paid", rows["Bills"]["note"])
         self.assertIn("without Dog walker", rows["Bills"]["note"])
-        self.assertEqual(rows["Bills"]["bar"], "#e0695d")
+        self.assertEqual(rows["Bills"]["bar"], "var(--red)")
         self.assertEqual(rows["Food"]["note"], "$744 over")
         self.assertEqual(rows["Everything else"]["note"], "$2,064 under")
         self.assertEqual((rows["Dog walker"]["actual_text"],
@@ -190,9 +190,9 @@ class YearMailContextTests(unittest.TestCase):
         # went out, the rest by their net
         self.assertEqual([c["text"] for c in strip],
                          ["·", "$61,000 out", "−$2,100", "−$1,240", "+$3,860"])
-        self.assertEqual(strip[1]["fg"], "#8b98a3", "no bank coverage: grey")
-        self.assertEqual(strip[2]["fg"], "#e0695d")
-        self.assertEqual(strip[4]["fg"], "#5cb56b")
+        self.assertEqual(strip[1]["fg"], "var(--mut)", "no bank coverage: grey")
+        self.assertEqual(strip[2]["fg"], "var(--red)")
+        self.assertEqual(strip[4]["fg"], "var(--green)")
         self.assertTrue(strip[4]["current"])
         self.assertFalse(any(c["current"] for c in strip[:4]))
 

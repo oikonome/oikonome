@@ -27,7 +27,12 @@ Decisions:
    The schedule config can absorb cadence options later.
 4. **UI: a "Data collectors" section on the Doctor page** (Doctor is the
    health surface). One row per script: label, last push age, rows,
-   fresh/stale badge, interval editor, alert toggle.
+   fresh/stale badge, interval editor, alert toggle. A hosted instance
+   hides the health checks but not this list: its households run scripts
+   too, and a watch starts by itself, so the list is where one is stopped.
+   The Script tokens card links to it wherever a script has pushed. A
+   setting that is not saved says why beside the row, and the box goes back
+   to the saved hours (0 to 2,160).
 
 ## Mechanics
 

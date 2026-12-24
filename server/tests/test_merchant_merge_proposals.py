@@ -361,6 +361,61 @@ class OffersAreDecidedByThePerson(unittest.TestCase):
         self.assertEqual(mm.run(self.conn)["inserted"], 0)
         self.assertNotIn("Ashbury Toywo", {o["from"] for o in mm.pending(self.conn)})
 
+    def _offer(self, frm, into):
+        """A pending offer between two of the fixture's merchants."""
+        f, i = self.ids[frm], self.ids[into]
+        self.conn.execute(
+            "INSERT INTO merchant_merge_proposals (id, from_merchant_id, "
+            "into_merchant_id, evidence, status) VALUES (%s,%s,%s,"
+            "'{\"signals\": [\"cut off\"]}','pending') ON CONFLICT DO NOTHING",
+            (mm._sig(f, i), f, i))
+        return mm._sig(f, i)
+
+    def _between(self, a, b):
+        return sorted(r["status"] for r in self.conn.execute(
+            "SELECT status FROM merchant_merge_proposals WHERE "
+            "ARRAY[from_merchant_id::text, into_merchant_id::text] "
+            "<@ %s::text[]", ([self.ids[a], self.ids[b]],)).fetchall())
+
+    CUT, CUTTER, FULL = "Ashbury Toywo", "Ashbury Toyw", "Ashbury Toyworks Market"
+
+    def test_a_no_to_an_offer_an_approval_moved_is_remembered(self):
+        """Approving one offer moves the family's others onto the survivor;
+        a no to one of those is a no to the two merchants it now names."""
+        first = self._offer(self.CUTTER, self.CUT)
+        moved = self._offer(self.CUTTER, self.FULL)
+        self.assertIn("approved", mm.decide(self.conn, first, "approve"))
+        self.assertEqual(self._between(self.CUT, self.FULL), ["pending"])
+        # the nightly does not list the pair a second time meanwhile
+        self.assertEqual(mm.run(self.conn)["inserted"], 0)
+        self.assertEqual(self._between(self.CUT, self.FULL), ["pending"])
+        self.assertIn("rejected", mm.decide(self.conn, moved, "reject"))
+        self.assertEqual(mm.run(self.conn)["inserted"], 0)
+        self.assertEqual(mm.pending(self.conn), [])
+        # and it is found under the pair's own id, where every reader looks
+        self.assertEqual(self.conn.execute(
+            "SELECT status FROM merchant_merge_proposals WHERE id = %s",
+            (mm._sig(self.ids[self.CUT], self.ids[self.FULL]),)
+        ).fetchone()["status"], "rejected")
+
+    def test_a_no_to_a_pair_listed_twice_answers_both(self):
+        first = self._offer(self.CUTTER, self.CUT)
+        moved = self._offer(self.CUTTER, self.FULL)
+        self._offer(self.CUT, self.FULL)
+        mm.decide(self.conn, first, "approve")
+        mm.decide(self.conn, moved, "reject")
+        self.assertEqual(mm.pending(self.conn), [])
+        self.assertEqual(set(self._between(self.CUT, self.FULL)), {"rejected"})
+
+    def test_an_approval_never_reopens_a_pair_already_refused(self):
+        first = self._offer(self.CUTTER, self.CUT)
+        self._offer(self.CUTTER, self.FULL)
+        refused = self._offer(self.CUT, self.FULL)
+        mm.decide(self.conn, refused, "reject")
+        mm.decide(self.conn, first, "approve")
+        self.assertEqual(mm.pending(self.conn), [])
+        self.assertEqual(mm.run(self.conn)["inserted"], 0)
+
     def test_only_the_merchants_a_sync_minted_are_offered_on_ingest(self):
         st = mm.run(self.conn, only_ids=[self.ids["Ashbury Toywo"]], limit=10)
         self.assertEqual(st["inserted"], 1)

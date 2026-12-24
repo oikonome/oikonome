@@ -28,9 +28,16 @@ LOCK_TEST_CMD := uv pip compile server/requirements-test.in \
 	-c server/requirements.txt --generate-hashes --universal \
 	--python-version 3.14 --custom-compile-command "make lock" -q \
 	-o server/requirements-test.txt
+# The package's build backend (hatchling and its few deps), hashed, so the
+# image builds ./server with no unpinned download (--no-build-isolation).
+LOCK_BUILD_CMD := uv pip compile server/requirements-build.in \
+	--generate-hashes --universal --python-version 3.14 --upgrade \
+	--custom-compile-command "make lock" -q \
+	-o server/requirements-build.txt
 lock:
 	$(LOCK_CMD)
 	$(LOCK_TEST_CMD)
+	$(LOCK_BUILD_CMD)
 	@$(MAKE) --no-print-directory sync
 
 sync:
@@ -71,10 +78,16 @@ lint:
 	fi
 	@# A hook declared below an early return passes the typecheck and the
 	@# build, then drops the whole page the first time the branch flips.
-	@# Only the linter sees it, so its errors gate both clients here.
+	@# Only the linter sees it, so its errors gate both clients here. The
+	@# phone is gated on the linter's correctness rules; three of them are
+	@# off for it, two of style and one that asks for a judgement on every
+	@# effect's dependencies.
 	@if [ -x webapp/node_modules/.bin/oxlint ]; then \
 	  (cd webapp && node_modules/.bin/oxlint --quiet src) && \
-	  webapp/node_modules/.bin/oxlint --quiet --react-plugin -A all -D react/rules-of-hooks mobile/src; \
+	  webapp/node_modules/.bin/oxlint --quiet --react-plugin -A all -D react/rules-of-hooks -D correctness \
+	    -A react-hooks/exhaustive-deps -A unicorn/no-useless-spread \
+	    -A unicorn/no-useless-fallback-in-spread -A unicorn/prefer-string-starts-ends-with \
+	    mobile/src mobile/scripts mobile/plugins mobile/modules mobile/targets; \
 	else \
 	  echo "! oxlint not installed (cd webapp && npm ci) — skipping the client lint gate."; \
 	fi
@@ -138,3 +151,6 @@ install-test:
 	rm -rf /tmp/oikonome-install-test
 	git clone -q . /tmp/oikonome-install-test
 	@echo "now run: cd /tmp/oikonome-install-test && ./install.sh"
+
+# A folder of your own can add its checks to `lint` and `test`.
+-include $(wildcard */checks.mk)

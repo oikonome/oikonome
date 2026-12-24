@@ -75,7 +75,8 @@ class LockedDependencies(unittest.TestCase):
         docker = (SERVER.parent / "docker" / "Dockerfile").read_text()
         self.assertIn(
             "pip install --require-hashes -r server/requirements.txt", docker)
-        self.assertIn("pip install --no-deps ./server", docker)
+        self.assertIn("pip install --no-deps --no-build-isolation ./server",
+                      docker)
         self.assertNotRegex(docker, r"pip install [^\n]*\./server\[")
         self.assertNotIn("requirements-test", docker)
 

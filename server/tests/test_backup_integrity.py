@@ -27,6 +27,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -84,6 +85,69 @@ class BackupPublishesOnlyWholeDumpsTests(unittest.TestCase):
                             str(dest)],
                            capture_output=True, text=True, env=env)
         return r, dest
+
+    def test_a_retention_that_is_not_a_number_of_days_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            binp = _install(root)
+            r = subprocess.run(
+                ["bash", str(BACKUP), str(root / "install"),
+                 str(root / "backups"), "30d"],
+                capture_output=True, text=True, env=dict(
+                    os.environ, STUB_MODE="ok",
+                    PATH=f"{binp}:{os.environ['PATH']}"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("30d", r.stderr)
+
+    def _prune(self, names, age_days=90, linked=False):
+        """One backup run with a one-day retention over a folder already
+        holding `names`, all older than that; returns what is left of them."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        binp = _install(root)
+        dest = root / "backups"
+        if linked:
+            (root / "disk").mkdir()
+            dest.symlink_to(root / "disk")
+        then = time.time() - age_days * 86400
+        for n in names:
+            p = dest / n
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+            os.utime(p, (then, then))
+        r = subprocess.run(
+            ["bash", str(BACKUP), str(root / "install"), str(dest), "1"],
+            capture_output=True, text=True, env=dict(
+                os.environ, STUB_MODE="ok",
+                PATH=f"{binp}:{os.environ['PATH']}"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {n for n in names if (dest / n).exists()}, r.stdout
+
+    def test_retention_never_takes_a_rollback_point_or_another_folder(self):
+        kept = {"oikonome-pre-upgrade-20260101-010101.sql.gz",
+                "oikonome-pre-restore-20260101-010101.sql.gz",
+                "oikonome-set-aside.sql.gz",
+                "keep/oikonome-20260101-010101.sql.gz"}
+        left, _out = self._prune(kept)
+        self.assertEqual(left, kept)
+
+    def test_retention_prunes_old_dumps_but_always_keeps_the_newest(self):
+        names = [f"oikonome-2026010{d}-010101.sql.gz" for d in range(1, 7)]
+        left, out = self._prune(names)
+        # the run's own dump is one of the three always kept
+        self.assertEqual(left, set(names[-2:]))
+        self.assertIn("pruned 4", out)
+
+    def test_a_linked_backup_folder_is_pruned_too(self):
+        names = [f"oikonome-2026010{d}-010101.sql.gz" for d in range(1, 7)]
+        left, _out = self._prune(names, linked=True)
+        self.assertEqual(left, set(names[-2:]))
+
+    def test_a_dump_inside_the_retention_window_stays(self):
+        names = [f"oikonome-2026010{d}-010101.sql.gz" for d in range(1, 7)]
+        left, _out = self._prune(names, age_days=0)
+        self.assertEqual(left, set(names))
 
     def _visible_dumps(self, dest: Path):
         """Exactly what the restore picker globs (oikonome.sh: `ls -1t

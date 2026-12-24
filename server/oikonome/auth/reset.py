@@ -161,11 +161,13 @@ def revoke_everything(conn, user_id, expect_members=None,
                           reason=reason).members
 
 
-def _cancel_invites_and_read_invitees(conn, user_id, expect_members=None
+def _cancel_invites_and_read_invitees(conn, user_id, expect_members=None,
+                                      read=None, keep_evidence=False,
                                       ) -> tuple[int, list[dict]]:
     """Cancel the user's pending invites and read the members their recent
-    claimed ones created (see _recent_invitees), inside the caller's
-    transaction. Returns (invites cancelled, invitees).
+    claimed ones created (`read`, _recent_invitees unless a door reaches
+    back further), inside the caller's transaction. Returns (invites
+    cancelled, invitees).
 
     The invitees are read only once no claim of this user's invites is in
     flight: a claim burns its invite and then inserts the member under the
@@ -174,6 +176,11 @@ def _cancel_invites_and_read_invitees(conn, user_id, expect_members=None
     waits out both — the member lock (same key the claim takes) and every
     invite row of the user — and cancels the pending invites, before
     reading who joined. `expect_members`: see revoke_everything.
+
+    `keep_evidence` (the undo of an email change, on the admin connection):
+    `read` there leaves members a later recovery would still remove, and a
+    claimed invite's row is the only sign of who came through it. So the
+    freshly burned rows are voided rather than deleted.
 
     Only an OWNER's waits on the member lock. A member's rotation removes
     nobody (_recent_invitees is empty for them), so it has no claim to
@@ -196,7 +203,7 @@ def _cancel_invites_and_read_invitees(conn, user_id, expect_members=None
     # credential rotates.
     cancelled = conn.execute("DELETE FROM invites WHERE created_by=%s "
                              "AND used_at IS NULL", (user_id,)).rowcount
-    invitees = _recent_invitees(conn, user_id)
+    invitees = (read or _recent_invitees)(conn, user_id)
     if expect_members is not None and (
             {m["email"].lower() for m in invitees}
             != {e.strip().lower() for e in expect_members if e.strip()}):
@@ -205,8 +212,16 @@ def _cancel_invites_and_read_invitees(conn, user_id, expect_members=None
     # between its burn and its insert. Deleting the burned row here, under
     # the member lock, is what that claim re-checks before it inserts, so
     # it fails rather than create a member this rotation never saw.
-    conn.execute("DELETE FROM invites WHERE created_by=%s "
-                 "AND used_at > now() - interval '10 minutes'", (user_id,))
+    if keep_evidence:
+        # no token hashes to this, so the claim finds its invite gone
+        conn.execute("UPDATE invites SET token_hash = 'void:' || token_hash "
+                     "WHERE created_by=%s AND token_hash NOT LIKE 'void:%%' "
+                     "AND used_at > now() - interval '10 minutes'",
+                     (user_id,))
+    else:
+        conn.execute("DELETE FROM invites WHERE created_by=%s "
+                     "AND used_at > now() - interval '10 minutes'",
+                     (user_id,))
     return cancelled, invitees
 
 
@@ -258,26 +273,70 @@ RECOVERY_MEMBER_WINDOW_DAYS = "7"
 
 
 def _recovery_member_window_days() -> int:
-    from ..envnum import env_num
-    try:
-        return max(0, int(env_num("OIKONOME_RECOVERY_MEMBER_WINDOW_DAYS",
-                                  RECOVERY_MEMBER_WINDOW_DAYS)))
-    except ValueError:
-        return int(RECOVERY_MEMBER_WINDOW_DAYS)
+    from ..envnum import env_int
+    # the ceiling is "for ever" in practice; past it the cutoff date falls
+    # before year 1, which cannot be read back, and every rotation and
+    # recovery on the instance would fail on it
+    return env_int("OIKONOME_RECOVERY_MEMBER_WINDOW_DAYS",
+                   int(RECOVERY_MEMBER_WINDOW_DAYS), lo=0, hi=36500)
 
 
 def _recent_invitees(conn, owner_id) -> list[dict]:
-    """The members an OWNER's recovery or rotation removes: everyone who
-    joined, inside the window, by claiming an invite that owner minted.
-    Empty for a member's own — only the owner's is the path for someone
-    who lost the account to whoever minted the link.
+    """The members an OWNER's rotation removes: everyone who joined,
+    inside the window, by claiming an invite that owner minted. A recovery
+    reads `_recovery_invitees`, which starts from this."""
+    return _invitees_since(conn, owner_id, conn.execute(
+        "SELECT now() - make_interval(days => %s) AS t",
+        (_recovery_member_window_days(),)).fetchone()["t"])
+
+
+def _recovery_invitees(conn, owner_id) -> list[dict]:
+    """The members an OWNER's recovery removes. The window is measured
+    from when the recovery BEGAN. A cooling-off reset lands no sooner than
+    the window is long, so measured from the landing every member planted
+    before the request would have aged out of it by then.
+
+    A recovery began with the account's cooling-off request when it has
+    one: still live (the operator cleared the factors, or a code was used,
+    while it ran), or spent by this very transaction, which is what
+    `consumed_at = now()` says. Asking again restarts the wait but not the
+    recovery, so it began with the first request of an unbroken run: each
+    one superseded by the next, in the transaction that wrote the next
+    (`factor_reset.request`), which gives both the same moment. A request
+    gone stale (factor_reset.LANDED_TTL) no longer speaks for this
+    recovery, wherever in the run it stands, so asking again never reaches
+    further back than one request could. Without a request it begins now."""
+    from .factor_reset import LANDED_TTL
+    began = conn.execute(
+        "WITH RECURSIVE standing AS ("
+        "  SELECT * FROM factor_resets WHERE user_id = %s "
+        "  AND lands_at > now() - make_interval(days => %s)), "
+        "run AS ("
+        "  SELECT id, requested_at FROM standing WHERE cancelled_at IS NULL "
+        "  AND (consumed_at IS NULL OR consumed_at = now()) "
+        "  UNION "
+        "  SELECT s.id, s.requested_at FROM standing s "
+        "  JOIN run ON s.cancelled_at = run.requested_at "
+        "  WHERE s.cancel_reason = 'superseded') "
+        "SELECT min(requested_at) - make_interval(days => %s) AS t FROM run",
+        (owner_id, LANDED_TTL.days,
+         _recovery_member_window_days())).fetchone()
+    if began["t"] is None:
+        return _recent_invitees(conn, owner_id)
+    return _invitees_since(conn, owner_id, began["t"])
+
+
+def _invitees_since(conn, owner_id, since) -> list[dict]:
+    """Everyone who joined after `since` by claiming an invite this OWNER
+    minted. Empty for a member's own — only the owner's is the path for
+    someone who lost the account to whoever minted the link — and empty
+    when the window setting turns the removal off.
 
     Which invite a member claimed is not stored, so the claim is recognised
     by its timing: the claim burns the invite and creates the account
     straight after, so a member created within minutes after one of the
     owner's invites was used came through it."""
-    days = _recovery_member_window_days()
-    if not days:
+    if not _recovery_member_window_days():
         return []
     return [{"id": r["id"], "email": r["email"], "role": r["role"],
              "tenant_id": r["tenant_id"],
@@ -287,14 +346,14 @@ def _recent_invitees(conn, owner_id) -> list[dict]:
              FROM users o
              JOIN users u ON u.tenant_id = o.tenant_id AND u.id <> o.id
             WHERE o.id = %s AND o.role = 'owner' AND u.role <> 'owner'
-              AND u.created_at > now() - make_interval(days => %s)
+              AND u.created_at > %s
               AND EXISTS (
                   SELECT 1 FROM invites i
                    WHERE i.created_by = o.id AND i.tenant_id = o.tenant_id
                      AND i.used_at IS NOT NULL
                      AND u.created_at >= i.used_at
                      AND u.created_at < i.used_at + interval '10 minutes')
-            ORDER BY u.id""", (owner_id, days)).fetchall()]
+            ORDER BY u.id""", (owner_id, since)).fetchall()]
 
 
 def _remove_members(conn, members: list[dict]) -> list[dict]:

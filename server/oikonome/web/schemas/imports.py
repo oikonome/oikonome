@@ -593,6 +593,16 @@ class CollectorPush(Shape):
 
 class AmazonPush(CollectorPush):
     orders: list[dict[str, Any]] = []
+    by_order: bool = False
+    """Add rows order by order and change nothing stored. Without it the
+    push is the ordinary one; `source` and `new_account` are not read."""
+    dry_run: bool = False
+    """Decide everything, write nothing; the answer is the same. Refused
+    without `by_order`: the ordinary push has no dry run."""
+    source: Literal["plugin", "export"] | None = None
+    """Who is pushing; it only names the heartbeat. Absent: export."""
+    new_account: str | None = None
+    """The one account label of this push that is new to the household."""
 
 
 class CostcoPush(CollectorPush):
@@ -625,14 +635,49 @@ class AmazonMatch(Shape):
     skipped: str = ""
 
 
+class AmazonRefused(Shape):
+    order: str
+    """The order number; empty for a row that named none."""
+    why: Literal["bad_row", "no_order_number", "key_mismatch",
+                 "mixed_account", "mixed_total", "mixed_reading", "no_total",
+                 "unknown_reading", "identical_charges", "total_only_shape",
+                 "sum"]
+
+
 class AmazonPushed(Shape):
+    """The ordinary push answers `pushed`, `new`, `date_drift_refreshed`,
+    `items_patched`, `orders` and `amazon_match`. A push by order answers
+    `by_order` and everything from `dry_run` down instead, with `pushed`,
+    `new` and `amazon_match`."""
     ok: Literal[True]
     pushed: int
     new: int = 0
+    """Ordinary push: rows added. By order: orders that had nothing
+    stored before."""
     date_drift_refreshed: int = 0
     items_patched: int = 0
     orders: CountMove | None = None
     amazon_match: AmazonMatch | None = None
+    """Null on a dry run."""
+    by_order: bool = False
+    dry_run: bool = False
+    groups: int = 0
+    """Orders received (a row that names no order counts as one)."""
+    account_known: bool = False
+    """Every account label in the push is one the household already uses."""
+    known_accounts: list[str] = []
+    grew: int = 0
+    """Orders already stored that gained rows."""
+    same: int = 0
+    """Orders whose every row was already stored."""
+    added: list[str] = []
+    """The keys of the rows added (on a dry run: that would be)."""
+    already_stored: list[str] = []
+    """Orders stored in a shape the pushed rows could not be mapped onto;
+    nothing was added to that side of them."""
+    other_account: list[str] = []
+    unknown_account: list[str] = []
+    refused: list[AmazonRefused] = []
 
 
 class CostcoMatch(Shape):

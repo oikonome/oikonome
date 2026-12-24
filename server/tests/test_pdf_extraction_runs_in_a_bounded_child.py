@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from unittest import mock
 
 from oikonome.sync import pdf_sandbox, pdfimport
@@ -104,6 +105,17 @@ def string_widths_pdf(names: int = 60) -> bytes:
     return _one_font_many_names(names, font, (widths, descendant, descriptor))
 
 
+def oversized_character_map_pdf(entry: bytes, size: int = 3_900_000) -> bytes:
+    """A page font whose /ToUnicode map is `entry` repeated to `size` bytes,
+    compressed twice: under 2 KB on disk and under the decoder cap, but
+    taken apart entry by entry it is millions of pieces."""
+    cmap = zlib.compress(zlib.compress(entry * (size // len(entry)), 9), 9)
+    return _one_font_many_names(
+        1, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+        b"/ToUnicode 3 0 R >>",
+        (_stream(cmap, b"/Filter [/FlateDecode /FlateDecode] "),))
+
+
 def _alive(pid: int) -> bool:
     """Running, as opposed to gone or a zombie awaiting its reaper."""
     try:
@@ -145,6 +157,21 @@ class ExtractionRunsInABoundedChildTests(unittest.TestCase):
             for fn in (pdfimport.extract_text, pdfimport.extract_statement):
                 with self.subTest(fixture=name, fn=fn.__name__):
                     self._contained(fn, pdf)
+
+    def test_a_pdf_with_oversized_character_map_entries_is_refused(self):
+        """A map that would be split into millions of pieces is turned away
+        by its size, with the size-limit message, and whatever measuring it
+        took was spent in the child: the server's own peak does not move."""
+        for entry in (b"<ab>", b"]", b"<<", b"beginbfrange", b"ab\n"):
+            pdf = oversized_character_map_pdf(entry)
+            self.assertLess(len(pdf), 2_000)
+            for fn in (pdfimport.extract_text, pdfimport.extract_statement):
+                with self.subTest(entry=entry, fn=fn.__name__):
+                    before = _peak_rss_mb()
+                    with self.assertRaises(ValueError) as cm:
+                        fn(pdf)
+                    self.assertIn("size limit", str(cm.exception))
+                    self.assertLess(_peak_rss_mb() - before, 50.0)
 
     def test_a_real_statement_keeps_its_column_hints_through_the_child(self):
         text, hints = pdfimport.extract_statement(_layout_statement())

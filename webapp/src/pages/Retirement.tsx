@@ -7,10 +7,13 @@ import { useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { isViewer } from "../role";
 import { api, errText, money, pyround, type RetirementData,
-         type RetirementInputs, type RetSpendSource } from "../api/client";
+         type RetirementInputs, type RetSpendSource, type Settings,
+         } from "../api/client";
 import { saveSettings } from "../api/cache";
 import AreaChart from "../components/AreaChart";
 import RetireWizard, { retWizardMidway } from "../components/RetireWizard";
+import { percentDraft } from "../bizmath";
+import { retWhatIfProblem } from "../retWizard";
 import { parseMoneyDraft } from "../moneymath";
 import { rebaseSsDraft, ssDraftOf } from "../ssDraft";
 import { SS_CLAIM_AGES, ssEstimatesBody } from "../ssEstimates";
@@ -25,37 +28,50 @@ import Note from "../components/Note";
 // all pass through here. Text that is not an amount rides as typed and
 // the refusal shows beside the form.
 const MONEY_KEYS = ["spend", "employer_mo", "roth_mo", "taxable_mo"];
+const RATE_KEYS = ["ret", "infl", "cash", "stockpct"];
 const whatIfParams = (p: Record<string, string>) =>
   Object.fromEntries(Object.entries(p).map(([k, v]) => {
-    if (!MONEY_KEYS.includes(k)) return [k, v];
+    // a rate's comma or "%" is read here; anything else rides as typed
+    if (!MONEY_KEYS.includes(k))
+      return [k, RATE_KEYS.includes(k) && /[,%]/.test(v)
+        ? String(percentDraft(v) ?? v) : v];
     const n = parseMoneyDraft(v);
     return [k, n === null ? v : String(pyround(n))];
   }));
 
-function Fld({ name, label, value, step = "1", w = "6rem", ph, text, onChange }: {
-  name: string; label: string; value: number | string; step?: string; w?: string;
-  // a saved amount: a number box reads "2,400" as empty in some browsers
+function Fld({ name, label, value, w = "6rem", ph, text, err,
+               onChange }: {
+  name: string; label: string; value: number | string; w?: string;
+  // an amount or a rate, else a whole number: the keys a phone offers. No
+  // number boxes: some browsers read "2,400" and "6,5" in one as empty
   text?: boolean;
   // what an empty field means (the server's default), shown in its place
   ph?: string;
+  // why this box's text was not used, said under it
+  err?: string;
   onChange: (name: string, v: string) => void;
 }) {
   return (
     <label style={{ display: "flex", flexDirection: "column", fontSize: 12,
                     color: "var(--mut)", gap: ".15rem" }}>
       {label}
-      <input type={text ? "text" : "number"} name={name} value={value}
-             step={text ? undefined : step}
-             inputMode={text ? "decimal" : undefined}
+      <input name={name} value={value}
+             inputMode={text ? "decimal" : "numeric"}
              placeholder={ph}
+             aria-invalid={err ? true : undefined}
              style={{ width: w }} onChange={(e) => onChange(name, e.target.value)} />
+      {err && <span role="alert" style={{ color: "var(--bad)",
+                                          maxWidth: "11rem" }}>{err}</span>}
     </label>
   );
 }
 
 // Unlike the what-if form above it, this one is saved: the estimates are the
 // projection's only source of Social Security income.
-function SsEstimates({ saved }: { saved: Record<string, number> | null }) {
+// `view` is the settings read they came from: the save names it, so an age
+// another device saved since is kept.
+function SsEstimates({ saved, view }: {
+  saved: Record<string, number> | null; view: Settings }) {
   const qc = useQueryClient();
   const seeded = ssDraftOf(saved);
   const [draft, setDraft] = useState(seeded);
@@ -75,7 +91,7 @@ function SsEstimates({ saved }: { saved: Record<string, number> | null }) {
     if (!b.ok) { setErr(b.error); return; }
     setErr(null);
     setBusy(true);
-    saveSettings(qc, { ss_estimates: b.body })
+    saveSettings(qc, { ss_estimates: b.body }, view)
       .then(() => {
         setDone(true);
         // what went up is now what the boxes were based on: the server's
@@ -280,6 +296,7 @@ export default function Retirement() {
               (e) => setBirthErr(errText(e)));
   };
   const [form, setForm] = useState<Record<string, number | string> | null>(null);
+  const [bad, setBad] = useState<{ key: string; text: string } | null>(null);
 
   if (q.isPending) return <PageSkeleton />;
   const r: RetirementData | undefined = q.data ?? lastGood;
@@ -365,9 +382,18 @@ export default function Retirement() {
     // blank = the server's default (cash keeps pace with inflation)
     cash: inp.cash == null ? "" : inp.cash.toFixed(1),
   };
-  const set = (name: string, v: string) => setForm({ ...f, [name]: v });
+  const set = (name: string, v: string) => {
+    setBad(null); setForm({ ...f, [name]: v });
+  };
+  const badBox = (k: string) => (bad?.key === k ? bad.text : undefined);
   const recalc = (e: React.FormEvent) => {
     e.preventDefault();
+    // a figure the projection would hold to its limits is said beside its
+    // box, never computed as another one
+    const problem = retWhatIfProblem(Object.fromEntries(
+      Object.entries(f).map(([k, v]) => [k, String(v)])));
+    setBad(problem);
+    if (problem) return;
     // a blank field is "use the default", so it must not ride the query
     // string as an empty value the server would refuse to parse
     // — except the Roth box, which always rides (blank is $0): a query
@@ -375,7 +401,7 @@ export default function Retirement() {
     // ledger's Roth (specs/retirement-figures.md)
     setParams(Object.fromEntries(Object.entries(f)
       .map(([k, v]) => [k, k === "roth_mo" && String(v).trim() === ""
-                              ? "0" : String(v)] as [string, string])
+                              ? "0" : String(v).trim()] as [string, string])
       .filter(([, v]) => v !== "")));
   };
 
@@ -557,27 +583,27 @@ export default function Retirement() {
                          padding: ".6rem .8rem", marginTop: ".5rem",
                          display: "flex", gap: ".7rem", flexWrap: "wrap",
                          alignItems: "flex-end", fontSize: 13 }}>
-            <Fld name="spend" label="spend $/yr" value={f.spend} step="1000"
-                 w="7rem" onChange={set} />
-            <Fld name="ret" label="return %" value={f.ret} step="0.1" w="4.5rem"
-                 onChange={set} />
-            <Fld name="infl" label="inflation %" value={f.infl} step="0.1"
-                 w="4.5rem" onChange={set} />
-            <Fld name="cash" label="cash yield %" value={f.cash} step="0.1"
-                 w="5.5rem" ph="= inflation" onChange={set} />
-            <Fld name="end" label="to age" value={f.end} w="4.5rem" onChange={set} />
+            <Fld name="spend" label="spend $/yr" value={f.spend} text
+                 w="7rem" onChange={set} err={badBox("spend")} />
+            <Fld name="ret" label="return %" value={f.ret} text w="4.5rem"
+                 onChange={set} err={badBox("ret")} />
+            <Fld name="infl" label="inflation %" value={f.infl} text
+                 w="4.5rem" onChange={set} err={badBox("infl")} />
+            <Fld name="cash" label="cash yield %" value={f.cash} text
+                 w="5.5rem" ph="= inflation" onChange={set} err={badBox("cash")} />
+            <Fld name="end" label="to age" value={f.end} w="4.5rem" onChange={set} err={badBox("end")} />
             <Fld name="ssage" label="SS claim" value={f.ssage} w="4.5rem"
-                 onChange={set} />
-            <Fld name="stockpct" label="stock %" value={f.stockpct} step="5"
-                 w="4.5rem" onChange={set} />
+                 onChange={set} err={badBox("ssage")} />
+            <Fld name="stockpct" label="stock %" value={f.stockpct} text
+                 w="4.5rem" onChange={set} err={badBox("stockpct")} />
             <Fld name="employer_mo" label="employer $/mo" value={f.employer_mo}
-                 step="50" w="6rem" onChange={set} />
+                 text w="6rem" onChange={set} err={badBox("employer_mo")} />
             <Fld name="roth_mo" label="Roth $/mo" value={f.roth_mo}
-                 step="50" w="6rem" onChange={set} />
+                 text w="6rem" onChange={set} err={badBox("roth_mo")} />
             <Fld name="taxable_mo" label="taxable $/mo" value={f.taxable_mo}
-                 step="50" w="6rem" onChange={set} />
+                 text w="6rem" onChange={set} err={badBox("taxable_mo")} />
             <Fld name="resume" label="resume at" value={f.resume} w="5rem"
-                 onChange={set} />
+                 onChange={set} err={badBox("resume")} />
             <button className="pri">Recalculate</button>
           </form>
         )}
@@ -585,7 +611,8 @@ export default function Retirement() {
             these boxes replaces the schedule: they wait for a read made since
             the page opened */}
         {adjust && !viewer && settings.data && ssFresh && (
-          <SsEstimates saved={settings.data.ss_estimates} />
+          <SsEstimates saved={settings.data.ss_estimates}
+                       view={settings.data} />
         )}
         {adjust && !viewer && !ssFresh && (
           settings.isError

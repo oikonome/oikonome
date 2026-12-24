@@ -63,8 +63,8 @@ export default function BudgetHistoryCard({ mayEdit, onToast }: {
             {/* "—" = the snapshot predates schedule freezing; showing
                 today's bill load there would be exactly the retroactive
                 judgment this card exists to prevent */}
-            <th className="num hide-m" title="the schedule's monthly load, evened out, as frozen with the month">
-              Bills, evened out</th>
+            <th className="num hide-m" title="the schedule's monthly average, as frozen with the month">
+              Bills, monthly average</th>
             <th className="hide-m"><span className="sr-only">Source</span></th></tr></thead>
           <tbody>
             {rows.map((r) => (
@@ -75,7 +75,7 @@ export default function BudgetHistoryCard({ mayEdit, onToast }: {
                       month says it under its name, as the app does */}
                   {r.bills_monthly !== undefined && (
                     <span className="only-m sub">
-                      <br />Bills {money(Math.abs(r.bills_monthly))}, evened out</span>)}</td>
+                      <br />Bills {money(Math.abs(r.bills_monthly))}, monthly average</span>)}</td>
                 <td className="num">{money(r.food_monthly)}</td>
                 <td className="num">{money(r.other_monthly)}</td>
                 <td className="num"><b>{money(r.variable_budget)}</b></td>

@@ -168,6 +168,36 @@ class CoinbasePushMoneyValidationTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.conn.execute(
             "SELECT id FROM items WHERE id='coinbase-test'").fetchall()], [])
 
+    def test_an_account_of_an_unknown_item_is_a_bad_payload(self):
+        acct = dict(_payload()["accounts"][0], item_id="coinbase-typo")
+        for items in ([], _payload()["items"]):
+            with self.subTest(items=len(items)), \
+                    self.assertRaises(ValueError) as cm:
+                coinbase_push.import_payload(
+                    self.conn, _payload(items=items, accounts=[acct]))
+            self.assertIn("coinbase-typo", str(cm.exception))
+        # an item an earlier push stored need not be sent again
+        coinbase_push.import_payload(self.conn, _payload())
+        coinbase_push.import_payload(self.conn, _payload(items=[]))
+
+    def test_a_record_that_turned_void_takes_its_pending_row_along(self):
+        def push(status, **over):
+            row = dict(_payload()["transactions"][0], id="coinbase:v",
+                       pending=status != "completed", raw={
+                           "status": status, "type": "fiat_deposit",
+                           "native_amount": {"amount": "20.00",
+                                             "currency": "USD"}})
+            coinbase_push.import_payload(
+                self.conn, _payload(transactions=[row], **over))
+            return self.conn.execute(
+                "SELECT removed FROM transactions WHERE id='coinbase:v'"
+                ).fetchone()
+        self.assertIsNone(push("failed"))        # never stored
+        for over in ({}, {"full_replace": True}):
+            with self.subTest(over=over):
+                self.assertEqual(push("pending", **over)["removed"], 0)
+                self.assertEqual(push("failed", **over)["removed"], 1)
+
     def test_a_good_push_still_lands(self):
         out = coinbase_push.import_payload(self.conn, _payload())
         self.assertEqual(out["pushed"], 2)

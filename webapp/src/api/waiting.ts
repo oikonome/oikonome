@@ -217,7 +217,9 @@ export function rankWaiting<W extends { total: number | null;
   const key = (w: W): [number, number, number] => {
     const d = dayNo(w.date);
     return [w.candidates.some((c) => c.txn_id === txn.id) ? 0 : 1,
-            w.total != null ? Math.abs(w.total - amt) : Infinity,
+            // a return slip (negative) is close to a refund only
+            w.total == null ? Infinity
+              : Math.abs(w.total - (w.total < 0 ? txn.amount : amt)),
             d != null && day != null ? Math.abs(d - day) : Infinity];
   };
   return list.map((w, i) => ({ w, i, k: key(w) }))

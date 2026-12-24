@@ -576,8 +576,16 @@ def _secret_query_key(k: str) -> bool:
 
 
 def redact_url(url: str) -> str:
-    """`url` with any embedded password and credential-named query values
-    replaced by URL_SECRET_MASK. Unchanged when it carries none."""
+    """`url` with any embedded login and credential-named query values
+    replaced by URL_SECRET_MASK. Unchanged when it carries none. The whole
+    login goes, name included: many gateways take the key itself as the
+    user name, with an empty or dummy password."""
+    return _masked_url(url)
+
+
+def _masked_url(url: str, *, keep_user: bool = False) -> str:
+    """redact_url's work. `keep_user` spells the mask as archives written
+    before the user name was masked hold it (unredact_url)."""
     from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
     if not url:
         return url or ""
@@ -587,8 +595,8 @@ def redact_url(url: str) -> str:
         if "@" in netloc:
             userinfo, _, hostport = netloc.rpartition("@")
             user, sep, _pw = userinfo.partition(":")
-            netloc = (f"{user}:{URL_SECRET_MASK}@{hostport}" if sep
-                      else f"{URL_SECRET_MASK}@{hostport}")
+            netloc = (f"{user}:{URL_SECRET_MASK}@{hostport}"
+                      if sep and keep_user else f"{URL_SECRET_MASK}@{hostport}")
         query = parts.query
         if query:
             pairs = parse_qsl(query, keep_blank_values=True)
@@ -616,7 +624,8 @@ def unredact_url(sent: str, stored: list[str]) -> str:
     if URL_SECRET_MASK not in (sent or ""):
         return sent
     for s in stored:
-        if s and s != sent and redact_url(s) == sent:
+        if s and s != sent and sent in (redact_url(s),
+                                        _masked_url(s, keep_user=True)):
             return s
     raise ValueError("the endpoint URL still holds the masked credential "
                      "(***) — re-enter the full URL")
@@ -1304,6 +1313,21 @@ def apply(conn, canon: str | None = None,
     return n
 
 
+def _back_to_checks(conn, txn_id: str) -> str | None:
+    """A check whose latest answer names a payee nothing can place: the
+    category an earlier answer gave was the other payee's (a transfer kept
+    the check out of spending), so it counts under Checks again, where
+    check_classify files it once the payee has a rule. The category when a
+    row changed, else None."""
+    cur = conn.execute(
+        f"""UPDATE transactions SET category_primary = %s,
+                   category_detailed = NULL, category_source = 'check'
+             WHERE id = %s AND removed = 0 AND category_override IS NULL
+               AND category_source <> 'check' AND {_CHECK_FILED_SQL}""",
+        (CHECKS, txn_id))
+    return CHECKS if cur.rowcount else None
+
+
 def categorize_check_payee(conn, txn_id: str, payee: str, memo: str = "",
                            transport=None, *, classify: bool = True
                            ) -> str | None:
@@ -1328,20 +1352,23 @@ def categorize_check_payee(conn, txn_id: str, payee: str, memo: str = "",
     flow = merchant_seed.flow_match(payee) if payee else None
     if flow:
         # an answer naming money moving (a transfer, a card or loan
-        # payment) takes the check out of spending, as a flow row no pass
+        # payment) takes the check out of spending, as a row no pass
         # files under Checks again
         cur = conn.execute(
             f"""UPDATE transactions SET category_primary = %s,
-                       category_detailed = %s, category_source = 'flow'
+                       category_detailed = %s, category_source = 'check_payee'
                  WHERE id = %s AND removed = 0
-                   AND (category_source IN ('check', 'check_own')
-                        OR {_CHECK_TRANSFER_SQL})""",
+                   AND category_override IS NULL
+                   AND ({_CHECK_FILED_SQL} OR {_CHECK_TRANSFER_SQL})""",
             (flow[0], flow[1], txn_id))
         # the reply names what the answer made of the check (so the toast
         # says "a transfer", not "saved as a note") — only when it did
         return flow[0] if cur.rowcount else None
-    if not payee or merchant_seed.skip_llm(payee):
-        return None                       # flow strings stay flow_classify's
+    if not payee:
+        return None
+    if merchant_seed.skip_llm(payee):
+        # flow strings stay flow_classify's
+        return _back_to_checks(conn, txn_id)
     txn = conn.execute(
         "SELECT amount FROM transactions WHERE id=%s AND removed=0",
         (txn_id,)).fetchone()
@@ -1380,17 +1407,22 @@ def categorize_check_payee(conn, txn_id: str, payee: str, memo: str = "",
                    VALUES (%s,%s) ON CONFLICT (tenant_id, merchant)
                    DO NOTHING""", (canon, cat))
     if not cat:
-        return None
+        return _back_to_checks(conn, txn_id)
     cur = conn.execute(f"""
-        UPDATE transactions SET category_primary = %s, category_source = 'rule_llm'
+        UPDATE transactions SET category_primary = %s,
+               -- an answer that said "a transfer" left its detail behind
+               category_detailed = CASE WHEN category_source = 'check_payee'
+                                        THEN NULL ELSE category_detailed END,
+               category_source = 'check_payee'
         WHERE id = %s AND removed = 0 AND category_override IS NULL
           AND ((COALESCE(raw #>> '{{personal_finance_category,primary}}',
                          'OTHER') IN {_GENERIC_SQL}
-                -- a check check_classify filed under Checks: its payee is
-                -- the one thing that can say more
-                OR category_source IN ('check', 'check_own'))
                -- FLOW-GUARD: an importer-assigned flow row stays a flow row
-               AND COALESCE(category_primary, '') NOT IN {_FLOW_SQL}
+                AND COALESCE(category_primary, '') NOT IN {_FLOW_SQL})
+               -- a check filed under Checks, or by an earlier answer: its
+               -- payee is the one thing that can say more, and the latest
+               -- answer decides
+               OR {_CHECK_FILED_SQL}
                -- ...save a check the aggregator re-stamped as a transfer
                -- out, which check_classify would file under Checks anyway
                OR {_CHECK_TRANSFER_SQL})""",
@@ -1625,6 +1657,18 @@ _CHECK_TRANSFER_SQL = """(check_number IS NOT NULL AND amount > 0
          OR (category_primary = 'TRANSFER_OUT'
              AND COALESCE(category_source, '') IN ('plaid', 'import', ''))))"""
 
+# A check whose working category is ours: filed under Checks, read as money
+# into the household's own account ('check_own'), or filed by an answer —
+# its image's payee, or a person's ('check_payee'). A later answer re-files
+# any of them, a flow label an earlier answer gave included, where the
+# aggregator's own flow label would stand. Before answers had a source of
+# their own they wrote 'rule_llm'; no merchant rule of the model's reaches a
+# check the aggregator called a transfer, so on such a row that is an
+# answer too.
+_CHECK_FILED_SQL = """(category_source IN ('check', 'check_own', 'check_payee')
+    OR (category_source = 'rule_llm' AND check_number IS NOT NULL
+        AND raw #>> '{personal_finance_category,primary}' = 'TRANSFER_OUT'))"""
+
 # A written check whose money landed in another of the household's own
 # accounts: a deposit of the same size there within CHECK_PAIR_DAYS either
 # side that the bank read as a transfer in (or, in an investment account, a
@@ -1772,6 +1816,118 @@ def check_classify(conn) -> int:
     return n
 
 
+def refile_without_image(conn, txn_id: str) -> None:
+    """A check image is gone from this charge: the category its payee gave
+    goes too, or a check read as a transfer would stay out of spending with
+    nothing left to say why. The person's "paid to ..." note, else another
+    image still on the charge, files it again (rule cache only). With
+    neither, the bank's own label comes back; a written check the bank
+    called a transfer or nothing counts under Checks, and any other charge
+    with no bank label is Other, for the ordinary passes to place. A
+    category a person set, or one no check's payee gave, is not touched."""
+    if conn.execute(
+            f"""SELECT 1 FROM transactions
+                 WHERE id = %s AND removed = 0 AND category_override IS NULL
+                   AND category_source NOT IN ('check', 'check_own')
+                   AND {_CHECK_FILED_SQL} FOR UPDATE""",
+            (txn_id,)).fetchone() is None:
+        return
+    left = conn.execute(
+        """SELECT (SELECT note FROM transaction_notes WHERE txn_id = %s)
+                      AS note,
+                  (SELECT parsed->>'payee' FROM receipts
+                    WHERE txn_id = %s AND kind = 'check'
+                      AND status = 'parsed'
+                      AND NULLIF(parsed->>'payee', '') IS NOT NULL
+                    ORDER BY parsed_at DESC NULLS LAST LIMIT 1) AS image""",
+        (txn_id, txn_id)).fetchone()
+    payee = answered_payee(left["note"]) or left["image"]
+    if payee:
+        categorize_check_payee(conn, txn_id, payee, classify=False)
+        return
+    conn.execute(
+        """UPDATE transactions t
+              SET category_primary = CASE WHEN b.is_check THEN %s
+                                          ELSE COALESCE(b.label, 'OTHER') END,
+                  category_detailed = CASE WHEN b.is_check THEN NULL
+                                           ELSE b.detail END,
+                  category_source = CASE WHEN b.is_check THEN 'check'
+                                         WHEN b.label IS NOT NULL
+                                         THEN 'plaid' END
+             FROM (SELECT x.id, l.label,
+                          COALESCE(x.category_plaid_detailed, x.raw #>>
+                              '{personal_finance_category,detailed}') AS detail,
+                          (x.check_number IS NOT NULL AND x.amount > 0
+                           AND COALESCE(l.label, 'TRANSFER_OUT')
+                               = 'TRANSFER_OUT') AS is_check
+                     FROM transactions x
+                     CROSS JOIN LATERAL (SELECT COALESCE(x.category_plaid,
+                          x.raw #>> '{personal_finance_category,primary}')
+                          AS label) l
+                    WHERE x.id = %s) b
+            WHERE t.id = b.id""", (CHECKS, txn_id))
+    # a check into the household's own account is a transfer again
+    check_classify(conn)
+
+
+# The bank's own label on a row (alias t) says fee or interest.
+_FEE_OR_INTEREST_SQL = """('BANK_FEES' IN (COALESCE(t.category_primary,''),
+                                  COALESCE(t.category_plaid,''))
+     OR 'INCOME_INTEREST_EARNED' IN (COALESCE(t.category_detailed,''),
+                                     COALESCE(t.category_plaid_detailed,'')))"""
+
+# Days between the two halves of one transfer to or from a brokerage.
+OWN_PAIR_DAYS = 5
+
+# The other half of a transfer, on an investment account of the household:
+# the opposite amount within OWN_PAIR_DAYS, itself no fee, interest or
+# dividend, and no other row it could as well belong to.
+_BROKERAGE_HALF_SQL = f"""EXISTS (
+    SELECT 1 FROM transactions o JOIN accounts oa ON oa.id = o.account_id
+     WHERE o.removed = 0 AND oa.type = 'investment'
+       AND o.account_id <> t.account_id AND o.amount = -t.amount
+       AND o.date BETWEEN t.date - {OWN_PAIR_DAYS} AND t.date + {OWN_PAIR_DAYS}
+       AND COALESCE(o.category_override, o.category_primary, '')
+           NOT IN ('BANK_FEES', 'INCOME')
+       AND NOT EXISTS (
+           SELECT 1 FROM transactions x
+            WHERE x.removed = 0 AND x.id <> t.id
+              AND x.account_id <> o.account_id AND x.amount = t.amount
+              AND x.date BETWEEN o.date - {OWN_PAIR_DAYS}
+                             AND o.date + {OWN_PAIR_DAYS}))"""
+
+
+def _unfile_own_fees(conn, stats: dict | None) -> int:
+    """Give back the bank's own label to its fees and interest that an
+    earlier own_transfer_classify filed as transfers, so the passes after
+    this one judge them like any other row. Only that pass's stamp on a row
+    the bank labelled, never a person's choice; a transfer whose other half
+    is here stays one. A second run finds nothing. A fee known only from a
+    rule or a file kept no label to go back to and is not found."""
+    rows = conn.execute(f"""
+        UPDATE transactions t SET category_primary = t.category_plaid,
+               category_detailed = t.category_plaid_detailed,
+               category_source = 'plaid'
+         WHERE t.removed = 0 AND t.category_override IS NULL
+           AND t.category_source = 'flow' AND t.category_detailed IS NULL
+           AND t.category_primary IN ('TRANSFER_IN', 'TRANSFER_OUT')
+           AND t.category_plaid IS NOT NULL
+           AND {_FEE_OR_INTEREST_SQL}
+           -- the pass only ever judged bank rows that name an institution;
+           -- a row filed from its own words is flow_classify's
+           AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = t.account_id
+                          AND a.type = 'depository')
+           AND jsonb_path_exists(t.raw, '$.counterparties[*].type
+                                 ? (@ == "financial_institution")')
+           AND NOT {_BROKERAGE_HALF_SQL}
+        RETURNING COALESCE(t.merchant_name, t.name) AS merchant""").fetchall()
+    _touched(stats).update(r["merchant"] for r in rows if r["merchant"])
+    if rows:
+        log.info("own transfers: %d fee or interest row(s) filed again",
+                 len(rows))
+    return len(rows)
+
+
 def own_transfer_classify(conn, stats: dict | None = None) -> int:
     """Money moving between the owner's OWN accounts is a transfer, whatever
     the aggregator called it.
@@ -1799,12 +1955,22 @@ def own_transfer_classify(conn, stats: dict | None = None) -> int:
     * rows already TRANSFER_*/LOAN_PAYMENTS are left alone; a card payment to
       an institution you also invest with is still a card payment. INCOME and
       spend categories ARE rewritten, because that is the defect.
+    * a fee the bank charges and interest it pays are never transfers. The
+      bank names ITSELF as the counterparty on both, so one institution
+      holding the checking and a brokerage account would otherwise take the
+      overdraft fee out of spending and the interest out of income. Read
+      from the aggregator's own label too, which a merchant rule never
+      rewrites. The other half of the money decides over the label: a
+      withdrawal the bank calls interest is a transfer when the household's
+      brokerage account shows the same amount leaving. Rows filed as
+      transfers before this held are filed again (_unfile_own_fees).
     """
     # Imported here rather than at module scope because the shape guard is
     # a SQL fragment owned by the read layer and the engine must not depend
     # on the web package to load — the same idiom budget.py uses to reach
     # demoguard.
     from ..web.data import _as_array
+    _unfile_own_fees(conn, stats)
     cur = conn.execute(f"""
         WITH own AS (
             SELECT DISTINCT {_INST_KEY % 'i.institution_name'} AS k
@@ -1825,6 +1991,7 @@ def own_transfer_classify(conn, stats: dict | None = None) -> int:
           AND a.type = 'depository'
           AND COALESCE(t.category_primary,'')
               NOT IN ('TRANSFER_IN','TRANSFER_OUT','LOAN_PAYMENTS')
+          AND (NOT {_FEE_OR_INTEREST_SQL} OR {_BROKERAGE_HALF_SQL})
           AND EXISTS (
               -- Through the shape guard, because this is ONE update over
               -- the whole ledger: a counterparty list that is an object
@@ -2518,6 +2685,16 @@ def categorize_new(conn, *, limit: int | None = SYNC_MERCHANT_LIMIT,
              "seeded": 0, "flow_classified": 0, "unparseable": 0,
              "own_transfers": 0,
              "rows_updated": 0, "configured": bool(backend["url"])}
+    # First, before any store is matched or any rule applied: a charge a
+    # person said is another payee's is filed under that payee. The sync
+    # that just ran can have moved such an answer onto a re-issued charge
+    # without its pin (specs/payee-answers.md).
+    try:
+        from . import payee_check
+        payee_check.apply_answered(conn)
+    except Exception:                                     # noqa: BLE001
+        log.warning("payee answers not applied before categorizing",
+                    exc_info=True)
     flow_classify(conn, stats)                  # bank mechanics → flow
     check_classify(conn)                        # a written check → spending
     own_transfer_classify(conn, stats)          # own-institution → transfer

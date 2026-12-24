@@ -372,6 +372,7 @@ _SOURCE_WORDS = {
     "rule_seed": "the built-in merchant rule", "rule_model": "the learned merchant rule",
     "rule": "a merchant rule",
     "check": "a written check the bank called a transfer: it counts as spending until its payee says more",
+    "check_payee": "whom the check was paid to",
 }
 
 
@@ -410,6 +411,31 @@ def _ck_year(y: int | None, field: str = "y") -> None:
     turns year=0 or year=99999 into an opaque 500 instead of a 400."""
     if y is not None and not 1900 <= y <= 2100:
         raise HTTPException(400, f"{field} out of range")
+
+
+def _payee_stamper(conn):
+    """`payee_check` on each row: the question "which payee is this?" or
+    the answer a person gave, decided by engine.payee_check and nowhere
+    else. The household's day is read once for a read in slices."""
+    from ..engine import payee_check
+    held: dict = {}
+
+    def stamp(out) -> None:
+        if not out:
+            return
+        if "today" not in held:
+            held["today"] = _today(conn)
+        got = payee_check.state(conn, [o["id"] for o in out],
+                                today=held["today"])
+        for o in out:
+            o["payee_check"] = got.get(o["id"])
+    return stamp
+
+
+def _stamp_payee(conn, out) -> None:
+    """`payee_check` on every ledger row a door sends, whichever door: the
+    month, a search, one row, Today's recent rows, a merchant's history."""
+    _payee_stamper(conn)(out)
 
 
 def _stamp_people(conn, out) -> None:

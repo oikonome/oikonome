@@ -19,7 +19,7 @@ from ..engine import forecast as _forecast_rules
 from ..envnum import env_flag
 from ..jobs.sync_row import SYNC_LOCK_HELD_SQL, sync_row_live, SYNC_STALE_AFTER
 from .api_common import _conn, _label_field, _literal_true, router, _ser, _user
-from .fields import Fields, json_fields
+from .fields import Fields, json_fields, json_fields_or_empty
 from .schemas import documented, Ok
 from .schemas.accounts import (AccountAdd, AccountAdded, AccountBalance,
                                AccountClassify, AccountExclude,
@@ -28,14 +28,16 @@ from .schemas.accounts import (AccountAdd, AccountAdded, AccountBalance,
                                AccountLinkDismiss, AccountLinkOrder,
                                AccountLinks, AccountRemove, AccountRemoved,
                                AccountRename, AccountRenamed, AccountsData,
-                               ConnectionDisconnected, ConnectionReconnect,
+                               ConnectionAddBack, ConnectionAddedBack,
+                               ConnectionDisconnected,
+                               ConnectionReconnect,
                                Connections, ConnectionsExport,
                                ConnectionsImported, Holdings, KeysSaved,
                                MxConnect, MxKeys, MxKeysCleared, MxSynced,
                                PlaidKeys, PlaidKeysCleared, PlaidValidate,
                                SimplefinClaim, SimplefinConnected, SyncRan,
                                SyncStarted, SyncStatus)
-from .security import limit
+from .security import account_limit_or_429, limit
 
 
 def _no_byo_on_hosted() -> None:
@@ -159,9 +161,19 @@ def accounts(user: dict = Depends(_user())):
                                        AS token_revoked_at
                                 FROM script_heartbeats h""",
                            (user["tenant_id"],)).fetchall()}
+        # the Coinbase collector stamps one heartbeat for every label it
+        # pushes, so its items are not named for their source. One with a
+        # stored key is pulled from here and is no script's, nor is one
+        # linked by key and since disconnected: linking writes its label
+        pushed_coinbase = {i["id"] for i in conn.execute(
+            "SELECT id FROM items WHERE aggregator='coinbase' "
+            "AND COALESCE(access_token,'')='' "
+            "AND COALESCE(raw,'{}'::jsonb)->>'label' IS NULL").fetchall()}
         for r in rows:
             r["link"] = link_info.get(r["id"])
-            r["script"] = script_info.get(r["item_id"])
+            r["script"] = script_info.get(
+                "coinbase" if r["item_id"] in pushed_coinbase
+                else r["item_id"])
             r["goal_destination"] = goal_destination(r)
             # which of the editor's two switches this account is offered,
             # by the rules the money math itself reads: the exclusion
@@ -366,8 +378,8 @@ def mx_sync_now(user: dict = Depends(_user())):
             if not held:
                 # the holder runs one more pass for this request (worker's
                 # nudge) — the tenant does not wait for the hourly catch-up
-                from ..jobs.worker import _nudge_sync
-                _nudge_sync(conn)
+                from ..jobs.worker import ask_running_sync
+                ask_running_sync(conn, user["tenant_id"])
                 raise HTTPException(409, "a sync is already running — "
                                          "give it a moment")
             try:
@@ -622,8 +634,17 @@ def mx_keys_clear(user: dict = Depends(_user())):
     return {"ok": True, "mx_user": released}
 
 
+def _bundle_budget(user: dict) -> None:
+    """Five bundles an hour, out or in, counted once the step-up has
+    passed: the clients post, are asked for the password and post again,
+    and that refusal is not an attempt. The per-address limit on the doors
+    bounds the requests themselves."""
+    account_limit_or_429(("connections_bundle", str(user["user_id"])),
+                         5, 3600)
+
+
 @router.post("/connections/export",
-             dependencies=[Depends(limit("connections_bundle", 5, 3600))])
+             dependencies=[Depends(limit("connections_bundle", 20, 3600))])
 @documented(body=ConnectionsExport)
 def connections_export(user: dict = Depends(_user()),
                        body: Fields = Depends(json_fields)):
@@ -652,6 +673,7 @@ def connections_export(user: dict = Depends(_user()),
     # large to ride a proof given ten minutes ago for something else.
     from .app import _require_elevation
     _require_elevation(user, fresh_seconds=60, **_step_up_fields(body))
+    _bundle_budget(user)
     # In hosted mode every bank link was made under the operator's provider
     # keys: its access tokens must stay on the server, and the import side
     # drops them anyway, so the bundle has no use there. Refused here, not
@@ -681,7 +703,7 @@ def connections_export(user: dict = Depends(_user()),
 
 
 @router.post("/connections/import",
-             dependencies=[Depends(limit("connections_bundle", 5, 3600))])
+             dependencies=[Depends(limit("connections_bundle", 20, 3600))])
 @documented(response=ConnectionsImported)
 def connections_import(user: dict = Depends(_user()),
                        passphrase: str = Form(...),
@@ -707,6 +729,7 @@ def connections_import(user: dict = Depends(_user()),
     from .app import _require_elevation
     _require_elevation(user, fresh_seconds=60, password=password,
                        totp_code=totp_code, recovery_code=recovery_code)
+    _bundle_budget(user)
     data = file.file.read(4 * 1024 * 1024)        # a bundle is KBs; cap sanely
     import copy
     import json as _json
@@ -922,10 +945,12 @@ def connections_api(user: dict = Depends(_user())):
     """Aggregator connections with health (status, last successful pull) +
     the header's relative "synced Xm ago" chip — the Accounts page's
     status dots and last_sync, as JSON for the SPA."""
-    from .pages import _connections
+    from .pages import _connections, _kept_out_banks
     conn = _conn(user)
     try:
         rows = [_ser(r) for r in _connections(conn)]
+        kept_out = (_kept_out_banks(conn)
+                    if user["role"] == "owner" else [])
         # not max(last_ok) over the rows above: the chip also counts the
         # log's bookkeeping rows and items the list leaves out. Written
         # as newest-first LIMIT 1 so the time-ordered partial index
@@ -976,7 +1001,8 @@ def connections_api(user: dict = Depends(_user())):
             last_sync = f"synced {mins // 60}h ago"
         else:
             last_sync = f"synced {mins // (24 * 60)}d ago"
-    return {"connections": rows, "last_sync": last_sync,
+    return {"connections": rows, "kept_out": kept_out,
+            "last_sync": last_sync,
             "syncing": syncing, "sync_progress": sync_progress,
             # how many need a person's hand — the header chip, the Settings
             # row and the phone all print this one number
@@ -1076,7 +1102,7 @@ def accounts_classify_api(user: dict = Depends(_user()),
         # ONE transaction: the refusal below must not leave the type
         # change committed, and the account row is locked so a concurrent
         # entity assignment cannot slip in between the check and the pin
-        with budget.config_txn(conn) as cfg:
+        with budget.account_config_txn(conn) as cfg:
             row = conn.execute(
                 "SELECT entity_id FROM accounts WHERE id=%s FOR UPDATE",
                 (account_id,)).fetchone()
@@ -1123,7 +1149,7 @@ def accounts_exclude_api(user: dict = Depends(_user()),
                  if body.present("excluded") else None)
     conn = _conn(user)
     try:
-        with budget.config_txn(conn) as cfg:
+        with budget.account_config_txn(conn) as cfg:
             # the existence check sits inside the settings transaction and
             # locks the row (settings first, then accounts — the order
             # every door takes): a reconnect adoption renaming this id
@@ -1307,7 +1333,7 @@ def _disconnect_under_sync_lock(conn, tenant_id: str, item_id: str) -> dict:
             raise HTTPException(404, "no such connection")
 
 
-@router.post("/connections/{item_id}/disconnect")
+@router.post("/connections/{item_id:path}/disconnect")
 @documented(response=ConnectionDisconnected)
 def connection_disconnect(item_id: str, user: dict = Depends(_user())):
     """Archive a connection so it stops syncing; transaction history is
@@ -1340,11 +1366,12 @@ _RECONNECT_ELSEWHERE = {
                  "disconnected with it come back too, with what they "
                  "posted while disconnected",
     "coinbase": "a disconnected Coinbase account comes back by linking it "
-                "again from Connect a bank",
+                "again under the same label through the API "
+                "(POST /api/accounts/coinbase/link); no screen does this",
 }
 
 
-@router.post("/connections/{item_id}/reconnect")
+@router.post("/connections/{item_id:path}/reconnect")
 @documented(response=ConnectionReconnect)
 def connection_reconnect(item_id: str, user: dict = Depends(_user())):
     """Bring a disconnected MX or SimpleFIN bank back. The member was left alive at MX,
@@ -1395,6 +1422,41 @@ def connection_reconnect(item_id: str, user: dict = Depends(_user())):
                 raise HTTPException(404, "no such connection")
             except ValueError as e:
                 raise HTTPException(400, str(e))
+    finally:
+        conn.close()
+
+
+@router.post("/connections/{item_id:path}/add-back")
+@documented(response=ConnectionAddedBack, body=ConnectionAddBack)
+def connection_add_back(item_id: str, user: dict = Depends(_user()),
+                        body: Fields = Depends(json_fields_or_empty)):
+    """Bring in again a SimpleFIN bank the owner deleted here and the bridge
+    still sends (`kept_out` in GET /api/connections): the next sync adds it
+    as a new connection. One that is also connected another way is asked
+    about first (409, "bank_already_connected") and answered with
+    `second_copy: true`. Refused to the shared demonstration login like
+    every other door that brings a bank in."""
+    demoguard.deny_shared_credentials(user)
+    if user["role"] != "owner":
+        raise HTTPException(403, "owner only")
+    from ..sync import base as sync_base
+    from ..sync import simplefin
+    from .pages import _kept_out_banks
+    conn = _conn(user)
+    try:
+        with sync_base.tenant_sync_lock(conn, user["tenant_id"]) as held:
+            if not held:
+                raise HTTPException(409, "a sync is running for this "
+                                         "household — try again in a moment")
+            asked = next((b["already_connected"]
+                          for b in _kept_out_banks(conn)
+                          if b["id"] == item_id), None)
+            if asked and not _literal_true(body, "second_copy"):
+                return JSONResponse(status_code=409, content={
+                    "detail": asked, "error": "bank_already_connected"})
+            if not simplefin.add_back(conn, item_id):
+                raise HTTPException(404, "no deleted bank to add back")
+            return {"ok": True}
     finally:
         conn.close()
 
@@ -1450,7 +1512,7 @@ def _hide_account(conn, account_id: str) -> None:
     _links.set_shadow_scope(conn)
 
 
-@router.post("/accounts/{account_id}/hidden")
+@router.post("/accounts/{account_id:path}/hidden")
 @documented(response=AccountHidden, body=AccountHide)
 def account_set_hidden(account_id: str, user: dict = Depends(_user()),
                        body: Fields = Depends(json_fields)):
@@ -1517,7 +1579,7 @@ def account_set_hidden(account_id: str, user: dict = Depends(_user()),
         conn.close()
 
 
-@router.post("/accounts/{account_id}/remove")
+@router.post("/accounts/{account_id:path}/remove")
 @documented(response=AccountRemoved, body=AccountRemove)
 def accounts_remove_api(account_id: str, user: dict = Depends(_user()),
                         body: Fields = Depends(json_fields)):
@@ -1550,6 +1612,12 @@ def accounts_remove_api(account_id: str, user: dict = Depends(_user()),
     if mode not in ("hide", "disconnect", "disconnect_purge", "purge"):
         raise HTTPException(
             400, "mode must be hide, disconnect, disconnect_purge, or purge")
+    # the door is a read-only exit for unlinking the bank alone, as the
+    # connection's own disconnect door is; the other modes hide or delete
+    # what the household holds, and stay refused there
+    from .app import _billing_write_blocked
+    if mode != "disconnect" and _billing_write_blocked(user):
+        raise HTTPException(402, "this account is read-only right now")
     if mode in ("disconnect", "disconnect_purge"):
         # disconnecting releases a Plaid Item for good (and the purge
         # deletes the institution's history); the shared demonstration
@@ -1562,6 +1630,7 @@ def accounts_remove_api(account_id: str, user: dict = Depends(_user()),
         row = conn.execute(
             """SELECT a.id, a.item_id, a.name, a.user_removed_at,
                       i.aggregator, i.status AS item_status,
+                      COALESCE(i.access_token, '') != '' AS has_token,
                       i.institution_name
                FROM accounts a
                LEFT JOIN items i ON i.id = a.item_id
@@ -1573,9 +1642,12 @@ def accounts_remove_api(account_id: str, user: dict = Depends(_user()),
         agg = row["aggregator"] or ""
         conn_live = bool(item_id) and sync_base.item_is_live(row["item_status"])
         # only pull aggregators re-create accounts on sync — refuse purge
-        # for those while live; manual/csv/scripts can hard-delete anytime
-        pull_live = conn_live and agg in (
-            "plaid", "mx", "simplefin", "simplefin-org")
+        # for those while live; manual/csv/scripts can hard-delete anytime.
+        # Coinbase is pulled only where a key is stored: a script feeds the
+        # others
+        pull_live = conn_live and (
+            agg in ("plaid", "mx", "simplefin", "simplefin-org")
+            or (agg == "coinbase" and row["has_token"]))
         siblings = []
         if item_id:
             siblings = [r["id"] for r in conn.execute(
@@ -1688,26 +1760,33 @@ def accounts_remove_api(account_id: str, user: dict = Depends(_user()),
                 "AND (archived_reason IS NULL OR archived_reason=%s)",
                 (setup_mod.ACCOUNT_PURGED, item_id,
                  sync_base.BRIDGE_DISCONNECT))
-        # drop orphan empty item shells (manual / archived with no accounts)
-        if item_id:
-            left = conn.execute(
-                "SELECT COUNT(*) AS n FROM accounts WHERE item_id=%s",
-                (item_id,)).fetchone()["n"]
-            if left == 0 and agg == "manual":
-                # shared 'manual' item may still have siblings — only delete
-                # empty non-shared shells; leave archived pull items for audit
-                conn.execute(
-                    "DELETE FROM items WHERE id=%s AND NOT EXISTS ("
-                    "SELECT 1 FROM accounts a WHERE a.item_id=items.id)",
-                    (item_id,))
-            elif left == 0 and agg not in (
-                    "plaid", "mx", "simplefin", "simplefin-org"):
-                conn.execute("DELETE FROM items WHERE id=%s", (item_id,))
+        # drop the connection once no account is left under it; an archived
+        # pull connection stays, for audit
+        if item_id and agg not in ("plaid", "mx", "simplefin",
+                                   "simplefin-org"):
+            _drop_emptied_item(conn, item_id)
         result["note"] = _with_kept_rows(
             "Account and its transactions deleted.", result["purged"])
         return result
     finally:
         conn.close()
+
+
+def _drop_emptied_item(conn, item_id: str) -> None:
+    """Delete a connection no account is left under. Deleting it cascades
+    to its accounts and their rows, so an import or a push adding an
+    account to it right now must not be missed: that writer holds the item
+    row (its foreign key), and a held row is left alone. Once the row is
+    ours, the second statement sees every account committed before."""
+    with conn.transaction():
+        if conn.execute("SELECT 1 FROM items WHERE id=%s "
+                        "FOR UPDATE SKIP LOCKED",
+                        (item_id,)).fetchone() is None:
+            return
+        conn.execute(
+            "DELETE FROM items WHERE id=%s AND NOT EXISTS ("
+            "SELECT 1 FROM accounts a WHERE a.item_id=items.id)",
+            (item_id,))
 
 
 def _kept_without_account_refusal(conn, account_ids: list[str],
@@ -1807,8 +1886,9 @@ def jobs_sync_start(user: dict = Depends(_user())):
                 if worker._claim_sync_nudge(conn):
                     claimed = claim()
                     if claimed is None:
-                        # someone took the lock in between: the ask stands
-                        worker._nudge_sync(conn)
+                        # someone took the lock in between: the ask stands,
+                        # and is answered here if they have already let go
+                        worker.ask_running_sync(conn, tid)
     finally:
         conn.close()
     if claimed is None:

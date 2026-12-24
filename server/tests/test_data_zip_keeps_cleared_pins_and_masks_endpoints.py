@@ -81,7 +81,7 @@ class DataZipKeepsClearedPinsAndMasksEndpointsTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertNotIn("hunter2", rows[0]["config"])
         out = json.loads(rows[0]["config"])
-        self.assertTrue(out["llm_url"].startswith("https://user:"))
+        self.assertTrue(out["llm_url"].startswith("https://***@"))
         self.assertTrue(out["llm_url"].endswith("@llm.example.test/v1"))
         self.assertEqual(out["income"], 5000)
 

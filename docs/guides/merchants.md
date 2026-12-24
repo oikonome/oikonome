@@ -16,9 +16,16 @@ merchant, while a number of three or more digits is still read as a
 store number and dropped), and when that cleanup improves, bills and
 category rules attached to the old spelling move with it. If an improved
 cleanup splits one merchant into several, each part gets a copy of its
-bills, pending bill offers, category rules and 1099 contractor marks,
+bills, pending bill offers and category rules,
 and each moved spelling is listed under
-Recent changes so it can be undone — but the cleanup is
+Recent changes so it can be undone. A 1099 contractor mark is never
+copied, since its tax number belongs to one payee: unless one part took
+everything that contractor was paid, the mark stays where you made it and an
+alert asks you to mark the right payee. When your bank, or Plaid Enrich on
+imported history, only puts a new name to the same payee, its bill, its
+1099 mark, the category you taught it and whose charges they are go with
+it once all its charges have moved. When the charges turn out to be
+somebody else's, those stay with the merchant you set them on. The cleanup is
 deliberately cautious: a wrong merge is worse than a missed one. The **Merchants** page is
 where you settle the rest by hand — and your answer outranks every
 automatic rule, because you were there and the app was only reading
@@ -31,7 +38,8 @@ yourself is kept exactly as typed.
 
 ## The page
 
-Reach it from **Settings → Merchants** (web and mobile — it is a
+Reach it from **Settings → App & display → Categories & merchants**
+(web and mobile — it is a
 correction tool you visit now and then, not a daily page). Each row is a
 merchant as the ledger displays it, with:
 
@@ -230,7 +238,7 @@ before it's tried again, rather than hitting the provider on every page
 load. Your browser never talks to the provider directly, so a page full
 of logos discloses nothing about you to a third party. Only the
 provider's logo hosts are ever fetched. Switch logos off entirely in
-Settings → Merchants ("Show merchant logos").
+Settings → App & display ("Show store logos").
 
 ## Merchants by person
 

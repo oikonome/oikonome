@@ -542,6 +542,52 @@
         "title": "AccountClassify",
         "type": "object"
       },
+      "AccountDeleted": {
+        "additionalProperties": false,
+        "description": "POST /api/account/delete. `pending`: the deletion is recorded and\nthe household locked, but it could not be carried out this minute; the\nnightly run finishes it with nothing more to do.",
+        "properties": {
+          "ok": {
+            "const": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "pending": {
+            "default": false,
+            "title": "Pending",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AccountDeleted",
+        "type": "object"
+      },
+      "AccountEntityAssign": {
+        "additionalProperties": false,
+        "description": "`move` true takes the account out of the business that has it now;\nwithout it, an account another business has is refused (409).",
+        "properties": {
+          "entity_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Entity Id"
+          },
+          "move": {
+            "default": false,
+            "title": "Move",
+            "type": "boolean"
+          }
+        },
+        "title": "AccountEntityAssign",
+        "type": "object"
+      },
       "AccountEntitySet": {
         "additionalProperties": false,
         "properties": {
@@ -1735,6 +1781,19 @@
             "title": "Empty",
             "type": "boolean"
           },
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the budget's stable key (budget.bucket_key)",
+            "title": "Key"
+          },
           "left_dollars": {
             "default": 0,
             "description": "what is left of today in printed whole dollars (floored; $0 once\nover) — the tile's figure",
@@ -1792,6 +1851,19 @@
           "spent_today": {
             "title": "Spent Today",
             "type": "number"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "what a person reads for it; `name`/the tile's label keeps its\nvalue",
+            "title": "Title"
           },
           "today_allowance": {
             "title": "Today Allowance",
@@ -2012,6 +2084,18 @@
       "AmazonPush": {
         "additionalProperties": true,
         "properties": {
+          "by_order": {
+            "default": false,
+            "description": "Add rows order by order and change nothing stored. Without it the\npush is the ordinary one; `source` and `new_account` are not read.",
+            "title": "By Order",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Decide everything, write nothing; the answer is the same. Refused\nwithout `by_order`: the ordinary push has no dry run.",
+            "title": "Dry Run",
+            "type": "boolean"
+          },
           "kind": {
             "anyOf": [
               {
@@ -2024,6 +2108,19 @@
             "default": null,
             "title": "Kind"
           },
+          "new_account": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The one account label of this push that is new to the household.",
+            "title": "New Account"
+          },
           "orders": {
             "default": [],
             "items": {
@@ -2032,6 +2129,23 @@
             },
             "title": "Orders",
             "type": "array"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "plugin",
+                  "export"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Who is pushing; it only names the heartbeat. Absent: export.",
+            "title": "Source"
           }
         },
         "title": "AmazonPush",
@@ -2039,7 +2153,32 @@
       },
       "AmazonPushed": {
         "additionalProperties": false,
+        "description": "The ordinary push answers `pushed`, `new`, `date_drift_refreshed`,\n`items_patched`, `orders` and `amazon_match`. A push by order answers\n`by_order` and everything from `dry_run` down instead, with `pushed`,\n`new` and `amazon_match`.",
         "properties": {
+          "account_known": {
+            "default": false,
+            "description": "Every account label in the push is one the household already uses.",
+            "title": "Account Known",
+            "type": "boolean"
+          },
+          "added": {
+            "default": [],
+            "description": "The keys of the rows added (on a dry run: that would be).",
+            "items": {
+              "type": "string"
+            },
+            "title": "Added",
+            "type": "array"
+          },
+          "already_stored": {
+            "default": [],
+            "description": "Orders stored in a shape the pushed rows could not be mapped onto;\nnothing was added to that side of them.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Already Stored",
+            "type": "array"
+          },
           "amazon_match": {
             "anyOf": [
               {
@@ -2049,11 +2188,34 @@
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "Null on a dry run."
+          },
+          "by_order": {
+            "default": false,
+            "title": "By Order",
+            "type": "boolean"
           },
           "date_drift_refreshed": {
             "default": 0,
             "title": "Date Drift Refreshed",
+            "type": "integer"
+          },
+          "dry_run": {
+            "default": false,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "grew": {
+            "default": 0,
+            "description": "Orders already stored that gained rows.",
+            "title": "Grew",
+            "type": "integer"
+          },
+          "groups": {
+            "default": 0,
+            "description": "Orders received (a row that names no order counts as one).",
+            "title": "Groups",
             "type": "integer"
           },
           "items_patched": {
@@ -2061,8 +2223,17 @@
             "title": "Items Patched",
             "type": "integer"
           },
+          "known_accounts": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Known Accounts",
+            "type": "array"
+          },
           "new": {
             "default": 0,
+            "description": "Ordinary push: rows added. By order: orders that had nothing\nstored before.",
             "title": "New",
             "type": "integer"
           },
@@ -2082,9 +2253,39 @@
             ],
             "default": null
           },
+          "other_account": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Other Account",
+            "type": "array"
+          },
           "pushed": {
             "title": "Pushed",
             "type": "integer"
+          },
+          "refused": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/AmazonRefused"
+            },
+            "title": "Refused",
+            "type": "array"
+          },
+          "same": {
+            "default": 0,
+            "description": "Orders whose every row was already stored.",
+            "title": "Same",
+            "type": "integer"
+          },
+          "unknown_account": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Unknown Account",
+            "type": "array"
           }
         },
         "required": [
@@ -2092,6 +2293,39 @@
           "pushed"
         ],
         "title": "AmazonPushed",
+        "type": "object"
+      },
+      "AmazonRefused": {
+        "additionalProperties": false,
+        "properties": {
+          "order": {
+            "description": "The order number; empty for a row that named none.",
+            "title": "Order",
+            "type": "string"
+          },
+          "why": {
+            "enum": [
+              "bad_row",
+              "no_order_number",
+              "key_mismatch",
+              "mixed_account",
+              "mixed_total",
+              "mixed_reading",
+              "no_total",
+              "unknown_reading",
+              "identical_charges",
+              "total_only_shape",
+              "sum"
+            ],
+            "title": "Why",
+            "type": "string"
+          }
+        },
+        "required": [
+          "order",
+          "why"
+        ],
+        "title": "AmazonRefused",
         "type": "object"
       },
       "AnnualBucket": {
@@ -3069,6 +3303,19 @@
           "net": {
             "title": "Net",
             "type": "number"
+          },
+          "principal_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Capital.principal_note, printed beside the capital account",
+            "title": "Principal Note"
           },
           "questions": {
             "default": 0,
@@ -4270,6 +4517,18 @@
             "title": "Payee",
             "type": "string"
           },
+          "shown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BillHintShown"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "What the dismissed pill showed. The dismissal keeps it, so a\nfinding that changed since the list was read is shown again. Without\nit the finding is read at the press."
+          },
           "target": {
             "default": "fit",
             "enum": [
@@ -4284,6 +4543,89 @@
           "payee"
         ],
         "title": "BillHint",
+        "type": "object"
+      },
+      "BillHintShown": {
+        "additionalProperties": false,
+        "description": "The finding a pill showed when it was dismissed: `health` and\n`action` (the row's `suggestion.action`) for a health pill; `kind`,\n`cadence`, `by_month_day` and `amount` (the row's `fit`) for a fit\nhint.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Action"
+          },
+          "amount": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Amount"
+          },
+          "by_month_day": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "By Month Day"
+          },
+          "cadence": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cadence"
+          },
+          "health": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Health"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Kind"
+          }
+        },
+        "title": "BillHintShown",
         "type": "object"
       },
       "BillHinted": {
@@ -4438,6 +4780,25 @@
             "default": null,
             "description": "what approving the offer does, in words (\"new bill\", \"stop\ntracking\", \"add merchant\"); clients print it as the row's pill",
             "title": "Change Text"
+          },
+          "everyday_shopping": {
+            "default": false,
+            "description": "an envelope offered for a shop the household buys everyday things\nat (bills.everyday_shopping_offer): \"Approve all\" leaves it for the\nperson to decide, one at a time",
+            "title": "Everyday Shopping",
+            "type": "boolean"
+          },
+          "everyday_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the words beside such an offer (\"Everyday shopping — usually not a\nbill\"), else null",
+            "title": "Everyday Text"
           },
           "frequency": {
             "anyOf": [
@@ -5961,6 +6322,32 @@
             ],
             "title": "Category"
           },
+          "cost_amount": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "how much of a cost the P&L counts (negative: how much a refund\nreverses); null on a row that is neither",
+            "title": "Cost Amount"
+          },
+          "counted_line": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the Schedule C line an operating cost or refund counts on in\n`operating_by_line`, or that total's key for a row with no line; null\non every other row",
+            "title": "Counted Line"
+          },
           "date": {
             "anyOf": [
               {
@@ -5987,6 +6374,25 @@
             "title": "Id",
             "type": "string"
           },
+          "includes_principal": {
+            "default": false,
+            "description": "a loan payment counted whole because its interest was not entered",
+            "title": "Includes Principal",
+            "type": "boolean"
+          },
+          "interest_amount": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the interest the person entered for this payment; null: not said",
+            "title": "Interest Amount"
+          },
           "ledger_line": {
             "anyOf": [
               {
@@ -5999,6 +6405,12 @@
             "default": null,
             "description": "what the downloads print in their Schedule C line column",
             "title": "Ledger Line"
+          },
+          "loan_payment": {
+            "default": false,
+            "description": "a cost that is a payment on a loan: the row takes an interest\namount (TxnClass.interest_amount)",
+            "title": "Loan Payment",
+            "type": "boolean"
           },
           "merchant_logo": {
             "anyOf": [
@@ -6105,6 +6517,35 @@
             "title": "Payee",
             "type": "string"
           },
+          "principal_amount": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the rest of a payment whose interest was entered, which is no cost;\nnull when it was not",
+            "title": "Principal Amount"
+          },
+          "returned_payments": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ReturnedPayment"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "on a refund that is loan payments coming back: which, latest first",
+            "title": "Returned Payments"
+          },
           "role": {
             "anyOf": [
               {
@@ -6117,7 +6558,8 @@
                   "owner_side",
                   "internal",
                   "card_payment",
-                  "owner_tax"
+                  "owner_tax",
+                  "loan_in"
                 ],
                 "type": "string"
               },
@@ -6145,6 +6587,25 @@
             "description": "a cost that still needs its Schedule C decision — no class, or\noperating with no line — exactly the rows the Overview counts as\nunclassified; a row with no class still counts in `effective_bucket`,\nand the clients say that bucket was not chosen",
             "title": "Undecided",
             "type": "boolean"
+          },
+          "unfiled_return": {
+            "default": false,
+            "description": "a refund that equals a loan payment and may be it coming back, but\nis not filed as one: taken off in full, and `principal_note` asks",
+            "title": "Unfiled Return",
+            "type": "boolean"
+          },
+          "unmatched_return": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the part of a returned loan payment that no payment in the books has\nroom for, taken off in full (in `cost_amount`)",
+            "title": "Unmatched Return"
           }
         },
         "required": [
@@ -6435,6 +6896,17 @@
             "contentMediaType": "application/octet-stream",
             "title": "File",
             "type": "string"
+          },
+          "send_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Send Id"
           }
         },
         "required": [
@@ -6454,6 +6926,17 @@
             "default": "receipt",
             "title": "Kind",
             "type": "string"
+          },
+          "send_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Send Id"
           }
         },
         "required": [
@@ -7784,6 +8267,19 @@
             "title": "Paid Personally",
             "type": "number"
           },
+          "principal_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the sentence printed beside the balance while its net income counts\nloan payments whole, principal included; null when it does not",
+            "title": "Principal Note"
+          },
           "questions": {
             "default": 0,
             "description": "owner transfers waiting for the person to say whether a movement\nrecorded by hand is the same money; the figures already count each\nsuch pair once",
@@ -7793,6 +8289,25 @@
           "reimbursements": {
             "title": "Reimbursements",
             "type": "number"
+          },
+          "withdrawn": {
+            "default": 0,
+            "description": "records of owner money left out of capital because the bank\nwithdrew their transfer; no question asks about them",
+            "title": "Withdrawn",
+            "type": "integer"
+          },
+          "withdrawn_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the sentence the page and the phone print beside the questions\nwhile `withdrawn` is not zero: what settles them; null when none",
+            "title": "Withdrawn Note"
           }
         },
         "required": [
@@ -8144,6 +8659,11 @@
             "title": "Vs Earned Ytd",
             "type": "number"
           },
+          "year": {
+            "description": "The year `paid_ytd` and `earned_ytd` are for, charged or not.",
+            "title": "Year",
+            "type": "string"
+          },
           "ytd": {
             "anyOf": [
               {
@@ -8158,6 +8678,7 @@
         "required": [
           "by_year",
           "ytd",
+          "year",
           "paid_ytd",
           "interest_ever",
           "earned_ytd",
@@ -10059,6 +10580,18 @@
             "description": "\"removed by the bank feed on 06/03/26 — replaced\", on a replaced\nconnection only.",
             "title": "Removed Text"
           },
+          "repair_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What brings a broken or restored connection back when no button on its\nrow can: every feed but Plaid. On any connection, changes its bank made\nto older charges that matched nothing here after a restore. Null where\nnothing is wrong.",
+            "title": "Repair Text"
+          },
           "replaced": {
             "description": "Removed by the bank feed, and a live link to the same institution\nexists: history, not work. Forget it through the disconnect door.",
             "title": "Replaced",
@@ -10103,9 +10636,38 @@
           "history_months",
           "needs_attention",
           "replaced",
-          "removed_text"
+          "removed_text",
+          "repair_text"
         ],
         "title": "Connection",
+        "type": "object"
+      },
+      "ConnectionAddBack": {
+        "additionalProperties": false,
+        "properties": {
+          "second_copy": {
+            "default": false,
+            "description": "The owner's answer to a refusal with \"bank_already_connected\": bring\nit in beside the live connection.",
+            "title": "Second Copy",
+            "type": "boolean"
+          }
+        },
+        "title": "ConnectionAddBack",
+        "type": "object"
+      },
+      "ConnectionAddedBack": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "const": true,
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "ConnectionAddedBack",
         "type": "object"
       },
       "ConnectionDisconnected": {
@@ -10169,6 +10731,14 @@
             "title": "Connections",
             "type": "array"
           },
+          "kept_out": {
+            "description": "Banks SimpleFIN still sends that stay out because the owner deleted\nthem here; the add-back door brings one in again. Empty for anyone but\nthe owner.",
+            "items": {
+              "$ref": "#/components/schemas/KeptOutBank"
+            },
+            "title": "Kept Out",
+            "type": "array"
+          },
           "last_sync": {
             "anyOf": [
               {
@@ -10197,6 +10767,7 @@
         },
         "required": [
           "connections",
+          "kept_out",
           "last_sync",
           "syncing",
           "sync_progress",
@@ -12256,6 +12827,19 @@
             "title": "Email",
             "type": "string"
           },
+          "email_change_withdrawn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Always null here: the change that replaced it is the answer.",
+            "title": "Email Change Withdrawn"
+          },
           "hint": {
             "anyOf": [
               {
@@ -13997,6 +14581,31 @@
             "title": "Paycheck Series",
             "type": "array"
           },
+          "principal_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the sentence that says so, which the clients print beside the figure\nexactly as sent; null when none",
+            "title": "Principal Note"
+          },
+          "principal_unknown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalUnknown"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the loan payments this figure counts whole; null when none"
+          },
           "profit_before_floor": {
             "anyOf": [
               {
@@ -15483,6 +16092,31 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "Headline": {
+        "additionalProperties": false,
+        "description": "Today's one sentence and the tone it is coloured by.",
+        "properties": {
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "tone": {
+            "enum": [
+              "over",
+              "under",
+              "on"
+            ],
+            "title": "Tone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "tone"
+        ],
+        "title": "Headline",
+        "type": "object"
+      },
       "HelpTopic": {
         "additionalProperties": false,
         "properties": {
@@ -16261,6 +16895,18 @@
             "description": "the merchant as the ledger shows it (merchant row name → alias →\nraw)",
             "title": "Payee",
             "type": "string"
+          },
+          "payee_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PayeeCheck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the question \"which payee is this?\" about the charge, or the answer\na person gave it; null for every other charge (specs/payee-answers.md)"
           },
           "payment_channel": {
             "anyOf": [
@@ -18517,6 +19163,19 @@
             "title": "Verdict",
             "type": "string"
           },
+          "verdict_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`verdict` in the words Today prints (\"On plan\", \"Over plan so\nfar\", \"Over budget\", …); `verdict` itself keeps its three values",
+            "title": "Verdict Label"
+          },
           "version": {
             "title": "Version",
             "type": "string"
@@ -19288,6 +19947,45 @@
         "title": "IrregularBill",
         "type": "object"
       },
+      "KeptOutBank": {
+        "additionalProperties": false,
+        "properties": {
+          "already_connected": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The same bank is live through another connection, or may be under\nanother name: what adding this one back would do, said on its line. Null\nwhen no bank is connected another way.",
+            "title": "Already Connected"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "institution_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Institution Name"
+          }
+        },
+        "required": [
+          "id",
+          "institution_name",
+          "already_connected"
+        ],
+        "title": "KeptOutBank",
+        "type": "object"
+      },
       "KeysSaved": {
         "additionalProperties": false,
         "properties": {
@@ -19337,6 +20035,19 @@
           "day_line": {
             "title": "Day Line",
             "type": "string"
+          },
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the budget's stable key (budget.bucket_key)",
+            "title": "Key"
           },
           "left_dollars": {
             "default": 0,
@@ -19403,6 +20114,19 @@
           "spent_today": {
             "title": "Spent Today",
             "type": "number"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "what a person reads for it; `name`/the tile's label keeps its\nvalue",
+            "title": "Title"
           },
           "to": {
             "title": "To",
@@ -21012,6 +21736,12 @@
             "title": "Timezone",
             "type": "string"
           },
+          "timezone_declined": {
+            "default": false,
+            "description": "The owner chose to follow the instance's zone by hand; no client\nadopts its device's zone over that.",
+            "title": "Timezone Declined",
+            "type": "boolean"
+          },
           "timezone_source": {
             "enum": [
               "household",
@@ -21309,7 +22039,7 @@
       },
       "MeEmailSet": {
         "additionalProperties": false,
-        "description": "POST /api/me/email: either `muted`, or one kind of mail on or off\n(`kind` + `on`).",
+        "description": "POST /api/me/email: either `muted`, or one switch on or off\n(`kind` + `on`): a kind of mail, or `plain` for plain-text mail.",
         "properties": {
           "kind": {
             "anyOf": [
@@ -21688,6 +22418,10 @@
       "MerchantCategoryPreviewed": {
         "additionalProperties": false,
         "properties": {
+          "card_payments": {
+            "title": "Card Payments",
+            "type": "integer"
+          },
           "count": {
             "title": "Count",
             "type": "integer"
@@ -21717,6 +22451,7 @@
           "count",
           "variants",
           "flow_rows",
+          "card_payments",
           "skipped_override"
         ],
         "title": "MerchantCategoryPreviewed",
@@ -22306,6 +23041,18 @@
       "MerchantUndone": {
         "additionalProperties": false,
         "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the person should look at, in words to show: the bills an older\nrelease's record of the rename no longer explains. Null when all of it\nwent back.",
+            "title": "Note"
+          },
           "raw_merchant": {
             "title": "Raw Merchant",
             "type": "string"
@@ -22324,7 +23071,8 @@
         },
         "required": [
           "raw_merchant",
-          "restored"
+          "restored",
+          "note"
         ],
         "title": "MerchantUndone",
         "type": "object"
@@ -23138,7 +23886,7 @@
               }
             ],
             "default": null,
-            "description": "The hero bar tick's label: \"today's pace\" on the month in progress,\nnull on a closed or future month (no label printed).",
+            "description": "The hero bar tick's label: \"planned by today\" on the month in progress,\nnull on a closed or future month (no label printed).",
             "title": "Pace Label"
           },
           "plan_rows": {
@@ -23289,7 +24037,7 @@
               }
             ],
             "default": null,
-            "description": "the verdict line: \"$300 over pace so far\", \"within tolerance\n($50)\" "
+            "description": "the verdict line: \"$300 over plan so far\", \"within tolerance\n($50)\" "
           },
           "verdict": {
             "anyOf": [
@@ -23301,6 +24049,38 @@
               }
             ],
             "title": "Verdict"
+          },
+          "verdict_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the verdict in the words a person reads (todayview.verdict_words):\n\"On plan\", \"Over plan so far\", \"Over budget\", \"Starting budget\", …;\nnull where there is no verdict to word, and absent from a server\nbefore the field, when a client prints its own words for `verdict`",
+            "title": "Verdict Label"
+          },
+          "verdict_tone": {
+            "anyOf": [
+              {
+                "enum": [
+                  "over",
+                  "under",
+                  "on",
+                  "neutral"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the tone to colour `verdict_label` by; neutral is a starting\nbudget, which is named and not judged",
+            "title": "Verdict Tone"
           },
           "y": {
             "title": "Y",
@@ -25353,6 +26133,18 @@
             "title": "Devices Revoked",
             "type": "integer"
           },
+          "email_change_withdrawn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Email Change Withdrawn"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -25653,6 +26445,18 @@
             "title": "Devices Revoked",
             "type": "integer"
           },
+          "email_change_withdrawn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The address a sign-in email change was waiting on, when the\nrotation ended it: the link mailed there no longer works.",
+            "title": "Email Change Withdrawn"
+          },
           "invites_removed": {
             "title": "Invites Removed",
             "type": "integer"
@@ -25728,6 +26532,7 @@
           "sms_number_needs_verify",
           "passkeys_removed",
           "passkeys_kept",
+          "email_change_withdrawn",
           "recovery_codes",
           "ok",
           "signed_out"
@@ -25886,6 +26691,18 @@
             "title": "Devices Revoked",
             "type": "integer"
           },
+          "email_change_withdrawn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The address a sign-in email change was waiting on, when the\nrotation ended it: the link mailed there no longer works.",
+            "title": "Email Change Withdrawn"
+          },
           "invites_removed": {
             "title": "Invites Removed",
             "type": "integer"
@@ -25957,6 +26774,7 @@
           "sms_number_needs_verify",
           "passkeys_removed",
           "passkeys_kept",
+          "email_change_withdrawn",
           "recovery_codes",
           "ok"
         ],
@@ -26339,6 +27157,133 @@
           "answer"
         ],
         "title": "PaycheckSeriesAnswered",
+        "type": "object"
+      },
+      "PayeeAnswer": {
+        "additionalProperties": false,
+        "description": "Accept or refuse the payee the server offered for one charge. The\nclient never names a payee.",
+        "properties": {
+          "fp": {
+            "description": "the `fp` of the `payee_check` the answer was read from",
+            "title": "Fp",
+            "type": "string"
+          },
+          "verdict": {
+            "description": "other: the charge is the offered payee's; bank: the bank is right",
+            "enum": [
+              "other",
+              "bank"
+            ],
+            "title": "Verdict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "fp"
+        ],
+        "title": "PayeeAnswer",
+        "type": "object"
+      },
+      "PayeeAnswered": {
+        "additionalProperties": false,
+        "properties": {
+          "changed": {
+            "description": "false when the charge already carried this answer",
+            "title": "Changed",
+            "type": "boolean"
+          },
+          "ok": {
+            "const": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "payee": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the merchant the charge is filed under now",
+            "title": "Payee"
+          },
+          "payee_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PayeeCheck"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "changed",
+          "payee",
+          "payee_check"
+        ],
+        "title": "PayeeAnswered",
+        "type": "object"
+      },
+      "PayeeCheck": {
+        "additionalProperties": false,
+        "description": "A charge the bank files under one payee while something says\nanother, and what a person said about it (specs/payee-answers.md).",
+        "properties": {
+          "bank_payee": {
+            "description": "the merchant the bank's own name files the charge under",
+            "title": "Bank Payee",
+            "type": "string"
+          },
+          "fp": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "what the answer door takes back; null when the answer shows and\ncannot be changed here",
+            "title": "Fp"
+          },
+          "offered_payee": {
+            "description": "the other payee",
+            "title": "Offered Payee",
+            "type": "string"
+          },
+          "rule": {
+            "description": "hold: the charge's own pending hold named the offered payee;\nrepeat: the household said an earlier charge like it was that payee",
+            "enum": [
+              "hold",
+              "repeat"
+            ],
+            "title": "Rule",
+            "type": "string"
+          },
+          "state": {
+            "description": "ask: nobody answered yet; other: a person said it is the offered\npayee; bank: a person said the bank is right",
+            "enum": [
+              "ask",
+              "other",
+              "bank"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "rule",
+          "bank_payee",
+          "offered_payee",
+          "fp"
+        ],
+        "title": "PayeeCheck",
         "type": "object"
       },
       "PendingReimb": {
@@ -27707,6 +28652,31 @@
           "period": {
             "title": "Period",
             "type": "string"
+          },
+          "principal_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the sentence that says so, which the clients print beside the figure\nexactly as sent; null when none",
+            "title": "Principal Note"
+          },
+          "principal_unknown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalUnknown"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the loan payments this figure counts whole; null when none"
           }
         },
         "required": [
@@ -28112,8 +29082,21 @@
       "PlanExcessWords": {
         "additionalProperties": false,
         "properties": {
+          "figure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the amount as the words print it, without a sign: \"$900\" before\n\"spare\", \"$200\" before \"short\"; absent from a server before it,\nwhen the plan line's own figure is printed",
+            "title": "Figure"
+          },
           "text": {
-            "description": "\"planned excess\", or \"planned excess · none this month\" once the\nmonth's spending is past its budget",
+            "description": "the words an older reader prints after the plan line's SIGNED\nfigure: \"spare\"; \"spare · used up this month\" once the month's\nspending is past its budget; \"planned excess\" for a plan that assigns\nmore than comes in (a signed figure before \"short\" would read as not\nshort)",
             "title": "Text",
             "type": "string"
           },
@@ -28125,6 +29108,19 @@
             ],
             "title": "Tone",
             "type": "string"
+          },
+          "word": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "what follows `figure`: \"spare\"; \"spare · used up this month\";\n\"short\" for a plan that assigns more than comes in; absent from a\nserver before it, when `text` is printed",
+            "title": "Word"
           }
         },
         "required": [
@@ -28394,6 +29390,31 @@
           "organizational_deduction": {
             "$ref": "#/components/schemas/Deduction"
           },
+          "principal_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the sentence that says so, which the clients print beside the figure\nexactly as sent; null when none",
+            "title": "Principal Note"
+          },
+          "principal_unknown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalUnknown"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the loan payments this figure counts whole; null when none"
+          },
           "revenue": {
             "title": "Revenue",
             "type": "number"
@@ -28442,6 +29463,45 @@
           "cash"
         ],
         "title": "Pnl",
+        "type": "object"
+      },
+      "PrincipalUnknown": {
+        "additionalProperties": false,
+        "description": "books.principal_unknown: the loan payments a figure counts whole,\nprincipal included, because nobody has entered their interest; net of\nthe ones that came back.",
+        "properties": {
+          "amount": {
+            "description": "in operating expenses",
+            "title": "Amount",
+            "type": "number"
+          },
+          "capitalized_amount": {
+            "description": "in organizational and start-up costs",
+            "title": "Capitalized Amount",
+            "type": "number"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "unfiled_returns": {
+            "default": 0.0,
+            "description": "refunds that equal a loan payment but are not filed as one, taken\noff in full",
+            "title": "Unfiled Returns",
+            "type": "number"
+          },
+          "unmatched_returns": {
+            "description": "returned loan payments with no payment in the books to match, taken\noff in full",
+            "title": "Unmatched Returns",
+            "type": "number"
+          }
+        },
+        "required": [
+          "amount",
+          "count",
+          "capitalized_amount",
+          "unmatched_returns"
+        ],
+        "title": "PrincipalUnknown",
         "type": "object"
       },
       "ProductIssue": {
@@ -28705,8 +29765,21 @@
       },
       "ProposalsApproveAll": {
         "additionalProperties": false,
-        "description": "POST /api/bills/proposals/approve-all: `pids` are the offers the\nclient showed; only those still listed are approved. Left out (an\nolder client), every listed offer is approved.",
+        "description": "POST /api/bills/proposals/approve-all: `pids` are the offers the\nclient showed; only those still listed are approved. Left out (an\nolder client), every listed offer is considered.",
         "properties": {
+          "include_everyday": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "true approves the everyday-shopping offers among them too; left\nout (every client today), those are skipped and named in `left_out`",
+            "title": "Include Everyday"
+          },
           "pids": {
             "anyOf": [
               {
@@ -28721,6 +29794,19 @@
             ],
             "default": null,
             "title": "Pids"
+          },
+          "reads_left_out": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "true from a client that reads `left_out`. Left out (an older\nclient), each skipped offer is also listed in `failed`, still\npending, so a client that keeps only the failed offers on screen\nkeeps it",
+            "title": "Reads Left Out"
           }
         },
         "title": "ProposalsApproveAll",
@@ -28738,6 +29824,15 @@
               "$ref": "#/components/schemas/ApproveFailure"
             },
             "title": "Failed",
+            "type": "array"
+          },
+          "left_out": {
+            "default": [],
+            "description": "the offers the bulk approve skipped because they are everyday\nshopping (BillProposal.everyday_shopping): still pending, for the\nperson to decide one by one",
+            "items": {
+              "type": "string"
+            },
+            "title": "Left Out",
             "type": "array"
           },
           "notes": {
@@ -29206,7 +30301,7 @@
       },
       "ReceiptDetails": {
         "additionalProperties": false,
-        "description": "The total and date a person typed in; a null merchant clears it.",
+        "description": "The total and date a person typed in; a return slip's total is\nnegative; a null merchant clears it.",
         "properties": {
           "date": {
             "title": "Date",
@@ -29933,7 +31028,7 @@
       },
       "ReceiptSnapped": {
         "additionalProperties": false,
-        "description": "POST /api/receipts: the new receipt's id and the waiting list.",
+        "description": "POST /api/receipts: the receipt's id, the charge it is already on when\nthe file was sent before and has met it (null: it waits), and the\nwaiting list.",
         "properties": {
           "ai_available": {
             "title": "Ai Available",
@@ -29966,6 +31061,17 @@
             "title": "Stale Days",
             "type": "integer"
           },
+          "txn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Txn Id"
+          },
           "waiting": {
             "items": {
               "$ref": "#/components/schemas/WaitingReceipt"
@@ -29982,7 +31088,8 @@
           "stale_days",
           "waiting",
           "recent",
-          "id"
+          "id",
+          "txn_id"
         ],
         "title": "ReceiptSnapped",
         "type": "object"
@@ -30204,6 +31311,12 @@
           "monthly": {
             "default": true,
             "title": "Monthly",
+            "type": "boolean"
+          },
+          "plain": {
+            "default": false,
+            "description": "This address gets its mail as plain text. A format, not a kind:\nit never decides whether a message is sent.",
+            "title": "Plain",
             "type": "boolean"
           },
           "yearly": {
@@ -30429,6 +31542,18 @@
             "title": "Devices Revoked",
             "type": "integer"
           },
+          "email_change_withdrawn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The address a sign-in email change was waiting on, when the\nrotation ended it: the link mailed there no longer works.",
+            "title": "Email Change Withdrawn"
+          },
           "invites_removed": {
             "title": "Invites Removed",
             "type": "integer"
@@ -30493,6 +31618,7 @@
           "sms_number_needs_verify",
           "passkeys_removed",
           "passkeys_kept",
+          "email_change_withdrawn",
           "recovery_codes",
           "ok"
         ],
@@ -32137,6 +33263,33 @@
         "title": "RetirementVerdict",
         "type": "object"
       },
+      "ReturnedPayment": {
+        "additionalProperties": false,
+        "description": "One loan payment (or part of it) a refund gives back.",
+        "properties": {
+          "amount": {
+            "description": "how much of the payment came back",
+            "title": "Amount",
+            "type": "number"
+          },
+          "cost_amount": {
+            "description": "how much of its cost that reverses (zero or negative)",
+            "title": "Cost Amount",
+            "type": "number"
+          },
+          "txn_id": {
+            "title": "Txn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "txn_id",
+          "amount",
+          "cost_amount"
+        ],
+        "title": "ReturnedPayment",
+        "type": "object"
+      },
       "RingFigures": {
         "additionalProperties": false,
         "description": "A breakdown ring: what it draws (owned), what is listed under it as\nowed, and the net.",
@@ -33679,6 +34832,19 @@
             ],
             "title": "Caption"
           },
+          "counts_words": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "which purchases a budget's row counts, in words (\"Food and Drink\npurchases, and the food on itemised receipts\"; a budget of the\nhousehold's own lists its categories and merchants). Null on a row\nthat is not a budget, on a budget with nothing chosen yet, and on the\nlenses' rows; clients print it after \"Counts:\" and compose none",
+            "title": "Counts Words"
+          },
           "expected": {
             "title": "Expected",
             "type": "number"
@@ -33687,7 +34853,21 @@
             "title": "Judged",
             "type": "boolean"
           },
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the row's stable key: `bucket:food`, `bucket:other`,\n`bucket:variable`, `bucket:fixed`, `bucket:custom:<lower-cased\nname>`, `row:envelopes`, `row:savings`, `row:spare`; null on a row\nthat is none of these",
+            "title": "Key"
+          },
           "label": {
+            "description": "the row's name as readers have always switched on it (\"Bills\",\n\"Excess cash\", \"Everything else\", …); it keeps these values",
             "title": "Label",
             "type": "string"
           },
@@ -33704,6 +34884,19 @@
                 "type": "null"
               }
             ]
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "what a person reads for the row (\"Spare\", \"Everyday spending\");\nabsent from a server before the field, when `label` is printed",
+            "title": "Title"
           },
           "to": {
             "anyOf": [
@@ -35791,6 +36984,19 @@
       "SplitInput": {
         "additionalProperties": false,
         "properties": {
+          "check": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the `check` a dry run returned: the save is refused (409) when the\ncharge's split lines changed since; without it the save goes ahead",
+            "title": "Check"
+          },
           "dry_run": {
             "anyOf": [
               {
@@ -35841,6 +37047,19 @@
       "SplitSaved": {
         "additionalProperties": false,
         "properties": {
+          "check": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "with dry_run: send it back with the save, so a change to the lines\nin between refuses the save instead of dropping it unseen",
+            "title": "Check"
+          },
           "drops": {
             "anyOf": [
               {
@@ -35882,6 +37101,60 @@
           "split"
         ],
         "title": "SplitSaved",
+        "type": "object"
+      },
+      "StartingBudget": {
+        "additionalProperties": false,
+        "description": "A starting budget named for what it is (budget.starting_budget).",
+        "properties": {
+          "email": {
+            "description": "the daily email's line",
+            "title": "Email",
+            "type": "string"
+          },
+          "seeded_on": {
+            "description": "the day the app stored its guess (YYYY-MM-DD)",
+            "title": "Seeded On",
+            "type": "string"
+          },
+          "text": {
+            "description": "the sentence the page, the phone and the Monthly budget screen\nprint",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seeded_on",
+          "text",
+          "email"
+        ],
+        "title": "StartingBudget",
+        "type": "object"
+      },
+      "StartingBudgetAccepted": {
+        "additionalProperties": false,
+        "description": "POST /api/budget/starting/accept.",
+        "properties": {
+          "budget_origin": {
+            "description": "whose the stored budget is after the call (budget.budget_origin)",
+            "enum": [
+              "none",
+              "starting",
+              "yours"
+            ],
+            "title": "Budget Origin",
+            "type": "string"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "budget_origin"
+        ],
+        "title": "StartingBudgetAccepted",
         "type": "object"
       },
       "StepUp": {
@@ -36587,8 +37860,12 @@
       },
       "SupportAccess": {
         "additionalProperties": false,
-        "description": "GET /api/support-access: the live grant, if any.",
+        "description": "GET /api/support-access: the live grant, if any, and whether the\ncaller is the one who may end it.",
         "properties": {
+          "can_revoke": {
+            "title": "Can Revoke",
+            "type": "boolean"
+          },
           "expires_at": {
             "anyOf": [
               {
@@ -36619,7 +37896,8 @@
         "required": [
           "granted",
           "expires_at",
-          "reason"
+          "reason",
+          "can_revoke"
         ],
         "title": "SupportAccess",
         "type": "object"
@@ -37578,6 +38856,24 @@
             "title": "Budget Mode",
             "type": "string"
           },
+          "budget_origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "none",
+                  "starting",
+                  "yours"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "whose the stored budget is (budget.budget_origin): none stored, the\napp's first-run guess nobody has saved or accepted, or the\nhousehold's. Absent from an older server: a client then prints\nnothing about it.",
+            "title": "Budget Origin"
+          },
           "by_person": {
             "anyOf": [
               {
@@ -37648,6 +38944,18 @@
             },
             "title": "Forecast Rows",
             "type": "array"
+          },
+          "headline": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Headline"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "how the month is going in one sentence (todayview.headline); null\nwhen there is none to say, and then the clients print `verdict`,\n`pace_line` and `month_words` as before"
           },
           "headroom": {
             "anyOf": [
@@ -38098,6 +39406,18 @@
           "simple": {
             "$ref": "#/components/schemas/SimpleFace"
           },
+          "starting_budget": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StartingBudget"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the words that name a starting budget, on the live day only; null\nwhenever `budget_origin` is anything but starting"
+          },
           "sweep_available": {
             "anyOf": [
               {
@@ -38165,6 +39485,38 @@
           "verdict": {
             "title": "Verdict",
             "type": "string"
+          },
+          "verdict_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the verdict in the words a person reads (todayview.verdict_words):\n\"On plan\", \"Over plan so far\", \"Over budget\", \"Starting budget\", …;\nnull where there is no verdict to word, and absent from a server\nbefore the field, when a client prints its own words for `verdict`",
+            "title": "Verdict Label"
+          },
+          "verdict_tone": {
+            "anyOf": [
+              {
+                "enum": [
+                  "over",
+                  "under",
+                  "on",
+                  "neutral"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the tone to colour `verdict_label` by; neutral is a starting\nbudget, which is named and not judged",
+            "title": "Verdict Tone"
           },
           "why": {
             "anyOf": [
@@ -38342,6 +39694,38 @@
             "default": "",
             "title": "Verdict",
             "type": "string"
+          },
+          "verdict_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the verdict in the words a person reads (todayview.verdict_words):\n\"On plan\", \"Over plan so far\", \"Over budget\", \"Starting budget\", …;\nnull where there is no verdict to word, and absent from a server\nbefore the field, when a client prints its own words for `verdict`",
+            "title": "Verdict Label"
+          },
+          "verdict_tone": {
+            "anyOf": [
+              {
+                "enum": [
+                  "over",
+                  "under",
+                  "on",
+                  "neutral"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the tone to colour `verdict_label` by; neutral is a starting\nbudget, which is named and not judged",
+            "title": "Verdict Tone"
           }
         },
         "required": [
@@ -38416,6 +39800,18 @@
             "title": "Devices Revoked",
             "type": "integer"
           },
+          "email_change_withdrawn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The address a sign-in email change was waiting on, when the\nrotation ended it: the link mailed there no longer works.",
+            "title": "Email Change Withdrawn"
+          },
           "invites_removed": {
             "title": "Invites Removed",
             "type": "integer"
@@ -38487,6 +39883,7 @@
           "sms_number_needs_verify",
           "passkeys_removed",
           "passkeys_kept",
+          "email_change_withdrawn",
           "recovery_codes",
           "ok"
         ],
@@ -38501,6 +39898,18 @@
             "default": 0,
             "title": "Devices Revoked",
             "type": "integer"
+          },
+          "email_change_withdrawn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Email Change Withdrawn"
           },
           "invites_removed": {
             "default": 0,
@@ -39177,6 +40586,18 @@
             "title": "Payee",
             "type": "string"
           },
+          "payee_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PayeeCheck"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the question \"which payee is this?\" about the charge, or the answer\na person gave it; null for every other charge (specs/payee-answers.md)"
+          },
           "payment_channel": {
             "anyOf": [
               {
@@ -39356,6 +40777,10 @@
             "title": "Applied",
             "type": "integer"
           },
+          "card_payments": {
+            "title": "Card Payments",
+            "type": "integer"
+          },
           "flow": {
             "title": "Flow",
             "type": "integer"
@@ -39374,7 +40799,8 @@
           "ok",
           "applied",
           "missing",
-          "flow"
+          "flow",
+          "card_payments"
         ],
         "title": "TxnBulkDone",
         "type": "object"
@@ -39462,6 +40888,22 @@
             ],
             "default": null,
             "title": "Bucket"
+          },
+          "interest_amount": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the interest part of a loan payment, 0 to its amount; null or \"\"\nforgets it, absent keeps it. The stored bucket then stays, and a row\nwith no line lands on Interest",
+            "title": "Interest Amount"
           },
           "note": {
             "anyOf": [
@@ -40371,6 +41813,19 @@
           "static_total": {
             "title": "Static Total",
             "type": "number"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the sentence every face prints for a month whose budgets were\nshrunk (todayview.tight_month_text)",
+            "title": "Text"
           }
         },
         "required": [
@@ -40429,7 +41884,7 @@
       },
       "VendorMark": {
         "additionalProperties": false,
-        "description": "Left out, `reportable` is true and the TIN on file is kept; a TIN\nsent (\"\" or null clears it) keeps only its digits.",
+        "description": "Left out, `reportable` is true and the TIN on file is kept; a TIN\nsent (\"\" or null clears it) keeps only its digits, and sent alone it\nleaves the mark on file as it is.",
         "properties": {
           "merchant": {
             "title": "Merchant",
@@ -41890,6 +43345,19 @@
             "title": "Budget",
             "type": "number"
           },
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the budget's stable key (budget.bucket_key)",
+            "title": "Key"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -41913,6 +43381,19 @@
           "text": {
             "title": "Text",
             "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "what a person reads for it; `name`/the tile's label keeps its\nvalue",
+            "title": "Title"
           },
           "to": {
             "title": "To",
@@ -41998,6 +43479,23 @@
         "additionalProperties": false,
         "description": "One month of the year: a future month carries no figures, a month\nbefore the ledger only its money in and out.",
         "properties": {
+          "budget_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "categories",
+                  "one_number"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "how this month was budgeted; null on a cell with no verdict",
+            "title": "Budget Mode"
+          },
           "figure": {
             "anyOf": [
               {
@@ -42130,6 +43628,38 @@
               }
             ],
             "title": "Verdict"
+          },
+          "verdict_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the verdict in the words a person reads (todayview.verdict_words):\n\"On plan\", \"Over plan so far\", \"Over budget\", \"Starting budget\", …;\nnull where there is no verdict to word, and absent from a server\nbefore the field, when a client prints its own words for `verdict`",
+            "title": "Verdict Label"
+          },
+          "verdict_tone": {
+            "anyOf": [
+              {
+                "enum": [
+                  "over",
+                  "under",
+                  "on",
+                  "neutral"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the tone to colour `verdict_label` by; neutral is a starting\nbudget, which is named and not judged",
+            "title": "Verdict Tone"
           }
         },
         "required": [
@@ -42763,7 +44293,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Ok"
+                  "$ref": "#/components/schemas/AccountDeleted"
                 }
               }
             },
@@ -43499,7 +45029,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/EntityAssign"
+                "$ref": "#/components/schemas/AccountEntityAssign"
               }
             }
           },
@@ -44774,6 +46304,23 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SnapshotsBackfilled"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        }
+      }
+    },
+    "/api/budget/starting/accept": {
+      "post": {
+        "operationId": "budget_starting_accept_api_budget_starting_accept_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartingBudgetAccepted"
                 }
               }
             },
@@ -46958,6 +48505,54 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ConnectionsImported"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        }
+      }
+    },
+    "/api/connections/{item_id}/add-back": {
+      "post": {
+        "operationId": "connection_add_back_api_connections__item_id__add_back_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectionAddBack"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionAddedBack"
                 }
               }
             },
@@ -54258,6 +55853,54 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TxnOwnerSet"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        }
+      }
+    },
+    "/api/transactions/{txn_id}/payee-answer": {
+      "post": {
+        "operationId": "set_payee_answer_api_transactions__txn_id__payee_answer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "txn_id",
+            "required": true,
+            "schema": {
+              "title": "Txn Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PayeeAnswer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PayeeAnswered"
                 }
               }
             },

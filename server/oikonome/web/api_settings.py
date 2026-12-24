@@ -114,8 +114,9 @@ _SETTINGS_FIELDS = ("food_monthly", "other_monthly", "custom_buckets",
                     # card (secrets stay write-only)
                     "plaid_client_id", "plaid_env",
                     "mx_client_id", "mx_env",
-                    # the owner's UI theme: auto/light/dark (absent = the
-                    # dark default)
+                    # the owner's UI theme: auto/light/dark. Absent reads
+                    # as auto in both clients (follow the device); mail
+                    # treats absent, auto and dark alike, as dark
                     "theme",
                     # default landing page per client (absent = Today):
                     # a web route / a mobile tab name
@@ -365,6 +366,19 @@ def _apply_recipient_deltas(conn, cfg: dict, body: Fields,
     mailguard.check_recipients(conn, fresh)
     mailguard.refuse_owner_added(user["tenant_id"], fresh)
     out = [r for r in stored if r.strip().lower() not in removed] + fresh
+    # A client asked first whether the person meant to take one address
+    # off a list that keeps others, from the copy it had. If another
+    # device emptied the rest meanwhile, this removal would empty the list
+    # — and an empty list mails everyone who signs in, which nobody was
+    # asked about. Nothing is changed; the client reads the list again.
+    # A body without the flag (an older client) removes as it always did.
+    if (body.flag("only_if_recipients_remain", default=False)
+            and stored and not out):
+        raise HTTPException(
+            409, "by the time this was saved, that was the only address "
+                 "left on the mail list — nothing was changed. Taking it "
+                 "off now would send the household's email to everyone "
+                 "who signs in.")
     if len(out) > mailguard.MAX_RECIPIENTS:
         raise HTTPException(
             400, f"that is {len(out)} recipients — the limit is "
@@ -382,6 +396,14 @@ def _apply_recipient_deltas(conn, cfg: dict, body: Fields,
     else:
         cfg.pop("email_recipients", None)
 
+def relay_test_message():
+    """What the "send a test email" button mails."""
+    from ..notify import mailkit
+    return mailkit.Message(
+        heading="Oikonome test email",
+        paragraphs=["It works — this instance can send email."])
+
+
 def _apply_email_pref(cfg: dict, change, user: dict) -> None:
     """One address, one kind, on or off — applied to the stored choices
     inside the caller's config transaction, so two devices changing two
@@ -393,9 +415,11 @@ def _apply_email_pref(cfg: dict, change, user: dict) -> None:
         raise HTTPException(
             400, "email_prefs_set must be {address, kind, on}")
     kind, on = change.get("kind"), change.get("on")
-    if kind not in email_prefs.KINDS:
+    # the kinds of mail, plus "plain": that address's mail as text only
+    # (on = plain text). A format, not a kind: it never stops a message.
+    if kind not in email_prefs.SWITCHES:
         raise HTTPException(
-            400, f"kind must be one of {', '.join(email_prefs.KINDS)}")
+            400, f"kind must be one of {', '.join(email_prefs.SWITCHES)}")
     if not isinstance(on, bool):
         raise HTTPException(400, "on must be true or false")
     boxes = mailguard.parse_recipients(
@@ -409,11 +433,45 @@ def _apply_email_pref(cfg: dict, change, user: dict) -> None:
                             or demoguard.people_hidden(user)):
         raise HTTPException(
             403, "you can only change which emails you receive yourself")
+    # One limit for every switch: a full list and a full household. The
+    # owner is mailed without being on the list, so a full list is already
+    # one row more than the list's own limit, and a member need not be on
+    # it for the format to dress the mail about their own sign-in.
+    from ..auth import invites
+    cap = mailguard.MAX_RECIPIENTS + invites.MEMBER_CAP
     try:
-        email_prefs.set_pref(cfg, address, kind, on,
-                             cap=mailguard.MAX_RECIPIENTS)
+        email_prefs.set_pref(cfg, address, kind, on, cap=cap)
     except OverflowError as e:
         raise HTTPException(400, str(e))
+
+
+def _mail_addresses(conn, cfg: dict) -> set[str]:
+    """Every address a mail choice can belong to: the household's mail
+    list and the people who sign in (mailed without being on it),
+    lowercased."""
+    every = set(mailguard.stored_mailboxes(cfg.get("email_recipients"))[0])
+    every |= {str(r["email"]).strip().lower() for r in conn.execute(
+        "SELECT email FROM users WHERE tenant_id = "
+        "current_setting('app.tenant_id')::uuid").fetchall() if r["email"]}
+    return every
+
+
+def _refuse_pref_for_a_stranger(conn, cfg: dict, change) -> None:
+    """The owner sets the mail switches of the people on the household's
+    mail; an address that is neither on its list nor signs in here is
+    nobody's, and a switch stored for it would only take a place in the
+    limit. Putting a switch BACK to how it starts (a kind on, plain text
+    off) stores nothing and stays allowed. Called after `_apply_email_pref`
+    has checked the change's shape and who may make it."""
+    from ..notify import email_prefs
+    kind, on = change.get("kind"), change.get("on")
+    if (on is True) == (kind in email_prefs.KINDS):
+        return
+    address = mailguard.parse_recipients(change["address"], cap=None)[0]
+    if address.strip().lower() not in _mail_addresses(conn, cfg):
+        raise HTTPException(
+            400, "that address is not on the household's mail — add it "
+                 "first")
 
 
 # The settings lists every client saves WHOLE from a copy it read earlier.
@@ -422,17 +480,22 @@ def _apply_email_pref(cfg: dict, change, user: dict) -> None:
 # save may send it back (see _refuse_moved_lists).
 _VERSIONED_LISTS = ("savings_goals", "custom_buckets", "income_scenarios",
                     "email_schedule", "llm_backends", "llm_roles",
-                    "manual_assets")
+                    "manual_assets", "ss_estimates")
 
 
 def _list_version(cfg: dict, key: str) -> str:
     """An opaque version of one stored list: a digest of its canonical
     JSON. Every save door stores an emptied list as no key at all, so
     empty and missing read alike and "never set" has a version that holds
-    still."""
+    still. With no AI backends stored the clients draw the single custom
+    endpoint as the list's one row, so its address is what the list reads
+    as then."""
     import hashlib
     import json as _json
-    raw = _json.dumps(cfg.get(key) or None, sort_keys=True,
+    held = cfg.get(key) or None
+    if key == "llm_backends" and not held and cfg.get("llm_url"):
+        held = {"llm_url": str(cfg["llm_url"])}
+    raw = _json.dumps(held, sort_keys=True,
                       separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
@@ -467,6 +530,10 @@ def _refuse_moved_lists(cfg: dict, body: Fields) -> None:
 def _settings_view(cfg: dict) -> dict:
     out = {k: cfg.get(k) for k in _SETTINGS_FIELDS}
     out["list_versions"] = _list_versions(cfg)
+    # a yes the operator's endpoint has moved out from under is asked again
+    from ..engine import taxdocs as _taxdocs
+    if not _taxdocs.consent_covers_operator(cfg):
+        out["taxdocs_allow_remote_llm"] = None
     # Publish the toggle the budget engine actually obeys: a household
     # whose config never stored the key runs with dynamic budgeting ON.
     # Sent raw it would arrive as null, read as off, and the next bucket
@@ -729,7 +796,7 @@ def _recipient_status(tenant_id, configured: list[str],
             # asked not to receive the scheduled mail (per-person opt-out;
             # the owner can mute themselves too)
             "muted": e.lower() in muted_set,
-            "prefs": _email_prefs.row(cfg or {}, e),
+            "prefs": _email_prefs.view(cfg or {}, e),
             "member": bool(m),
             "verified": (bool(m["verified_at"]) if m else None),
             "delivery": (state["state"] if state else None),
@@ -1152,6 +1219,36 @@ def settings_get(user: dict = Depends(_user())):
 _DEMO_DOOR_KEYS = settings_exposure.DEMO_DOOR_KEYS
 
 
+def _store_llm_extra_body(conn, cfg: dict, fields) -> None:
+    """The single endpoint's extra request body, from a save's fields into
+    `cfg`. It is arbitrary JSON merged into every request to that endpoint,
+    so it can carry credentials, and a read reports presence only. That
+    masking forces the contract: "" (or an omitted key) KEEPS the stored
+    value and an explicit JSON null clears it, because a masked "" is all a
+    client has to send back. Were that a clear, every save from a client
+    that didn't retype the JSON would silently wipe it."""
+    from ..db import crypto
+    if fields.json_type("llm_extra_body") == "null":
+        cfg.pop("llm_extra_body", None)
+        return
+    text = fields.text("llm_extra_body")
+    if not text:
+        return
+    import json as _json
+    # must parse to an OBJECT: the value is merged into each request with
+    # dict.update, so "42" or "[1,2]" would pass a loads-only check and
+    # then crash every call using the backend
+    try:
+        body = _json.loads(text)
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "llm_extra_body must be a JSON object")
+    # encrypted at rest like the api_key beside it: same credential, same
+    # envelope (untagged rows pass through decrypt unchanged)
+    cfg["llm_extra_body"] = crypto.encrypt(conn, text)
+
+
 def _secret_values(conn, cfg: dict) -> set[str]:
     """Every stored LLM credential in plaintext: the single-endpoint key
     and extra body plus each backend's. Decrypted because a save can
@@ -1221,8 +1318,13 @@ def _outbound_repointed(conn, before: dict, after: dict) -> list[str]:
     if any(before.get(k) != after.get(k) for k in llm_secret_keys) and (
             _secret_values(conn, after) - _secret_values(conn, before)):
         changed.append("llm_api_key")
-    if after.get("taxdocs_allow_remote_llm") and not before.get(
-            "taxdocs_allow_remote_llm"):
+    # a yes given again for a new destination is as new as a first one
+    from ..engine import taxdocs
+    from ..sync.restore import documents_moved
+    if after.get("taxdocs_allow_remote_llm") and (
+            not before.get("taxdocs_allow_remote_llm")
+            or documents_moved(before, after)
+            or not taxdocs.consent_covers_operator(before)):
         changed.append("taxdocs_allow_remote_llm")
     if (mailguard.stored_mailboxes(after.get("email_recipients"))[0]
             - mailguard.stored_mailboxes(before.get("email_recipients"))[0]):
@@ -1470,6 +1572,25 @@ def settings_set(user: dict = Depends(_user()),
             # from a copy that has moved since is refused with nothing
             # written
             _refuse_moved_lists(cfg, fields)
+            # the setup wizard's Continue with nothing changed would store
+            # the suggestion its screen opened on; it asks for that only
+            # while no plan is kept (the client's budgetsStepKept: a plan
+            # saved by the household that holds a budget). Judged here,
+            # under the row lock, so a plan another member saved after the
+            # screen read is never written over. A body without the flag —
+            # an older client, the Save button — saves as it always did.
+            if (fields.flag("only_if_plan_unsaved", default=False)
+                    and budget.budgets_saved_by_user(conn)
+                    and budget.budgets_set(conn)):
+                raise HTTPException(409, {"error": "plan_saved_meanwhile"})
+            # The manual budgets form's first save, built while no budget
+            # was stored: it fills a blank box with zero. A budget another
+            # device stored since is never zeroed by it; the client builds
+            # its body again from a fresh read. Without the flag (an older
+            # client) the save goes through as it always did.
+            if (fields.flag("only_if_budget_unset", default=False)
+                    and budget.budgets_set(conn)):
+                raise HTTPException(409, {"error": "budget_set_meanwhile"})
             # who was already on the list, so the save can tell an ADD
             # from a re-save of the same people. Captured before anything mutates
             # cfg — a diff taken after the write would invite everyone, every
@@ -1799,12 +1920,23 @@ def settings_set(user: dict = Depends(_user()),
                         cfg.get("timezone")):
                     raise HTTPException(
                         409, "the household already keeps its own time zone")
+                # Following the instance, chosen by hand, is a choice too:
+                # it is remembered, so no client adopts its device's zone
+                # over it on the next open (/api/me timezone_declined), and
+                # an adoption sent anyway is refused.
+                if fields.flag("timezone_adopted") and cfg.get(
+                        "timezone_declined") is True:
+                    raise HTTPException(
+                        409, "the household chose to follow the instance's "
+                             "time zone")
                 if not z:
                     cfg.pop("timezone", None)
+                    cfg["timezone_declined"] = True
                 elif not localtime.valid_zone(z):
                     raise HTTPException(400, f"unknown time zone: {z[:40]}")
                 else:
                     cfg["timezone"] = z
+                    cfg.pop("timezone_declined", None)
             # default home page per client — a closed vocabulary, because
             # the clients redirect to it blind at launch and an arbitrary
             # route would strand the app on a 404 every open
@@ -1819,11 +1951,12 @@ def settings_set(user: dict = Depends(_user()),
                     else:
                         cfg[key] = v
             if fields.present("theme"):
-                # "auto" (follow the OS) is a choice of its own and is
-                # stored as one: both clients read an absent theme as the
-                # dark default, so storing auto as absence would turn it
-                # back into dark on the next reconcile. Only an empty
-                # value clears the key, back to that default.
+                # "auto" (follow the device) is a choice of its own and
+                # is stored as one, though both clients also read an
+                # absent theme as auto: a stored value is what tells a
+                # deliberate choice from a household that never chose.
+                # Only an empty value clears the key. Mail wears the light
+                # face only for a stored "light" (notify/mailstyle.py).
                 t = fields.one_of("theme", ("auto", "light", "dark"),
                                   msg="theme must be auto, light or dark")
                 if not t:
@@ -2233,11 +2366,22 @@ def settings_set(user: dict = Depends(_user()),
                     cfg["email_muted"] = sorted(have)
                 else:
                     cfg.pop("email_muted", None)
+            if fields.present("email_prefs_set") or any(
+                    fields.present(k) for k in (
+                        "email_recipients", "email_recipients_added",
+                        "email_recipients_removed")):
+                # an address that left the mail list, and signs in nowhere
+                # here, takes its switches with it: nothing reads them
+                # again, and they would count toward the limit below
+                from ..notify import email_prefs as _prefs
+                _prefs.keep_only(cfg, _mail_addresses(conn, cfg))
             if fields.present("email_prefs_set"):
                 # one {address, kind, on}, checked whole by the pref reader
-                _apply_email_pref(cfg, fields.opaque(
+                _change = fields.opaque(
                     "email_prefs_set",
-                    msg="email_prefs_set must be {address, kind, on}"), user)
+                    msg="email_prefs_set must be {address, kind, on}")
+                _apply_email_pref(cfg, _change, user)
+                _refuse_pref_for_a_stranger(conn, cfg, _change)
             if fields.present("email_send_hour_utc"):
                 # digits, or a number cut to its whole hour, held to 0-23;
                 # null and "" were never an hour
@@ -2742,40 +2886,7 @@ def settings_set(user: dict = Depends(_user()),
                             cfg["llm_vision_model"] = vm
                         else:
                             cfg.pop("llm_vision_model", None)
-                    # extra_body is arbitrary JSON merged into every request
-                    # to this endpoint, so it can carry credentials — GET
-                    # reports presence only, like the api_key below. Masking
-                    # forces the per-backend twin's contract: "" (or an
-                    # omitted key) KEEPS the stored value and an explicit
-                    # JSON null clears it, because a masked "" is all a
-                    # client has to send back — were that a clear, every save
-                    # from a client that didn't retype the JSON would
-                    # silently wipe it.
-                    # the JSON object's text, secret-bearing like the key:
-                    # read without ever echoing it; blank keeps the stored
-                    # one, null clears it
-                    _eb_in = fields.text("llm_extra_body")
-                    if fields.json_type("llm_extra_body") == "null":
-                        cfg.pop("llm_extra_body", None)   # explicit null
-                    elif _eb_in:
-                        eb = _eb_in
-                        import json as _json
-                        # must parse to an OBJECT: the value is merged
-                        # into each request with dict.update, so "42"
-                        # or "[1,2]" would pass a loads-only check and then
-                        # crash every call using the backend
-                        try:
-                            _eb = _json.loads(eb)
-                        except ValueError:
-                            _eb = None
-                        if not isinstance(_eb, dict):
-                            raise HTTPException(
-                                400,
-                                "llm_extra_body must be a JSON object")
-                        # encrypted at rest like the api_key beside it —
-                        # same credential, same envelope (untagged rows
-                        # pass through decrypt unchanged)
-                        cfg["llm_extra_body"] = crypto.encrypt(conn, eb)
+                    _store_llm_extra_body(conn, cfg, fields)
                 else:
                     # no endpoint (given or stored): reject stray fields, else
                     # treat as an explicit clear of the whole group
@@ -2800,6 +2911,14 @@ def settings_set(user: dict = Depends(_user()),
                     else:
                         if key:
                             cfg["llm_api_key"] = crypto.encrypt(conn, key)
+            # sent without the rest of its group, the extra request body is
+            # still set, kept or cleared: it can hold a credential, so a
+            # caller told "saved" must not be left with the old one stored
+            elif fields.present("llm_extra_body"):
+                if fields.text("llm_extra_body") and not cfg.get("llm_url"):
+                    raise HTTPException(
+                        400, "llm_url is required with llm_extra_body")
+                _store_llm_extra_body(conn, cfg, fields)
             # ---- multi-backend AI (per-task routing) -------------------
             # llm_backends is a full-list REPLACE. An entry that omits
             # api_key keeps its stored (encrypted) key; api_key:"" clears
@@ -2927,6 +3046,10 @@ def settings_set(user: dict = Depends(_user()),
                 # entry anyway; the leftover would only mislead)
                 _folded = (_fold_legacy
                            and any(e["id"] == "legacy" for e in entries))
+                # A list without the row removes nothing by itself: a card
+                # open since before the endpoint was added sends one too. A
+                # client whose person took the row out sends a blank
+                # llm_url with the list, cleared above.
                 if any(e["id"] == "legacy" for e in entries):
                     for k in ("llm_url", "llm_model", "llm_api_key",
                               "llm_extra_body", "llm_vision_model"):
@@ -2998,9 +3121,17 @@ def settings_set(user: dict = Depends(_user()),
             # with it). After the llm_backends block on purpose: an
             # explicit value in this save outlives the legacy fold-in's
             # retirement of the key. Empty string clears.
+            # The save that removes the single endpoint from the card's
+            # list carries the install's own backend's model beside the
+            # blank address, so there it is set after the clear.
+            _endpoint_removed = (fields.present("llm_backends")
+                                 and fields.present("llm_url")
+                                 and not fields.text("llm_url"))
             if (fields.present("llm_vision_model")
-                    and not any(fields.present(k) for k in
-                                ("llm_url", "llm_model", "llm_api_key"))):
+                    and (_endpoint_removed
+                         or not any(fields.present(k) for k in
+                                    ("llm_url", "llm_model",
+                                     "llm_api_key")))):
                 vm = fields.text("llm_vision_model")
                 if vm:
                     cfg["llm_vision_model"] = vm
@@ -3015,11 +3146,25 @@ def settings_set(user: dict = Depends(_user()),
             # single-endpoint llm_url group. Unconditional, unlike the vision
             # model above: consent is about WHERE the document goes, so
             # nothing in that group's set-or-clear decides its fate.
+            from ..engine import taxdocs as _taxdocs
             if fields.present("taxdocs_allow_remote_llm"):
                 if _yes_word(fields, "taxdocs_allow_remote_llm"):
                     cfg["taxdocs_allow_remote_llm"] = "1"
+                    cfg[_taxdocs.CONSENT_ENV_KEY] = \
+                        _taxdocs.operator_endpoint()
                 else:
                     cfg.pop("taxdocs_allow_remote_llm", None)
+                    cfg.pop(_taxdocs.CONSENT_ENV_KEY, None)
+            else:
+                # the stored yes was to the endpoint those documents went to
+                # before this save. One that sends them somewhere else (an
+                # edited URL, another route, a removed backend) without a
+                # yes of its own leaves the owner to be asked again.
+                from ..sync.restore import drop_moved_consent
+                drop_moved_consent(_cfg_was, cfg)
+                if not _taxdocs.consent_covers_operator(cfg):
+                    cfg.pop("taxdocs_allow_remote_llm", None)
+                    cfg.pop(_taxdocs.CONSENT_ENV_KEY, None)
             # Pointing mail, the AI endpoint or the daily report somewhere
             # new is a step-up act, like adding a webhook or changing the
             # account email: with a cookie alone, a thief could route the
@@ -3313,11 +3458,14 @@ def settings_smtp_test(user: dict = Depends(_user())):
                                  "(or OIKONOME_SMTP_* in docker/.env)")
     if not recipients:
         raise HTTPException(400, "no recipients configured")
+    from ..notify import mailkit, mailstyle
+    _plain, _html = mailkit.render(relay_test_message(),
+                                   mailstyle.theme_face(_cfg))
+    # each copy in its recipient's own format: a plain-text address is
+    # shown exactly what its other mail will look like
     results = report.send_each(
-        "Oikonome test email",
-        "It works — this instance can send email.",
-        "<p>It works — this instance can send email.</p>",
-        recipients, smtp=smtp)
+        "Oikonome test email", _plain, _html, recipients, smtp=smtp,
+        cfg=_cfg)
     ok = [r["email"] for r in results if r["ok"]]
     failed = [r for r in results if not r["ok"]]
     if failed and not ok:

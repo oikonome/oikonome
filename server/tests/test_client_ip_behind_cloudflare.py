@@ -10,6 +10,8 @@ import types
 import unittest
 from unittest import mock
 
+from starlette.datastructures import Headers
+
 from oikonome.web import security
 
 # sample Cloudflare edge ranges + the container network Caddy sits on
@@ -23,7 +25,7 @@ def _req(peer, xff=None):
     if xff is not None:
         headers["x-forwarded-for"] = xff
     return types.SimpleNamespace(
-        client=types.SimpleNamespace(host=peer), headers=headers)
+        client=types.SimpleNamespace(host=peer), headers=Headers(headers))
 
 
 class CloudflareClientIpTests(unittest.TestCase):

@@ -8,7 +8,7 @@
 // only the queries the write could really have moved.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Modal, Platform, Pressable, ScrollView, StyleSheet, Text,
          TextInput, View } from "react-native";
 
@@ -20,24 +20,33 @@ import { EmptyState, FailedLine, StaleLine } from "../components/loaded";
 import SlipNote from "../components/slip-note";
 import PeopleEditor from "../components/people-editor";
 import { OfflineNote, offlineGrey, useOffline } from "../components/offline";
-import { ApiError, discardPicked, errText, getHandedOffTxn, Receipt, SplitPart, TodayFull, Txn,
+import { ApiError, errText, getHandedOffTxn, Receipt, SplitPart, TodayFull, Txn,
          TxnPage } from "../lib/api";
 import { patchQueries, removeFromList } from "../lib/cache";
-import { catKey, categoryForServer, CLEAR_CATEGORY, catLabel, filterCategories,
+import { cameraAllowed } from "../lib/camera";
+import { readBehindWrites, writesInOrder } from "../lib/read-back";
+import { alreadyTold } from "../lib/send-picked";
+import { cardPaymentNote, cardPaymentsNote, catKey, categoryForServer, CLEAR_CATEGORY, catLabel, filterCategories,
+         categoryPickerGroups, OWN_CATEGORIES, foodFirstCategories,
          isMovedMoney, rowCategoryLabel,
          isCategoryReset, spendPickerGroups, CATEGORY_MAX, goneTxnIds,
          dayRowsWithoutRow,
-         pickedImagePart, RECEIPT_PHOTO_QUALITY, receiptTooLarge,
+         pickedImagePart, RECEIPT_PHOTO_QUALITY,
          splitDraftCheck } from "../lib/pure";
 import { useSession } from "../lib/session";
+import type { Picked } from "../lib/unsent";
 import { useDemo, useViewer } from "../lib/viewer";
-import { forgetParseStart, parseStalled, rankWaiting, useMatchReceipt,
+import { forgetParseStart, parseStalled, rankWaiting,
+         useAttachReceipt, useMatchReceipt,
          useUnmatchReceipt, useWaitingReceipts, waitingMatches }
   from "../lib/waiting";
 import { C, mmddyy, money } from "../lib/theme";
 import MerchantAvatar from "../components/merchant-avatar";
 import { fieldA11y } from "../components/field";
 import { useSheetAnimation } from "../lib/a11y";
+import { PAYEE_CHANGE, PAYEE_QUESTION, payeeAnswerable, payeeCanChange,
+         payeeChoices, payeeConflict, payeeWords, type PayeeVerdict }
+  from "../lib/payee-check";
 
 // A pending authorization the bank never posted and never released. Card
 // holds clear within days, so a row still pending after two weeks is
@@ -71,7 +80,9 @@ export default function TxnDetail() {
                         enabled: !!client });
   // The hand-off is one slot that the next row tap overwrites, so it is
   // read once, when this screen mounts: coming back to it from a later
-  // transaction must still find its own receipts and history.
+  // transaction must still find its own row. A row opened by its id alone
+  // (a link, a Business row) has none, so nothing below reads it: `txn`
+  // is the row on screen either way.
   const [initial] = useState(() =>
     getHandedOffTxn(id ? String(id) : undefined));
   const [txn, setTxn] = useState<Txn | null>(initial);
@@ -109,9 +120,9 @@ export default function TxnDetail() {
   // the payee's whole story — same payload the web history page renders
   const hist = useQuery({
     // the history page's default window, so the two share one cache entry
-    queryKey: ["payee-history", initial?.payee, "all"],
-    queryFn: () => client!.billsHistory(initial!.payee, "all"),
-    enabled: !!client && !!initial?.payee,
+    queryKey: ["payee-history", txn?.payee, "all"],
+    queryFn: () => client!.billsHistory(txn!.payee, "all"),
+    enabled: !!client && !!txn?.payee,
   });
   const viewer = useViewer();
   // the demo instance refuses merchant-wide category writes (its login is
@@ -127,7 +138,9 @@ export default function TxnDetail() {
       // a note moves no money: the row is patched, nothing is refetched
       patchRow({ note: n || null });
     },
-    onError: (e) => setErr(errText(e)),
+    // the lower cards' refusals are alerts: `err` prints in the Category
+    // card, which is off screen from down there
+    onError: (e) => Alert.alert("Couldn't save the note", errText(e)),
   });
   // a check counted under Checks asks once whom it paid; the answer is
   // its note, and may file it under the payee's category (web: the row's
@@ -136,14 +149,57 @@ export default function TxnDetail() {
   const payee = useMutation({
     mutationFn: (p: string) => client!.checkPayee(txn!.id, p),
     onSuccess: (r) => {
-      setTxn((x) => (x ? { ...x, note: r.note, needs_payee: false } : x));
-      patchRow({ note: r.note, needs_payee: false });
+      const saved = { note: r.note, needs_payee: false,
+                      ...(r.category ? { category: r.category } : {}) };
+      setTxn((x) => (x ? { ...x, ...saved } : x));
+      patchRow(saved);
       setPayeeDraft("");
-      // a category may have moved, and with it the figures
-      qc.invalidateQueries({ queryKey: ["txns"] });
-      qc.invalidateQueries({ queryKey: ["today"] });
+      invalidateLedgers();
+      if (!r.category) return;
+      // filed under the payee's category: the row is read back for what
+      // goes with it, and the spend moves as a hand change moves it
+      qc.invalidateQueries({ queryKey: ["report"] });
+      qc.invalidateQueries({ queryKey: ["lens"] });
+      void adoptServerRow().catch(() => {});
     },
     onError: (e) => setErr(errText(e)),
+  });
+  // The payee question answered (web: the row's detail). The server
+  // judges the charge again under its lock: its answer goes onto the row,
+  // and the lists and figures refetch, since the charge has moved
+  // merchants and its category may have followed. A charge that changed
+  // since this screen read it comes back 409 with what it is now, which
+  // is shown with the server's sentence.
+  const [payeeChanging, setPayeeChanging] = useState(false);
+  const payeeAnswer = useMutation({
+    mutationFn: (v: PayeeVerdict) =>
+      client!.payeeAnswer(txn!.id, v, txn!.payee_check!.fp!),
+    onSuccess: (r) => {
+      setTxn((x) => (x ? { ...x, payee_check: r.payee_check,
+                           payee: r.payee ?? x.payee } : x));
+      patchRow({ payee_check: r.payee_check });
+      setPayeeChanging(false);
+      setErr(null);
+      qc.invalidateQueries({ queryKey: ["transactions"] });
+      qc.invalidateQueries({ queryKey: ["today"] });
+      qc.invalidateQueries({ queryKey: ["alerts"] });
+      // the category may have followed the payee: the row is read back for
+      // it, and the spend moves as a hand change moves it
+      qc.invalidateQueries({ queryKey: ["report"] });
+      qc.invalidateQueries({ queryKey: ["lens"] });
+      void adoptServerRow().catch(() => {});
+    },
+    onError: (e) => {
+      const refused = e instanceof ApiError
+        ? payeeConflict(e.status, e.body) : null;
+      if (!refused) { setErr(errText(e)); return; }
+      setTxn((x) => (x ? { ...x, payee_check: refused.check } : x));
+      patchRow({ payee_check: refused.check });
+      setPayeeChanging(false);
+      setErr(refused.text);
+      qc.invalidateQueries({ queryKey: ["transactions"] });
+      qc.invalidateQueries({ queryKey: ["today"] });
+    },
   });
   const biz = useMutation({
     mutationFn: (on: boolean) => client!.bizFlag(txn!.id, on),
@@ -155,11 +211,14 @@ export default function TxnDetail() {
       invalidateLedgers();
       qc.invalidateQueries({ queryKey: ["business"] });
     },
-    onError: (e) => setErr(errText(e)),
+    onError: (e) => Alert.alert("Couldn't change the business flag",
+                                errText(e)),
   });
   // the receipt writes (upload, parse, remove) are refused to viewers and
   // on the demo; match and unmatch stay open there
   const mayWriteReceipts = !viewer && !demo;
+  // so are the business assignments (an entity, an equity movement)
+  const mayAssign = !viewer && !demo;
   const waiting = useWaitingReceipts();
   // a parse whose worker died stays 'parsing'; past the server's reclaim
   // window the poll stops and a retry is offered
@@ -169,9 +228,9 @@ export default function TxnDetail() {
   // instance with no vision model never changes, and a stalled parse will
   // not finish on its own.
   const receipts = useQuery({
-    queryKey: ["receipts", initial?.id],
-    queryFn: () => client!.receipts(initial!.id),
-    enabled: !!client && !!initial?.id,
+    queryKey: ["receipts", txn?.id],
+    queryFn: () => client!.receipts(txn!.id),
+    enabled: !!client && !!txn?.id,
     refetchInterval: (query) =>
       waiting.data?.ai_available !== false
       && query.state.data?.receipts.some(
@@ -187,31 +246,21 @@ export default function TxnDetail() {
     const t = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(t);
   }, [parsingNow]);
-  const upload = useMutation({
-    // a file past the server's cap is refused here, in the cap's words,
-    // rather than sent whole to be refused (onSettled still discards it)
-    mutationFn: async ({ uri, kind, name, type, size }: {
-      uri: string; kind: "receipt" | "check";
-      name?: string; type?: string; size?: number;
-    }) => {
-      const big = receiptTooLarge(size);
-      if (big) throw new Error(big);
-      return client!.receiptUpload(txn!.id, uri, kind, name, type);
-    },
-    onSuccess: () => { receipts.refetch(); invalidateLedgers(); },
-    onError: (e) => setErr(errText(e)),
-    // the picker's copy (a check carries the full account number) does
-    // not stay in the cache once it has been sent or refused
-    onSettled: (_d, _e, v) => { void discardPicked(v.uri); },
+  // told by the hook, not the tap: a refusal is said even when this screen
+  // was left meanwhile
+  const upload = useAttachReceipt((e) => {
+    if (!alreadyTold(e)) Alert.alert("Couldn't attach it", errText(e));
   });
+  const attach = (p: Picked & { kind: "receipt" | "check" }) =>
+    upload.mutate({ ...p, txnId: txn!.id });
   const delReceipt = useMutation({
     mutationFn: (id: string) => client!.receiptDelete(id),
     // the server has already dropped it; the row leaves the list now
     // instead of after the refetch
     onSuccess: (_d, rid) => removeFromList<{ receipts: { id: string }[] },
                                            { id: string }>(
-      qc, ["receipts", initial?.id], "receipts", (r) => r.id === rid),
-    onError: (e) => setErr(errText(e)),
+      qc, ["receipts", txn?.id], "receipts", (r) => r.id === rid),
+    onError: (e) => Alert.alert("Couldn't remove the receipt", errText(e)),
   });
   // receipts snapped before a charge arrived: offered here for a hand match
   // (the matcher could not decide, or nothing was read off the receipt),
@@ -234,10 +283,7 @@ export default function TxnDetail() {
     const fn = fromCamera
       ? ImagePicker.launchCameraAsync
       : ImagePicker.launchImageLibraryAsync;
-    if (fromCamera) {
-      const perm = await ImagePicker.requestCameraPermissionsAsync();
-      if (!perm.granted) return;
-    }
+    if (fromCamera && !(await cameraAllowed())) return;
     // Compatible: iOS hands a library HEIC over as a JPEG, a type the
     // server takes; the photo's own type is sent with it either way
     const res = await fn({ mediaTypes: ["images"],
@@ -245,7 +291,7 @@ export default function TxnDetail() {
       preferredAssetRepresentationMode:
         ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible });
     if (!res.canceled && res.assets[0])
-      upload.mutate({ ...pickedImagePart(res.assets[0], Platform.OS, kind),
+      attach({ ...pickedImagePart(res.assets[0], Platform.OS, kind),
                       kind, size: res.assets[0].fileSize });
   };
   // emailed receipts are PDFs — the server and the web client take them
@@ -258,14 +304,14 @@ export default function TxnDetail() {
     const res = await DocumentPicker.getDocumentAsync({
       type: "application/pdf", copyToCacheDirectory: true });
     if (!res.canceled && res.assets[0])
-      upload.mutate({ uri: res.assets[0].uri, kind,
+      attach({ uri: res.assets[0].uri, kind,
                       name: res.assets[0].name || `${kind}.pdf`,
                       type: "application/pdf", size: res.assets[0].size });
   };
   const parse = useMutation({
     mutationFn: (id: string) => client!.receiptParse(id),
     onSuccess: () => receipts.refetch(),
-    onError: (e) => setErr(errText(e)),
+    onError: (e) => Alert.alert("Couldn't read the receipt", errText(e)),
   });
   const viewImage = async (id: string, mime: string, optimized: boolean) => {
     const ext = mime.includes("pdf") ? "pdf"
@@ -276,13 +322,13 @@ export default function TxnDetail() {
         + (optimized ? "?variant=optimized" : ""),
         `receipt-${id.slice(0, 8)}.${ext}`);
     } catch (e) {
-      setErr(errText(e));
+      Alert.alert("Couldn't open the receipt", errText(e));
     }
   };
   const entities = useQuery({
     queryKey: ["business-summary"],
     queryFn: () => client!.businessSummary(),
-    enabled: !!client && !!txn?.biz_flag,
+    enabled: !!client && mayAssign && !!txn?.biz_flag,
   });
   const [assigned, setAssigned] = useState<string | null | undefined>();
   const assign = useMutation({
@@ -292,13 +338,19 @@ export default function TxnDetail() {
       setAssigned(entityId);
       qc.invalidateQueries({ queryKey: ["business"] });
     },
-    onError: (e) => setErr(errText(e)),
+    onError: (e) => Alert.alert("Couldn't assign it", errText(e)),
   });
+  // reads this row back without undoing a write that landed meanwhile
+  // (adoptServerRow); every landed write passes patchRow, which says so
+  const [rowReads] = useState(readBehindWrites);
+  // the category picks still on their way (setCat)
+  const [catWrites] = useState(writesInOrder<string | undefined>);
   // the same row sits in every cached ledger page (each filter set is
   // its own ["transactions", params] entry) and in Today's recent pane;
   // flip it everywhere at once so the list behind this screen already
   // shows the change when the user goes back
   const patchRow = (partial: Partial<Txn>) => {
+    rowReads.wrote();
     const id = txn!.id;
     const flip = (rows: Txn[]) =>
       rows.map((r) => r.id === id ? { ...r, ...partial } : r);
@@ -359,19 +411,26 @@ export default function TxnDetail() {
     // the one-row door, as the web reads it: it finds a removed or backup
     // account's row and answers a settled hold with its posted row. A 404
     // (no such row, or a server older than the door) falls back to the
-    // row's own day listing
-    const fresh = await client!.txn(txn!.id).catch((e) => {
-      if (e instanceof ApiError && e.status === 404)
-        return client!.txnById(txn!.id, txn!.date);
-      throw e;
-    });
+    // row's own day listing. It is asked again when another write (a note,
+    // a flag, a split) landed while the answer was on its way: that answer
+    // would put the old value back
+    const fresh = await rowReads.read(() =>
+      client!.txn(txn!.id).catch((e) => {
+        if (e instanceof ApiError && e.status === 404)
+          return client!.txnById(txn!.id, txn!.date);
+        throw e;
+      }));
     // found nowhere: leave what is on screen rather than replace it with
-    // a guess — the write itself landed either way
+    // a guess — the write itself landed either way. A later read-back
+    // answers for this one the same way
     if (!fresh) return;
     setTxn(fresh);
     patchRow(fresh);
   };
   const setCat = useMutation({
+    // one at a time, in the order picked: sent together, the server could
+    // take the later pick first and keep the earlier one
+    scope: { id: `txn-category-${txn?.id}` },
     // the sentinel→empty-string mapping lives in pure.ts so the wire
     // call and the local echo can never disagree
     mutationFn: ({ category, scope }:
@@ -383,22 +442,32 @@ export default function TxnDetail() {
     // is showing until the server's own answer arrives, exactly as the
     // web row does while its refetch is in flight.
     onMutate: (v) => {
-      const before = txn;
+      const write = catWrites.begin(txn?.category);
       setPicking(false);
       if (!isCategoryReset(categoryForServer(v.category)))
         setTxn((x) => (x ? { ...x,
           category: categoryForServer(v.category) } : x));
-      return { before };
+      return { write };
     },
-    onSuccess: (_d, v) => {
-      if (isCategoryReset(categoryForServer(v.category))) {
+    onSuccess: (_d, v, ctx) => {
+      const reset = isCategoryReset(categoryForServer(v.category));
+      // a later pick is on screen and on its way: its answer settles the
+      // row, this one only the lists behind it
+      // (what a reset left is the server's to say: undefined)
+      const latest = catWrites.landed(ctx.write, reset
+        ? undefined : categoryForServer(v.category));
+      if (reset) {
         invalidateLedgers();
+        if (!latest) return;
         // the write landed — say so, since a failed read-back leaves the
         // old category on screen and would otherwise read as a dead tap
         void adoptServerRow().catch((e) =>
           setErr(`Reset saved — couldn't refresh this screen: ${errText(e)}`));
         return;
       }
+      if (latest)
+        setTxn((x) => (x ? { ...x,
+          category: categoryForServer(v.category) } : x));
       patchRow({ category: categoryForServer(v.category) });
       // the category decides whether the row can be split (and so does
       // the account type and the bank's detail, which only the server
@@ -406,7 +475,7 @@ export default function TxnDetail() {
       // this screen opened with. If the read-back fails, the category on
       // screen is already right and the split door still refuses a
       // non-spending row itself.
-      void adoptServerRow().catch(() => {});
+      if (latest) void adoptServerRow().catch(() => {});
       if (v.scope === "all") {
         // a merchant rule rewrites rows in every month, and the Merchants
         // detail sheet shows the merchant's category and rule (the web
@@ -424,8 +493,14 @@ export default function TxnDetail() {
       qc.invalidateQueries({ queryKey: ["report"] });
       qc.invalidateQueries({ queryKey: ["lens"] });
     },
+    // the category alone goes back: a note or a flag saved while this was
+    // on its way stays, and so does a later pick already on screen
     onError: (e, _v, ctx) => {
-      if (ctx?.before) setTxn(ctx.before);
+      const put = ctx && catWrites.failed(ctx.write);
+      const back = put?.back;
+      if (back !== undefined)
+        setTxn((x) => (x ? { ...x, category: back } : x));
+      else if (put) void adoptServerRow().catch(() => {});
       setErr(errText(e));
     },
   });
@@ -441,10 +516,19 @@ export default function TxnDetail() {
     qc.invalidateQueries({ queryKey: ["report"] });
     qc.invalidateQueries({ queryKey: ["lens"] });
   };
+  // the `check` of the dry run whose drops are shown: "Save anyway" sends
+  // it back, so a change to the lines since is refused, never dropped
+  // unseen. An older server returns none and none is sent.
+  const splitChecked = useRef<string | null>(null);
+  const splitPreview = async (parts: SplitPart[]) => {
+    const pre = await client!.txnSplitPreview(txn!.id, parts);
+    splitChecked.current = pre.check ?? null;
+    return pre;
+  };
   const splitSave = useMutation({
     mutationFn: async (v: { parts: SplitPart[]; anyway: boolean }) => {
       if (!v.anyway) {
-        const pre = await client!.txnSplitPreview(txn!.id, v.parts);
+        const pre = await splitPreview(v.parts);
         // older-server path: stands in for drops — a reply without them
         // came from a server that ignores dry_run and has saved already
         if (!("drops" in pre)) return pre;
@@ -453,7 +537,19 @@ export default function TxnDetail() {
           return null;
         }
       }
-      return client!.txnSplitSet(txn!.id, v.parts);
+      try {
+        return await client!.txnSplitSet(txn!.id, v.parts,
+                                         splitChecked.current);
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status !== 409) throw e;
+        // the lines changed since the dry run: say so in the server's
+        // words and ask it again, so what is shown is what the save drops
+        Alert.alert("Couldn't save the split", errText(e));
+        setSplitDrops(null);
+        const again = await splitPreview(v.parts);
+        if (again.drops && again.drops.length) setSplitDrops(again.drops);
+        return null;
+      }
     },
     onSuccess: (r) => { if (r) { setSplitDrops(null); splitLanded(r.split); } },
     onError: (e) => Alert.alert("Couldn't save the split", errText(e)),
@@ -490,7 +586,7 @@ export default function TxnDetail() {
         ? "Assigned to the business as an owner contribution."
         : "Assigned to the business, reimbursement recorded.");
     },
-    onError: (e) => setErr(errText(e)),
+    onError: (e) => Alert.alert("Couldn't record it", errText(e)),
   });
   const askFlag = () => {
     Alert.alert("Reimbursement", "Expect the whole amount back, or part?",
@@ -519,6 +615,14 @@ export default function TxnDetail() {
       ...(cats.data?.plaid_flow ?? []),
     ])], filter);
   }, [cats.data, filter, splitting]);
+  // the household's own names sit under their own heading (the web's
+  // group), so one that prints like a standard category is told apart
+  // from it; every key stays pickable and writes itself
+  const catGroups = useMemo(() => categoryPickerGroups(catList, [
+    ...(cats.data?.plaid_spend ?? []), ...(cats.data?.plaid_flow ?? []),
+  ]), [catList, cats.data]);
+  const foodFirst = useMemo(() => foodFirstCategories(
+    filter, cats.data?.categories ?? []), [filter, cats.data]);
   // a typed name that spells a flow category is no new custom name for a
   // split part — the server would refuse it just the same
   const flowNames = useMemo(() => new Set(
@@ -551,7 +655,7 @@ export default function TxnDetail() {
   // this. The preview is advisory — owner-only, so a member's write
   // still goes through when it cannot be read.
   const applyAll = async (category: string) => {
-    let flow_rows = 0, skipped_override = 0;
+    let flow_rows = 0, skipped_override = 0, card_payments = 0;
     try {
       // family: false — this row's "All" writes scope "all" on ONE
       // canonical merchant, so the preview counts the same single-
@@ -560,6 +664,7 @@ export default function TxnDetail() {
         txn.payee, categoryForServer(category), { family: false });
       flow_rows = p.flow_rows ?? 0;
       skipped_override = p.skipped_override ?? 0;
+      card_payments = p.card_payments ?? 0;
     } catch {
       // advisory off the demo — but on the demo instance a refusal here
       // IS the write guard, and proceeding would only 403 after it
@@ -568,16 +673,22 @@ export default function TxnDetail() {
         return;
       }
     }
-    if (flow_rows === 0) { setCat.mutate({ category, scope: "all" }); return; }
-    Alert.alert(`All ${txn.payee}`,
-      `${flow_rows} of these row${flow_rows === 1 ? " is" : "s are"} `
-      + "labelled by your bank as a transfer, income or loan payment and "
-      + "WILL move too — your merchant rule outranks that label. They "
-      + "start counting as spending."
-      + (skipped_override
-        ? ` ${skipped_override} row${skipped_override === 1 ? " has"
+    if (flow_rows === 0 && card_payments === 0) {
+      setCat.mutate({ category, scope: "all" });
+      return;
+    }
+    Alert.alert(`All ${txn.payee}`, [
+      flow_rows
+        ? `${flow_rows} of these row${flow_rows === 1 ? " is" : "s are"} `
+          + "labelled by your bank as a transfer, income or loan payment and "
+          + "WILL move too — your merchant rule outranks that label. They "
+          + "start counting as spending."
+        : null,
+      cardPaymentsNote(card_payments),
+      skipped_override
+        ? `${skipped_override} row${skipped_override === 1 ? " has"
             : "s have"} a category you set by hand and will be left alone.`
-        : ""), [
+        : null].filter(Boolean).join(" "), [
       { text: "Yes, recategorize",
         onPress: () => setCat.mutate({ category, scope: "all" }) },
       { text: "Cancel", style: "cancel" },
@@ -592,11 +703,14 @@ export default function TxnDetail() {
       setFilter("");
       return;
     }
+    // said before the choice, for this row whichever scope is picked
+    const card = cardPaymentNote(txn.category_detailed, category);
+    const said = card ? `${card}\n\n` : "";
     // the demo refuses the merchant-wide write, so the scope question
     // has one honest answer there — offering "All" would only 403
     if (demo) {
       Alert.alert(catLabel(category),
-        "“Just this one” writes no rule. Merchant-wide recategorize is "
+        said + "“Just this one” writes no rule. Merchant-wide recategorize is "
         + "not available on the demo instance — synthetic data only.", [
         { text: "Just this one",
           onPress: () => setCat.mutate({ category, scope: "one" }) },
@@ -607,7 +721,7 @@ export default function TxnDetail() {
     // "all" teaches the merchant — never applied silently (a generic
     // payee claiming dozens of rows is exactly how that goes wrong)
     Alert.alert(catLabel(category),
-      "“Just this one” writes no rule — it never appears on the "
+      said + "“Just this one” writes no rule — it never appears on the "
       + "Rules page. “All” also teaches this merchant.", [
       { text: "Just this one",
         onPress: () => setCat.mutate({ category, scope: "one" }) },
@@ -631,6 +745,41 @@ export default function TxnDetail() {
                                ? { color: C.mut } : inflow && { color: C.good }]}>
           {money(-txn.amount)}
         </Text>
+        {/* which payee is this: the server's question in the server's
+            names, or the answer a person gave (web: the row's detail,
+            the same words). Two buttons while it is asked or after
+            "Change"; a read-only member reads the lines. */}
+        {txn.payee_check ? (
+          <View style={{ gap: 6, marginVertical: 6 }}>
+            {txn.payee_check.state === "ask" ? (
+              <Text style={{ color: C.warn, fontSize: 14, fontWeight: "600" }}>
+                {PAYEE_QUESTION}
+              </Text>
+            ) : null}
+            <Text style={{ color: C.text, fontSize: 13 }}>
+              {payeeWords(txn.payee_check)}
+              {!viewer && payeeCanChange(txn.payee_check) && !payeeChanging ? (
+                <Text accessibilityRole="button"
+                      style={{ color: C.accent, fontSize: 13 }}
+                      onPress={() => setPayeeChanging(true)}>
+                  {"  "}{PAYEE_CHANGE}
+                </Text>
+              ) : null}
+            </Text>
+            {payeeAnswerable(txn.payee_check, payeeChanging, viewer) ? (
+              <View style={[s.actRow, { flexWrap: "wrap" }]}>
+                {payeeChoices(txn.payee_check).map((c) => (
+                  <Pressable key={c.verdict} accessibilityRole="button"
+                             style={[s.btn, offlineGrey(offline)]}
+                             disabled={payeeAnswer.isPending || offline}
+                             onPress={() => payeeAnswer.mutate(c.verdict)}>
+                    <Text style={s.btnText}>{c.label}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
         <KV k="Date" v={mmddyy(txn.date)} />
         <KV k="Account" v={txn.account || "—"} />
         {/* what the bank knows (the web's row detail): only facts a source
@@ -938,7 +1087,7 @@ export default function TxnDetail() {
           </Pressable>
           )}
         </View>
-        {txn.biz_flag && (entities.data?.entities ?? [])
+        {mayAssign && txn.biz_flag && (entities.data?.entities ?? [])
           .some((e) => e.status === "active") && (
           <View style={{ marginTop: 10 }}>
             <Text style={s.mut}>
@@ -981,6 +1130,9 @@ export default function TxnDetail() {
             )}
           </View>
         )}
+        {/* a viewer reads the note in the first card: every note write is
+            refused to them */}
+        {!viewer && (<>
         <Text style={[s.mut, { marginTop: 10 }]}>Note</Text>
         {/* the demo instance refuses note writes — disabled-in-place, as
             the web NoteEditor does, beats a refusal after typing */}
@@ -1005,6 +1157,7 @@ export default function TxnDetail() {
           )}
         </View>
         {noteDraft !== null && <OfflineNote />}
+        </>)}
         {/* offered only where the row is old enough to be stuck — a hold
             from yesterday is still in flight and dropping it would
             delete a charge that is about to post. Not on the demo: one
@@ -1057,9 +1210,10 @@ export default function TxnDetail() {
                           && unmatchReceipt.mutate(r.id, {
                             onSuccess: () => removeFromList<
                                 { receipts: { id: string }[] }, { id: string }>(
-                              qc, ["receipts", initial?.id], "receipts",
+                              qc, ["receipts", txn.id], "receipts",
                               (x) => x.id === r.id),
-                            onError: (e) => setErr(errText(e)) })}>
+                            onError: (e) => Alert.alert(
+                              "Couldn't unmatch the receipt", errText(e)) })}>
                     not this transaction? unmatch
                   </Text>
                 ) : null}
@@ -1081,7 +1235,7 @@ export default function TxnDetail() {
               <Text style={s.mut}>
                 Parsing… safe to navigate away
                 {me.data?.hosted ? "." : " — queued work shows under "
-                  + "Settings → System health."}
+                  + "Settings → Advanced → System health."}
               </Text>
             )}
             {r.status === "failed" && r.error ? (
@@ -1166,8 +1320,9 @@ export default function TxnDetail() {
                 <Text style={{ color: C.mut, fontSize: 12 }}>
                   no AI endpoint to read it —{" "}
                   <Text style={{ color: C.accent }}
-                        onPress={() => router.push("/settings")}>
-                    Settings → AI</Text></Text>
+                        onPress={() => router.push(
+                          "/settings-advanced?card=ai" as never)}>
+                    Settings → Advanced → AI</Text></Text>
               )}
             </View>
           </View>
@@ -1183,7 +1338,8 @@ export default function TxnDetail() {
                            onPress={() => matchWaiting.mutate(
                              { id: w.id, txnId: txn.id },
                              { onSuccess: () => receipts.refetch(),
-                               onError: (e) => setErr(errText(e)) })}>
+                               onError: (e) => Alert.alert(
+                                 "Couldn't match the receipt", errText(e)) })}>
                   <Text style={[s.btnText, { color: C.text, fontSize: 13 }]}>
                     ＋ {w.merchant ?? "receipt"}
                     {w.total != null ? ` ${money(w.total)}` : ""}
@@ -1343,6 +1499,16 @@ export default function TxnDetail() {
                 </Text>
               </Pressable>
               )}
+              {/* typed text that means food lists Food and Drink first,
+                  above Create: a new "Groceries" would take the purchase
+                  out of the Food budget (foodFirstCategories) */}
+              {foodFirst.map((c) => (
+                <Pressable accessibilityRole="button" key={`first ${c}`}
+                           style={s.catRow} onPress={() => chooseCategory(c)}>
+                  <Text style={{ color: C.text, fontSize: 15 }}>
+                    {catLabel(c)}</Text>
+                </Pressable>
+              ))}
               {filter.trim().length > 1
                 && !(splitting && flowNames.has(
                   filter.trim().replace(/\s+/g, "_").toUpperCase()))
@@ -1355,7 +1521,16 @@ export default function TxnDetail() {
                   </Text>
                 </Pressable>
               )}
-              {catList.map((c) => (
+              {[...catGroups.standard.filter((c) => !foodFirst.includes(c)),
+                ...(catGroups.own.some((c) => !foodFirst.includes(c))
+                  ? [null] : []),
+                ...catGroups.own.filter((c) => !foodFirst.includes(c)),
+              ].map((c) => c === null ? (
+                <Text key=" own" accessibilityRole="header"
+                      style={[s.catRow, { color: C.mut, fontSize: 12,
+                                          fontWeight: "700" }]}>
+                  {OWN_CATEGORIES}</Text>
+              ) : (
                 <Pressable accessibilityRole="button" key={c} style={s.catRow}
                            onPress={() => chooseCategory(c)}>
                   {/* the row's category arrives in DISPLAY form (spaces),

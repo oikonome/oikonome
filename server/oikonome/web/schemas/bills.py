@@ -65,6 +65,13 @@ class BillProposal(Shape):
     cadence_text: str | None = None
     """the offer's cadence in words ("every 2 weeks"), "varies month to
     month" for an envelope, null where the offer has no cadence"""
+    everyday_shopping: bool = False
+    """an envelope offered for a shop the household buys everyday things
+    at (bills.everyday_shopping_offer): "Approve all" leaves it for the
+    person to decide, one at a time"""
+    everyday_text: str | None = None
+    """the words beside such an offer ("Everyday shopping — usually not a
+    bill"), else null"""
     upcoming_due: str | None = None
     """when the next charge is expected, never a day already past: the
     finder's next_due rolled forward by the cadence (bills.offer_upcoming_due);
@@ -495,8 +502,16 @@ class ApproveNote(Shape):
 class ProposalsApproveAll(Shape):
     """POST /api/bills/proposals/approve-all: `pids` are the offers the
     client showed; only those still listed are approved. Left out (an
-    older client), every listed offer is approved."""
+    older client), every listed offer is considered."""
     pids: list[str] | None = None
+    include_everyday: bool | None = None
+    """true approves the everyday-shopping offers among them too; left
+    out (every client today), those are skipped and named in `left_out`"""
+    reads_left_out: bool | None = None
+    """true from a client that reads `left_out`. Left out (an older
+    client), each skipped offer is also listed in `failed`, still
+    pending, so a client that keeps only the failed offers on screen
+    keeps it"""
 
 
 class ProposalsApproved(Shape):
@@ -505,6 +520,10 @@ class ProposalsApproved(Shape):
     payees: list[str]
     failed: list[ApproveFailure]
     notes: list[ApproveNote]
+    left_out: list[str] = []
+    """the offers the bulk approve skipped because they are everyday
+    shopping (BillProposal.everyday_shopping): still pending, for the
+    person to decide one by one"""
 
 
 class CompanionInput(Shape):
@@ -595,10 +614,27 @@ class IncomePayerSaved(Shape):
     """The word now stored; null when the rules decide."""
 
 
+class BillHintShown(Shape):
+    """The finding a pill showed when it was dismissed: `health` and
+    `action` (the row's `suggestion.action`) for a health pill; `kind`,
+    `cadence`, `by_month_day` and `amount` (the row's `fit`) for a fit
+    hint."""
+    health: str | None = None
+    action: str | None = None
+    kind: str | None = None
+    cadence: str | None = None
+    by_month_day: list[int] | None = None
+    amount: float | None = None
+
+
 class BillHint(Shape):
     payee: str
     action: Literal["dismiss", "restore"] = "dismiss"
     target: Literal["fit", "health"] = "fit"
+    shown: BillHintShown | None = None
+    """What the dismissed pill showed. The dismissal keeps it, so a
+    finding that changed since the list was read is shown again. Without
+    it the finding is read at the press."""
 
 
 class BillHinted(Shape):
@@ -621,6 +657,9 @@ class MerchantCategoryPreviewed(Shape):
     count: int
     variants: list[str]
     flow_rows: int
+    # rows the write moves that are payments on a credit card: they take the
+    # category and never count as spending, so they are not in `flow_rows`
+    card_payments: int
     skipped_override: int
 
 

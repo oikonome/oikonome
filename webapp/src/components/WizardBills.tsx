@@ -5,8 +5,10 @@ import { api, errText, mmdd, money as money$, proposalSuperseded, toast,
          type BillsData, type Proposal, type ProposalAdjust, type SetupMode }
   from "../api/client";
 import { cadenceChoices } from "../cadence";
-import { TWICE_A_MONTH, cadencePick, withSeveralDays } from "../monthdays";
-import { approveAllWords, parseMoneyDraft, scanAlreadyRunning,
+import { SETUP_CHOICE_TITLES } from "../checklist";
+import { TWICE_A_MONTH, cadencePick, keptDay, withSeveralDays } from "../monthdays";
+import { approveAllLeftWords, bulkApprovable, parseMoneyDraft,
+         scanAlreadyRunning,
          SCAN_RUNNING_RETRY_MS } from "../moneymath";
 import { fieldProps } from "./Field";
 import { FailedLine } from "./Loaded";
@@ -39,6 +41,16 @@ export function nextDueISO(day: number, today = new Date()): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
+/** What the hand-entry form sends for a due day: the next date it falls on
+ *  and, for a monthly cadence, the day itself. The date alone would lose it:
+ *  the 31st asked for in February is dated the 28th, and the server would
+ *  read the bill as due on the 28th of every month. */
+export function dueDayFields(cadence: string, day: number, today = new Date()):
+    { next_due: string; by_month_day?: number[] } {
+  return { next_due: nextDueISO(day, today),
+           ...(cadence.startsWith("MONTHLY:") ? { by_month_day: [day] } : {}) };
+}
+
 /** A proposal's cadence in the editor's FREQ:interval form, or null when
  *  it has none to edit (an envelope pools by month, it has no cycle). */
 const cadenceOf = (p: Proposal) =>
@@ -57,12 +69,12 @@ function refetchBills(qc: QueryClient) {
 
 export const SETUP_CHOICES: { mode: SetupMode; title: string;
                               caption: string; pick?: string }[] = [
-  { mode: "auto", title: "Find them for me, I'll adjust",
+  { mode: "auto", title: SETUP_CHOICE_TITLES.auto,
     pick: "RECOMMENDED",
     caption: "The finder proposes every bill and paycheck it can prove from "
       + "your ledger and pre-fills the budget from real months. Nothing "
       + "counts until you approve it; edit or dismiss anything." },
-  { mode: "manual", title: "I'll enter them myself",
+  { mode: "manual", title: SETUP_CHOICE_TITLES.manual,
     caption: "Start with an empty bills list and blank budgets. Detection "
       + "stays available later from Bills → \"Find bills & income\" and "
       + "still never adds a bill without your approval." },
@@ -75,7 +87,7 @@ export function SetupQuestion({ mode, onPick, busy }: {
 }) {
   return (
     <div className="wiz-choice two" role="radiogroup"
-         aria-label="How do you want to set up bills and budgets">
+         aria-label="How do you want to set up bills and paychecks">
       {SETUP_CHOICES.map((c) => (
         <button key={c.mode} type="button" role="radio"
                 aria-checked={mode === c.mode} disabled={busy}
@@ -136,7 +148,7 @@ function AdjustForm({ p, cadences, busy, refused, onCancel, onSave }: {
     if (cad && cad !== cad0) a.cadence = cad;
     // leaving the offer's two days for one is the explicit ask to drop one
     if (cad0 === TWICE_A_MONTH && cad === "MONTHLY:1")
-      a.by_month_day = [day ?? day0 ?? 1];
+      a.by_month_day = [keptDay(p.by_month_day, p.next_due, day)];
     if (withDay && day !== null && day !== day0) a.due_day = day;
     setErr(null); setErrOn(null);
     onSave(a);
@@ -242,7 +254,7 @@ export function AutoBillsPane({ scan = 0 }: { scan?: number }) {
   const approveAll = useMutation({
     mutationFn: api.billsApproveAll,
     onSuccess: (r) => {
-      toast(approveAllWords(r));
+      toast(approveAllLeftWords(r));
       setAdjusting(null);
       refetchBills(qc);
       qc.invalidateQueries({ queryKey: ["settings"] });
@@ -284,14 +296,16 @@ export function AutoBillsPane({ scan = 0 }: { scan?: number }) {
       {detect.isPending && (
         <p className="mut" style={{ marginTop: 0 }}>
           ⟳ scanning for bills &amp; income…</p>)}
-      {proposals.length > 1 && (
+      {/* the count leaves out everyday-shopping offers: the server
+          leaves them out of the approve too (bulkApprovable) */}
+      {proposals.length > 1 && bulkApprovable(proposals).length > 0 && (
         <div style={{ display: "flex", justifyContent: "flex-end",
                       marginBottom: ".4rem" }}>
           <button className="pri" disabled={approveAll.isPending || act.isPending}
                   onClick={() => approveAll.mutate(
                     proposals.map((p) => p.id))}>
             {approveAll.isPending ? "approving…"
-              : `Approve all ${proposals.length}`}</button>
+              : `Approve all ${bulkApprovable(proposals).length}`}</button>
         </div>
       )}
       <div className="wiz-rows">
@@ -310,6 +324,11 @@ export function AutoBillsPane({ scan = 0 }: { scan?: number }) {
                   <span className="mut"> — a fee of {p.bill_payee}</span>) : null}
                 {p.kind === "merchant" && p.bill_payee ? (
                   <span className="mut"> — add to bill “{p.bill_payee}”</span>) : null}
+                {/* the server's words for a store the household shops
+                    at; "Approve all" leaves it for the person */}
+                {p.everyday_text && <><br />
+                  <small style={{ color: "var(--amber)" }}>
+                    {p.everyday_text}</small></>}
                 <br />
                 <small className="mut">{proposalLine(p)}
                   {adjusting === p.id && <> — <span style={{
@@ -409,7 +428,7 @@ function BillAddForm() {
       if (!name.trim()) throw new Error("Give it a name first.");
       if (v === null || v <= 0) throw new Error("The amount must be above $0.");
       return api.billsSave({ payee: name.trim(), amount: v, cadence: cad,
-                             next_due: nextDueISO(day), income });
+                             ...dueDayFields(cad, day), income });
     },
     onSuccess: (r, income) => {
       toast(`${income ? "Paycheck" : "Bill"} added: ${r.payee}`);

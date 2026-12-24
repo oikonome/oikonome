@@ -18,6 +18,7 @@ import unittest
 import httpx
 
 from oikonome.sync import base as sync_base
+from oikonome.sync import simplefin
 from oikonome.web import setup
 
 from .util import make_db, write_config
@@ -299,6 +300,30 @@ class BankReturnsWithANewToken(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "twice"):
             setup.reconnect_bank(self.conn, donor,
                                  transport=_Bridge([ORG_A]).transport())
+        self.assertEqual(self._status(donor)["status"], "archived")
+
+    def test_a_bank_disconnected_alone_then_taken_over_is_replaced(self):
+        """Whatever it was disconnected for: it is neither brought back
+        nor said to have been deleted."""
+        from oikonome.sync import adopt
+        self._connect(_Bridge([ORG_A, ORG_B]))
+        donor = self._child(ORG_A)
+        for reason in (None, setup.ACCOUNT_PURGED):
+            with self.subTest(reason=reason):
+                sync_base.disconnect_item(self.conn, donor)
+                self.conn.execute(
+                    "UPDATE items SET archived_reason=%s, raw=raw || "
+                    "'{\"still_sent\": true}' WHERE id=%s", (reason, donor))
+                adopt._retire_donors(self.conn, {donor})
+                with self.assertRaisesRegex(ValueError, "twice"):
+                    setup.reconnect_bank(self.conn, donor,
+                                         transport=_Bridge([ORG_A])
+                                         .transport())
+        # its accounts now belong to the new link
+        self.conn.execute("DELETE FROM accounts WHERE item_id=%s", (donor,))
+        self.assertEqual(simplefin.kept_out_banks(self.conn), [])
+        self._connect(_Bridge([ORG_A, ORG_B]))
+        self.assertEqual(simplefin.kept_out_banks(self.conn), [])
         self.assertEqual(self._status(donor)["status"], "archived")
 
     def test_a_bank_a_new_link_took_over_is_not_reconnected(self):

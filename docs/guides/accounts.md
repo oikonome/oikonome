@@ -6,8 +6,8 @@ fix (↗) action on Plaid connections — and two collapsed sections at the
 bottom: **Hidden** for accounts you chose to set aside and **Archived**
 for closed ones. Each institution shows its own mark beside its name —
 the bank's logo when the provider supplied one at link time, otherwise a
-monogram in the bank's brand colour. **Show merchant logos** under
-Settings → Merchants turns these off along with the ledger's. The total
+monogram in the bank's brand colour. **Show store logos** under
+Settings → App & display turns these off along with the ledger's. The total
 at the top is **Financial accounts**, the same figure as on the Net Worth
 page; loans are listed under it as owed rather than taken off it.
 Where a section's printed total is not what the headline counts from it,
@@ -150,12 +150,22 @@ row can carry one extra line of context beside it:
   still warn that its fix may not go through yet.) Either
   way, an outage is never offered a "fix" button, because
   re-authenticating cannot repair a bank that is not answering, and it
-  clears on the bank's side on its own.
+  clears on the bank's side on its own. A SimpleFIN, MX or Coinbase
+  connection that does not answer is amber too; after three days without
+  a good sync it turns red.
 - **Red** — broken (expired login, revoked consent). On a Plaid
   connection a **fix ↗** button re-authenticates the existing
   connection; your accounts and history stay attached. Other broken
-  connections are repaired from the connect section instead — e.g.
-  pasting a fresh SimpleFIN token or using the provider's manage flow.
+  connections have no fix button; their row says what brings them back
+  instead, and so does one restored from an export. For **MX**, open MX
+  Connect under Settings → Advanced → Data sources & keys → MX, choose
+  the bank, sign in again, then press **Sync now**. The bank keeps
+  needing attention until MX says it is connected, and the days it was
+  down are filled in once MX has read the bank again. If **Sync now**
+  says MX refused the saved API key, save working keys there first. For **SimpleFIN**, create a new setup token at
+  bridge.simplefin.org and paste it in the same place. For **Coinbase**,
+  create a new API key and link it again under the same label with
+  `POST /api/accounts/coinbase/link`; no screen does this.
   You get an email when a connection breaks and another when it
   recovers. A **sign-in expired** or **needs attention** row can carry
   the same bank-side-trouble note as extra context — it means the fix
@@ -165,7 +175,7 @@ row can carry one extra line of context beside it:
 - A connection the bank feed removed stops needing attention once you
   have linked that bank again: it is no longer counted in the
   **needs attention** figure (here, in the header and on the phone, all
-  one count from the server), and Settings → Connections lists it once as
+  one count from the server), and Settings → Banks & data lists it once as
   **removed by the bank feed on 11/02/26 — replaced** beside a
   **forget** button, which stops listing it and keeps its history.
 - Script-fed items get the same dot: green means a successful push
@@ -182,8 +192,9 @@ row can carry one extra line of context beside it:
   asks the bank for these at link time by default, so this normally
   turns up only on connections made before that — or where the bank
   declined. An operator who would rather not pay their aggregator for
-  them sets `OIKONOME_PLAID_PRODUCTS_EXTRA=none`: then nothing is
-  asked for and nothing is pulled, and the note stays put. The same
+  them sets `OIKONOME_PLAID_PRODUCTS_EXTRA=none` (or `off`): then nothing is
+  asked for and nothing is pulled, and the note does not
+  appear. The same
   word also stops the other billed calls — the nightly cross-check
   against Plaid's recurring streams and enriching imported history —
   so nothing beyond transactions is billed. (Leaving the
@@ -240,6 +251,13 @@ pill (or, when Plaid itself dropped the connection or the subscription
 ended, a pill naming that cause), and the daily email carries a one-line notice until you relink. Reconnecting is one
 click — **reconnect ↗** starts a fresh link (the old connection no
 longer exists, so there is nothing to "fix").
+
+A reconnected bank sends its past charges again. The ones your history
+already holds stay one row each, and what the bank later corrects or takes
+back is applied to that row; what you set by hand stays. When the bank
+changes an older charge that nothing in your history matches, nothing is
+altered and the bank's row says how many changes were not applied, for 30
+days.
 
 The window is configurable (`OIKONOME_PLAID_REAP_DAYS`; `0` disables
 it). With `0`, a disconnect you asked for whose removal at Plaid failed
@@ -300,7 +318,8 @@ the web, tap the row on the phone) and the link line there says who it
 is linked with and whether it serves or backs up, with **make primary**
 (prefer this source) and **unlink** (separate them — each counts on its
 own again, so a shared balance shows twice until you hide or remove
-one). The **Linked sources** card at the top of the page is status, not
+one). Restoring an older backup does not link them again while both
+are still on the connections they had then. The **Linked sources** card at the top of the page is status, not
 a control: once you have read it, **dismiss** puts it away. It comes
 back by itself when there is something to decide — a new pair that looks
 like the same account, or a linked source that went down.
@@ -397,7 +416,8 @@ future rename the bank makes. Transaction search finds the account by
 **either** name (see the Transactions guide). A full card or account
 number typed into the name is cut to its last four digits before it is
 stored, the same rule imports follow, and the field then shows the
-name as saved.
+name as saved. A number inside the bank's own name for the account is
+cut the same way; a date or a year in it stays.
 
 ## Removing an account
 
@@ -421,7 +441,9 @@ depend on whether the account still has a live bank connection:
   collapsed **Hidden (N)** section (same as **hide account** above).
 - **Delete account and its transactions** — hard-delete for manual or
   already-disconnected accounts only (a live Plaid Item would recreate
-  the account on the next sync).
+  the account on the next sync). An account a script feeds comes back on
+  the script's next run, without your changes: stop the script or revoke
+  its token first, or hide the account instead.
 
 **Rows a bank feed relies on are kept.** When a bank feed found a charge
 you had already imported from a file, it set its own copy aside and will
@@ -464,7 +486,15 @@ revives it. How it comes back depends on the provider:
   with **reconnect** in its account editor, like MX. A bank you removed
   at the bridge itself must be added there again first; one the bridge
   no longer carries stays disconnected, and a bank whose history you
-  deleted stays deleted.
+  deleted stays deleted, also when the bridge starts to spell the bank's
+  name differently. To start one over, remove it at the bridge and add it
+  there again: it comes back as a new bank with the next sync. While
+  SimpleFIN still sends a bank you deleted, **Settings → Banks & data**,
+  under Manage accounts (on the phone, Accounts), says so to the owner in one line, with
+  **Add it back**: the next sync brings it in as a new connection.
+  If the same bank is also connected another way, or could be under another
+  name, the line says so and asks once more, because its balances would then
+  count twice.
 - **Plaid** (and other linked providers) — link the bank again from the
   connect section; a released connection no longer exists to revive.
 
@@ -481,4 +511,7 @@ revives it. How it comes back depends on the provider:
 - An account with no current balance is treated as closed and moves to
   the collapsed **Archived (N)** section — hidden from daily surfaces,
   history kept. It carries a **closed** pill when its connection still
-  exists and **archived** when it does not.
+  exists and **archived** when it does not. An account MX reports as
+  closed is filed this way, whatever balance MX still sends for it. A
+  closed card or loan is the exception: what is still owed on it keeps
+  counting as debt.

@@ -27,7 +27,7 @@ class RowWordsTests(unittest.TestCase):
     def test_every_status_carries_its_words_and_tone(self):
         cases = [
             (_row(620, 400, 600), "over by $20", "neg"),
-            (_row(470, 400, 600), "$70 over pace so far", "neg"),
+            (_row(470, 400, 600), "$70 over plan so far", "neg"),
             (_row(310, 400, 600), "$290 left", "pos"),
             (_row(700, 900, 1300, judged=False, label="Bills",
                   pending=150), "$150 awaiting · $450 still due", "mut"),
@@ -76,11 +76,12 @@ class ExcessIsThePlansTests(unittest.TestCase):
                                     today=TODAY)
         for got in (rows, lens["plan_rows"]):
             ex = next(r for r in got if r["label"] == "Excess cash")
-            self.assertIn("planned excess", ex["caption"])
+            self.assertIn("a month your plan doesn't assign",
+                          ex["caption"])
             self.assertTrue(ex["caption"].startswith(
                 f"${round(ex['budget']):,}"))
         _s, plain, html = report.build(d)
-        self.assertIn("planned excess", html)
+        self.assertIn("</b> spare</span>", html)
         self.assertNotIn("excess stays in checking", html)
 
 
@@ -97,27 +98,30 @@ class ExcessOnAMonthPastItsBudgetTests(unittest.TestCase):
                      budgeted_income_monthly=4000)
         d = report.gather(conn, TODAY)
         self.assertEqual(todayview.plan_excess_words(d),
-                         {"text": "planned excess", "tone": "pos"})
+                         {"text": "spare", "tone": "pos",
+                          "figure": "$3,400", "word": "spare"})
         # past the month's budget, by less than the excess
         add_txn(conn, TODAY, 900.0, "CORNER GROCER",
                 primary="FOOD_AND_DRINK")
         d = report.gather(conn, TODAY)
         self.assertGreater(d["variable_actual"], d["variable_budget_paced"])
         self.assertEqual(todayview.plan_excess_words(d),
-                         {"text": "planned excess", "tone": "pos"})
+                         {"text": "spare", "tone": "pos",
+                          "figure": "$3,400", "word": "spare"})
         rows, _t = todayview.today_map(d)
         ex = next(r for r in rows if r["label"] == "Excess cash")
-        self.assertNotIn("none this month", ex["caption"])
+        self.assertNotIn("used up this month", ex["caption"])
         # ...and by more than all of it
         add_txn(conn, TODAY, 4000.0, "CORNER GROCER",
                 primary="FOOD_AND_DRINK")
         d = report.gather(conn, TODAY)
         self.assertEqual(todayview.plan_excess_words(d),
-                         {"text": "planned excess · none this month",
-                          "tone": "mut"})
+                         {"text": "spare · used up this month",
+                          "tone": "mut", "figure": "$3,400",
+                          "word": "spare · used up this month"})
         rows, _t = todayview.today_map(d)
         ex = next(r for r in rows if r["label"] == "Excess cash")
-        self.assertIn("none this month", ex["caption"])
+        self.assertIn("used up this month", ex["caption"])
 
 
 class NoExcessHasNothingToUseUpTests(unittest.TestCase):
@@ -133,7 +137,8 @@ class NoExcessHasNothingToUseUpTests(unittest.TestCase):
         st = {**base, "plan_surplus": -250.0,
               "plan_legs": {"excess": -250}}
         self.assertEqual(todayview.plan_excess_words(st),
-                         {"text": "planned excess", "tone": "neg"})
+                         {"text": "planned excess", "tone": "neg",
+                          "figure": "$250", "word": "short"})
 
 
 class CashSentenceTests(unittest.TestCase):
@@ -198,8 +203,10 @@ class ClientsPrintTests(unittest.TestCase):
     """The clients carry no sentence of their own and no second figure."""
 
     FILES = ["webapp/src/pages/Today.tsx",
+             "webapp/src/components/TodayCards.tsx",
              "webapp/src/components/MoneyMap.tsx",
              "mobile/src/app/(tabs)/index.tsx",
+             "mobile/src/components/today-cards.tsx",
              "mobile/src/components/money-map.tsx"]
 
     def test_no_client_writes_the_words(self):

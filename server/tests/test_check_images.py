@@ -200,6 +200,36 @@ class CheckCategorizeGuardTests(unittest.TestCase):
         self.assertEqual(row["category_override"], "ENTERTAINMENT")
         self.assertEqual(row["category_primary"], "OTHER")
 
+    def test_an_answer_given_while_the_image_is_read_keeps_its_category(self):
+        """The person says who the check paid while the model is still
+        classifying the payee it read: their answer files the check."""
+        txn = add_txn(self.conn, TODAY, 245.00, "CHECK #1240",
+                      primary="OTHER")
+        rid = receipts.add(self.conn, txn, b"\x89PNG...", "image/png",
+                           kind="check")
+        llm_categorize.upsert_user_rule(self.conn, "BOB LAWN",
+                                        "HOME_IMPROVEMENT")
+        inner = _check_transport()
+
+        def handler(request):
+            if "image_url" not in request.content.decode():
+                self.conn.execute(
+                    "INSERT INTO transaction_notes (txn_id, note) "
+                    "VALUES (%s, %s)",
+                    (txn, llm_categorize.answer_note("BOB LAWN")))
+                self.assertEqual("HOME_IMPROVEMENT",
+                                 llm_categorize.categorize_check_payee(
+                                     self.conn, txn, "BOB LAWN"))
+            return inner.handle_request(request)
+        out = receipts.parse_one(self.conn, rid,
+                                 transport=httpx.MockTransport(handler))
+        self.assertEqual(out["status"], "parsed")
+        llm_categorize.check_classify(self.conn)
+        row = self.conn.execute(
+            "SELECT category_primary FROM transactions WHERE id=%s",
+            (txn,)).fetchone()
+        self.assertEqual(row["category_primary"], "HOME_IMPROVEMENT")
+
     def test_flow_guard_row_untouched(self):
         # importer-assigned flow category (a transfer) must never become
         # counted spend, even with a cached rule for the payee

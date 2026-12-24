@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import { api, errText, type Receipt, type Txn } from "../api/client";
+import { api, errText, money, type Receipt, type Txn } from "../api/client";
 import { patchList, patchQueries, removeFromList } from "../api/cache";
 import { forgetParseStart, parseStalled, rankWaiting, useMatchReceipt,
          useUnmatchReceipt, useWaitingReceipts, waitingMatches }
@@ -165,7 +165,7 @@ export default function ReceiptPanel({ txnId }: { txnId: string }) {
               title="attach this waiting receipt to this transaction"
               onClick={() => match.mutate({ id: w.id, txnId })}>
               ＋ {w.merchant ?? "receipt"}
-              {w.total != null && ` $${w.total.toFixed(2)}`}
+              {w.total != null && ` ${money(w.total, true)}`}
               {w.date && ` · ${fmtDate(w.date)}`}</button>
           ))}
           {more && offered.length === 0 && (
@@ -234,7 +234,7 @@ export default function ReceiptPanel({ txnId }: { txnId: string }) {
                 } })}>unmatch</button>)}
           {r.parsed?.merchant && <span className="mut">
             {" "}{r.parsed.merchant}{r.parsed.total != null &&
-              ` · $${r.parsed.total}`}</span>}
+              ` · ${money(r.parsed.total, true)}`}</span>}
           {/* the parse needs the instance's vision model: without one the
               server refuses it, so the button would be a dead end — point
               at where one is added instead (the waiting list's rule) */}
@@ -254,7 +254,7 @@ export default function ReceiptPanel({ txnId }: { txnId: string }) {
             && waiting.data && !waiting.data.ai_available && (
             <span className="mut" style={{ marginLeft: 8, fontSize: 12 }}>
               no AI endpoint to read it —{" "}
-              <Link to="/settings/ai">Settings → AI</Link></span>
+              <Link to="/settings/advanced?card=ai">Settings → Advanced → AI</Link></span>
           )}
           {mayWrite && (
           <button style={{ marginLeft: 8, fontSize: 12 }}
@@ -278,7 +278,7 @@ export default function ReceiptPanel({ txnId }: { txnId: string }) {
                 line items will be here when you come back.
                 {/* System health is the self-hosted instance's own page */}
                 {!me.data?.hosted && " Queued LLM work shows under "
-                  + "Settings → System health."}</div>
+                  + "Settings → Advanced → System health."}</div>
             </div>)}
           {r.kind === "check" && r.status === "parsed" && r.parsed && (
             <div style={{ fontSize: 13, marginTop: ".35rem" }}>

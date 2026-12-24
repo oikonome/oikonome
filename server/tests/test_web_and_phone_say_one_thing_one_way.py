@@ -22,7 +22,8 @@ def _read(rel: str) -> str:
 
 class OneWordingTests(unittest.TestCase):
     def test_the_scaling_line_is_one_sentence(self):
-        want = "Variable budgets auto-scaled from"
+        # the server's sentence, through one rule shared by both clients
+        want = "tightMonthLine(d.variable_scale,"
         self.assertNotIn("Heavy bill month", _read("webapp/src/pages/MonthLens.tsx"))
         self.assertIn(want, _read("webapp/src/pages/MonthLens.tsx"))
         self.assertIn(want, _read("mobile/src/app/month.tsx"))

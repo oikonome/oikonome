@@ -140,7 +140,7 @@ class AMembersEmailSubtitleIsTheirOwn(unittest.TestCase):
     def test_the_settings_list_uses_it_for_everyone_but_the_owner(self):
         src = _SETTINGS.read_text(encoding="utf-8")
         i = src.index("const summary: Record<string")
-        email = src[i:src.index("connections:", i)]
+        email = src[i:src.index("    banks:", i)]
         self.assertIn("owner ?", email)
         self.assertIn("myEmailSubtitle(meQ.data, q.data)", email)
 

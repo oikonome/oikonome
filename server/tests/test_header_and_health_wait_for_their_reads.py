@@ -48,15 +48,19 @@ class HeaderAndHealthWait(unittest.TestCase):
         self.assertIn("{updated && !q.isError && <> · auto-refreshes", web)
         hosted = web[web.index("if (me.data?.hosted) {"):]
         hosted = hosted[:hosted.index("<Navigate")]
-        self.assertIn("if (unlinked.data === undefined)", hosted)
+        self.assertIn("unlinked.data === undefined", hosted)
         self.assertIn('<FailedLine q={unlinked} what="the unlinked records" />',
                       hosted)
+        # the one stored link here is the AI model's alert: an owner lands
+        # on the card that fixes it, as on the phone
+        self.assertIn('viewer ? "/settings" : "/settings/advanced?card=ai"',
+                      web)
         mob = _src(self, _MOB / "app" / "doctor.tsx")
         self.assertIn('<FailedLine q={query} what="the health checks" />', mob)
         self.assertIn("{!query.isError && (", mob)
         hosted = mob[mob.index("if (me.data?.hosted) {"):]
         hosted = hosted[:hosted.index("<Redirect")]
-        self.assertIn("if (unlinked.data === undefined)", hosted)
+        self.assertIn("unlinked.data === undefined", hosted)
         self.assertIn('<FailedLine q={unlinked} what="the unlinked records" />',
                       hosted)
 

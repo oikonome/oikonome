@@ -386,7 +386,7 @@ def _recipients_detail(conn, tenant_id: str, kind: str | None = None,
     if held:
         log.warning("tenant %s: holding scheduled mail for %s — the provider "
                     "reports these addresses as undeliverable; the account "
-                    "owner sees this in Settings → Email",
+                    "owner sees this in Settings → Notifications",
                     tenant_id, ", ".join(held))
     return send_to, raw, opted_out
 
@@ -416,6 +416,19 @@ def _recipients(conn, tenant_id: str, kind: str | None = None) -> list[str]:
                  "longer active", tenant_id)
         return []
     return _recipients_and_raw(conn, tenant_id, kind)[0]
+
+
+def _email_off_by_choice(conn, tenant_id: str, kind: str) -> bool:
+    """Whether this household gets no `kind` mail because every person on
+    it turned the mail off (that box, or all their mail): a choice about
+    email only, so whatever else tells them still goes. An address held as
+    undeliverable is not a choice, and neither is a household that is no
+    longer active or has nobody to mail."""
+    if not _household_active(conn, tenant_id):
+        return False
+    everyone, _ = _recipient_lists(conn, tenant_id, kind, honour_mute=False)
+    _, wanting = _recipient_lists(conn, tenant_id, kind)
+    return bool(everyone) and not wanting
 
 
 PRODUCTS_MAX_AGE_H = 20  # plaid liabilities/holdings refresh ~daily; 20h (not
@@ -601,17 +614,6 @@ def _nudge_sync(conn) -> None:
         log.warning("sync nudge failed: %s", e)
 
 
-def _clear_sync_nudge(conn) -> None:
-    """Drop a pending request. Called once the holder has the lock and is
-    about to pull: anything asked for before that pull begins is answered
-    by the pull itself, and leaving it would make the NEXT sweep pay for a
-    second pass that nobody is waiting for."""
-    try:
-        conn.execute(f"DELETE FROM job_progress WHERE id='{_SYNC_NUDGE}'")
-    except Exception as e:                                   # noqa: BLE001
-        log.warning("sync nudge clear failed: %s", e)
-
-
 def _claim_sync_nudge(conn) -> bool:
     """True when a sync was turned away while this one ran — and the
     request is consumed in the same statement, so two claims can never
@@ -641,6 +643,27 @@ def answer_sync_nudge(conn, tenant_id: str) -> bool:
              "queueing it now", tenant_id)
     _enqueue_tenant_sync(tenant_id)
     return True
+
+
+def ask_running_sync(conn, tenant_id: str) -> None:
+    """Leave the nudge for whoever holds the tenant sync lock — for a sync
+    that has just been turned away by it.
+
+    A holder looks for a request once, right after it lets go, so one that
+    let go between the caller's try and the nudge has already looked.
+    With the lock free nobody is left to answer: the sync is queued here.
+    A lock still held is let go after this moment, and its holder sees the
+    nudge."""
+    _nudge_sync(conn)
+    from .sync_row import SYNC_LOCK_HELD_SQL
+    try:
+        held = conn.execute(
+            f"SELECT {SYNC_LOCK_HELD_SQL} AS held").fetchone()["held"]
+    except Exception as e:                                   # noqa: BLE001
+        log.warning("sync lock check after a nudge failed: %s", e)
+        return
+    if not held:
+        answer_sync_nudge(conn, tenant_id)
 
 
 async def _drop_finished_result(pool, job_id: str) -> bool:
@@ -792,6 +815,47 @@ async def enqueue_job(job: str, *args, job_id: str | None = None) -> bool:
         return False
 
 
+def failover_message(lines: list[str], base: str):
+    """The failover alert: which accounts, and the one thing to do."""
+    from ..notify import mailkit
+    return mailkit.Message(
+        heading="An account source failed over",
+        paragraphs=[mailkit.Bullets(lines),
+                    "Data keeps flowing from the backup source; fix the "
+                    "primary connection on the Accounts page."],
+        action=(("Open Accounts", f"{base}/app/accounts") if base
+                else None),
+        household=True)
+
+
+def savings_message(msgs: list[str]):
+    """The savings-goal milestones of one night."""
+    from ..notify import mailkit
+    return mailkit.Message(heading="Savings goal update",
+                           paragraphs=[mailkit.Bullets(msgs)],
+                           household=True)
+
+
+def collector_message(lines: list[str], base: str, holder: bool):
+    """The quiet-collector alert. The Doctor page is behind a sign-in, so
+    its link goes only on copies for people who hold an account here
+    (`holder`); a recipient without one is told where the details are, in
+    words."""
+    from ..notify import mailkit
+    linked = holder and bool(base)
+    return mailkit.Message(
+        heading=("A data collector has gone quiet" if len(lines) == 1
+                 else "Data collectors have gone quiet"),
+        paragraphs=[
+            "These scripts stopped pushing data:",
+            mailkit.Bullets(lines),
+            "Check the host-side script's timer or journal. You'll be "
+            "emailed again only if it recovers and then goes quiet again"
+            + ("." if linked else " — details on the Doctor page.")],
+        action=(("Open Doctor", f"{base}/app/doctor") if linked else None),
+        household=True)
+
+
 def _alert_failovers(conn, tenant_id: str) -> None:
     """A linked account's favorite source is down and its backup is
     serving: log the in-app alert and mail the household once per outage.
@@ -818,9 +882,10 @@ def _alert_failovers(conn, tenant_id: str) -> None:
     # the failover rows only — the full-snapshot default deactivated AND
     # un-dismissed every OTHER active alert, which the next Today load
     # then re-activated with dismissals reset.
+    cfg = budget.load_config(conn)
     alerts.log(conn, [{"kind": "source-failover", "severity": "warn",
                        "message": ln} for ln in lines],
-               localtime.now_local(budget.load_config(conn)).date(),
+               localtime.now_local(cfg).date(),
                partial=True)
     smtp = report_mod.resolve_smtp(conn)
     subject = "Oikonome: an account source failed over"
@@ -836,22 +901,27 @@ def _alert_failovers(conn, tenant_id: str) -> None:
                                         [f["group_id"] for f in failovers])
         _push_alert(tenant_id, subject, push_body)
         return
-    # nobody deliverable (the only address is held as bouncing) is the
-    # same as no mail server: the in-app alert stands, the edge stays
-    # unstamped, and the mail goes out on the first sweep after the
-    # address is fixed
+    # nobody deliverable (the only address is held as bouncing): the in-app
+    # alert stands, the edge stays unstamped, and the mail goes out on the
+    # first sweep after the address is fixed. Everyone having turned the
+    # mail off is no failure to wait out: the push goes, as with no relay.
     recipients = _recipients(conn, tenant_id, "alerts")
     if not recipients:
+        if _email_off_by_choice(conn, tenant_id, "alerts"):
+            links_mod.mark_failover_alerted(
+                conn, [f["group_id"] for f in failovers])
+            _push_alert(tenant_id, subject, push_body)
         return
-    import html as _html2
+    from ..notify import mailkit, mailstyle
+    # the mail tells the household to fix a connection, so it carries the
+    # way to the page where that is done — a page link, so only under a
+    # base that is safe in recurring mail; without one, the words alone
+    base = report_mod.mailable_base()
+    plain, html = mailkit.render(failover_message(lines, base),
+                                 mailstyle.theme_face(cfg))
     results = report_mod.send_each(
-        subject,
-        "\n".join(lines) + "\n\nData keeps flowing from the backup source; "
-        "fix the primary connection on the Accounts page.",
-        "<p>" + "<br>".join(_html2.escape(x) for x in lines)
-        + "</p><p>Data keeps flowing from the backup source; fix the "
-        "primary connection on the Accounts page.</p>",
-        recipients, smtp=smtp, unsubscribe=tenant_id)
+        subject, plain, html, recipients, smtp=smtp,
+        unsubscribe=tenant_id, cfg=cfg)
     # every recipient refused = nothing went out, retry next sweep; a
     # partial failure is that address's own delivery record, not a reason
     # to mail the others again
@@ -864,7 +934,8 @@ def _alert_failovers(conn, tenant_id: str) -> None:
 
 
 def _sync_pass(conn, tenant_id: str, since_days: int, progress,
-               results: dict[str, str], *, first: bool = True) -> int:
+               results: dict[str, str], *, first: bool = True,
+               scheduled: bool = False) -> int:
     """ONE pull over every aggregator item of a tenant. Returns the count
     of items that failed, and fills `results` in place.
 
@@ -877,6 +948,8 @@ def _sync_pass(conn, tenant_id: str, since_days: int, progress,
     `transitions` is per PASS, never shared between them: the link
     break/recovery email is built from it, and carrying the first pass's
     observations into the second would mail the same outage twice.
+
+    `scheduled` says nobody asked for this pass (see simplefin.sync).
     """
     transitions: list[dict] = []
     failures = 0
@@ -952,7 +1025,8 @@ def _sync_pass(conn, tenant_id: str, since_days: int, progress,
                     continue                 # nothing observed: no transition
                 r = simplefin.sync(
                     conn, it["id"], token,
-                    since=dt.date.today() - dt.timedelta(days=since_days))
+                    since=dt.date.today() - dt.timedelta(days=since_days),
+                    scheduled=scheduled)
                 results[it["id"]] = f"ok:{r['transactions']}"
             _emit(progress, "item", {
                 "id": it["id"], "name": name, "status": "ok",
@@ -992,6 +1066,7 @@ def _sync_pass(conn, tenant_id: str, since_days: int, progress,
                         tenant_id, it["id"],
                         sync_base.redact_url_credentials(str(e)))
         transitions.append({"id": it["id"],
+                            "aggregator": it["aggregator"],
                             "name": it["institution_name"] or it["id"],
                             "old": it["status"], "new": new_status})
         # count it here, not after the loop: a denominator that sits at
@@ -1034,8 +1109,11 @@ def _sync_pass(conn, tenant_id: str, since_days: int, progress,
                 for iid, (name, new_st) in after.items():
                     old_st = before.get(iid, (None, None))[1]
                     transitions.append({
-                        "id": iid, "name": name or iid,
+                        "id": iid, "aggregator": "mx", "name": name or iid,
                         "old": old_st, "new": new_st})
+        else:
+            # the rows outlive the keys, and so does their correction
+            _mx.repair_stored_categories(conn)
     except Exception as e:                   # noqa: BLE001
         failures += 1
         results["mx"] = f"error:{type(e).__name__}"
@@ -1105,10 +1183,15 @@ def _sync_pass(conn, tenant_id: str, since_days: int, progress,
         built = link_alert.build_alert(edges)
         if built:
             from ..web import report as _report
+            from ..notify import mailstyle as _mailstyle
+            # the stored settings, read so that a failure costs only the
+            # face: an alert that could not be built must stay unannounced
+            # and retry, never be stamped as told with no mail sent
             sent = link_alert.notify(edges,
                                      _recipients(conn, tenant_id, "alerts"),
                                      smtp=_report.resolve_smtp(conn),
-                                     unsubscribe=tenant_id)
+                                     unsubscribe=tenant_id,
+                                     cfg=_mailstyle.stored_cfg(conn))
             if sent and not sent.get("delivered", True):
                 if link_alert.mail_retry_exhausted(conn):
                     log.warning("link-alert not delivered to anyone "
@@ -1306,7 +1389,13 @@ def _webhooks_after_sync(conn, results: dict, before_ids: set | None,
                     tenant_id, e)
 
 
-def sync_tenant(tenant_id: str, since_days: int = 30, progress=None) -> dict:
+def scheduled_sync(tenant_id: str) -> dict:
+    """The hourly sweep's sync of one tenant, which nobody asked for."""
+    return sync_tenant(tenant_id, scheduled=True)
+
+
+def sync_tenant(tenant_id: str, since_days: int = 30, progress=None, *,
+                scheduled: bool = False) -> dict:
     """Pull every aggregator item for one tenant. Returns per-item results.
     Observes item-status transitions and emails the connection
     break/recovery alert (origin link_alert.py semantics); roughly once a
@@ -1343,18 +1432,21 @@ def sync_tenant(tenant_id: str, since_days: int = 30, progress=None) -> dict:
             # caller's reason to sync (a webhook's new charges, a fresh
             # link, a person pressing ↻) waiting for the next hourly sweep.
             # Leave a nudge instead: the holder answers it before it lets go.
-            _nudge_sync(conn)
+            ask_running_sync(conn, tenant_id)
             log.info("sync already running for tenant %s — skipping, and "
                      "asking the run in flight for one more pass", tenant_id)
             return {"_status": "already-running"}
-        # Any nudge recorded BEFORE this moment is already answered by the
-        # pass about to run — clear it, or a leftover request would buy
-        # every later sweep a second pass for ever.
-        _clear_sync_nudge(conn)
+        # Any nudge recorded BEFORE this moment is answered by the pass
+        # about to run — take it, or a leftover request would buy every
+        # later sweep a second pass for ever. A scheduled run that takes one
+        # is a sync somebody asked for from here on: it may not skip a bank
+        # whose turn was just taken, or the request is gone and unanswered.
+        asked = _claim_sync_nudge(conn)
         before_ids = _recent_txn_ids(conn)
         try:
             failures += _sync_pass(conn, tenant_id, since_days, progress,
-                                   results)
+                                   results,
+                                   scheduled=scheduled and not asked)
             # A sync that arrived DURING that pass recorded a nudge instead
             # of going away for an hour. Claiming it clears it; answering it
             # is one more pass, here, while the lock is still held — so the
@@ -1362,7 +1454,7 @@ def sync_tenant(tenant_id: str, since_days: int = 30, progress=None) -> dict:
             # its data now. Exactly one extra pass: a nudge arriving during
             # THAT one is left for the next sweep, because a holder that
             # kept chasing nudges would never release the lock on a busy
-            # tenant.
+            # tenant. Somebody asked for that pass, whoever began the run.
             if _claim_sync_nudge(conn):
                 log.info("sync for tenant %s was asked for again while it "
                          "ran — making one more pass", tenant_id)
@@ -1470,15 +1562,13 @@ def _savings_milestones(conn, tenant_id: str) -> None:
             from ..web import report as _report
             recipients = _recipients(conn, tenant_id, "alerts")
             if recipients:
-                plain = "Savings goals:\n\n  " + "\n  ".join(msgs)
-                import html as _html
-                html = ("<p>Savings goals:</p><ul>"
-                        + "".join(f"<li>{_html.escape(m)}</li>"
-                                  for m in msgs) + "</ul>")
+                from ..notify import mailkit, mailstyle
+                plain, html = mailkit.render(savings_message(msgs),
+                                             mailstyle.theme_face(cfg))
                 smtp = _report.resolve_smtp(conn)
                 sent = _report.send_each(
                     "Oikonome: savings goal update", plain, html,
-                    recipients, smtp=smtp, unsubscribe=tenant_id)
+                    recipients, smtp=smtp, unsubscribe=tenant_id, cfg=cfg)
                 delivered = (
                     not isinstance(smtp, dict)
                     or smtp.get("configured") is False
@@ -1710,6 +1800,19 @@ def nightly_tenant(tenant_id: str) -> dict:
                 stats["primary_checking_pinned"] = repinned
         except Exception as e:                       # noqa: BLE001
             log.warning("primary checking re-pin failed tenant=%s: %s",
+                        tenant_id, e)
+        # rows and a person's answers about their payee agree before the
+        # store matchers and the merchant passes below read them: the
+        # backstop for an answer that arrived on a row outside a sync (a
+        # re-anchor inside a sync's transaction, a key whose merchant did
+        # not exist yet)
+        try:
+            from ..engine import payee_check as _pc
+            pa = _pc.apply(conn)
+            if pa["pinned"] or pa["unpinned"] or pa["unfiled"]:
+                stats["payee_answers"] = pa
+        except Exception as e:                       # noqa: BLE001
+            log.warning("payee answers not applied tenant=%s: %s",
                         tenant_id, e)
         from ..engine import amazon_match as _am
         from ..engine import costco_match as _cm
@@ -1963,6 +2066,19 @@ def forecast_tenant(tenant_id: str) -> dict:
             conn.close()
 
 
+def _account_holders(conn, tenant_id: str) -> set[str]:
+    """The sign-in addresses of this household, lowercased, read on the
+    connection in hand (the app role reads `users` on every request).
+    Unreadable reads as nobody: a copy then carries words instead of a
+    link to a page behind the sign-in."""
+    try:
+        return {str(r["email"] or "").strip().lower() for r in conn.execute(
+            "SELECT email FROM users WHERE tenant_id=%s",
+            (tenant_id,)).fetchall()}
+    except Exception:                                    # noqa: BLE001
+        return set()
+
+
 def script_alert_tenant(tenant_id: str) -> dict:
     """Opt-in stale-collector email. Edge-triggered: one email
     when a watched source crosses 2× its expected interval, guarded by
@@ -1994,7 +2110,8 @@ def script_alert_tenant(tenant_id: str) -> dict:
         if not due:
             return {"alerted": 0}
         recipients = _recipients(conn, tenant_id, "alerts")
-        if not recipients:
+        if not recipients and not _email_off_by_choice(conn, tenant_id,
+                                                       "alerts"):
             log.warning("stale collectors for tenant %s but no recipients",
                         tenant_id)
             return {"alerted": 0}
@@ -2005,28 +2122,36 @@ def script_alert_tenant(tenant_id: str) -> dict:
         subject = ("Oikonome: a data collector has gone quiet"
                    if len(due) == 1 else
                    f"Oikonome: {len(due)} data collectors have gone quiet")
-        plain = ("These scripts stopped pushing data:\n\n  "
-                 + "\n  ".join(lines)
-                 + "\n\nCheck the host-side script's timer/journal. "
-                   "You'll be emailed again only if it recovers and "
-                   "then goes quiet again — details on the Doctor page.")
-        import html as _html
-        html = ("<p>These scripts stopped pushing data:</p><ul>"
-                + "".join(f"<li>{_html.escape(line)}</li>" for line in lines)
-                + "</ul><p>Check the host-side script's timer/journal. "
-                  "You'll be emailed again only if it recovers and then "
-                  "goes quiet again — details on the Doctor page.</p>")
+        from ..notify import mailkit, mailstyle
+        cfg = mailstyle.stored_cfg(conn)
+        face = mailstyle.theme_face(cfg)
+        base = report.mailable_base()
+
+        holders = _account_holders(conn, tenant_id) if base else set()
         smtp = report.resolve_smtp(conn)
-        results = report.send_each(subject, plain, html, recipients,
-                                   smtp=smtp, unsubscribe=tenant_id)
+        results = []
+        for group, holder in (
+                ([r for r in recipients if r.strip().lower() in holders],
+                 True),
+                ([r for r in recipients
+                  if r.strip().lower() not in holders], False)):
+            if not group:
+                continue
+            plain, html = mailkit.render(
+                collector_message(lines, base, holder), face)
+            results += report.send_each(
+                subject, plain, html, group, smtp=smtp,
+                unsubscribe=tenant_id, cfg=cfg) or []
         # every recipient refused on a relay that is configured = nothing
         # went out: leave the edge unstamped so the next sweep mails it
         # again (a quiet collector never pushes, and only a push clears the
         # stamp, so a stamp here would lose the alert for good). No relay
         # at all is a setting, not a failure, so that edge is stamped. The
         # push waits for the stamped edge, or it would repeat every sweep.
+        # Everyone having turned the mail off is likewise a choice, not a
+        # failed send.
         relay = isinstance(smtp, dict) and smtp.get("configured") is not False
-        if relay and not any(r.get("ok") for r in results or []):
+        if recipients and relay and not any(r.get("ok") for r in results or []):
             log.warning("stale-collector alert not delivered to anyone "
                         "tenant=%s; retrying next sweep", tenant_id)
             return {"alerted": 0}
@@ -2356,13 +2481,30 @@ class NoRecipients(RuntimeError):
     sat waiting for a mail that was never going to come."""
 
 
-def _needs_you(conn, tenant_id: str, d: dict):
+def _report_face(cfg, recipients) -> str:
+    """The one face a household report is built in for this send: the
+    household's designed face (light only for an explicit Light theme),
+    or "plain" when every address about to be mailed asked for text —
+    then nobody would see a designed body, so neither it nor a chart is
+    built. One plain reader among others changes nothing here: the report
+    is built once in the designed face and `send_each` drops the HTML from
+    that reader's copy. Reads the config in hand; total, like the
+    functions it asks."""
+    from ..notify import mailstyle
+    if recipients and all(mailstyle.face_for(cfg, r) == mailstyle.PLAIN
+                          for r in recipients):
+        return mailstyle.PLAIN
+    return mailstyle.theme_face(cfg)
+
+
+def _needs_you(conn, tenant_id: str, d: dict, face: str = "dark"):
     """The daily mail's closing "Needs you" section as a per-address
     function for report.send_each — the household's part (proposals,
     uncategorized charges, alerts) gathered once here while the tenant
     connection is open, the actor list read once, and each copy cut at send
     time with buttons signed for its own address. An address without an
-    owner or member account gets nothing: no buttons, no alerts."""
+    owner or member account gets nothing: no buttons, no alerts. `face`
+    is the face the report was built in, so the section matches it."""
     from ..notify import mailact
     try:
         acts = mailact.gather(conn, d)
@@ -2374,7 +2516,7 @@ def _needs_you(conn, tenant_id: str, d: dict):
     def personal(address: str) -> tuple[str, str]:
         if address.strip().lower() not in who:
             return "", ""
-        return mailact.render(acts, tenant_id, address)
+        return mailact.render(acts, tenant_id, address, face)
     return personal
 
 
@@ -2480,15 +2622,19 @@ def email_tenant(tenant_id: str, send_it: bool = True,
                      "every recipient turned it off" if opted_out
                      else "no confirmed, unmuted address")
             return ""
+        # one build for the whole household, in the face its readers get
+        face = _report_face(cfg, recipients)
         if cadence == "monthly":
-            subject, plain, html = lens_email.build_monthly(conn, today_local)
+            subject, plain, html = lens_email.build_monthly(
+                conn, today_local, face)
             prev_last = today_local.replace(day=1) - dt.timedelta(days=1)
             short = _short.short_monthly(
                 lenses_mod.month_summary(conn, prev_last.year, prev_last.month,
                                          today=today_local),
                 f"{prev_last:%B %Y}")
         elif cadence == "yearly":
-            subject, plain, html = lens_email.build_yearly(conn, today_local)
+            subject, plain, html = lens_email.build_yearly(
+                conn, today_local, face)
             short = _short.short_yearly(
                 lenses_mod.year_summary(conn, today_local.year - 1,
                                         today=today_local),
@@ -2519,9 +2665,9 @@ def email_tenant(tenant_id: str, send_it: bool = True,
             # daily has two shapes: summary = the verdict pane only
             # (email_schedule.daily.summary), else the full report
             subject, plain, html = report.build(
-                d, summary=bool(entry.get("summary")))
+                d, summary=bool(entry.get("summary")), face=face)
             short = _short.short_daily(d)
-            personal = _needs_you(conn, tenant_id, d)
+            personal = _needs_you(conn, tenant_id, d, face)
             # the daily webhook event: the same gather the mail renders,
             # in the integrations summary shape; queued here, sent by the
             # drain. Not on the manual "email me now" button — that is a
@@ -2561,14 +2707,15 @@ def email_tenant(tenant_id: str, send_it: bool = True,
     if send_it and want_email and force_email and not recipients:
         raise NoRecipients(
             "Nothing sent — every address on this household is held as "
-            "undeliverable right now (Settings → Email shows which)."
+            "undeliverable right now (Settings → Notifications shows which)."
             if had_recipients else
             f"Nothing sent — everyone on this household has turned off the "
-            f"{cadence} email (Settings → Email → Who gets which email)."
+            f"{cadence} email (Settings → Notifications → Who gets household "
+            "email and push)."
             if opted_out else
             "Nothing sent — household mail only goes to a confirmed address "
             "that hasn't muted it, and this household has none yet. Open the "
-            "confirmation link in your welcome email (Settings → Email can "
+            "confirmation link in your welcome email (Settings → Notifications can "
             "resend it).")
     # No relay at all means the email channel is off on this instance, the
     # same reading _alert_failovers gives it — trying anyway only walks
@@ -2596,8 +2743,11 @@ def email_tenant(tenant_id: str, send_it: bool = True,
         # receives the verdict looks identical to one that did, and a
         # missing recipient goes unnoticed for days with nothing logging a
         # problem.
+        # `cfg`: an address that asked for plain-text mail gets the
+        # report's text mirror alone, with no HTML part and no chart image
         outcome = report.send_each(subject, plain, html, recipients, smtp=smtp,
-                                   unsubscribe=tenant_id, personal=personal)
+                                   unsubscribe=tenant_id, personal=personal,
+                                   cfg=cfg)
         failed = [r["email"] for r in outcome if not r["ok"]]
         if failed:
             log.warning("tenant %s: daily email failed for %d/%d recipients: %s",
@@ -2731,7 +2881,8 @@ async def sync_all(ctx):
     # 12+, silently. Epoch ticks visit all N buckets in N×5 minutes.
     slot = int(dt.datetime.now(dt.timezone.utc).timestamp() // 300) \
         % SYNC_BUCKETS
-    return await asyncio.to_thread(_sweep, sync_tenant, "sync", True, slot)
+    return await asyncio.to_thread(_sweep, scheduled_sync, "sync", True,
+                                   slot)
 
 
 async def sync_all_now(ctx):
@@ -2766,6 +2917,11 @@ NIGHTLY_STEP_BUDGET = {
 NIGHTLY_TIMEOUT = sum(NIGHTLY_STEP_BUDGET.values()) + 600
 
 
+# Set whenever this worker starts something a restart would cut short, so
+# the publisher below says so at once instead of at its next tick.
+_BUSY_WAKE = threading.Event()
+
+
 # How many nightly step THREADS are still running. A step past its budget
 # outlives the run that started it (the run stops waiting; the thread goes
 # on), so the in-flight run count alone would let the maintenance reboot
@@ -2778,6 +2934,7 @@ def _counted_step(fn, *args):
     global _STEP_THREADS
     with _STEP_THREADS_LOCK:
         _STEP_THREADS += 1
+    _BUSY_WAKE.set()
     try:
         return fn(*args)
     finally:
@@ -2817,6 +2974,7 @@ _NIGHTLY_RUNS = 0
 async def nightly_all(ctx):
     global _NIGHTLY_RUNS
     _NIGHTLY_RUNS += 1
+    _BUSY_WAKE.set()
     try:
         return await _nightly_all_body()
     finally:
@@ -2848,6 +3006,11 @@ async def _nightly_all_body():
     if isinstance(release_retry, dict) and any(release_retry.values()):
         log.info("plaid release retry: %s", {k: len(v) for k, v in
                                              release_retry.items()})
+    # addresses confirmed while the gate add-on was not loaded, put to it
+    # now that it is — before its own sweeps, which act on the answer
+    if not _gate_unavailable():
+        from ..auth import email_verify as _email_verify
+        await _nightly_step("verify-replay", _email_verify.replay_owed)
     # the installed gate's own sweeps run BEFORE the purge below, so an
     # account the gate froze tonight gets its full grace window rather than
     # racing this same run
@@ -2939,8 +3102,8 @@ def archive_released_plaid_items(tid: str) -> int:
 
 def _purge_one(admin, tid: str, statuses: list[str], _audit):
     """Erase one household whose grace window has lapsed. Returns None when
-    it no longer qualifies (restored since the scan, or claimed by a run
-    still in progress), else (owner,
+    it no longer qualifies (restored since the scan, claimed by a run
+    still in progress, or not yet due by the installed gate), else (owner,
     owner_bounced, receipt_plain, receipt_html) for the deletion receipt.
 
     Three phases, and no lock on the tenants row held across the vendor
@@ -2971,7 +3134,8 @@ def _purge_one(admin, tid: str, statuses: list[str], _audit):
        household that was lifted, rescheduled or became entitled is kept,
        and the audit says what was released; otherwise every row goes.
 
-    Any failure after the claim clears the stamp, so the next night's run
+    A failure after the release archives the bank links already removed at
+    Plaid. Any failure after the claim clears the stamp, so the next night's run
     and the restore door both see the household as it is."""
     from .. import erasure as _erasure
     with admin.transaction():
@@ -2989,6 +3153,10 @@ def _purge_one(admin, tid: str, statuses: list[str], _audit):
             + purge_claim_is_stale_sql() + ") FOR UPDATE",
             (tid, statuses)).fetchone()
         if locked is None:
+            return None
+        if not ext.gate.purge_due(admin, tid):
+            log.warning("scheduled purge of %s held: the billing add-on "
+                        "says its deletion is not due yet", tid)
             return None
         claimed_status = locked["status"]
         claim = admin.execute(
@@ -3031,12 +3199,25 @@ def _purge_one(admin, tid: str, statuses: list[str], _audit):
     except BaseException:
         unclaim()
         raise
+    released = None
     try:
         # the receipt goes to the OWNER — the earliest user is usually
         # them, but an owner who was re-invited after a member joined is
         # not the earliest row
         owner_addr = tenancy.owner_email(admin, tid)
         owner = {"email": owner_addr} if owner_addr else None
+        if owner:
+            # the receipt's face, read while the household's settings
+            # still exist and on the connection already in hand
+            from ..notify import mailstyle as _mailstyle
+            try:
+                _row = admin.execute(
+                    "SELECT config FROM tenant_settings WHERE tenant_id=%s",
+                    (tid,)).fetchone()
+                owner["face"] = _mailstyle.face_for(
+                    (_row or {}).get("config") or {}, owner_addr)
+            except Exception:                             # noqa: BLE001
+                owner["face"] = _mailstyle.DARK
         # read BEFORE the purge takes the add-on's rows: its receipt
         # paragraphs are the place a person is told about anything the
         # erasure could not undo on their behalf, and some of that can
@@ -3105,6 +3286,11 @@ def _purge_one(admin, tid: str, statuses: list[str], _audit):
                              if released.get('plaid_failed') else ""),
                    ip="worker")
     except BaseException:
+        if released is not None:
+            # released and not erased: the household waits, frozen, for the
+            # next run, and may be restored before it. What is already gone
+            # at Plaid must not come back looking connected.
+            archive_released_plaid_items(tid)
         unclaim()
         raise
     finally:
@@ -3184,9 +3370,9 @@ def purge_scheduled_deletions() -> list[str]:
             if owner and owner.get("email") and not owner_bounced:
                 try:
                     from ..notify import account_mail
-                    account_mail.account_deleted(owner["email"],
-                                                 extra_plain=xp,
-                                                 extra_html=xh)
+                    account_mail.account_deleted(
+                        owner["email"], extra_plain=xp, extra_html=xh,
+                        face=owner.get("face") or "dark")
                 except Exception as e:                    # noqa: BLE001
                     log.warning("deletion receipt mail failed for %s "
                                 "(the purge itself succeeded): %s", tid, e)
@@ -3409,6 +3595,7 @@ def _counted_email_sweep():
     global _EMAIL_THREADS
     with _EMAIL_THREADS_LOCK:
         _EMAIL_THREADS += 1
+    _BUSY_WAKE.set()
     try:
         return _sweep(_email_if_due, "email")
     finally:
@@ -3507,9 +3694,19 @@ async def email_all(ctx):
 
 
 def _redis_settings():
+    from urllib.parse import unquote
+
     from arq.connections import RedisSettings
-    return RedisSettings.from_dsn(os.environ.get("REDIS_URL",
-                                                 "redis://localhost:6379/0"))
+
+    from ..envurls import redis_url
+    s = RedisSettings.from_dsn(redis_url())
+    # arq hands the URL's userinfo on still percent-encoded; redis-py's
+    # from_url (every other reader) decodes it, so this one does too
+    if s.username:
+        s.username = unquote(s.username)
+    if s.password:
+        s.password = unquote(s.password)
+    return s
 
 
 async def sync_one(ctx, tenant_id: str):
@@ -3561,7 +3758,7 @@ def _sync_item_body(tenant_id: str, item_id: str,
             # item a minute ago will not see it. So the same nudge the
             # skipped full sync leaves: the holder makes one more pass,
             # which does cover it.
-            _nudge_sync(conn)
+            ask_running_sync(conn, tenant_id)
             log.info("webhook sync for tenant %s item %s skipped — a sync is "
                      "already running and was asked to cover it",
                      tenant_id, item_id)
@@ -3933,6 +4130,32 @@ LINK_FINISH_RETRY_S = 20
 LINK_FINISH_RETRIES = 6
 
 
+# How many bank-link finishes are running in this worker. A finish
+# exchanges a single-use public token, then saves the Item; a process
+# killed between the two leaves the new bank held only for hand-back, and
+# the person links it again. Counted inside the thread, which outlives a
+# job arq stopped waiting for.
+_LINK_THREADS = 0
+_LINK_THREADS_LOCK = threading.Lock()
+
+
+def _counted_link_finish(fn, *args):
+    global _LINK_THREADS
+    with _LINK_THREADS_LOCK:
+        _LINK_THREADS += 1
+    _BUSY_WAKE.set()
+    try:
+        return fn(*args)
+    finally:
+        with _LINK_THREADS_LOCK:
+            _LINK_THREADS -= 1
+
+
+def _link_threads_running() -> int:
+    with _LINK_THREADS_LOCK:
+        return _LINK_THREADS
+
+
 async def plaid_link_finish(ctx, tenant_id: str, link_token: str,
                             tokens: list | None = None, attempt: int = 0):
     """LINK webhook → finish a Hosted Link add session nobody may be
@@ -3943,7 +4166,8 @@ async def plaid_link_finish(ctx, tenant_id: str, link_token: str,
     stored row. A finish that found the household's lock held is queued
     again with the same tokens, LINK_FINISH_RETRIES times."""
     from . import plaid_links
-    word = await asyncio.to_thread(plaid_links.finish_session, tenant_id,
+    word = await asyncio.to_thread(_counted_link_finish,
+                                   plaid_links.finish_session, tenant_id,
                                    link_token, None, tokens)
     if word == "busy" and tokens and attempt < LINK_FINISH_RETRIES:
         try:
@@ -3958,9 +4182,14 @@ async def plaid_link_finish(ctx, tenant_id: str, link_token: str,
 
 async def plaid_link_sweep(ctx):
     """Every 5 minutes: finish open Hosted Link add sessions the webhook
-    did not (jobs/plaid_links.sweep)."""
+    did not (jobs/plaid_links.sweep). Answers how many ended each way:
+    the queue logs a job's result, and the sweep's own answer is keyed by
+    link tokens, which open a session at the bank feed."""
+    from collections import Counter
+
     from . import plaid_links
-    return await asyncio.to_thread(plaid_links.sweep)
+    out = await asyncio.to_thread(plaid_links.sweep)
+    return dict(Counter(out.values()))
 
 
 async def demo_reset_all(ctx):
@@ -4088,6 +4317,193 @@ def _host_command_running(base) -> bool:
     return False
 
 
+# What this worker is in the middle of, published where a host-side
+# maintenance script can read it: the counters above live inside this
+# process, and a restart decided from outside it would otherwise have to
+# guess. The key carries a short lifetime and is refreshed while the work
+# lasts, so a worker that dies stops claiming to be busy on its own; it is
+# never deleted here, because a reader must not see "idle" a moment before
+# a second worker's refresh lands.
+OPS_BUSY_KEY = "ops:busy"
+OPS_BUSY_TTL_S = 120
+OPS_BUSY_EVERY_S = 20.0
+
+
+def _busy_in_process() -> str | None:
+    """Says "nightly" while a nightly run or one of its steps is in flight,
+    "email" while the email sweep is sending, "plaid-link" while a bank
+    link is being finished, else None."""
+    if _NIGHTLY_RUNS > 0 or _step_threads_running() > 0:
+        return "nightly"
+    if _email_threads_running() > 0:
+        return "email"
+    if _link_threads_running() > 0:
+        return "plaid-link"
+    return None
+
+
+def _restore_running_anywhere(admin) -> bool:
+    """A restore is merging on some household. It runs on a thread of the
+    WEB process in one transaction, so a restart rolls the whole merge
+    back and the person uploads the archive again; no counter here can see
+    it, but its progress row is refreshed on every tick, and one silent
+    past the restore's own stale window is a thread already gone."""
+    from ..sync import restore_job
+    return admin.execute(
+        """SELECT 1 FROM job_progress
+            WHERE id = %s AND state = 'running'
+              AND updated_at > now() - make_interval(secs => %s)
+            LIMIT 1""",
+        (restore_job.JOB_ID, restore_job.STALE_SECONDS)).fetchone() \
+        is not None
+
+
+def _folder_import_running_anywhere(admin) -> bool:
+    """A folder import is in the middle of a file, in whichever worker runs
+    it. The file in hand when its worker goes is reported as interrupted
+    and never run again, so the person drops it again; the job's heartbeat
+    is what says a worker still holds it."""
+    from . import bulk_import_job
+    return admin.execute(
+        """SELECT 1 FROM bulk_import_jobs
+            WHERE state IN ('running', 'cancelling')
+              AND heartbeat_at > now() - make_interval(secs => %s)
+            LIMIT 1""",
+        (bulk_import_job.STALE_SECONDS,)).fetchone() is not None
+
+
+def _busy_in_database() -> str | None:
+    """"restore" or "bulk-import" when one is under way on this instance.
+    A database that does not answer says nothing here: the restart's own
+    checks already read a stack whose services are down as busy."""
+    try:
+        admin = tenancy.admin_connect()
+    except Exception:                            # noqa: BLE001
+        return None
+    try:
+        if _restore_running_anywhere(admin):
+            return "restore"
+        if _folder_import_running_anywhere(admin):
+            return "bulk-import"
+        return None
+    except Exception:                            # noqa: BLE001
+        return None
+    finally:
+        admin.close()
+
+
+def _busy_elsewhere() -> str | None:
+    """What a restart would cut that this process is not itself running: a
+    console command on the host, a restore in the web process, a folder
+    import in any worker."""
+    from pathlib import Path
+    base = Path(os.environ.get("OIKONOME_STATE_DIR", "/state"))
+    if _host_command_running(base):
+        return "host-command"
+    return _busy_in_database()
+
+
+def busy_reason() -> str | None:
+    """Why a restart of this instance should wait, or None: the nightly
+    run, a half-sent email sweep, a bank link being finished, a console
+    command the host is still running, a restore or a folder import. The
+    maintenance reboot defers on the first two and the console command."""
+    return _busy_in_process() or _busy_elsewhere()
+
+
+def _publish_busy(client) -> str | None:
+    """One tick of the publisher: write the reason under OPS_BUSY_KEY with
+    its lifetime when there is one. Returns what was published."""
+    why = busy_reason()
+    if why:
+        client.set(OPS_BUSY_KEY, why, ex=OPS_BUSY_TTL_S)
+    return why
+
+
+def _busy_client():
+    import redis
+    from ..envurls import redis_url
+    return redis.Redis.from_url(
+        redis_url(), socket_timeout=5, socket_connect_timeout=5)
+
+
+def _busy_publisher(stop: threading.Event | None = None) -> None:
+    """Runs for the life of the worker in a thread of its own. Not a
+    queued job: the queue is exactly what is occupied when the worker is
+    busy, and a refresh waiting behind a long job would let the key lapse
+    while the work it describes is still going.
+
+    The wake flag is lowered BEFORE the state is read, never after: work
+    that starts at any moment either is seen by this pass or leaves the
+    flag raised, which makes the wait below return at once and the next
+    pass publish it. Lowering it after the wait could drop a start that
+    arrived in between and leave it unpublished for a whole interval."""
+    client, complained = None, False
+    while stop is None or not stop.is_set():
+        _BUSY_WAKE.clear()
+        try:
+            if client is None:
+                client = _busy_client()
+            _publish_busy(client)
+            complained = False
+        except Exception as e:                   # noqa: BLE001
+            client = None
+            if not complained:
+                log.warning("could not publish the busy state: %s",
+                            type(e).__name__)
+                complained = True
+        _BUSY_WAKE.wait(OPS_BUSY_EVERY_S)
+
+
+_BUSY_PUBLISHER_STARTED = threading.Lock()
+
+
+def _start_busy_publisher() -> bool:
+    """Start the publisher once per process. False when it already runs."""
+    if not _BUSY_PUBLISHER_STARTED.acquire(blocking=False):
+        return False
+    threading.Thread(target=_busy_publisher, name="busy-publisher",
+                     daemon=True).start()
+    return True
+
+
+# Past this a host health report says nothing about tonight. The documented
+# schedule writes one every half hour; a day leaves room for a daily one.
+HOST_HEALTH_STALE_S = 26 * 3600
+
+
+def _host_boot_time() -> float | None:
+    """When this host last booted (epoch seconds; a container reads its
+    host's uptime), or None where it cannot be read."""
+    import time
+    try:
+        with open("/proc/uptime") as f:
+            return time.time() - float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _host_report_is_stale(path, health: dict) -> bool:
+    """True when the report cannot say whether a reboot is pending NOW:
+    written before the host's last boot, which is what a pending reboot
+    waits for, or simply old. The reporter is a cron line the operator
+    adds; once it stops, the file keeps its last answer for good, and a
+    "reboot required" left in it would restart the host every night."""
+    import time
+    try:
+        at = dt.datetime.fromisoformat(
+            str(health.get("generated_at")).replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=dt.timezone.utc)
+        written = at.timestamp()
+    except ValueError:
+        written = path.stat().st_mtime
+    if time.time() - written > HOST_HEALTH_STALE_S:
+        return True
+    booted = _host_boot_time()
+    return booted is not None and written < booted
+
+
 def _nightly_reboot_check() -> str:
     """Graceful automated maintenance reboot: when the host reports
     reboot_required, run the SAME choreography as the
@@ -4106,11 +4522,23 @@ def _nightly_reboot_check() -> str:
     hh = base / "ops" / "host-health.json"
     cmd = base / "cmd"
     if not hh.is_file():
+        log.warning("OIKONOME_AUTO_REBOOT is on, but the host has written no "
+                    "health report — schedule scripts/host-health.sh there")
         return "no-host-health"
     try:
         health = json.loads(hh.read_text())
     except ValueError:
+        log.warning("OIKONOME_AUTO_REBOOT is on, but the host's health "
+                    "report cannot be read — see scripts/host-health.sh")
         return "bad-host-health"
+    # before what it says: an old "nothing pending" is as empty as an old
+    # "reboot required", and would keep the setting from ever acting
+    if _host_report_is_stale(hh, health):
+        log.warning("OIKONOME_AUTO_REBOOT is on but the host's health report "
+                    "is out of date, so nobody knows whether a reboot is "
+                    "pending — check that scripts/host-health.sh still runs "
+                    "there")
+        return "stale-host-health"
     if not health.get("reboot_required"):
         return "not-needed"
     # the reboot watcher specifically: the command watcher alone also
@@ -4118,6 +4546,18 @@ def _nightly_reboot_check() -> str:
     # broadcast every night for a restart nothing performs
     from . import host_watchers
     if not host_watchers.ready("reboot"):
+        if host_watchers.marked("reboot"):
+            # installed, so telling them to install it sends them in circles
+            log.warning(
+                "a reboot is pending on the host, and its reboot watcher is "
+                "installed, but this app cannot write to the watcher's "
+                "folder (ops-cmd). Under rootless Podman automatic reboots "
+                "cannot work: reboot the host yourself. On a rootful engine, "
+                "run scripts/install-host-reboot-watcher.sh again.")
+        else:
+            log.warning("a reboot is pending on the host, but its reboot "
+                        "watcher is not installed — run "
+                        "scripts/install-host-reboot-watcher.sh there")
         return "no-cmd-dir"
     # nor a console command the host is still running: a reboot under an
     # upgrade kills it mid-build or mid-migrate, leaving the schema part
@@ -4163,16 +4603,25 @@ async def nightly_reboot(ctx):
     # the nightly runs at a LOCAL hour and the reboot at a UTC one, so in
     # some zones the two meet; a reboot never cuts a nightly short (the
     # pending reboot is still pending tomorrow)
-    if _NIGHTLY_RUNS > 0 or _step_threads_running() > 0:
+    busy = _busy_in_process()
+    if busy == "nightly":
         log.info("maintenance reboot deferred — the nightly run is in "
                  "progress")
         return "nightly-running"
     # nor a household's email half-sent: cut between its mail and the stamp
     # that records it, the whole send (mail, SMS, push) goes out again
     # after the restart
-    if _email_threads_running() > 0:
+    if busy == "email":
         log.info("maintenance reboot deferred — the email sweep is sending")
         return "email-sending"
+    # nor a bank link being finished, a restore or a folder import: the
+    # same reasons the host's reboot watcher reads from ops:busy. Cut
+    # mid-way, the bank is handed back, the restore rolls back and the
+    # import's file in hand is reported interrupted
+    other = busy or await asyncio.to_thread(_busy_in_database)
+    if other:
+        log.info("maintenance reboot deferred — %s in progress", other)
+        return f"{other}-running"
     return await asyncio.to_thread(_nightly_reboot_check)
 
 
@@ -4423,6 +4872,10 @@ async def _startup(ctx):
     _size_executor()
     from .. import logsafe
     logsafe.install()          # one line per record, as in the web process
+    logsafe.quiet_worker_health()   # the minutely health line stays out
+    # first, before anything below can return early: the busy state must
+    # be published for as long as the worker runs
+    _start_busy_publisher()
     def _clear():
         from ..db import tenancy
         admin = tenancy.admin_connect()
@@ -4467,6 +4920,44 @@ async def _startup(ctx):
             log.info("decided %d receipt(s) left undecided by an upgrade", n)
     except Exception:                                       # noqa: BLE001
         log.warning("startup receipt backlog sweep failed", exc_info=True)
+    try:
+        n = await asyncio.to_thread(stamp_document_consents)
+        if n:
+            log.info("noted the AI endpoint %d document consent(s) were "
+                     "given for", n)
+    except Exception:                                       # noqa: BLE001
+        log.warning("startup document consent sweep failed", exc_info=True)
+
+
+def stamp_document_consents() -> int:
+    """Note the operator's endpoint beside every consent to send tax
+    documents stored before it was kept, so that moving that endpoint later
+    asks again (taxdocs.consent_covers_operator). Once per consent, at
+    boot: the endpoint is this process's environment, which the migrate
+    step does not have. Returns how many were noted."""
+    from ..engine import budget, taxdocs
+    n = 0
+    for tid in _tenant_ids():
+        conn = None
+        try:
+            conn = tenancy.tenant_connect(tid)
+
+            def due(cfg):
+                return (cfg.get("taxdocs_allow_remote_llm")
+                        and not cfg.get(taxdocs.CONSENT_ENV_KEY))
+            if due(budget.load_config(conn)):
+                with budget.config_txn(conn) as cfg:
+                    if due(cfg):
+                        cfg[taxdocs.CONSENT_ENV_KEY] = \
+                            taxdocs.operator_endpoint()
+                        n += 1
+        except Exception:                                   # noqa: BLE001
+            log.warning("document consent sweep failed for tenant %s", tid,
+                        exc_info=True)
+        finally:
+            if conn is not None:
+                conn.close()
+    return n
 
 
 def decide_receipt_backlogs() -> int:
@@ -4506,6 +4997,11 @@ class WorkerSettings:
     # hour across a DST change, and handing arq the named zone stalled
     # every cron for the repeated hour at fall-back.
     timezone = dt.timezone.utc
+    # The worker rewrites its health key in Redis this often, and the key
+    # expires one second after the next write is due. The library's default
+    # is an hour, which leaves a hung worker looking alive for that long;
+    # at a minute, a missing key means the worker has stopped polling.
+    health_check_interval = 60
     # nightly_all is listed with its own timeout too: the console's run-now
     # button enqueues it by name, and that path takes the function's
     # timeout, not the cron entry's

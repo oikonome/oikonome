@@ -72,6 +72,21 @@ class BulkEditWholeSelection(unittest.TestCase):
         self.assertEqual(r.json()["missing"], 0)
         self.assertEqual(self._overridden(), N)
 
+    def test_card_payments_are_counted_across_every_slice(self):
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            conn.execute(
+                "UPDATE transactions SET category_primary='LOAN_PAYMENTS',"
+                " category_detailed='LOAN_PAYMENTS_CREDIT_CARD_PAYMENT'")
+        finally:
+            conn.close()
+        r = self.client.post("/api/transactions/bulk", json={
+            "ids": self.ids, "action": "category",
+            "category": "FOOD_AND_DRINK"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["card_payments"], r.json()["flow"]),
+                         (N, 0))
+
     def test_a_failure_part_way_changes_nothing(self):
         from oikonome.web import data
         real = data.bulk_apply

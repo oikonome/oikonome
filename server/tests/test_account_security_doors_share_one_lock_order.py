@@ -76,7 +76,7 @@ class LockOrderTests(unittest.TestCase):
 
     # ---- probes --------------------------------------------------------
 
-    def _await_blocked_on_the_factor_lock(self, hold) -> None:
+    def _await_blocked_on_the_factor_lock(self, hold, door=None, result=None) -> None:
         """Wait until some other backend is queued behind the advisory
         lock we are holding. Without this the row probe below could read
         a request that has not started yet and call it a pass."""
@@ -90,8 +90,18 @@ class LockOrderTests(unittest.TestCase):
             ).fetchone()["n"]
             if n:
                 return
+            if door is not None and not door.is_alive():
+                r = (result or {}).get("r")
+                self.fail("the door answered without reaching the factor lock: "
+                          + (f"{r.status_code} {r.text[:300]}" if r is not None
+                             else repr((result or {}).get("exc"))))
             time.sleep(0.05)
-        self.fail("the door never reached the factor lock")
+        where = [(x["state"], x["wait_event_type"], x["wait_event"], x["q"])
+                 for x in hold.execute(
+                     "SELECT state, wait_event_type, wait_event, left(query, 120) AS q"
+                     " FROM pg_stat_activity WHERE datname = current_database()"
+                     " AND pid <> pg_backend_pid()").fetchall()]
+        self.fail(f"the door never reached the factor lock; the database sees {where}")
 
     def _user_row_is_free(self) -> bool:
         """Can an independent session take the user's row right now?
@@ -128,7 +138,7 @@ class LockOrderTests(unittest.TestCase):
 
                 t = threading.Thread(target=run, daemon=True)
                 t.start()
-                self._await_blocked_on_the_factor_lock(hold)
+                self._await_blocked_on_the_factor_lock(hold, t, result)
                 free = self._user_row_is_free()
             # the lock is released here; the door finishes
             t.join(timeout=30)

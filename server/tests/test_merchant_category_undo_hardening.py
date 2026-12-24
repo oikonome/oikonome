@@ -331,6 +331,37 @@ class MerchantDetailInputTests(unittest.TestCase):
                              json={"display": "Tidy\x07Name", "to": "X"})
         self.assertEqual(r.status_code, 400, r.text)
 
+    def test_a_name_the_page_showed_and_nothing_has_now_is_explained(self):
+        """A tab open while the bank, or another tab, renamed the merchant:
+        the answer says what became of it, not that it never was."""
+        import datetime as dt
+
+        from oikonome.sync.base import Transaction, upsert_transactions
+        conn = tenancy.tenant_connect(self.tid)
+
+        def feed(name):
+            upsert_transactions(conn, [Transaction(
+                id="fern-1", account_id=conn.execute(
+                    "SELECT id FROM accounts ORDER BY id LIMIT 1"
+                    ).fetchone()["id"], date=dt.date(2026, 8, 4),
+                amount=30.0, name=name.upper(), merchant_name=name, raw={})])
+
+        def rename(display, to):
+            return self.client.post("/api/merchants/rename",
+                                    json={"display": display, "to": to})
+        try:
+            feed("Fern Plumbing")
+            feed("Quill Works")
+        finally:
+            conn.close()
+        r = rename("Fern Plumbing", "Fern And Sons")
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("The bank now gives the charges", r.json()["detail"])
+        self.assertEqual(rename("Quill Works", "Quill").status_code, 200)
+        r = rename("Quill Works", "Quills")
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("is now “Quill”", r.json()["detail"])
+
     def test_a_merge_into_an_existing_over_long_name_is_allowed(self):
         """Merging INTO a long-named merchant writes no new name — the
         target already exists in the ledger, so its length is not refused."""

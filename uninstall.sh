@@ -19,6 +19,8 @@ elif [ -f docker/.env ]; then
 else
   # a re-run over a half-removed tree: docker/.env is already gone, so
   # there is nothing to read
+  db_state() { echo bundled; }; bundled_db_present() { return 1; }
+  backup_dir_resolve() { printf '%s\n' "$HERE/backups"; }
   dotenv_get() { :; }; data_dir_resolve() { :; }; canon_path() { printf '%s\n' "$1"; }
 fi
 # OIKONOME_DATA_DIR can point the database OUTSIDE this folder — read it
@@ -54,8 +56,40 @@ MKEY=$(dotenv_get docker/.env OIKONOME_MASTER_KEY)
 # uninstall with every account and the whole ledger in it. Say so, and keep
 # the docker/.env that opens it (provider admin password, role passwords,
 # master key), or it can neither be reopened nor decrypted.
+# Only when the app really uses it, though: docker/.env can name it while
+# compose leaves it out, and then the only copy of the ledger is in this
+# folder (db_state in scripts/env-file.sh). A bundled database beside an
+# external one stops the uninstall as well, before anything is touched.
+if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then C="docker compose";
+elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then C="podman compose";
+else C="podman-compose"; fi
+case $C in docker*) ENGINE=docker ;; *) ENGINE=podman ;; esac
+# oikonome.sh hands its maintenance lock over with the exec; the engine must
+# not inherit it (scripts/maint-lock.sh says why)
+if [ -f "$HERE/scripts/maint-lock.sh" ]; then
+  . "$HERE/scripts/maint-lock.sh"
+  maint_engine_wrappers
+fi
 EXT_DB=""
-case $(dotenv_get docker/.env COMPOSE_FILE) in *external-db*) EXT_DB=1 ;; esac
+DB_STATE=$(db_state "$HERE/docker" "$C" "$ENGINE")
+case $DB_STATE in external|mismatch) EXT_DB=1 ;; esac
+if [ "$DB_STATE" != bundled ] && [ -z "$EXT_DATA" ] \
+    && DB_AT=$(bundled_db_present "$HERE/docker"); then
+  echo "  ✗ Stopped, nothing was touched."
+  if [ -n "$EXT_DB" ]; then
+    echo "    This instance uses an external database, but there is a bundled one in"
+    echo "    this folder too, and the uninstall would delete it:"
+    echo "      $DB_AT"
+    echo "    Move that folder away if you want to keep it, or delete it, then re-run."
+  else
+    echo "    docker/.env names an external database (COMPOSE_FILE), but the app does"
+    echo "    not use it. Your data is in this folder, and nowhere else:"
+    echo "      $DB_AT"
+    echo "    Take a backup first (./oikonome.sh backup). To delete the database with"
+    echo "    the instance, take the COMPOSE_FILE line out of docker/.env, then re-run."
+  fi
+  exit 1
+fi
 EXT_DB_NAME=$(dotenv_get docker/.env OIKONOME_DB_NAME)
 EXT_DB_HOST=$(dotenv_get docker/.env OIKONOME_DB_HOST)
 ENV_COPY=""
@@ -137,14 +171,50 @@ if [ -z "${OIKONOME_ASSUME_YES:-}" ]; then
     echo "  Name did not match — aborted, nothing touched."; exit 1
   fi
 fi
-# ./backups lives INSIDE the folder about to be removed — "I backed up,
-# then uninstalled" must not destroy the backups. Default: move them out
-# to a sibling of $HOME; deleting them is the explicit opt-in.
-if ls "$HERE"/backups/oikonome-*.sql.gz >/dev/null 2>&1; then
-  N=$(ls -1 "$HERE"/backups/oikonome-*.sql.gz | wc -l | tr -d ' ')
+# save_key FILE — the master key, owner-only, beside the backups it opens
+save_key() {
+  ( umask 077
+    printf '# master key the backups in this folder were taken under (docs/master-key.md)\nOIKONOME_MASTER_KEY=%s\n' \
+      "$MKEY" > "$1" ) 2>/dev/null && chmod 600 "$1"
+}
+has_dumps() { ls "$1"/oikonome-*.sql.gz >/dev/null 2>&1; }
+# Where the backups are: ./backups, and the folder OIKONOME_BACKUP_DIR names
+# (read as oikonome.sh reads it). Dumps INSIDE the folder about to be removed
+# are offered below; dumps outside it stay where they are, but the key they
+# need is only in docker/.env, so it is written beside them first.
+BK_IN=()
+HERE_REAL=$(canon_path "$HERE")
+BK_DEFAULT=$(canon_path "$HERE/backups")
+BK_SET=$(backup_dir_resolve "$HERE/docker")
+[ "$BK_SET" != "$BK_DEFAULT" ] || BK_SET=""
+for d in "$BK_DEFAULT" "$BK_SET"; do
+  [ -n "$d" ] && has_dumps "$d" || continue
+  case $d in "$HERE_REAL"/*) BK_IN+=("$d"); continue ;; esac
+  echo
+  echo "  The backups in $d are not part of this folder and stay there."
+  [ -n "$MKEY" ] || continue
+  OUT_KEY="$d/master-key-${INAME}-$(date +%Y%m%d-%H%M%S).env"
+  if save_key "$OUT_KEY"; then
+    echo "  ✓ Their master key: $OUT_KEY — without it a restore loses its"
+    echo "    two-factor seeds, webhook secrets and API keys; move it to a"
+    echo "    password manager."
+  else
+    echo "  ✗ Couldn't save their master key there — aborted, nothing removed."
+    echo "    The key is still in $HERE/docker/.env."
+    exit 1
+  fi
+done
+# "I backed up, then uninstalled" must not destroy the backups. Default:
+# move them out to a sibling of $HOME; deleting them is the explicit opt-in.
+if [ ${#BK_IN[@]} -gt 0 ]; then
+  N=0
+  for d in "${BK_IN[@]}"; do
+    N=$((N + $(ls -1 "$d"/oikonome-*.sql.gz | wc -l)))
+  done
   SAFE="$HOME/oikonome-backups-${PROJ:-$(basename "$HERE")}-$(date +%Y%m%d)"
   echo
-  echo "  This install holds $N database backup(s) in ./backups."
+  echo "  This install holds $N database backup(s) in:"
+  for d in "${BK_IN[@]}"; do echo "    $d"; done
   [ -n "$MKEY" ] && echo "  Kept backups take the master key they need with them (owner-only file)."
   printf "  Keep them? They move to %s  [Y/n]: " "$SAFE"
   if { : </dev/tty; } 2>/dev/null; then
@@ -155,16 +225,18 @@ if ls "$HERE"/backups/oikonome-*.sql.gz >/dev/null 2>&1; then
   case $KEEP in
     n|N|no|NO) echo "  OK — the backups go with the install." ;;
     *)
-      mkdir -p "$SAFE"
-      mv "$HERE"/backups/oikonome-*.sql.gz "$SAFE"/
-      # also any key an earlier `oikonome.sh reset --new-key` saved here
-      mv "$HERE"/backups/master-key-*.env "$SAFE"/ 2>/dev/null || true
+      TO=$SAFE
+      for d in "${BK_IN[@]}"; do
+        mkdir -p "$TO"
+        mv "$d"/oikonome-*.sql.gz "$TO"/
+        # also any key an earlier `oikonome.sh reset --new-key` saved here
+        mv "$d"/master-key-*.env "$TO"/ 2>/dev/null || true
+        # a second folder gets its own: the same file name can be in both
+        TO="$SAFE/moved-folder"
+      done
       echo "  ✓ Backups moved to $SAFE"
       if [ -n "$MKEY" ]; then
-        if ( umask 077
-             printf '# master key the backups in this folder were taken under (docs/master-key.md)\nOIKONOME_MASTER_KEY=%s\n' \
-               "$MKEY" > "$SAFE/master-key.env" ); then
-          chmod 600 "$SAFE/master-key.env"
+        if save_key "$SAFE/master-key.env"; then
           echo "  ✓ Their master key: $SAFE/master-key.env — without it a restore"
           echo "    loses its two-factor seeds, webhook secrets and API keys; move it"
           echo "    to a password manager. (Banks released below are linked again"
@@ -202,10 +274,6 @@ fi
 # compose teardown already happened; skip straight to the removal ladder)
 cd docker 2>/dev/null || { HALF_REMOVED=1; }
 if [ -z "${HALF_REMOVED:-}" ]; then
-if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then C="docker compose";
-elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then C="podman compose";
-else C="podman-compose"; fi
-case $C in docker*) ENGINE=docker ;; *) ENGINE=podman ;; esac
 # Linked banks hold their access tokens only in this database. When the
 # database dies with the folder, release them at the provider first (the
 # same release a reset makes), or every Item keeps billing and keeps its
@@ -236,11 +304,13 @@ POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-gone} \
   OIKONOME_MASTER_KEY=${OIKONOME_MASTER_KEY:-gone} \
   $C down -v >/dev/null 2>&1 || true
 # each install owns images oikonome:<project> and oikonome-postgres:<project>
-# — remove them too. An install without a project name shares its tags
+# — remove them too (with -next: what a Postgres upgrade that was
+# killed half-way left behind). An install without a project name shares its tags
 # (oikonome:local historically, oikonome:oikonome now) with whatever else
 # built them, so those are left alone.
 if [ -n "$PROJ" ]; then
-  for img in "oikonome:$PROJ" "oikonome-postgres:$PROJ"; do
+  for img in "oikonome:$PROJ" "oikonome-postgres:$PROJ" \
+             "oikonome-postgres:$PROJ-next"; do
     { docker rmi "$img" 2>/dev/null \
       || podman rmi "$img" 2>/dev/null; } >/dev/null || true
   done
@@ -318,8 +388,9 @@ if [ -n "$EXT_DATA" ] && [ -e "$EXT_DATA" ]; then
       echo "    Run: sudo rm -rf '$EXT_DATA'"
       exit 1
     fi
-    # its passwords and key go with it
-    [ -n "$KEEP_ENV" ] && rm -f "$KEEP_ENV"
+    # its passwords and key go with it, unless they also open the external
+    # database, which stays
+    if [ -n "$KEEP_ENV" ] && [ -z "$EXT_DB" ]; then rm -f "$KEEP_ENV"; fi
     echo "  ✓ Database removed: $EXT_DATA"
   else
     echo "  Kept: $EXT_DATA"

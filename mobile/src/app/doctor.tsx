@@ -1,6 +1,7 @@
 // Doctor — the instance's own health checks, grouped by section, with
 // the overall verdict, a re-run button, and the host-side collectors
-// table (expected-hours + email-when-stale, self-host only).
+// table (expected-hours + email-when-stale), which a hosted household has
+// without the checks.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Redirect } from "expo-router";
 import { useState } from "react";
@@ -8,11 +9,13 @@ import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View
 import PullRefresh from "../components/pull-refresh";
 
 import { FailedLine, StaleLine } from "../components/loaded";
-import { Card, H, HelpLink, Skeleton } from "../components/ui";
+import { Card, H, HelpLink, Note, Skeleton } from "../components/ui";
 import { useSession } from "../lib/session";
-import { errText } from "../lib/api";
+import { type Client, errText } from "../lib/api";
 import { removeFromList } from "../lib/cache";
-import { scriptStatusTone, type ScriptTone } from "../lib/pure";
+import { hostedHealthLanding, scriptStatusTone, type ScriptTone }
+  from "../lib/pure";
+import { watchHours } from "../lib/settings-index";
 import { C, mmddyy, money } from "../lib/theme";
 import { DownloadButton } from "./settings";
 import { useOwner } from "../lib/viewer";
@@ -91,9 +94,132 @@ function UnlinkedCapital({ viewer }: { viewer: boolean }) {
   );
 }
 
-export default function Doctor() {
+type Scripts = Awaited<ReturnType<Client["doctorScripts"]>>;
+
+// The scripts and imports that push into this ledger, each with its watch:
+// how often it is expected, and whether a quiet one is mailed about.
+function Collectors({ rows, viewer }:
+                    { rows: Scripts["scripts"]; viewer: boolean }) {
   const { client } = useSession();
   const qc = useQueryClient();
+  // the web's relative age for collector pushes
+  const age = (hours: number): string =>
+    hours < 1 ? `${Math.round(hours * 60)}m ago`
+    : hours < 48 ? `${hours.toFixed(1)}h ago`
+    : `${Math.round(hours / 24)}d ago`;
+  const [hoursDraft, setHoursDraft] =
+    useState<Record<string, string>>({});
+  // why a source's last change was not saved; its box then shows the
+  // setting that stands, never the number that was refused
+  const [failed, setFailed] = useState<Record<string, string>>({});
+  const dropDraft = (source: string) => setHoursDraft((h) => {
+    const { [source]: _gone, ...rest } = h;
+    return rest;
+  });
+  const upd = useMutation({
+    mutationFn: ({ source, body }: { source: string;
+        body: { expected_hours?: number; alerts?: boolean } }) =>
+      client!.doctorScriptUpdate(source, body),
+    // the Switch is bound to the cached value, so it flips here — on the
+    // tap — and a refused write puts it back
+    onMutate: async ({ source, body }) => {
+      setFailed((f) => ({ ...f, [source]: "" }));
+      await qc.cancelQueries({ queryKey: ["doctor-scripts"] });
+      const before = qc.getQueryData<Scripts>(["doctor-scripts"]);
+      qc.setQueryData<Scripts>(["doctor-scripts"], (o) => o && {
+        ...o, scripts: o.scripts.map((sc) => sc.source !== source ? sc : {
+          ...sc,
+          ...(body.alerts !== undefined ? { alerts: body.alerts ? 1 : 0 } : {}),
+          ...(body.expected_hours !== undefined
+              ? { expected_hours: body.expected_hours } : {}),
+        }),
+      });
+      return { before };
+    },
+    onError: (e, { source }, ctx) => {
+      if (ctx?.before) qc.setQueryData(["doctor-scripts"], ctx.before);
+      dropDraft(source);
+      setFailed((f) => ({ ...f, [source]: `Not saved. ${errText(e)}` }));
+    },
+    onSettled: () =>
+      qc.invalidateQueries({ queryKey: ["doctor-scripts"] }),
+  });
+  if (!rows.length) return null;
+  return (
+    <Card>
+      <H>Collectors</H>
+      <Text style={s.mut}>
+        Host-side scripts pushing data in. Expected hours sets when
+        a silent one counts as stale; the switch emails you when it
+        goes quiet.
+      </Text>
+      {rows.map((sc) => (
+        <View key={sc.source} style={[s.row, { alignItems: "center" }]}>
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: C.text, fontSize: 13,
+                           fontWeight: "600" }}>
+              {/* the web's status pill: fresh / stale / off */}
+              <Text style={{ color: SCRIPT_TONE[scriptStatusTone(sc.status)] }}>
+                ● {sc.status}{"  "}
+              </Text>
+              {sc.label || sc.source}
+              {sc.label && sc.label !== sc.source ? (
+                <Text style={{ color: C.mut, fontWeight: "400" }}>
+                  {" "}({sc.source})
+                </Text>
+              ) : null}
+            </Text>
+            <Text style={{ color: C.mut, fontSize: 11 }}>
+              {sc.age_hours != null ? age(sc.age_hours)
+                : sc.last_push ? "pushed" : "never pushed"}
+              {sc.last_rows != null ? ` · ${sc.last_rows} rows` : ""}
+            </Text>
+            <Text style={{ color: C.mut, fontSize: 10 }}>
+              every __ h (0 = don&apos;t warn) · switch = email me
+              when stale
+            </Text>
+            {failed[sc.source] ? (
+              <Note bad style={{ color: C.bad, fontSize: 12 }}>
+                {failed[sc.source]}</Note>
+            ) : null}
+          </View>
+          <TextInput {...fieldA11y(`${sc.label || sc.source}: warn after how many hours`)}
+                     style={s.hours} keyboardType="number-pad"
+                     placeholder="hrs" placeholderTextColor={C.mut}
+                     value={hoursDraft[sc.source]
+                       ?? (sc.expected_hours != null
+                           ? String(sc.expected_hours) : "")}
+                     onChangeText={(v) => setHoursDraft((h) =>
+                       ({ ...h, [sc.source]: v }))}
+                     editable={!viewer}
+                     onEndEditing={() => {
+                       const v = hoursDraft[sc.source];
+                       // blank = 0 = "don't warn" — a watch must
+                       // be clearable
+                       if (v === undefined) return;
+                       const r = watchHours(v);
+                       if ("refused" in r) {
+                         dropDraft(sc.source);
+                         setFailed((f) => ({ ...f,
+                           [sc.source]: r.refused }));
+                       } else
+                         upd.mutate({ source: sc.source,
+                           body: { expected_hours: r.hours } });
+                     }} />
+          <Switch value={!!sc.alerts} disabled={viewer}
+                  accessibilityLabel={`Email me when ${sc.label || sc.source} is stale`}
+                  onValueChange={(v) => upd.mutate({
+                    source: sc.source, body: { alerts: v } })}
+                  trackColor={{ true: C.accent, false: C.hover }}
+                  thumbColor={C.text} />
+        </View>
+      ))}
+    </Card>
+  );
+}
+
+export default function Doctor() {
+  const { client } = useSession();
   const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
     enabled: !!client, staleTime: 5 * 60_000 });
   // the collector watch settings write through a script-token door,
@@ -109,71 +235,43 @@ export default function Doctor() {
     refetchInterval: (q) =>
       q.state.data && !q.state.data.ok ? 10_000 : 30_000,
   });
-  // the web's relative age for collector pushes
-  const age = (hours: number): string =>
-    hours < 1 ? `${Math.round(hours * 60)}m ago`
-    : hours < 48 ? `${hours.toFixed(1)}h ago`
-    : `${Math.round(hours / 24)}d ago`;
-  // collectors run on the USER'S host — hosted instances have none
+  // hosted too: the household's own scripts push there as well, and this
+  // list is the only place to stop or tune a watch
   const scripts = useQuery({
     queryKey: ["doctor-scripts"],
     queryFn: () => client!.doctorScripts(),
-    enabled: !!client && me.data?.hosted === false,
-  });
-  const [hoursDraft, setHoursDraft] =
-    useState<Record<string, string>>({});
-  type Scripts = NonNullable<typeof scripts.data>;
-  const upd = useMutation({
-    mutationFn: ({ source, body }: { source: string;
-        body: { expected_hours?: number; alerts?: boolean } }) =>
-      client!.doctorScriptUpdate(source, body),
-    // the Switch is bound to the cached value, so it flips here — on the
-    // tap — and a refused write puts it back
-    onMutate: async ({ source, body }) => {
-      await qc.cancelQueries({ queryKey: ["doctor-scripts"] });
-      const before = qc.getQueryData<Scripts>(["doctor-scripts"]);
-      qc.setQueryData<Scripts>(["doctor-scripts"], (o) => o && {
-        ...o, scripts: o.scripts.map((sc) => sc.source !== source ? sc : {
-          ...sc,
-          ...(body.alerts !== undefined ? { alerts: body.alerts ? 1 : 0 } : {}),
-          ...(body.expected_hours !== undefined
-              ? { expected_hours: body.expected_hours } : {}),
-        }),
-      });
-      return { before };
-    },
-    onError: (_e, _v, ctx) => {
-      if (ctx?.before) qc.setQueryData(["doctor-scripts"], ctx.before);
-    },
-    onSettled: () =>
-      qc.invalidateQueries({ queryKey: ["doctor-scripts"] }),
+    enabled: !!client && !!me.data,
   });
   // the same cache entry the list reads, so a hosted screen knows whether
   // the list is all it has — the Business screen links here when it has rows
   const unlinked = useQuery({ queryKey: ["doctor-unlinked"],
     queryFn: () => client!.doctorUnlinked(),
     enabled: !!client && me.data?.hosted === true });
-  if (me.data?.hosted && (unlinked.data?.movements.length ?? 0) > 0) {
-    return (
-      <ScrollView style={s.wrap}>
-        <UnlinkedCapital viewer={viewer} />
-      </ScrollView>
-    );
-  }
-  // With nothing of the household's to show, a hosted instance has no
-  // System health screen (More hides it too): the host runs the box, and
-  // "managed by the host" was a dead end. A stale link lands on Settings.
-  // only a list that ANSWERED empty sends the screen away: a failed read
-  // is not "nothing of the household's here"
+  // Hosted: the host runs the box, so none of the checks show. The
+  // household's own records do: its unlinked capital and its collectors.
   if (me.data?.hosted) {
-    if (unlinked.isPending) return null;
-    if (unlinked.data === undefined)
+    if (unlinked.isPending || scripts.isPending) return null;
+    const rows = scripts.data?.scripts ?? [];
+    // only lists that ANSWERED empty send the screen away: a failed read
+    // is not "nothing of the household's here"
+    if ((unlinked.data?.movements.length ?? 0) > 0 || rows.length > 0
+        || unlinked.data === undefined || scripts.data === undefined)
       return (
-        <ScrollView style={s.wrap}>
-          <FailedLine q={unlinked} what="the unlinked records" />
+        <ScrollView style={s.wrap} contentContainerStyle={{ paddingBottom: 24 }}>
+          {unlinked.data === undefined && (
+            <FailedLine q={unlinked} what="the unlinked records" />)}
+          <UnlinkedCapital viewer={viewer} />
+          {scripts.data === undefined && (
+            <FailedLine q={scripts} what="the data collectors" />)}
+          <Collectors rows={rows} viewer={viewer} />
         </ScrollView>
       );
-    return <Redirect href={"/settings" as never} />;
+    // with nothing of the household's to show there is no System health
+    // screen here, and a stale link lands on Settings:
+    // the one alert that links here is the AI model failing, which an
+    // owner fixes in Settings' AI section — open Settings on it, not at
+    // the top of a long page with no System health row to find
+    return <Redirect href={hostedHealthLanding(!viewer) as never} />;
   }
   const checks = query.data?.checks ?? [];
   const sections = [...new Set(checks.map((c) => c.section))];
@@ -250,68 +348,7 @@ export default function Doctor() {
         </Card>
       ))}
       <UnlinkedCapital viewer={viewer} />
-      {(scripts.data?.scripts ?? []).length > 0 && (
-        <Card>
-          <H>Collectors</H>
-          <Text style={s.mut}>
-            Host-side scripts pushing data in. Expected hours sets when
-            a silent one counts as stale; the switch emails you when it
-            goes quiet.
-          </Text>
-          {scripts.data!.scripts.map((sc) => (
-            <View key={sc.source} style={[s.row, { alignItems: "center" }]}>
-              <View style={{ flex: 1 }}>
-                <Text style={{ color: C.text, fontSize: 13,
-                               fontWeight: "600" }}>
-                  {/* the web's status pill: fresh / stale / off */}
-                  <Text style={{ color: SCRIPT_TONE[scriptStatusTone(sc.status)] }}>
-                    ● {sc.status}{"  "}
-                  </Text>
-                  {sc.label || sc.source}
-                  {sc.label && sc.label !== sc.source ? (
-                    <Text style={{ color: C.mut, fontWeight: "400" }}>
-                      {" "}({sc.source})
-                    </Text>
-                  ) : null}
-                </Text>
-                <Text style={{ color: C.mut, fontSize: 11 }}>
-                  {sc.age_hours != null ? age(sc.age_hours)
-                    : sc.last_push ? "pushed" : "never pushed"}
-                  {sc.last_rows != null ? ` · ${sc.last_rows} rows` : ""}
-                </Text>
-                <Text style={{ color: C.mut, fontSize: 10 }}>
-                  every __ h (0 = don&apos;t warn) · switch = email me
-                  when stale
-                </Text>
-              </View>
-              <TextInput {...fieldA11y(`${sc.label || sc.source}: warn after how many hours`)}
-                         style={s.hours} keyboardType="number-pad"
-                         placeholder="hrs" placeholderTextColor={C.mut}
-                         value={hoursDraft[sc.source]
-                           ?? (sc.expected_hours != null
-                               ? String(sc.expected_hours) : "")}
-                         onChangeText={(v) => setHoursDraft((h) =>
-                           ({ ...h, [sc.source]: v }))}
-                         editable={!viewer}
-                         onEndEditing={() => {
-                           const v = hoursDraft[sc.source];
-                           // blank = 0 = "don't warn" — a watch must
-                           // be clearable
-                           if (v !== undefined)
-                             upd.mutate({ source: sc.source,
-                               body: { expected_hours:
-                                 parseInt(v || "0", 10) || 0 } });
-                         }} />
-              <Switch value={!!sc.alerts} disabled={viewer}
-                      accessibilityLabel={`Email me when ${sc.label || sc.source} is stale`}
-                      onValueChange={(v) => upd.mutate({
-                        source: sc.source, body: { alerts: v } })}
-                      trackColor={{ true: C.accent, false: C.hover }}
-                      thumbColor={C.text} />
-            </View>
-          ))}
-        </Card>
-      )}
+      <Collectors rows={scripts.data?.scripts ?? []} viewer={viewer} />
       <HelpLink topic="troubleshooting" />
     </ScrollView>
   );

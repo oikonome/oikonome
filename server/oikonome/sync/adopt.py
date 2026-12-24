@@ -37,9 +37,11 @@ So the link ADOPTS instead of duplicating:
 Both halves are deliberately conservative. Two candidate accounts with the
 same mask means no adoption at all — merging somebody's chequing into
 their savings is far worse than an extra account they can link by hand.
-And the drop-what-we-have rule is a one-shot: it ends the moment the first
-sync completes, because leaving it on would start silently discarding
-Plaid's later CORRECTIONS to old rows.
+And the drop-what-we-have rule is a one-shot: it ends once the backfill has
+settled, because leaving it on would start silently discarding Plaid's later
+CORRECTIONS to old rows. What stays on for good is narrower: a correction to
+a charge the guard dropped goes to the restored row that stands for it, and is
+never inserted as a new charge (`correct_copies`).
 """
 
 from __future__ import annotations
@@ -64,8 +66,9 @@ RECONCILE_DAYS = 14
 # seam that it gets matched properly instead.
 DEEP_BACKFILL_DAYS = 30
 
-# What one page of a backfill learned has to hold for the next one (each
-# page is its own `filter_incoming` call), and it is kept on the adoption
+# What one sync of a backfill learned has to hold for the next one (each
+# is its own `filter_incoming` call, over every page that sync read: the
+# bank delivers a backfill over several), and it is kept on the adoption
 # row (`account_adoptions.guard_ledger`), never on the transactions: the
 # bank's `modified` restates a row's raw record wholesale, and a copy the
 # guard dropped without carrying its id has no row to write on at all.
@@ -73,17 +76,54 @@ DEEP_BACKFILL_DAYS = 30
 #     (the same id when the id was carried onto that row). The row stands
 #     for that one charge and absorbs no other; a later delivery of the
 #     same incoming id is the copy again and is dropped without matching.
+#     It is also how the bank's later word about the charge finds the row,
+#     however long after the guard has closed: see `carry_named`.
+#   unmatched — incoming ids dropped by their date alone, which no restored
+#     row could be paired with. What the bank says of one later has no row
+#     to land on.
+#   paired — on every adoption since the two above are kept for all the
+#     guard drops. Without it the ledger is silent about most of them, so an
+#     id it does not know may be one of theirs.
+#   guessed — ids given a row by a match made when the bank spoke, or by a
+#     ledger without `paired`, which never had to be right about the row: a
+#     withdrawal then spares a guessed row, and tells.
+#   lost — id -> the day the bank first said something of a charge that
+#     landed on nothing: what the connection's own line tells the household
+#     (`lost_changes`).
 #   awaiting — the restored holds a merge retired. The bank's posted
 #     charge for each is still to come, and is not a copy of anything the
 #     restore holds as posted.
 #   settled — hold id -> the settlement that claimed it. The settlement is
 #     inserted by this backfill inside the restored span, and must not
-#     absorb a restored charge's own re-delivery on a later page.
+#     absorb a restored charge's own re-delivery on a later page. Delivered
+#     again itself (the run died before it was stored), it is kept again.
+#   feed_to — the newest day the feed's own restored rows reach, written
+#     when the account is adopted and only when a file import reaches
+#     further. The date-only drop ends there: between it and the file's
+#     rows the restore may hold nothing.
 # A new adoption has a new row, so it always starts clean.
 
 # raw keys an earlier version of the guard left on rows; cleared on every
 # new adoption so an archive taken mid-guard does not carry them forward
 _LEGACY_GUARD_KEYS = ["_carried_from", "_awaits_settlement", "_settled_by"]
+
+
+# A transaction this account's new link delivered itself, as SQL over the
+# alias t: the feed's raw record names the account it was delivered for,
+# and a restored row's names the account the restore brought back. Only
+# restored rows may absorb an incoming charge.
+_NEW_LINKS_ROW = "COALESCE(t.raw->>'account_id' = t.account_id, FALSE)"
+
+
+def _new_ledger(hold_ids: list, feed_to, newest):
+    """The guard ledger a new adoption starts with."""
+    from psycopg.types.json import Jsonb
+    ledger: dict = {"paired": True}
+    if hold_ids:
+        ledger["awaiting"] = hold_ids
+    if feed_to is not None and newest is not None and feed_to < newest:
+        ledger["feed_to"] = feed_to.isoformat()
+    return Jsonb(ledger)
 
 
 def _clear_guard_marks(conn, account_id: str) -> None:
@@ -906,14 +946,19 @@ def _adopt_one(conn, old: dict, new_id: str, item_id: str):
                 # it and the first feed row, and a floor taken from it would
                 # date-drop that whole gap as "certainly held". An account the
                 # restore holds ONLY as file rows is held by them, so there the
-                # oldest of those is the floor.
+                # oldest of those is the floor. The feed's newest row is
+                # noted beside it for the same reason at the other end: a
+                # statement imported after the old feed died says nothing
+                # about the months between the two.
                 from .base import FILE_IMPORT_ID_PREFIXES
                 span = conn.execute(
                     "SELECT max(date) AS hi, min(date) AS lo_any,"
-                    " min(date) FILTER (WHERE NOT (id LIKE ANY(%s))) AS lo"
+                    " min(date) FILTER (WHERE NOT (id LIKE ANY(%s))) AS lo,"
+                    " max(date) FILTER (WHERE NOT (id LIKE ANY(%s)))"
+                    "   AS feed_to"
                     " FROM transactions WHERE account_id = %s AND removed = 0",
-                    ([pfx + "%" for pfx in FILE_IMPORT_ID_PREFIXES], old["id"])
-                ).fetchone()
+                    (*[[pfx + "%" for pfx in FILE_IMPORT_ID_PREFIXES]] * 2,
+                     old["id"])).fetchone()
                 cutoff = span["hi"]
                 history_from = span["lo"] or span["lo_any"]
                 moved = _rewrite_account_id(conn, old["id"], new_id, item_id)
@@ -923,9 +968,10 @@ def _adopt_one(conn, old: dict, new_id: str, item_id: str):
                     conn.execute(
                         """INSERT INTO account_adoptions
                                (account_id, old_account_id, item_id, cutoff_date,
-                                history_from)
-                           VALUES (%s,%s,%s,%s,%s)""",
-                        (new_id, old["id"], item_id, cutoff, history_from))
+                                history_from, guard_ledger)
+                           VALUES (%s,%s,%s,%s,%s,%s)""",
+                        (new_id, old["id"], item_id, cutoff, history_from,
+                         _new_ledger([], span["feed_to"], cutoff)))
                     # The FK-less half of the rename, in the same
                     # transaction for the same reason as the rest: a
                     # settings document still naming the deleted id is a
@@ -1185,7 +1231,6 @@ def _retire_donors(conn, item_ids: set) -> None:
     absence of a token, not on status, so re-linking that bank later can
     still claim them.
     """
-    from .base import BRIDGE_DISCONNECT
     for iid in item_ids:
         conn.execute(
             """UPDATE items SET status = 'archived',
@@ -1193,16 +1238,19 @@ def _retire_donors(conn, item_ids: set) -> None:
                    archived_at = now()
                WHERE id = %s AND COALESCE(status,'') != 'archived'""",
             (DONOR_RETIRED, iid))
-        # A SimpleFIN bank that had already gone down with its bridge is
-        # archived, so the update above passes it by — but its mark says
-        # "came down with the bridge", and a new setup token or the
-        # reconnect door would bring it back. Its next pull would then
+        # A SimpleFIN or MX bank that was already disconnected, with its
+        # bridge or on its own, is archived, so the update above passes it
+        # by — but whatever it was disconnected for, a new setup token or
+        # the reconnect door could bring it back. Its next pull would then
         # re-create the accounts this link just adopted, every one a
-        # duplicate. The new link replaced it, so it is marked so.
+        # duplicate; and left empty it would read as a bank the owner
+        # deleted. The new link replaced it, so it is marked so. A Plaid
+        # one keeps its reason: that is what lists it as removed by the
+        # bank feed and replaced, and nothing brings it back.
         conn.execute(
             "UPDATE items SET archived_reason = %s "
-            "WHERE id = %s AND archived_reason = %s",
-            (DONOR_RETIRED, iid, BRIDGE_DISCONNECT))
+            "WHERE id = %s AND aggregator IN ('simplefin-org', 'mx')",
+            (DONOR_RETIRED, iid))
         log.info("reconnect: retired donor item %s", iid)
 
 
@@ -1247,6 +1295,16 @@ def pending(conn, account_id: str) -> dict | None:
         (account_id, RECONCILE_DAYS)).fetchone()
 
 
+def _within_reach(dates) -> list[dt.date]:
+    """Every day the matcher can reach from these. Read as days, never as
+    one span: a whole run's rows near both ends of the restored history
+    would otherwise pull in the years between, which none of them can
+    match, and run a large account past the pool's limit."""
+    from .dedup import WINDOW_DAYS
+    return sorted({d + dt.timedelta(days=k) for d in set(dates)
+                   for k in range(-WINDOW_DAYS, WINDOW_DAYS + 1)})
+
+
 class _Absorbed:
     """WHICH restored row absorbed an incoming one — when that is PROVABLE.
 
@@ -1286,7 +1344,7 @@ class _Absorbed:
     duplicate: a missed correction beats a corrupted row.
     """
 
-    def __init__(self, conn, account_id: str, lo: dt.date, hi: dt.date,
+    def __init__(self, conn, account_id: str, dates: list,
                  cutoff: dt.date, *, skip_ids: set | None = None,
                  spoken_for: set | None = None):
         from .dedup import MAX_CANDIDATES, _tokens
@@ -1307,11 +1365,12 @@ class _Absorbed:
                  WHERE account_id = %s AND removed = 0
                    AND amount IS NOT NULL
                    AND date <= %s
-                   AND date BETWEEN %s - INTERVAL '3 days'
-                                 AND %s + INTERVAL '3 days'
+                   AND date = ANY(%s)
                    AND NOT (id = ANY(%s))
+                   AND NOT """ + _NEW_LINKS_ROW + """
                  LIMIT %s""",
-            (account_id, cutoff, lo, hi, list(spoken_for or ()),
+            (account_id, cutoff, _within_reach(dates),
+             list(spoken_for or ()),
              MAX_CANDIDATES + 1)).fetchall()
         if len(rows) > MAX_CANDIDATES:
             log.warning("reconnect: account %s holds more than %s rows in "
@@ -1368,13 +1427,21 @@ class _Absorbed:
         return out
 
 
-def filter_incoming(conn, account_id: str, txns: list) -> tuple[list, dict]:
+def filter_incoming(conn, account_id: str, txns: list, *,
+                    withdrawn: bool = False) -> tuple[list, dict]:
     """Drop the part of a backfill the restore already holds.
 
     `txns` are objects (or dicts) with .date/.amount/.name for one
-    account. Returns (kept, stats). A no-op — same list, zero stats —
+    account: everything one sync delivered for it, called "the page" below,
+    since only a decision over all of it pairs each charge with its own
+    re-delivery. Returns (kept, stats). A no-op — same list, zero stats —
     when the account has no adoption awaiting reconciliation, so this is
     safe to call on every sync.
+
+    `withdrawn` says the bank took these rows back within the same sync,
+    and is asked after the rows that stand have been: one may then be only
+    the restored row of its own day that none of those is, a charge the
+    bank withdrew since the backup. A withdrawn new charge finds none.
 
     A row the guard drops has its incoming id carried onto the restored
     copy it duplicated, so the two identities meet permanently: Plaid's
@@ -1432,6 +1499,11 @@ def filter_incoming(conn, account_id: str, txns: list) -> tuple[list, dict]:
     redelivered = [t for t in txns if _f(t, "id") in absorbed_ids]
     txns = [t for t in txns if _f(t, "id") not in absorbed_ids]
     spoken_for = set(absorbed_ids.values()) | set(settled_by.values())
+    # a settlement an earlier delivery of this page already named, not
+    # stored since: matched afresh it could go as a copy of a neighbour
+    named = set(settled_by.values())
+    passthrough += [t for t in txns if _f(t, "id") in named]
+    txns = [t for t in txns if _f(t, "id") not in named]
 
     # Only the DEEP backfill is dropped on the date alone. Rows near the
     # seam are matched instead: blind-dropping everything below the cutoff
@@ -1459,10 +1531,16 @@ def filter_incoming(conn, account_id: str, txns: list) -> tuple[list, dict]:
     # `history_from` (the oldest restored row) up to `deep_before`; rows
     # within the matcher's reach of that floor are matched, and anything
     # older is kept as it is. An adoption recorded without the floor keeps
-    # the old rule, which is the most it can prove.
+    # the old rule, which is the most it can prove. The drop's near end is
+    # measured from the feed's own newest restored row for the same reason
+    # (`feed_to`): a file imported later moves the cutoff, and the months
+    # between the two are matched like the seam.
     from .base import is_file_import_id
     from .dedup import WINDOW_DAYS, _tokens
-    deep_before = cutoff - dt.timedelta(days=DEEP_BACKFILL_DAYS)
+    certain_to = cutoff
+    if ledger.get("feed_to"):
+        certain_to = min(cutoff, dt.date.fromisoformat(ledger["feed_to"]))
+    deep_before = certain_to - dt.timedelta(days=DEEP_BACKFILL_DAYS)
     seam_ends = cutoff + dt.timedelta(days=WINDOW_DAYS)
     if live_from is not None:
         # A restore merged onto a link that already held rows: from the
@@ -1522,9 +1600,10 @@ def filter_incoming(conn, account_id: str, txns: list) -> tuple[list, dict]:
     renamed_file_rows: list[str] = []
     m = None
     if overlap:
-        m = _seam_matcher(conn, account_id, dates, cutoff, spoken_for)
+        m = _seam_matcher(conn, account_id, dates, cutoff, spoken_for,
+                          feed_only=withdrawn)
     holds = (_awaiting_settlement(conn, account_id, awaiting, dates)
-             if awaiting and dates else [])
+             if awaiting and dates and not withdrawn else [])
     rows = [(i, d, float(_f(t, "amount")),
              _tokens(_f(t, "name"), _f(t, "merchant_name")))
             for i, (t, d, bucket) in enumerate(buckets)
@@ -1534,11 +1613,12 @@ def filter_incoming(conn, account_id: str, txns: list) -> tuple[list, dict]:
         m, holds, rows, cutoff,
         in_key=lambda i: (buckets[i][1], _f(buckets[i][0], "id") or "",
                           _f(buckets[i][0], "name") or "", i),
-        pending=lambda i: bool(_f(buckets[i][0], "pending")))
+        pending=lambda i: bool(_f(buckets[i][0], "pending")),
+        same_day_only=withdrawn)
     carries: dict = {}
     if dates and any(_f(buckets[i][0], "id") for i in claims):
-        absorbed = _Absorbed(conn, account_id, min(dates), max(dates),
-                             cutoff, skip_ids=set(ids),
+        absorbed = _Absorbed(conn, account_id, dates, cutoff,
+                             skip_ids=set(ids),
                              spoken_for=spoken_for)
         carries = absorbed.carries(
             [(i, d, amt, toks, claims[i]) for i, d, amt, toks in rows
@@ -1589,28 +1669,360 @@ def filter_incoming(conn, account_id: str, txns: list) -> tuple[list, dict]:
             log.warning("reconnect: could not carry %s onto %s",
                         new_id, old_id, exc_info=True)
         absorbed_by_held.append((d, float(amt)))
+    # The rows dropped by their date are held for certain, but WHICH row
+    # holds each is still worth knowing: the bank goes on naming them by the
+    # incoming id. They choose last, among what the seam left, and one that
+    # finds no partner is dropped all the same.
+    new_unmatched: list[str] = []
+    if older:
+        paired = _pair_dropped(
+            conn, account_id, older, cutoff,
+            spoken_for | set(claims.values()) | set(new_absorbed.values()),
+            _f, _day, same_day_only=withdrawn)
+        for i, t in enumerate(older):
+            if i in paired and _f(t, "id"):
+                new_absorbed[_f(t, "id")] = paired[i]
+            elif _f(t, "id"):
+                new_unmatched.append(_f(t, "id"))
     for t in older:
         d, amt = _day(t), _f(t, "amount")
         if d is not None and amt is not None:
             absorbed_by_held.append((d, float(amt)))
     _note_file_rows_relied_on(conn, account_id, absorbed_by_held,
                               renamed_file_rows)
-    if new_absorbed or new_settled:
-        _remember(conn, adopt, new_absorbed, new_settled)
+    if new_absorbed or new_settled or new_unmatched:
+        _remember(conn, adopt, new_absorbed, new_settled, new_unmatched)
     stats = {"dropped_before_cutoff": len(older), "deduped_overlap": deduped,
              "carried_plaid_ids": carried, "cutoff": str(cutoff),
              "kept_before_history": kept_before_history}
     if settled_holds:
         stats["kept_as_settlements"] = settled_holds
     if older or deduped:
-        log.info("reconnect: account %s — dropped %s pre-cutoff, %s "
-                 "overlapping duplicates, carried %s ids",
-                 account_id, len(older), deduped, carried)
+        log.info("reconnect: account %s — dropped %s pre-cutoff (%s with no "
+                 "restored row to pair), %s overlapping duplicates, carried "
+                 "%s ids", account_id, len(older), len(new_unmatched),
+                 deduped, carried)
     return passthrough + kept, stats
 
 
+def _pair_dropped(conn, account_id: str, txns: list, cutoff: dt.date,
+                  taken: set, _f, _day, same_day_only: bool = False) -> dict:
+    """{position in txns: restored row it is a copy of}, for rows known to
+    be copies. The seam's own decision over the rows still free; two rows
+    nothing tells apart are taken in the order of their day and id, since
+    a swap between identical charges changes nothing anyone can see."""
+    from .dedup import _tokens
+    rows = [(i, _day(t), float(_f(t, "amount")),
+             _tokens(_f(t, "name"), _f(t, "merchant_name")))
+            for i, t in enumerate(txns)
+            if _day(t) is not None and _f(t, "amount") is not None]
+    if not rows:
+        return {}
+    try:
+        m = _seam_matcher(conn, account_id, [r[1] for r in rows], cutoff,
+                          taken, feed_only=same_day_only)
+    except ValueError:
+        # too many rows to look through: dropped unpaired, as remembered
+        log.warning("reconnect: account %s holds too much history to pair "
+                    "%s dropped rows with", account_id, len(rows))
+        return {}
+    claims, _settles = _seam_decisions(
+        m, [], rows, cutoff,
+        in_key=lambda i: (_day(txns[i]), _f(txns[i], "id") or "",
+                          _f(txns[i], "name") or "", i),
+        pending=lambda i: bool(_f(txns[i], "pending")),
+        same_day_only=same_day_only)
+    return claims
+
+
+def carry_named(conn, ids) -> set[str]:
+    """Give each restored row the id the bank is now naming it by, where the
+    guard ledger knows the row. Returns the ids moved.
+
+    The guard drops a charge the restore already holds and keeps, in its
+    ledger, which row that was. The bank goes on speaking of the charge by
+    its own id, for years after the guard has closed: a correction, a
+    withdrawal, the posted charge of a hold. Moved onto the row at that
+    moment, the id makes all of them land as they do on any other row, with
+    everything a person said about it still in place. Not moved before then,
+    because most ids are never named again and each move rewrites the row."""
+    ids = sorted({i for i in ids if i})
+    if not ids:
+        return set()
+    known = conn.execute(
+        """SELECT DISTINCT ON (g.key) a.account_id, g.key AS new_id,
+                  g.value AS kept,
+                  NOT COALESCE(a.guard_ledger ? 'paired', FALSE) AS unsure
+             FROM account_adoptions a
+            CROSS JOIN LATERAL jsonb_each_text(
+                CASE WHEN jsonb_typeof(a.guard_ledger->'absorbed') = 'object'
+                     THEN a.guard_ledger->'absorbed'
+                     ELSE '{}'::jsonb END) AS g
+            WHERE g.key = ANY(%s) AND g.value <> g.key
+            ORDER BY g.key, a.adopted_at DESC""", (ids,)).fetchall()
+    if not known:
+        return set()
+    from .base import carry_txn_mentions, is_file_import_id
+    try:
+        with conn.transaction():
+            done = rewrite_txn_ids(
+                conn, [(k["kept"], k["new_id"]) for k in known])
+            moved = [k for k, ok in zip(known, done) if ok]
+            carry_txn_mentions(
+                conn, [(k["kept"], k["new_id"]) for k in moved])
+            for aid in {k["account_id"] for k in moved if k["unsure"]}:
+                _note_guessed(conn, aid, [
+                    k["new_id"] for k in moved
+                    if k["unsure"] and k["account_id"] == aid])
+            for k in moved:
+                if is_file_import_id(k["kept"]):
+                    # the feed speaks through this row from now on
+                    _note_file_rows_relied_on(conn, k["account_id"], [],
+                                              [k["new_id"]])
+    except psycopg.Error:
+        # the word is then not applied, and told: never a second copy
+        log.warning("reconnect: could not carry %s id(s) the bank named",
+                    len(known), exc_info=True)
+        return set()
+    return {k["new_id"] for k in moved}
+
+
+def _held(conn, ids: list) -> set[str]:
+    return {r["id"] for r in conn.execute(
+        "SELECT id FROM transactions WHERE id = ANY(%s)", (ids,)).fetchall()}
+
+
+def correct_copies(conn, account_id: str, txns: list) -> tuple[list, int]:
+    """Ready the `modified` rows that restate a charge the reconnect guard
+    dropped as a copy, so each lands on the restored row that stands for it.
+    Returns (rows to store, how many could be given no row and are left
+    out).
+
+    The bank goes on restating those charges by the new link's id for years
+    after the guard has closed, and the upsert, which has never seen the id,
+    would insert each one as a second copy. So this has no closing time: it
+    holds on every account that was ever adopted.
+
+    A `modified` names a charge this link has delivered before; an id the
+    ledger does not hold is therefore one that was dropped on arrival, and
+    on this account the guard is what dropped it: its ledger names the id,
+    or the date is inside the span it dropped by date (up to the cutoff, and
+    no further below the oldest restored row than the matcher reaches, since
+    anything older was kept). A charge that posts late is new to the link,
+    so it comes as `added`, which this never looks at, whatever its date.
+
+    The row is the one the guard remembered (`carry_named`). For an id it
+    has none for, as most have on an account reconnected before it kept
+    every pair, a row is taken only where it can be no other
+    (`_only_candidates`). What still has no row is left out, since a stale
+    detail is better than the charge twice or another charge restated, and
+    remembered for the household (`lost_changes`)."""
+    from .dedup import WINDOW_DAYS
+    ids = [t.id for t in txns if t.id]
+    if not ids:
+        return txns, 0
+    adoptions = conn.execute(
+        """SELECT account_id, adopted_at, cutoff_date, history_from,
+                  guard_ledger
+             FROM account_adoptions WHERE account_id = %s
+            ORDER BY adopted_at DESC""", (account_id,)).fetchall()
+    if not adoptions:
+        return txns, 0
+    held = _held(conn, ids)
+    if len(held) < len(set(ids)):
+        held |= carry_named(conn, set(ids) - held)
+    pairs: dict = {}
+    unmatched: set = set()
+    for a in adoptions:
+        ledger = a["guard_ledger"] or {}
+        pairs.update(ledger.get("absorbed") or {})
+        unmatched |= set(ledger.get("unmatched") or {})
+    reach = dt.timedelta(days=WINDOW_DAYS)
+
+    def in_the_dropped_span(t) -> bool:
+        return t.date is not None and any(
+            a["cutoff_date"] is not None and t.date <= a["cutoff_date"]
+            and (a["history_from"] is None
+                 or t.date >= a["history_from"] - reach)
+            for a in adoptions)
+
+    homeless = [t for t in txns if t.id and t.id not in held
+                and t.id not in pairs
+                and (t.id in unmatched or in_the_dropped_span(t))]
+    if homeless:
+        late = _only_candidates(conn, account_id, homeless,
+                                set(pairs.values()))
+        if late:
+            _remember(conn, adoptions[0], late, {})
+            moved = carry_named(conn, late)
+            _note_guessed(conn, account_id, moved)
+            held |= moved
+        homeless = [t for t in homeless if t.id not in held]
+    # a pair whose row is gone since (purged, merged away) has nothing left
+    # to correct: not stored, and nothing to tell
+    gone = {t.id for t in txns if t.id not in held and t.id in pairs}
+    out = gone | {t.id for t in homeless}
+    if homeless:
+        _note_lost(conn, account_id, [t.id for t in homeless])
+    return [t for t in txns if not t.id or t.id not in out], len(out)
+
+
+def _only_candidates(conn, account_id: str, txns: list,
+                     taken: set) -> dict:
+    """{incoming id: restored row}, for the rows that can be one charge
+    here and no other: the same amount on the same day under a name they
+    share, with no second row of that day the name could mean, whatever it
+    cost, and no second incoming row that fits the same one.
+
+    Stricter than the guard's own match, which had the whole backfill to
+    decide over. Here one row stands alone, already restated: its amount or
+    its day may be the very thing that changed, and what it matches then is
+    another purchase at the same shop."""
+    from .dedup import _distinct_names, _tokens
+    days = sorted({t.date for t in txns if t.date is not None})
+    by_day: dict = {}
+    for r in conn.execute(
+            """SELECT id, date, amount, name, merchant_name
+                 FROM transactions t
+                WHERE account_id = %s AND removed = 0 AND date = ANY(%s)
+                  AND amount IS NOT NULL AND NOT (id = ANY(%s))
+                  AND NOT """ + _NEW_LINKS_ROW,
+            (account_id, days, list(taken))).fetchall():
+        by_day.setdefault(r["date"], []).append(
+            (r, _tokens(r["name"], r["merchant_name"])))
+    out: dict = {}
+    wanted: dict = {}
+    for t in txns:
+        if t.date is None or t.amount is None:
+            continue
+        toks = _tokens(t.name, t.merchant_name)
+        near = [(r, c) for r, c in by_day.get(t.date, ())
+                if not _distinct_names(toks, c)]
+        for r, _c in near:
+            wanted[r["id"]] = wanted.get(r["id"], 0) + 1
+        if (len(near) == 1 and toks & near[0][1]
+                and round(float(near[0][0]["amount"]) * 100)
+                == round(float(t.amount) * 100)):
+            out[t.id] = near[0][0]["id"]
+    return {i: kept for i, kept in out.items() if wanted[kept] == 1}
+
+
+def _note_guessed(conn, account_id: str, ids) -> None:
+    """Remember that these ids were given their rows by a guess."""
+    from psycopg.types.json import Jsonb
+    if ids:
+        conn.execute(
+            """UPDATE account_adoptions a SET guard_ledger =
+                   COALESCE(a.guard_ledger, '{}'::jsonb)
+                   || jsonb_build_object('guessed', COALESCE(
+                          a.guard_ledger->'guessed', '{}'::jsonb) || %s)
+                WHERE a.account_id = %s AND a.adopted_at = (
+                      SELECT max(b.adopted_at) FROM account_adoptions b
+                       WHERE b.account_id = a.account_id)""",
+            (Jsonb({i: True for i in ids}), account_id))
+
+
+def _ledger_ids(conn, key: str, ids: list) -> dict[str, str]:
+    """{id: account} for those of `ids` a guard ledger lists under `key`."""
+    return {r["id"]: r["account_id"] for r in conn.execute(
+        """SELECT DISTINCT u.id, a.account_id FROM account_adoptions a
+            CROSS JOIN LATERAL jsonb_object_keys(
+                CASE WHEN jsonb_typeof(a.guard_ledger->%s) = 'object'
+                     THEN a.guard_ledger->%s ELSE '{}'::jsonb END) AS u(id)
+            WHERE u.id = ANY(%s)""", (key, key, ids)).fetchall()}
+
+
+def withdraw_copies(conn, item_id: str, removed: dict, *, posted=(),
+                    arriving=()) -> set[str]:
+    """Ready the ids the bank takes back (`removed`: id -> the account it
+    names, or None) or posts the hold of (`posted`), before they are
+    applied. Returns the ids that must NOT be taken off the ledger.
+
+    Each restored row that stands for one takes its id (`carry_named`). Told
+    to the household instead (`lost_changes`):
+
+      * an id the guard dropped without a row;
+      * on an account reconnected before the guard kept every pair, an id
+        nothing here knows, `arriving` rows aside;
+      * an id whose row was only guessed: taking it off could delete
+        another charge. One extra row is told and can be removed by hand; a
+        missing one is never noticed."""
+    ids = [i for i in {*removed, *posted} if i]
+    if not ids:
+        return set()
+    carry_named(conn, ids)
+    gone = [i for i in removed if i and i not in set(posted)]
+    if not gone:
+        return set()
+    lost: dict = {}
+    held = _held(conn, gone)
+    known = _ledger_ids(conn, "absorbed", gone)
+    missing = [i for i in gone if i not in held and i not in set(arriving)
+               and i not in known]
+    if missing:
+        lost.update(_ledger_ids(conn, "unmatched", missing))
+        # accounts of this connection whose guard kept too little to say
+        silent = [r["account_id"] for r in conn.execute(
+            """SELECT DISTINCT a.account_id FROM account_adoptions a
+                 JOIN accounts c ON c.id = a.account_id
+                WHERE c.item_id = %s AND a.cutoff_date IS NOT NULL
+                  AND NOT COALESCE(a.guard_ledger ? 'paired', FALSE)
+                ORDER BY 1""", (item_id,)).fetchall()]
+        for i in missing:
+            if i not in lost and silent and (removed[i] or silent[0]) \
+                    in silent:
+                lost[i] = removed[i] or silent[0]
+    spared = set(_ledger_ids(conn, "guessed", list(held)))
+    if spared:
+        lost.update({r["id"]: r["account_id"] for r in conn.execute(
+            "SELECT id, account_id FROM transactions WHERE id = ANY(%s)",
+            (list(spared),)).fetchall()})
+    for aid in set(lost.values()):
+        _note_lost(conn, aid, [i for i, a in lost.items() if a == aid])
+    return spared
+
+
+# How long the household is told that a change its bank made landed on
+# nothing here.
+LOST_DAYS = 30
+
+
+def _note_lost(conn, account_id: str, ids: list) -> None:
+    """Remember, by id, changes that landed on no charge here, each from the
+    day it first came: a bank that says it again on every sync is not told
+    about again."""
+    from psycopg.types.json import Jsonb
+    log.warning("reconnect: account %s, %d change(s) to charges no restored "
+                "row could be paired with: %s", account_id, len(ids),
+                ", ".join(sorted(ids)[:10]))
+    conn.execute(
+        """UPDATE account_adoptions a SET guard_ledger =
+               COALESCE(a.guard_ledger, '{}'::jsonb) || jsonb_build_object(
+                   'lost', %s::jsonb || COALESCE(a.guard_ledger->'lost',
+                                                 '{}'::jsonb))
+            WHERE a.account_id = %s AND a.adopted_at = (
+                  SELECT max(b.adopted_at) FROM account_adoptions b
+                   WHERE b.account_id = a.account_id)""",
+        (Jsonb({i: str(dt.date.today()) for i in ids}), account_id))
+
+
+def lost_changes(conn) -> dict[str, int]:
+    """{connection: changes its bank made that landed on no charge here,
+    each counted for LOST_DAYS}."""
+    return {r["item_id"]: r["n"] for r in conn.execute(
+        """SELECT c.item_id, count(DISTINCT e.key)::int AS n
+             FROM account_adoptions a
+             JOIN accounts c ON c.id = a.account_id
+            CROSS JOIN LATERAL jsonb_each_text(
+                CASE WHEN jsonb_typeof(a.guard_ledger->'lost') = 'object'
+                     THEN a.guard_ledger->'lost' ELSE '{}'::jsonb END) AS e
+            WHERE e.value >= %s
+            GROUP BY c.item_id""",
+        (str(dt.date.today() - dt.timedelta(days=LOST_DAYS)),)).fetchall()}
+
+
 def _seam_matcher(conn, account_id: str, dates: list, cutoff: dt.date,
-                  spoken_for: set):
+                  spoken_for: set, *, feed_only: bool = False):
     """The seam's duplicate matcher, with each candidate knowing its row.
 
     The file importers' `Deduper` holds no ids, only (cents, date) cells of
@@ -1621,45 +2033,51 @@ def _seam_matcher(conn, account_id: str, dates: list, cutoff: dt.date,
 
     max_date=cutoff: the matcher exists to recognize re-deliveries of what
     the RESTORE holds, and every restored row is dated at or before the
-    cutoff by construction. Without the bound, rows this same backfill
-    inserted moments ago (dated past the cutoff) would become candidates,
-    and an earlier page's genuine charge could absorb a later page's
-    distinct same-amount charge as a "duplicate" — a silent drop inside
-    the sync's own stream. The bound is past the file-importer default
+    cutoff by construction. Rows this same backfill inserted moments ago
+    are left out whatever their date (`_NEW_LINKS_ROW`): as candidates, an
+    earlier page's genuine charge could absorb a later page's distinct
+    same-amount charge as a "duplicate" — a silent drop inside the sync's
+    own stream. The bound is past the file-importer default
     because the seam of a busy account holds thousands of rows, while that
-    default exists to stop a hand-picked CSV scanning a decade."""
+    default exists to stop a hand-picked CSV scanning a decade.
+
+    `feed_only` leaves out the rows a file brought: what the bank withdraws
+    is its own record of a charge, and says nothing of a statement's."""
+    from .base import is_file_import_id
     from .dedup import Deduper, _tokens
     limit = 50_000
     m = Deduper(conn, account_id, "", [], max_candidates=limit)
     if not dates:
         return m
-    hi = min(max(dates) + dt.timedelta(days=3), cutoff)
     rows = conn.execute(
-        """SELECT id, date, amount, name, merchant_name FROM transactions
+        """SELECT id, date, amount, name, merchant_name FROM transactions t
             WHERE removed = 0 AND account_id = %s AND amount IS NOT NULL
-              AND date BETWEEN %s::date - INTERVAL '3 days' AND %s
+              AND date <= %s AND date = ANY(%s)
+              AND NOT """ + _NEW_LINKS_ROW + """
             LIMIT %s""",
-        (account_id, min(dates), hi, limit + 1)).fetchall()
+        (account_id, cutoff, _within_reach(dates), limit + 1)).fetchall()
     if len(rows) > limit:
         raise ValueError("too much existing history in the adoption seam "
                          "to check for duplicates")
     for r in rows:
         m._by_cell.setdefault(
             (round(float(r["amount"]) * 100), r["date"]), []).append({
-                "id": r["id"], "used": r["id"] in spoken_for,
+                "id": r["id"], "used": (r["id"] in spoken_for
+                         or feed_only and is_file_import_id(r["id"])),
                 "tokens": _tokens(r["name"], r["merchant_name"])})
     return m
 
 
 def _seam_decisions(m, holds: list[dict], rows: list, cutoff: dt.date, *,
-                    in_key, pending) -> tuple[dict, dict]:
+                    in_key, pending,
+                    same_day_only: bool = False) -> tuple[dict, dict]:
     """({row: restored id it duplicates}, {row: hold id it settles}) for
     one page's overlap rows, decided for the page as a whole.
 
     `rows` are (handle, date, amount, tokens, ...) and `m` the seam pool
     (`_seam_matcher`). The rule per row is the importers' (`dedup.
     Deduper.claim`): a restored row of the same amount on the same day
-    whose name shares a token, else one whose name merely does not
+    whose name shares a token (the very same name first), else one whose name merely does not
     contradict, else the nearest within WINDOW_DAYS sharing a token. What
     this adds is that the rule is applied to every row at once through
     `pairing.pair`, in three tiers:
@@ -1680,6 +2098,8 @@ def _seam_decisions(m, holds: list[dict], rows: list, cutoff: dt.date, *,
          re-delivery, and claiming it would also hand the restored row the
          hold's id, which the hold's removal then deletes.
 
+    `same_day_only` stops after the first tier.
+
     Ties go by the rows' own date and id, so the order the page arrived in
     never changes the answer."""
     from .dedup import SCAN_CEILING, WINDOW_DAYS, _distinct_names
@@ -1698,6 +2118,17 @@ def _seam_decisions(m, holds: list[dict], rows: list, cutoff: dt.date, *,
     def cand_key(cid):
         return (by_id[cid][0], cid)
 
+    # each cell's free rows in their fixed order, put in it once: nothing
+    # is marked used before the page is decided
+    ordered: dict[tuple, list[dict]] = {}
+
+    def free(cell):
+        if cell not in ordered:
+            ordered[cell] = sorted(
+                (c for c in cells.get(cell, ())
+                 if not c["used"] and c.get("id")), key=lambda c: c["id"])
+        return ordered[cell]
+
     def nearby(d, cents, deltas):
         # each row looks at no more than the importers' scan ceiling, in a
         # fixed order, so a pathological cell bounds the work the same way
@@ -1708,10 +2139,7 @@ def _seam_decisions(m, holds: list[dict], rows: list, cutoff: dt.date, *,
                     else (d - dt.timedelta(days=delta),
                           d + dt.timedelta(days=delta)))
             for day in days:
-                for c in sorted(cells.get((cents, day), ()),
-                                key=lambda c: c.get("id") or ""):
-                    if c["used"] or not c.get("id"):
-                        continue
+                for c in free((cents, day)):
                     seen += 1
                     if seen > SCAN_CEILING:
                         return
@@ -1725,9 +2153,9 @@ def _seam_decisions(m, holds: list[dict], rows: list, cutoff: dt.date, *,
         h, d, _amt, toks = r[0], r[1], r[2], r[3]
         for _delta, c in nearby(d, keyed(r), (0,)):
             if toks & c["tokens"]:
-                edges.append((h, c["id"], 0, (0,)))
+                edges.append((h, c["id"], 0, (0, toks != c["tokens"])))
             elif not _distinct_names(toks, c["tokens"]):
-                edges.append((h, c["id"], 0, (1,)))
+                edges.append((h, c["id"], 0, (1, True)))
     claims.update(pair(edges, in_key=in_key, cand_key=cand_key))
     taken = set(claims.values())
 
@@ -1751,20 +2179,21 @@ def _seam_decisions(m, holds: list[dict], rows: list, cutoff: dt.date, *,
         rest = [r for r in rest if r[0] not in settles]
 
     edges = []
-    for r in rest:
+    for r in () if same_day_only else rest:
         h, d, toks = r[0], r[1], r[3]
         if d > cutoff and pending(h):
             continue
         for delta, c in nearby(d, keyed(r), range(WINDOW_DAYS + 1)):
             if delta and c["id"] not in taken and toks & c["tokens"]:
-                edges.append((h, c["id"], delta, ()))
+                edges.append((h, c["id"], delta, (toks != c["tokens"],)))
     claims.update(pair(edges, in_key=in_key, cand_key=cand_key))
     for cid in claims.values():
         by_id[cid][1]["used"] = True
     return claims, settles
 
 
-def _remember(conn, adopt: dict, absorbed: dict, settled: dict) -> None:
+def _remember(conn, adopt: dict, absorbed: dict, settled: dict,
+              unmatched: list | tuple = ()) -> None:
     """Add what this page accounted for to the adoption's guard ledger.
     Merged in SQL rather than written back whole, so the ledger a
     concurrent page wrote is extended, not overwritten."""
@@ -1776,10 +2205,12 @@ def _remember(conn, adopt: dict, absorbed: dict, settled: dict) -> None:
                    'absorbed', COALESCE(guard_ledger->'absorbed', '{}')
                                || %s::jsonb,
                    'settled', COALESCE(guard_ledger->'settled', '{}')
-                              || %s::jsonb)
+                              || %s::jsonb,
+                   'unmatched', COALESCE(guard_ledger->'unmatched', '{}')
+                                || %s::jsonb)
             WHERE account_id = %s AND adopted_at = %s""",
         (Jsonb({k: v for k, v in absorbed.items() if v}), Jsonb(settled),
-         adopt["account_id"], adopt["adopted_at"]))
+         Jsonb({i: True for i in unmatched}), adopt["account_id"], adopt["adopted_at"]))
 
 
 def _awaiting_settlement(conn, account_id: str, hold_ids: list,
@@ -2232,8 +2663,6 @@ def _merge_one(conn, restored: dict, live: dict) -> dict | None:
     """Merge one restored account into the live account it duplicates —
     one transaction. None when either row is gone or the overlap is past
     the bound (nothing is changed then)."""
-    from psycopg.types.json import Jsonb
-
     from .base import FILE_IMPORT_ID_PREFIXES
     from .reanchor import hold_pairing_and_people_locks
     rid, lid = restored["id"], live["id"]
@@ -2246,10 +2675,11 @@ def _merge_one(conn, restored: dict, live: dict) -> dict | None:
         hold_pairing_and_people_locks(conn)
         _settings_row_lock(conn, wait=True)
         held = conn.execute(
-            "SELECT id FROM accounts WHERE id = ANY(%s) ORDER BY id"
-            " FOR UPDATE", ([rid, lid],)).fetchall()
+            "SELECT id, entity_id FROM accounts WHERE id = ANY(%s)"
+            " ORDER BY id FOR UPDATE", ([rid, lid],)).fetchall()
         if len(held) != 2:
             return None
+        booked = {r["id"]: r["entity_id"] for r in held}
         # the live lineage's first day, read before anything moves onto it:
         # every row dated earlier is one only the restore can have brought
         live_lo = conn.execute(
@@ -2262,9 +2692,12 @@ def _merge_one(conn, restored: dict, live: dict) -> dict | None:
         span = conn.execute(
             "SELECT max(date) FILTER (WHERE COALESCE(pending, 0) = 0) AS hi,"
             " min(date) AS lo_any,"
-            " min(date) FILTER (WHERE NOT (id LIKE ANY(%s))) AS lo"
+            " min(date) FILTER (WHERE NOT (id LIKE ANY(%s))) AS lo,"
+            " max(date) FILTER (WHERE COALESCE(pending, 0) = 0"
+            "                     AND NOT (id LIKE ANY(%s))) AS feed_to"
             " FROM transactions WHERE account_id = %s AND removed = 0",
-            ([p + "%" for p in FILE_IMPORT_ID_PREFIXES], rid)).fetchone()
+            (*[[p + "%" for p in FILE_IMPORT_ID_PREFIXES]] * 2,
+             rid)).fetchone()
         # A restored hold is a promise its own (gone) Item would have kept;
         # the live feed already carries the posted charge, or will.
         _clear_guard_marks(conn, rid)
@@ -2311,6 +2744,18 @@ def _merge_one(conn, restored: dict, live: dict) -> dict | None:
         for old_txn, live_txn in pairs:
             _retire_twin_locked(conn, live_txn, old_txn)
         touched = _rewrite_account_id_in_config(conn, rid, lid)
+        unpinned = False
+        if booked[rid] and not booked[lid]:
+            # it joined a business here, so it is no longer the household's
+            # primary checking, as when a person assigns one
+            # (entities.assign_account): the forecast ignores a pin on it
+            # and both account editors refuse every later change to it
+            from ..engine import budget
+            with budget.config_txn(conn) as cfg:
+                if (cfg.get("checking_account_id") == lid
+                        and not cfg.get("combine_entities")):
+                    cfg.pop("checking_account_id")
+                    unpinned = True
         conn.execute("DELETE FROM accounts WHERE id = %s", (rid,))
         # The connection the account came on is archived in the same
         # transaction as the move: written afterwards, a job that died in
@@ -2350,13 +2795,13 @@ def _merge_one(conn, restored: dict, live: dict) -> dict | None:
                     history_from, live_from, guard_ledger, reconciled_at)
                VALUES (%s,%s,%s,%s,%s,%s,%s, CASE WHEN %s THEN now() END)""",
             (lid, rid, live["item_id"], cutoff, history_from, live_lo,
-             Jsonb({"awaiting": retired_holds}) if retired_holds else None,
+             _new_ledger(retired_holds, span["feed_to"], span["hi"]),
              settled))
         from ..db import tenancy
         tenancy.set_entity_scope(conn)
     return {"account_id": lid, "old_account_id": rid,
             "item_id": restored["item_id"], "twins": len(pairs),
-            "config": touched}
+            "config": touched, "unpinned": unpinned}
 
 
 class _TooBig(Exception):
@@ -2412,6 +2857,11 @@ def merge_restored_onto_live(conn, restored_ids) -> tuple[list[dict],
             f"{'s were' if len(merged) != 1 else ' was'} already linked "
             f"here and merged into the live connection, history and notes "
             f"included")
+    if any(rec["unpinned"] for rec in merged):
+        notes.append(
+            "your primary checking account belongs to a business in the "
+            "backup, so it is no longer pinned as primary checking. Check "
+            "the Accounts page")
     if merged:
         notes.extend(_people.renumbered_notes(letters,
                                               _people.card_letters(conn)))

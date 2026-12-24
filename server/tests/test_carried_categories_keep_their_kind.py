@@ -104,6 +104,77 @@ class ReanchorKeepsTheKindTests(unittest.TestCase):
         self.assertEqual(_cat_of(self.conn, new), ("TRAVEL", "user"))
         self.assertEqual(_cat_of(self.conn, old), (None, "user"))
 
+    def _twins(self, category, source):
+        """A renumbered charge: the retired row wears the category given,
+        the live one is bare."""
+        for table in ("transaction_splits", "manual_categories",
+                      "transactions"):
+            self.conn.execute(f"DELETE FROM {table}")  # noqa: S608
+        old = add_txn(self.conn, TODAY - dt.timedelta(days=2), 31.0,
+                      "NORTHWIND STORE", txn_id="ns_old")
+        new = add_txn(self.conn, TODAY - dt.timedelta(days=2), 31.0,
+                      "NORTHWIND STORE", txn_id="ns_new")
+        _pin(self.conn, old, category, source)
+        if source == "user":
+            self.conn.execute(
+                "INSERT INTO manual_categories (transaction_id, category) "
+                "VALUES (%s, %s)", (old, category or ""))
+        self.conn.execute("UPDATE transactions SET removed=1 WHERE id=%s",
+                          (old,))
+        return old, new
+
+    def _marks(self, tid):
+        return [(r["category"], r["bill_id"]) for r in self.conn.execute(
+            "SELECT category, bill_id FROM manual_categories "
+            "WHERE transaction_id=%s", (tid,)).fetchall()]
+
+    def test_a_persons_category_outranks_a_stamp_that_got_there_first(self):
+        """The bill and store passes run hourly and can reach the
+        renumbered charge before the re-anchor. Their stamp is not an
+        answer; the category the person chose is."""
+        for category in ("Gifts", None):
+            for stamp, kind in (("Subscriptions", "bill"),
+                                ("Amazon - Unmatched", "amazon"),
+                                ("Costco - Household", "costco")):
+                with self.subTest(category=category, kind=kind):
+                    old, new = self._twins(category, "user")
+                    _pin(self.conn, new, stamp, kind)
+                    if kind == "bill":
+                        self.conn.execute(
+                            "INSERT INTO manual_categories (transaction_id, "
+                            "category, bill_id) VALUES (%s, %s, 'bill-x')",
+                            (new, stamp))
+                    else:
+                        self.conn.execute(
+                            "INSERT INTO transaction_splits (txn_id, "
+                            "line, category, amount, source) VALUES "
+                            "(%s, 0, 'Snacks', 11, %s), "
+                            "(%s, 1, 'Books', 20, %s)",
+                            (new, kind, new, kind))
+                    out = reanchor.reanchor_stranded(self.conn)
+                    self.assertEqual((out["moved"], out["left"]), (1, 0))
+                    self.assertEqual(_cat_of(self.conn, new),
+                                     (category, "user"))
+                    # recorded as the person's, so the next pass keeps it
+                    self.assertEqual(self._marks(new),
+                                     [(category or "", None)])
+                    self.assertEqual(self.conn.execute(
+                        "SELECT count(*) AS n FROM transaction_splits"
+                    ).fetchone()["n"], 0)
+
+    def test_a_stamp_never_displaces_what_the_live_row_holds(self):
+        """Only a person's own category does. One stamp does not replace
+        another, and a category of no recorded kind may be a person's."""
+        for carried, live in ((("Rent", "bill"), ("Costco - Food", "costco")),
+                              (("Costco - Food", "costco"), ("Rent", "bill")),
+                              (("Gifts", "user"), ("Travel", None)),
+                              (("Gifts", "user"), ("Travel", "user"))):
+            with self.subTest(carried=carried, live=live):
+                _old, new = self._twins(*carried)
+                _pin(self.conn, new, *live)
+                reanchor.reanchor_stranded(self.conn)
+                self.assertEqual(_cat_of(self.conn, new), live)
+
 
 class SettlementKeepsTheKindTests(unittest.TestCase):
     def setUp(self):

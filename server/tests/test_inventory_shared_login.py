@@ -102,8 +102,9 @@ REFUSED = {
     "POST /accounts/simplefin",
     "POST /api/import/enrich",
     "POST /api/connections/export",
-    "POST /api/connections/{item_id}/disconnect",
-    "POST /api/connections/{item_id}/reconnect",
+    "POST /api/connections/{item_id:path}/add-back",
+    "POST /api/connections/{item_id:path}/disconnect",
+    "POST /api/connections/{item_id:path}/reconnect",
 }
 
 # One door, two requests: refused when the body asks for the protected
@@ -113,7 +114,7 @@ REFUSED_BY_BODY = {
     # switched on (switching one off is open)
     "POST /api/settings": "test_shared_demo_login_cannot_grant",
     # the disconnect and purge modes; 'hide' keeps the bank linked
-    "POST /api/accounts/{account_id}/remove":
+    "POST /api/accounts/{account_id:path}/remove":
         "test_shared_demo_login_cannot_grant",
     # a ZIP is a restore, which lands an archive's endpoints; a CSV is not
     "POST /api/import": "test_shared_demo_login_cannot_grant",
@@ -172,9 +173,9 @@ ALLOWED = {
     "POST /api/accounts/links", "POST /api/accounts/links/dismiss",
     "POST /api/accounts/links/{group_id}/order",
     "POST /api/accounts/rename", "POST /api/accounts/sync",
-    "POST /api/accounts/{account_id}/entity",
-    "POST /api/accounts/{account_id}/hidden",
-    "POST /api/accounts/{account_id}/owner",
+    "POST /api/accounts/{account_id:path}/entity",
+    "POST /api/accounts/{account_id:path}/hidden",
+    "POST /api/accounts/{account_id:path}/owner",
     # the people money is for, and which person each tax role is: the
     # household's bookkeeping, like an account's owner label
     "DELETE /api/people/{person_id}",
@@ -187,7 +188,7 @@ ALLOWED = {
     # whose each charge is: a hand edit, a rule, an account's default
     "DELETE /api/people/rules/{rule_id}",
     "DELETE /api/transactions/{txn_id:path}/people",
-    "POST /api/accounts/{account_id}/person",
+    "POST /api/accounts/{account_id:path}/person",
     "POST /api/people/amazon-accounts",
     "POST /api/people/card-users",
     "POST /api/people/rules",
@@ -204,6 +205,7 @@ ALLOWED = {
     "POST /api/income/payer", "POST /api/business/paycheck-series",
     "POST /bills/detect", "POST /bills/proposal",
     "POST /api/budget/snapshots/backfill", "POST /api/debt-plan",
+    "POST /api/budget/starting/accept",
     "POST /api/debt-plan/same-payment",
     "POST /api/categories/rename",
     "POST /api/merchants/merge", "POST /api/merchants/rename",
@@ -224,6 +226,7 @@ ALLOWED = {
     "POST /api/transactions/{txn_id:path}/entity",
     "POST /api/transactions/{txn_id:path}/note",
     "POST /api/transactions/{txn_id:path}/check-payee",
+    "POST /api/transactions/{txn_id:path}/payee-answer",
     "POST /api/transactions/{txn_id:path}/owner",
     "POST /api/transactions/{txn_id:path}/receipt",
     "POST /transactions/recategorize",

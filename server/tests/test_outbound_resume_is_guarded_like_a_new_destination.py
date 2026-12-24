@@ -212,7 +212,7 @@ class OutboundResumeGuardTests(_Household):
         finally:
             conn.close()
         self.assertTrue(self._paused()["smtp"])
-        sent = lambda subj, text, html, rcpts, smtp=None: [   # noqa: E731
+        sent = lambda subj, text, html, rcpts, smtp=None, cfg=None: [   # noqa: E731
             {"email": e, "ok": True, "error": None} for e in rcpts]
         with mock.patch.dict(os.environ, {"OIKONOME_HOSTED": "",
                                           "OIKONOME_SMTP_HOST":
@@ -234,7 +234,7 @@ class OutboundResumeGuardTests(_Household):
             budget.save_config(conn, cfg)
         finally:
             conn.close()
-        sent = lambda subj, text, html, rcpts, smtp=None: [   # noqa: E731
+        sent = lambda subj, text, html, rcpts, smtp=None, cfg=None: [   # noqa: E731
             {"email": e, "ok": True, "error": None} for e in rcpts]
         with mock.patch.dict(os.environ, {"OIKONOME_HOSTED": ""}), \
                 mock.patch("oikonome.web.report.send_each", sent):

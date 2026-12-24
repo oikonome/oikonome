@@ -38,6 +38,9 @@ class VariableScale(Shape):
     factor: float
     static_total: float
     available: float
+    text: str | None = None
+    """the sentence every face prints for a month whose budgets were
+    shrunk (todayview.tight_month_text)"""
 
 
 class PlanShares(Shape):
@@ -76,9 +79,20 @@ class PlanLegs(Shape):
 
 class PlanExcessWords(Shape):
     text: str
-    """"planned excess", or "planned excess · none this month" once the
-    month's spending is past its budget"""
+    """the words an older reader prints after the plan line's SIGNED
+    figure: "spare"; "spare · used up this month" once the month's
+    spending is past its budget; "planned excess" for a plan that assigns
+    more than comes in (a signed figure before "short" would read as not
+    short)"""
     tone: Literal["pos", "mut", "neg"]
+    figure: str | None = None
+    """the amount as the words print it, without a sign: "$900" before
+    "spare", "$200" before "short"; absent from a server before it,
+    when the plan line's own figure is printed"""
+    word: str | None = None
+    """what follows `figure`: "spare"; "spare · used up this month";
+    "short" for a plan that assigns more than comes in; absent from a
+    server before it, when `text` is printed"""
 
 
 class FixedBucket(Shape):
@@ -391,6 +405,16 @@ class EnvelopeBreakdown(Shape):
 class ServerPlanRow(Shape):
     """One plan row as the server builds it (todayview._plan_rows)."""
     label: str
+    """the row's name as readers have always switched on it ("Bills",
+    "Excess cash", "Everything else", …); it keeps these values"""
+    title: str | None = None
+    """what a person reads for the row ("Spare", "Everyday spending");
+    absent from a server before the field, when `label` is printed"""
+    key: str | None = None
+    """the row's stable key: `bucket:food`, `bucket:other`,
+    `bucket:variable`, `bucket:fixed`, `bucket:custom:<lower-cased
+    name>`, `row:envelopes`, `row:savings`, `row:spare`; null on a row
+    that is none of these"""
     judged: bool
     to: str | None
     actual: float
@@ -403,6 +427,12 @@ class ServerPlanRow(Shape):
     breakdown: BillsBreakdown | EnvelopeBreakdown | None = None
     """the Bills row's parts (None on a past day), the Envelopes row's
     pools; None on every other row"""
+    counts_words: str | None = None
+    """which purchases a budget's row counts, in words ("Food and Drink
+    purchases, and the food on itemised receipts"; a budget of the
+    household's own lists its categories and merchants). Null on a row
+    that is not a budget, on a budget with nothing chosen yet, and on the
+    lenses' rows; clients print it after "Counts:" and compose none"""
 
 
 class MonthEndParts(Shape):
@@ -439,6 +469,11 @@ class IrregularBill(Shape):
 class Allowance(Shape):
     """One everyday bucket's day: what is left today and how the month
     stands."""
+    key: str | None = None
+    """the budget's stable key (budget.bucket_key)"""
+    title: str | None = None
+    """what a person reads for it; `name`/the tile's label keeps its
+    value"""
     rate: float
     plan: float
     spent_today: float
@@ -466,6 +501,11 @@ class Allowance(Shape):
 class KidAllowance(Shape):
     """A carve-out budget's own day tile."""
     name: str
+    key: str | None = None
+    """the budget's stable key (budget.bucket_key)"""
+    title: str | None = None
+    """what a person reads for it; `name`/the tile's label keeps its
+    value"""
     rate: float
     rate_days: int
     plan: float
@@ -523,6 +563,11 @@ class WhyTop(Shape):
 
 class WhyEntry(Shape):
     name: str
+    key: str | None = None
+    """the budget's stable key (budget.bucket_key)"""
+    title: str | None = None
+    """what a person reads for it; `name`/the tile's label keeps its
+    value"""
     tone: Literal["over", "on", "under"]
     text: str
     spent: float
@@ -915,6 +960,23 @@ class BudgetPerson(ByPersonPart):
     plan's excess)"""
 
 
+class Headline(Shape):
+    """Today's one sentence and the tone it is coloured by."""
+    text: str
+    tone: Literal["over", "under", "on"]
+
+
+class StartingBudget(Shape):
+    """A starting budget named for what it is (budget.starting_budget)."""
+    seeded_on: str
+    """the day the app stored its guess (YYYY-MM-DD)"""
+    text: str
+    """the sentence the page, the phone and the Monthly budget screen
+    print"""
+    email: str
+    """the daily email's line"""
+
+
 class TodayFull(Shape):
     """GET /api/today/full: the Today page (and the back-navigated day
     with ?date=)."""
@@ -999,6 +1061,26 @@ class TodayFull(Shape):
     9 days left" (todayview.hero_face)"""
     left_label: str | None = None
     """the label over the left-to-spend number"""
+    headline: Headline | None = None
+    """how the month is going in one sentence (todayview.headline); null
+    when there is none to say, and then the clients print `verdict`,
+    `pace_line` and `month_words` as before"""
+    verdict_label: str | None = None
+    """the verdict in the words a person reads (todayview.verdict_words):
+    "On plan", "Over plan so far", "Over budget", "Starting budget", …;
+    null where there is no verdict to word, and absent from a server
+    before the field, when a client prints its own words for `verdict`"""
+    verdict_tone: Literal["over", "under", "on", "neutral"] | None = None
+    """the tone to colour `verdict_label` by; neutral is a starting
+    budget, which is named and not judged"""
+    budget_origin: Literal["none", "starting", "yours"] | None = None
+    """whose the stored budget is (budget.budget_origin): none stored, the
+    app's first-run guess nobody has saved or accepted, or the
+    household's. Absent from an older server: a client then prints
+    nothing about it."""
+    starting_budget: StartingBudget | None = None
+    """the words that name a starting budget, on the live day only; null
+    whenever `budget_origin` is anything but starting"""
     why_chips: list[WhyChip]
     headroom: float | None
     buckets: TodayBuckets
@@ -1048,6 +1130,14 @@ class TodayGlance(Shape):
     budgets_set: bool
     as_of: str
     verdict: str = ""
+    verdict_label: str | None = None
+    """the verdict in the words a person reads (todayview.verdict_words):
+    "On plan", "Over plan so far", "Over budget", "Starting budget", …;
+    null where there is no verdict to word, and absent from a server
+    before the field, when a client prints its own words for `verdict`"""
+    verdict_tone: Literal["over", "under", "on", "neutral"] | None = None
+    """the tone to colour `verdict_label` by; neutral is a starting
+    budget, which is named and not judged"""
     left_today: int = 0
     day_spent: int = 0
     day_allow: int = 0
@@ -1236,7 +1326,7 @@ class MonthLensData(Shape):
     pace_expected: float | None = None
     """where the hero bar's pace tick stands: the spend the pace expects"""
     variance_text: HeroWords | None = None
-    """the verdict line: "$300 over pace so far", "within tolerance
+    """the verdict line: "$300 over plan so far", "within tolerance
     ($50)" """
     y: int
     m: int
@@ -1247,11 +1337,19 @@ class MonthLensData(Shape):
     """how this month was budgeted (a closed month: when it closed)"""
     one_number: OneNumber | None = None
     verdict: str | None
+    verdict_label: str | None = None
+    """the verdict in the words a person reads (todayview.verdict_words):
+    "On plan", "Over plan so far", "Over budget", "Starting budget", …;
+    null where there is no verdict to word, and absent from a server
+    before the field, when a client prints its own words for `verdict`"""
+    verdict_tone: Literal["over", "under", "on", "neutral"] | None = None
+    """the tone to colour `verdict_label` by; neutral is a starting
+    budget, which is named and not judged"""
     variance: float
     tolerance: float
     budget_set: bool
     pace_label: str | None = None
-    """The hero bar tick's label: "today's pace" on the month in progress,
+    """The hero bar tick's label: "planned by today" on the month in progress,
     null on a closed or future month (no label printed)."""
     standing: str = "judged"
     """Whether a budget of the household's own stands behind the month
@@ -1305,6 +1403,16 @@ class YearCell(Shape):
     m: int
     status: str
     verdict: str | None
+    verdict_label: str | None = None
+    """the verdict in the words a person reads (todayview.verdict_words):
+    "On plan", "Over plan so far", "Over budget", "Starting budget", …;
+    null where there is no verdict to word, and absent from a server
+    before the field, when a client prints its own words for `verdict`"""
+    verdict_tone: Literal["over", "under", "on", "neutral"] | None = None
+    """the tone to colour `verdict_label` by; neutral is a starting
+    budget, which is named and not judged"""
+    budget_mode: Literal["categories", "one_number"] | None = None
+    """how this month was budgeted; null on a cell with no verdict"""
     variance: float | None
     variable_actual: float | None
     variable_budget: float | None
@@ -1454,6 +1562,13 @@ class BudgetSnapshots(Shape):
 
 class SnapshotsBackfilled(Shape):
     backfilled: int
+
+
+class StartingBudgetAccepted(Shape):
+    """POST /api/budget/starting/accept."""
+    ok: bool
+    budget_origin: Literal["none", "starting", "yours"]
+    """whose the stored budget is after the call (budget.budget_origin)"""
 
 
 class SuggestedBudgets(Shape):

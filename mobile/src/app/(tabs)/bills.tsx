@@ -11,9 +11,9 @@ import CalendarSection from "../../components/calendar-section";
 import { EmptyState, FailedLine, StaleLine } from "../../components/loaded";
 import { OfflineNote, offlineGrey, useOffline } from "../../components/offline";
 import { Card, H, HelpLink, KV, Meter, Pill, Skeleton, Note } from "../../components/ui";
-import { ApiError, errText, Bill, BillsData, Proposal, SettingsView }
-  from "../../lib/api";
-import { patchDismissedHint, patchList, patchQuery, removeFromList,
+import { ApiError, billHintShown, errText, Bill, BillsData, Proposal,
+         SettingsView } from "../../lib/api";
+import { patchDismissedHint, patchQuery, removeFromList,
          SETTINGS_SAVES, saveSettings } from "../../lib/cache";
 import { useRouter, useScrollToTop } from "expo-router";
 import { useMemo, useRef, useState } from "react";
@@ -40,9 +40,11 @@ import { useMe, useOwner, useViewer } from "../../lib/viewer";
 import { C, mmddyy, money } from "../../lib/theme";
 import { disclosure } from "../../lib/a11y";
 import { ADD_CADENCES, CUSTOM_UNITS, catLabel, customCadence, customMax,
-         filterCategories, missedBillPill,
+         missedBillPill,
          proposalSuperseded, scanAlreadyRunning,
-         SCAN_RUNNING_RETRY_MS, householdDay, EMPTY_LINES, approveAllWords,
+         SCAN_RUNNING_RETRY_MS, householdDay, EMPTY_LINES, approveAllLeftWords,
+         bulkApprovable, envelopeCategoryChoices, envelopeCategoryIsFood,
+         ENVELOPE_FOOD_WARNING,
          billCycleDays }
   from "../../lib/pure";
 import { fieldA11y } from "../../components/field";
@@ -281,13 +283,13 @@ function BillRow({ b, onPress, onHint, past }: {
 // its own heading instead of an "Other" catch-all
 const GROUP_ORDER = ["Weekly", "Every 14 days", "Every 2 weeks",
                      "Twice a month", "Monthly",
-                     "Monthly envelope", "Annual envelope",
+                     "Monthly envelope", "Yearly envelope",
                      "Every 8 weeks", "Every 2 months", "Every 3 months",
                      "Every 6 months", "Yearly", "Every 2 years",
                      "One-time / other"];
 function cadenceGroup(b: Bill): string {
   if (b.used !== null)
-    return b.period_months === 12 ? "Annual envelope" : "Monthly envelope";
+    return b.period_months === 12 ? "Yearly envelope" : "Monthly envelope";
   if (onSeveralDays(b.by_month_day)) return "Twice a month";
   const c = b.cadence.toLowerCase();
   const named: Record<string, string> = {
@@ -449,15 +451,17 @@ export default function Bills() {
   const approveAll = useMutation({
     mutationFn: (pids: string[]) => client!.billsApproveAll(pids),
     onSuccess: (r) => {
-      setNotice(approveAllWords(r)
+      setNotice(approveAllLeftWords(r)
         // an approve that cleared a pin says so, per bill
         + (r.notes?.length
           ? ` — ${r.notes.map((n) => `${n.payee}: ${n.note}`).join("; ")}` : ""));
-      // only what stayed pending is still a proposal
+      // only what stayed pending is still a proposal: one that failed,
+      // and the everyday-shopping offers the server left to be decided
       qc.setQueryData<BillsData>(["bills"], (old) => old && {
         ...old,
         proposals: old.proposals.filter(
-          (p) => r.failed.some((f) => f.pid === p.id && !f.superseded)),
+          (p) => r.failed.some((f) => f.pid === p.id && !f.superseded)
+            || (r.left_out ?? []).includes(p.id)),
       });
       refetchSchedule();
       qc.invalidateQueries({ queryKey: ["budgets-suggest"] });
@@ -507,7 +511,13 @@ export default function Bills() {
     mutationFn: ({ payee, action, target }: {
       payee: string; action: "dismiss" | "restore";
       target: "fit" | "health";
-    }) => client!.billsHint(payee, action, target),
+    }) => client!.billsHint(payee, action, target, action === "dismiss"
+      // the finding the row on screen shows (the optimistic patch below
+      // moves only the dismissed flags), so the one kept is the one the
+      // person dismissed
+      ? billHintShown(qc.getQueryData<BillsData>(["bills"])?.bills
+          .find((b) => b.payee === payee), target)
+      : undefined),
     onMutate: async ({ payee, action, target }) => {
       await qc.cancelQueries({ queryKey: ["bills"] });
       const prev = qc.getQueryData<BillsData>(["bills"]);
@@ -618,18 +628,16 @@ export default function Bills() {
   const d = query.data;
   // one pass over the schedule instead of GROUP_ORDER.length separate
   // filters (each running cadenceGroup's regex+lookup per bill again)
-  const { bills, income, billsByGroup } = useMemo(() => {
-    const billsList: Bill[] = [];
+  const { income, billsByGroup } = useMemo(() => {
     const incomeList: Bill[] = [];
     const byGroup = new Map<string, Bill[]>();
     for (const b of d?.bills ?? []) {
       if (b.income) { incomeList.push(b); continue; }
-      billsList.push(b);
       const key = cadenceGroup(b);
       const arr = byGroup.get(key);
       if (arr) arr.push(b); else byGroup.set(key, [b]);
     }
-    return { bills: billsList, income: incomeList, billsByGroup: byGroup };
+    return { income: incomeList, billsByGroup: byGroup };
   }, [d]);
 
   return (
@@ -809,20 +817,23 @@ export default function Bills() {
             <H>Proposed changes</H>
             {/* one click for the common case, as on the web — the
                 finder's first pass over a fresh history is usually right */}
-            {!viewer && d.proposals.length > 1 && (
+            {/* the count leaves out everyday-shopping offers: the server
+                leaves them out of the approve too (bulkApprovable) */}
+            {!viewer && d.proposals.length > 1
+              && bulkApprovable(d.proposals).length > 0 && (
               <Pressable accessibilityRole="button" style={[s.pBtn, offlineGrey(offline)]}
                          disabled={approveAll.isPending || act.isPending || offline}
                          onPress={() => approveAll.mutate(
                            d.proposals.map((p) => p.id))}>
                 <Text style={s.pBtnText}>
                   {approveAll.isPending ? "Approving…"
-                    : `Approve all ${d.proposals.length}`}
+                    : `Approve all ${bulkApprovable(d.proposals).length}`}
                 </Text>
               </Pressable>
             )}
           </View>
           <Text style={s.mut}>
-            {d.proposals.length} detected pattern
+            {d.proposals.length} proposed change
             {d.proposals.length === 1 ? "" : "s"} awaiting review.
           </Text>
           {d.proposals.map((p) => {
@@ -858,6 +869,11 @@ export default function Bills() {
                     <Text style={{ color: C.mut, fontSize: 12 }}>
                       add to bill “{p.bill_payee}”</Text>) : null}
                 </View>
+                {/* the server's words for a store the household shops
+                    at; "Approve all" leaves it for the person */}
+                {p.everyday_text ? (
+                  <Text style={[s.mut, { color: C.warn }]}>
+                    {p.everyday_text}</Text>) : null}
                 <Text style={s.mut}>
                   {[money(p.amount), p.cadence_text,
                     p.upcoming_due ? `next ${mmddyy(p.upcoming_due)}` : null,
@@ -907,19 +923,21 @@ export default function Bills() {
           behave differently and the subtitle says how */}
       {(() => {
         const monthly = billsByGroup.get("Monthly envelope") ?? [];
-        const annual = billsByGroup.get("Annual envelope") ?? [];
+        const annual = billsByGroup.get("Yearly envelope") ?? [];
         if (!monthly.length && !annual.length) return null;
         return (
           <Card>
             <H>Envelopes</H>
             <Text style={[s.mut, { textAlign: "left", paddingTop: 0 }]}>
-              pooled caps; overflow counts as variable spending
+              A cap for costs that vary.
+              Spending inside it counts with bills;
+              past it counts as everyday spending.
             </Text>
             {monthly.length > 0 && (
               <Text style={{ color: C.mut, fontSize: 11,
                              fontWeight: "700", marginTop: 6,
                              textTransform: "uppercase" }}>
-                Monthly pools
+                Monthly envelope
               </Text>
             )}
             {monthly.map((b) => (
@@ -931,7 +949,7 @@ export default function Bills() {
               <Text style={{ color: C.mut, fontSize: 11,
                              fontWeight: "700", marginTop: 6,
                              textTransform: "uppercase" }}>
-                Annual pools
+                Yearly envelope
               </Text>
             )}
             {annual.map((b) => (
@@ -1149,35 +1167,29 @@ function AddBillFields({ pending: sending, error, archived, onAdd, onCancel }: {
       )}
       {nIsEnv && (
         <>
-          <TextInput {...fieldA11y("Envelope category (optional)")} style={s.input}
-                     placeholder="envelope category (optional — counts that category's spend toward the pool)"
-                     placeholderTextColor={C.mut}
-                     autoCapitalize="none"
-                     value={nCategory} onChangeText={setNCategory} />
-          {/* known categories as chips (the web datalist) — free
-              text stays possible, typos stop being the default */}
-          {nCategory.trim().length > 0 && (
-            <View style={{ flexDirection: "row", flexWrap: "wrap",
-                           gap: 6 }}>
-              {/* matched on the DISPLAY label the chip renders below —
-                  filtering the raw constant meant typing what you could
-                  see ("general services") offered nothing */}
-              {filterCategories(
-                [...new Set([...(catsQ.data?.categories ?? []),
-                             ...(catsQ.data?.plaid_spend ?? [])])],
-                nCategory)
-                .filter((c) => c !== nCategory)
-                .slice(0, 8)
-                .map((c) => (
-                  <Pressable accessibilityRole="button" key={c} style={s.chip}
-                             onPress={() => setNCategory(c)}>
-                    <Text style={{ color: C.accent, fontSize: 12 }}>
-                      {catLabel(c)}
-                    </Text>
-                  </Pressable>
-                ))}
-            </View>
-          )}
+          {/* a list, storing the category's own key: the value the
+              pool matches spending by (the web's picker) */}
+          <Text style={{ color: C.mut, fontSize: 12, marginTop: 6 }}>
+            Envelope category (optional — counts that category&apos;s
+            spending toward the pool)</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {envelopeCategoryChoices(
+              [...new Set([...(catsQ.data?.categories ?? []),
+                           ...(catsQ.data?.plaid_spend ?? [])])]
+                .filter((c) => !(catsQ.data?.plaid_flow ?? []).includes(c)),
+              "", catLabel).map((c) => (
+              <Pressable accessibilityRole="button" key={c.value}
+                         accessibilityState={{ selected: nCategory === c.value }}
+                         style={[s.chip, nCategory === c.value && s.chipOn]}
+                         onPress={() => setNCategory(c.value)}>
+                <Text style={{ color: nCategory === c.value ? C.text : C.mut,
+                               fontSize: 12 }}>{c.label}</Text>
+              </Pressable>
+            ))}
+          </View>
+          {envelopeCategoryIsFood(nCategory) && (
+            <Text style={{ color: C.warn, fontSize: 12 }}>
+              {ENVELOPE_FOOD_WARNING}</Text>)}
         </>
       )}
       <TextInput {...fieldA11y("Next due (YYYY-MM-DD, optional)")} style={s.input}

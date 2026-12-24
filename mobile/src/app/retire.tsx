@@ -13,14 +13,14 @@ import PullRefresh from "../components/pull-refresh";
 import Sparkline from "../components/sparkline";
 import { FailedLine, StaleLine } from "../components/loaded";
 import { Card, H, HelpLink, KV, Pill, Skeleton, Note } from "../components/ui";
-import { ApiError, errText, whatIfRefusal } from "../lib/api";
+import { ApiError, errText, type SettingsView, whatIfRefusal } from "../lib/api";
 import { saveSettings } from "../lib/cache";
 import { rebaseSsDraft, ssDraftOf } from "../lib/ss-draft";
 import { SS_CLAIM_AGES, ssEstimatesBody } from "../lib/ss-estimates";
 import { birthdateIso, numv, parseMoneyDraft, RET_WIZARD_BOUNDS,
          RET_WIZARD_STEPS,
          retWizardMidway, retWizardPrefill, retWizardResumeAt,
-         keyRetireAges, retWizardStepBody, SAVE_WAITS_FAILED,
+         keyRetireAges, numberDraft, retWhatIfProblem, retWizardProblem, retWizardStepBody, SAVE_WAITS_FAILED,
          SAVE_WAITS_LOADING, failLine, whatIfQuery } from "../lib/pure";
 import { useSession } from "../lib/session";
 import { useViewer } from "../lib/viewer";
@@ -44,10 +44,12 @@ const MONEY_KEYS = ["spend", "employer_mo", "roth_mo", "taxable_mo"] as const;
 const whatIfParams = (f: Record<string, string>) =>
   whatIfQuery(f, MONEY_KEYS, true);
 
-function Fld({ label, value, placeholder, onChange }: {
+function Fld({ label, value, placeholder, err, onChange }: {
   label: string; value: string;
   // what an empty field means (the server's default), shown in its place
   placeholder?: string;
+  // why this box's text was not used, said under it
+  err?: string;
   onChange: (v: string) => void;
 }) {
   return (
@@ -56,13 +58,17 @@ function Fld({ label, value, placeholder, onChange }: {
       <TextInput {...fieldA11y(label)} style={s.input} keyboardType="numbers-and-punctuation"
                  placeholder={placeholder} placeholderTextColor={C.mut}
                  value={value} onChangeText={onChange} />
+      {err ? <Note bad style={{ color: C.bad, fontSize: 11 }}>{err}</Note> : null}
     </View>
   );
 }
 
 // Unlike the what-if fields above it, this one is saved: the estimates are
 // the projection's only source of Social Security income.
-function SsEstimates({ saved }: { saved: Record<string, number> | null }) {
+// `view` is the settings read they came from: the save names it, so an age
+// another device saved since is kept.
+function SsEstimates({ saved, view }: {
+  saved: Record<string, number> | null; view: SettingsView }) {
   const { client } = useSession();
   const qc = useQueryClient();
   const seeded = ssDraftOf(saved);
@@ -82,7 +88,7 @@ function SsEstimates({ saved }: { saved: Record<string, number> | null }) {
     if (!b.ok) { setErr(b.error); return; }
     setErr(null);
     setBusy(true);
-    saveSettings(qc, client!, { ss_estimates: b.body })
+    saveSettings(qc, client!, { ss_estimates: b.body }, view)
       .then(() => {
         setDone(true);
         // what went up is now what the boxes were based on: the server's
@@ -219,6 +225,7 @@ export default function Retire() {
   const [everyAge, setEveryAge] = useState(false);
   const [form, setForm] =
     useState<Record<string, string> | null>(null);
+  const [bad, setBad] = useState<{ key: string; text: string } | null>(null);
   // the "saving not set — add it" box under the assumptions line
   const [askSaving, setAskSaving] = useState(false);
   const query = useQuery({
@@ -329,8 +336,10 @@ export default function Retire() {
     // blank = the server's default (cash keeps pace with inflation)
     cash: inp.cash == null ? "" : inp.cash.toFixed(1),
   } : null);
-  const set = (k: string) => (v: string) =>
-    setForm({ ...(f ?? {}), [k]: v });
+  const set = (k: string) => (v: string) => {
+    setBad(null); setForm({ ...(f ?? {}), [k]: v });
+  };
+  const badBox = (k: string) => (bad?.key === k ? bad.text : undefined);
   // the headline is the history replay (specs/retirement-figures.md); an
   // older server sends no verdict and its steady-model age stands alone
   const v = r?.verdict ?? null;
@@ -352,6 +361,11 @@ export default function Retire() {
   const spendNow = r && !needed ? r.spend_now : null;
   const recalc = () => {
     if (!f || !inp) return;
+    // a figure the projection would hold to its limits is said beside its
+    // box, never computed as another one
+    const problem = retWhatIfProblem(f);
+    setBad(problem);
+    if (problem) return;
     // a blank field is "use the default" and must not ride the query as
     // an empty value
     // the Roth box always rides where the server offers it (blank is $0):
@@ -518,29 +532,29 @@ export default function Retire() {
                 <View style={{ flexDirection: "row", flexWrap: "wrap",
                                gap: 8 }}>
                   <Fld label="spend $/yr" value={f.spend}
-                       onChange={set("spend")} />
+                       onChange={set("spend")} err={badBox("spend")} />
                   <Fld label="return %" value={f.ret}
-                       onChange={set("ret")} />
+                       onChange={set("ret")} err={badBox("ret")} />
                   <Fld label="inflation %" value={f.infl}
-                       onChange={set("infl")} />
+                       onChange={set("infl")} err={badBox("infl")} />
                   <Fld label="cash yield %" value={f.cash}
-                       placeholder="= inflation" onChange={set("cash")} />
+                       placeholder="= inflation" onChange={set("cash")} err={badBox("cash")} />
                   <Fld label="to age" value={f.end}
-                       onChange={set("end")} />
+                       onChange={set("end")} err={badBox("end")} />
                   <Fld label="SS claim" value={f.ssage}
-                       onChange={set("ssage")} />
+                       onChange={set("ssage")} err={badBox("ssage")} />
                   <Fld label="stock %" value={f.stockpct}
-                       onChange={set("stockpct")} />
+                       onChange={set("stockpct")} err={badBox("stockpct")} />
                   <Fld label="employer $/mo" value={f.employer_mo}
-                       onChange={set("employer_mo")} />
+                       onChange={set("employer_mo")} err={badBox("employer_mo")} />
                   {inp.roth_mo != null ? (
                     <Fld label="Roth $/mo" value={f.roth_mo}
-                         onChange={set("roth_mo")} />
+                         onChange={set("roth_mo")} err={badBox("roth_mo")} />
                   ) : null}
                   <Fld label="taxable $/mo" value={f.taxable_mo}
-                       onChange={set("taxable_mo")} />
+                       onChange={set("taxable_mo")} err={badBox("taxable_mo")} />
                   <Fld label="resume at" value={f.resume}
-                       onChange={set("resume")} />
+                       onChange={set("resume")} err={badBox("resume")} />
                 </View>
                 <Pressable accessibilityRole="button" style={[s.btn, { alignSelf: "flex-start" },
                                    query.isFetching && { opacity: 0.5 }]}
@@ -557,7 +571,7 @@ export default function Retire() {
                 made since the screen opened */}
             {adjust && !viewer && settings.data && ssFresh && (
               <SsEstimates saved={(settings.data.ss_estimates ?? null) as
-                Record<string, number> | null} />
+                Record<string, number> | null} view={settings.data} />
             )}
             {adjust && !viewer && !ssFresh && (
               <Text style={[s.mut, { marginTop: 8 }]}>
@@ -807,11 +821,12 @@ function RetireWizard({ defaults, splitSeed, serverReadsAnswers, marks, answers,
   // the whole document, so an earlier reply landing last would put the
   // later step's mark back to missing. The chain is the host's, so the
   // done/skipped mark its exits write lands after every step's reply.
+  const draft = {
+    age, spend, employer_mo: employer,
+    ...(withRoth ? { roth_mo: roth } : {}), taxable_mo: taxable,
+    ret, infl, end, ssage };
   const saveStep = (k: typeof RET_WIZARD_STEPS[number]) => {
-    const body = retWizardStepBody(k, {
-      age, spend, employer_mo: employer,
-      ...(withRoth ? { roth_mo: roth } : {}), taxable_mo: taxable,
-      ret, infl, end, ssage });
+    const body = retWizardStepBody(k, draft);
     const link = saves.current.then(() => saveSettings(qc, client!, body));
     // the chain carries on past a refused link, so one failure never stops
     // the saves after it; the step that made this one reads its refusal
@@ -867,31 +882,18 @@ function RetireWizard({ defaults, splitSeed, serverReadsAnswers, marks, answers,
   const next = async () => {
     setErr(null);
     const at = i;
+    // a box that cannot be used is said here: unreadable text would drop
+    // while the summary went on showing it
+    const problem = retWizardProblem(RET_WIZARD_STEPS[i], draft);
+    if (problem) { setErr(problem); return; }
     if (i === 0) {
-      const a = Number(age);
+      const a = numberDraft(age) ?? NaN;
       const [lo, hi] = RET_WIZARD_BOUNDS.age;
       if (!Number.isFinite(a) || a < lo || a > hi) {
         setErr(`Enter an age between ${lo} and ${hi}.`); return;
       }
       const b = birthdateIso(birth);
       if ("error" in b) { setErr(b.error); return; }
-    }
-    // "60,000" is a spend, not a typo, and "12,50" is twelve-fifty: judge
-    // it by the server's separator rules, as the query will send it
-    const spendN = spend.replace(/[$\s]/g, "") === "" ? 0
-      : parseMoneyDraft(spend) ?? NaN;
-    if (i === 1 && (!Number.isFinite(spendN) || spendN < 0)) {
-      setErr("Enter a non-negative annual spend."); return;
-    }
-    // the claim age is a whole year in the server's range: say so here,
-    // as the other boxes do, rather than show the server's refusal
-    if (RET_WIZARD_STEPS[i] === "assumptions" && ssage.trim() !== "") {
-      const c = Number(ssage);
-      const [lo, hi] = RET_WIZARD_BOUNDS.ssage;
-      if (!Number.isInteger(c) || c < lo || c > hi) {
-        setErr(`Enter a claim age from ${lo} to ${hi}, in whole years.`);
-        return;
-      }
     }
     // the birthdate goes up with the first answer, so the starting age it
     // gives survives a reload; a refusal the person can fix stops here

@@ -50,6 +50,47 @@ class BuildAlertTests(unittest.TestCase):
         self.assertNotIn("http", plain.lower().replace("https", "http"))
         self.assertIn("Chase", html_body)
 
+    def _broke(self, aggregator, status):
+        import os
+        with mock.patch.dict(os.environ,
+                             {"OIKONOME_BASE_URL": "https://app.example.test"}):
+            _, plain, html_body = link_alert.build_alert(
+                [{"name": "Harbor Bank", "old": "ok", "new": status,
+                  "aggregator": aggregator}])
+        return plain, html_body
+
+    def test_a_bank_with_no_fix_button_is_told_what_works(self):
+        # only a Plaid row on the Accounts page has a fix button
+        keys = "Settings → Advanced → Data sources & keys"
+        for aggregator, status, says in (
+                ("mx", "error:LoginRequired", ("MX Connect", keys)),
+                ("mx", "error:ConnectionLost", ("MX Connect", keys)),
+                ("mx", "login_required", ("API key", keys)),
+                ("simplefin", "error:LoginRequired",
+                 ("setup token", "bridge.simplefin.org", keys)),
+                ("coinbase", "error:LoginRequired",
+                 ("new API key", "/api/accounts/coinbase/link"))):
+            with self.subTest(aggregator=aggregator, status=status):
+                plain, html_body = self._broke(aggregator, status)
+                flat = " ".join(plain.split())
+                for words in says:
+                    self.assertIn(words, flat)
+                self.assertNotIn("→ fix", flat)
+                self.assertNotIn("Accounts page", flat)
+                self.assertNotIn("/app/accounts", html_body)
+
+    def test_each_bank_is_told_its_own_way_back(self):
+        _, plain, _ = link_alert.build_alert([
+            {"name": "Harbor Bank", "old": "ok", "aggregator": "plaid",
+             "new": "error:ITEM_LOGIN_REQUIRED"},
+            {"name": "Elm Bank", "old": "ok", "aggregator": "mx",
+             "new": "error:LoginRequired"},
+            {"name": "Oak Bank", "old": "ok", "aggregator": "mx",
+             "new": "error:LoginRequired"}])
+        flat = " ".join(plain.split())
+        self.assertIn("Harbor Bank: Re-link it on the Accounts page", flat)
+        self.assertIn("Elm Bank, Oak Bank: Open MX Connect", flat)
+
     def test_break_alert_links_cta_on_a_public_base(self):
         import os
         from unittest import mock
@@ -59,8 +100,36 @@ class BuildAlertTests(unittest.TestCase):
                 [{"name": "Chase", "old": "ok",
                   "new": "error:ITEM_LOGIN_REQUIRED"}])
         _, plain, html_body = built
-        self.assertIn("https://app.example.test/accounts", plain)
-        self.assertIn('href="https://app.example.test/accounts"', html_body)
+        # the app's own Accounts page, on a line of its own in the text
+        # part and as the one button in the designed part
+        self.assertIn("\n\nhttps://app.example.test/app/accounts\n", plain)
+        self.assertEqual(
+            html_body.count('href="https://app.example.test/app/accounts"'), 1)
+        self.assertNotIn('test/accounts"', html_body)
+
+    def test_a_bank_name_with_a_line_break_still_sends(self):
+        """A mail header refuses a line break outright, so one bank's odd
+        name would stop the alert for every bank that broke beside it."""
+        import smtplib
+
+        from oikonome.web import report
+        for br in ("\n", "\r\n", "\u2028", "\x85", "\x1c"):
+            subject, plain, html_body = link_alert.build_alert(
+                [{"name": f"First{br}Bank", "old": "ok",
+                  "new": "error:ITEM_LOGIN_REQUIRED"},
+                 {"name": "Quillo Bank", "old": "ok",
+                  "new": "error:ITEM_LOGIN_REQUIRED"}])
+            with mock.patch.object(smtplib, "SMTP") as relay:
+                report.send(subject, plain, html_body, ["a@example.dev"],
+                            smtp={"host": "localhost", "port": 25,
+                                  "user": None, "password": None,
+                                  "sender": "o@example.dev",
+                                  "starttls": False, "configured": True})
+            got = [c.args[0] for c in relay.mock_calls
+                   if c[0].endswith("send_message")]
+            self.assertEqual(len(got), 1, repr(br))
+            self.assertIn("First Bank, Quillo Bank",
+                          str(got[0]["Subject"]))
 
     def test_recovery_alert(self):
         built = link_alert.build_alert(

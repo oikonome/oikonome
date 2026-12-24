@@ -880,7 +880,8 @@ def _lens_map(food: dict, other: dict, fixed: dict, *, y: int,
               envelopes: dict | None = None,
               excess_gone: bool = False,
               variable: dict | None = None,
-              beside_categories: bool = False) -> dict:
+              beside_categories: bool = False,
+              sweep_goal: dict | None = None) -> dict:
     """A lens reply's money map: its rows as sent and the "Variable
     spending" row over them, built by the rows Today sends
     (todayview.map_rows). The buckets arrive at the lens's paced share.
@@ -893,7 +894,7 @@ def _lens_map(food: dict, other: dict, fixed: dict, *, y: int,
         ledger=lambda k: todayview.ledger_path(k, y, m),
         pending=pending, savings=savings, excess=excess,
         excess_gone=excess_gone, variable=variable,
-        beside_categories=beside_categories)
+        beside_categories=beside_categories, sweep_goal=sweep_goal)
     for r in rows:
         if r["label"] != "Bills" or r["judged"]:
             continue
@@ -1052,13 +1053,17 @@ def month_summary(conn, year: int, month: int,
                  else _R(b["fixed"].get("unpaid_due") or 0)),
         savings=lens_savings_row(lens_goal, saved_month,
                                  projected="avg / mo, last 3 months"),
-        excess=plan_surplus, variable=buckets.get("variable"))
+        excess=plan_surplus, variable=buckets.get("variable"),
+        # the goals that take what is spare at month end, and the most
+        # they take (Today's sweep_target)
+        sweep_goal=_tv.sweep_target(_savings.goals(_cfg),
+                                    st.get("sweep_plan")))
     out = {
         "y": year, "m": month, "status": status,
         # the hero tick's label: a closed month's pace is its whole budget
         # and a future one has none (specs/money-map.md)
         # (a one-number month is not judged on pace: no tick to label)
-        "pace_label": ("today's pace" if status == "in_progress"
+        "pace_label": ("planned by today" if status == "in_progress"
                        and one_number is None else None),
         "as_of": as_of.isoformat(), "days_in_month": st["days_in_month"],
         "verdict": st["verdict"] if judged else None,
@@ -1237,7 +1242,9 @@ def month_summary(conn, year: int, month: int,
                 if income_actual is not None else None),
         "variable_scale": ({"factor": round(st["variable_scale"]["factor"], 4),
                             "static_total": _R(st["variable_scale"]["static_total"]),
-                            "available": _R(st["variable_scale"]["available"])}
+                            "available": _R(st["variable_scale"]["available"]),
+                            "text": _tv.tight_month_text(
+                                st["variable_scale"])}
                            if st.get("variable_scale") and not past else None),
         # the standing monthly plan surplus (the excess-cash figure,
         # same source as Today) — the month map's Excess cash row
@@ -1259,6 +1266,12 @@ def month_summary(conn, year: int, month: int,
         out["income"],
         shown=None if past else (st.get("plan_line") or {}).get("income"))
     out.update(hero_words(out))
+    # the pill's words and tone (todayview.verdict_words). A month still
+    # under way is read as Today reads it, so a starting budget is named
+    # there too; a finished month is judged on its own figures.
+    out.update(_tv.verdict_fields(
+        dict(out, budget_origin=budget.budget_origin(conn, memo=memo))
+        if status == "in_progress" and judged else out))
     return out
 
 
@@ -1309,7 +1322,7 @@ def hero_words(d: dict) -> dict:
     # by today), not the budget — the figure beside "over" is the budget's
     # — so the line names the pace: two "over budget" amounts side by side
     # read as one figure printed twice and wrong once
-    against = "pace" if status == "in_progress" else "budget"
+    against = "plan" if status == "in_progress" else "budget"
     if d.get("budget_mode") == "one_number":
         # the one number is judged whole: over it, or not — never a pace
         # and never a tolerance (the tick's figure is the number itself,
@@ -1656,6 +1669,9 @@ def year_summary(conn, year: int, today: dt.date | None = None,
             spend = _R(st["total_actual"])
             flow = {"income": inc, "spend": spend,
                     "net": _R(inc - spend) if inc is not None else None}
+            # how the month was budgeted rides on its cell, so its words
+            # are chosen by its own style (todayview.verdict_words)
+            mode_ = "one_number" if one else "categories"
             if (year, m) == (today.year, today.month) and one:
                 # one number: the cell says what Today says, the month's
                 # own verdict — no projection of its own
@@ -1663,25 +1679,33 @@ def year_summary(conn, year: int, today: dt.date | None = None,
                             "verdict": st["verdict"],
                             "variance": _R(st["variance"]),
                             "variable_actual": _R(st["variable_actual"]),
-                            "variable_budget": var_budget, **flow})
+                            "variable_budget": var_budget,
+                            "budget_mode": mode_, **flow})
             elif (year, m) == (today.year, today.month):
                 proj = _projection(st)
                 out.append({"m": m, "status": "projected",
                             "verdict": proj["verdict"],
                             "variance": proj["variance"],
                             "variable_actual": _R(st["variable_actual"]),
-                            "variable_budget": var_budget, **flow})
+                            "variable_budget": var_budget,
+                            "budget_mode": mode_, **flow})
             else:
                 out.append({"m": m, "status": "final",
                             "verdict": st["verdict"],
                             "variance": _R(st["variance"]),
                             "variable_actual": _R(st["variable_actual"]),
-                            "variable_budget": var_budget, **flow})
+                            "variable_budget": var_budget,
+                            "budget_mode": mode_, **flow})
 
         if track:
+            from . import todayview as _tvw
             for c in out:
                 c.update(cell_words(c, month_standing(
                     conn, year, c["m"], today, memo=memo)))
+                if c.get("verdict"):
+                    # the pill's words and tone, decided once for every
+                    # reader of the cell
+                    c.update(_tvw.verdict_fields(c))
         return out, found.get("surplus_st"), (
             None if found.get("bills_failed")
             else found.get("bill_months") or [])

@@ -16,6 +16,8 @@ of history. 50k rows is far beyond any real export and still bounds the
 work.
 """
 
+import json
+
 MAX_IMPORT_ROWS = 50_000
 
 
@@ -43,6 +45,38 @@ def check_len(rows, *, limit: int | None = None, what: str = "rows"):
             f"too many {what} in one file (max {limit:,}). Split the "
             f"export into smaller files and import them one at a time.")
     return rows
+
+
+# What a file's rows weigh once stored and read back, whatever its own size.
+# A row is kept as JSON beside the transaction, where a control character is
+# six bytes, and read back as text, where one emoji makes every character of
+# its cell four bytes: a 40 MB file of such cells is most of a gigabyte. A
+# real export near the upload cap is plain text and weighs about twice its
+# size.
+MAX_STORED_BYTES = 100_000_000
+
+
+def stored_size(cells) -> int:
+    """The bytes `cells` take as the JSON the database is sent."""
+    return len(json.dumps(list(cells), ensure_ascii=False)
+               .encode("utf-8", "replace"))
+
+
+class StoredWeight:
+    """Adds up a file's rows as they are read, refusing past the cap."""
+
+    def __init__(self):
+        self.total = 0
+
+    def add(self, cells) -> None:
+        cells = [c for c in cells if isinstance(c, str)]
+        self.total += stored_size(cells) + sum(
+            len(c) * (1 if c.isascii() else 4) for c in cells)
+        if self.total > MAX_STORED_BYTES:
+            raise ValueError(
+                "this file holds more text than can be imported at once. "
+                "Split the export into smaller files and import them one "
+                "at a time.")
 
 
 # Aggregator pulls funnel through base.upsert_transactions, which needs its

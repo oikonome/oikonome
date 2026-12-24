@@ -58,6 +58,15 @@
     <button style="font-size:12px">{{ 'restore (cancel deletion)' if tenant.status == 'pending_delete' else 'reactivate' }}</button>
   </form>
   {% else %}
+  {% if resume_owed %}
+  {# the restore went through but the billing add-on could not resume what
+     the deletion paused: the same door asks it again #}
+  <form method="post" action="/admin/console/tenant-restore"
+        style="display:inline-flex;gap:.4rem;margin:0 0 0 1.2rem;align-items:center">
+    <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+    <button style="font-size:12px">restore again (billing still paused)</button>
+  </form>
+  {% endif %}
   {# grace delete (default) — freezes now, purges after the window. With
      no window configured the server purges at once, and then asks for the
      same assertion an immediate delete does. #}

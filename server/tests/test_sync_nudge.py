@@ -108,6 +108,66 @@ class SyncNudgeTests(unittest.TestCase):
             worker.sync_tenant(self.tid)
         self.assertEqual(len(passes), 2)
 
+    def _card_history(self, during, **patches):
+        """Run the operator's card-history command, `during` happening
+        while it holds the lock. Returns the jobs queued by the time the
+        command has returned, as the end of its process would find them."""
+        import contextlib
+        import io
+        import time
+
+        from oikonome import cli
+        from oikonome.sync import card_user_history
+        queued = []
+
+        class Pool:
+            async def enqueue_job(self, job, *args):
+                time.sleep(0.2)              # Redis is not instant
+                queued.append((job, *args))
+
+            async def close(self):
+                pass
+
+        async def create_pool(*a, **k):
+            return Pool()
+
+        def run(conn, dry_run=False):
+            during()
+            return {"errors": 0}
+
+        with mock.patch.object(card_user_history, "run", run), \
+                mock.patch("arq.create_pool", create_pool), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.card_user_history_cmd(self.tid, **patches), 0)
+            return list(queued)
+
+    def test_the_card_history_command_queues_a_sync_it_turned_away(self):
+        def turned_away():
+            self.assertEqual(worker.sync_tenant(self.tid),
+                             {"_status": "already-running"})
+        self.assertEqual(self._card_history(turned_away),
+                         [("sync_one", self.tid)])
+        self.assertEqual(self._pending(), 0)
+
+    def test_the_card_history_command_answers_after_a_dropped_connection(self):
+        real = tenancy.release_lock
+
+        def dropped(conn, key):
+            real(conn, key)
+            conn.close()
+            return True
+
+        with mock.patch.object(tenancy, "release_lock", dropped):
+            self.assertEqual(self._card_history(self._write_nudge),
+                             [("sync_one", self.tid)])
+
+    def test_the_card_history_command_queues_nothing_unasked(self):
+        self.assertEqual(self._card_history(lambda: None), [])
+        # a dry run holds no lock, so a request is not its to consume
+        self.assertEqual(self._card_history(self._write_nudge, dry_run=True),
+                         [])
+        self.assertEqual(self._pending(), 1)
+
     def test_an_uncontended_sync_makes_exactly_one_pass(self):
         passes = []
 
@@ -134,6 +194,22 @@ class SyncNudgeTests(unittest.TestCase):
             worker.sync_tenant(self.tid)
         self.assertEqual(len(passes), 1)
         self.assertEqual(self._pending(), 0)
+
+    def test_a_scheduled_run_that_answers_a_request_pulls_as_if_asked(self):
+        """The hourly run may skip a bank whose turn was just taken. One
+        that consumes somebody's request must not: nobody else is left to
+        make the pull that was asked for."""
+        said = []
+
+        def pass_(conn, tenant_id, since_days, progress, results, **kw):
+            said.append(kw.get("scheduled", False))
+            return 0
+
+        with mock.patch.object(worker, "_sync_pass", pass_):
+            self._write_nudge()
+            worker.scheduled_sync(self.tid)
+            worker.scheduled_sync(self.tid)
+        self.assertEqual(said, [False, True])
 
     def test_the_nudge_row_is_not_the_sync_progress_row(self):
         """The UI reads job_progress id='sync' to say whether a sync is
@@ -244,6 +320,42 @@ class LockHoldersThatDoNotSyncAnswerTheNudge(unittest.TestCase):
                 mock.patch.object(pages, "_categorize_after_pull_async"):
             outcome, _ = pages._account_sync(user, "it1")
         self.assertEqual(outcome, "ok")
+        queued.assert_called_once_with(self.tid)
+
+    def _let_go_before_the_nudge(self):
+        """The holder lets go, and looks for a request, between the
+        turned-away sync's try and its nudge: nobody is left to read it."""
+        holder = tenancy.tenant_connect(self.tid)
+        self.addCleanup(holder.close)
+        self.assertTrue(holder.execute(
+            "SELECT pg_try_advisory_lock(hashtext(%s)) AS ok",
+            (self.key,)).fetchone()["ok"])
+        real = worker._nudge_sync
+
+        def nudge(conn):
+            holder.execute("SELECT pg_advisory_unlock(hashtext(%s))",
+                           (self.key,))
+            self.assertFalse(worker.answer_sync_nudge(holder, self.tid))
+            real(conn)
+        return mock.patch.object(worker, "_nudge_sync", nudge)
+
+    def test_a_sync_turned_away_as_the_lock_was_let_go_is_queued(self):
+        for turned_away in (
+                lambda: worker.sync_tenant(self.tid),
+                lambda: worker._sync_item_body(self.tid, "it1")):
+            with self.subTest(), self._queued() as queued, \
+                    self._let_go_before_the_nudge():
+                turned_away()
+                queued.assert_called_once_with(self.tid)
+                self.assertEqual(self._pending(), 0)
+
+    def test_a_one_bank_door_turned_away_as_the_lock_was_let_go_is_queued(
+            self):
+        from oikonome.web import pages
+        user = {"tenant_id": self.tid, "user_id": "u", "role": "owner",
+                "email": "o@example.dev"}
+        with self._queued() as queued, self._let_go_before_the_nudge():
+            self.assertEqual(pages._account_sync(user, "it1")[0], "busy")
         queued.assert_called_once_with(self.tid)
 
     _hold_the_lock = SyncNudgeTests._hold_the_lock

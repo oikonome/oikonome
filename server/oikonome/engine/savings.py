@@ -508,6 +508,20 @@ def posted_for_plan(conn, cfg: dict, g: dict, since: dt.date,
     return out
 
 
+def beyond_fixed_plans(conn, cfg: dict, since: dt.date,
+                       until: dt.date | None = None,
+                       memo: dict | None = None) -> float:
+    """What the household's fixed ('monthly') goals received since `since`
+    over their own plans. The surplus is counted after the plans, so the
+    rest left it: it is not there for a sweep goal to take."""
+    return round(sum(
+        max(0.0, posted_for_plan(conn, cfg, g, since=since, until=until,
+                                 memo=memo) - float(g["monthly_plan"]))
+        for g in household_goals(conn, cfg)
+        if goal_mode(g) == "monthly" and float(g.get("monthly_plan") or 0) > 0
+        and not is_plan_only(g)), 2)
+
+
 def month_saved(conn, cfg: dict, g: dict, since: dt.date, until: dt.date,
                 memo: dict | None = None) -> float:
     """What one calendar month (or the elapsed part of it) put toward a

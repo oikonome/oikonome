@@ -60,6 +60,14 @@ class Gate:
 
     name = "open"
 
+    def require_available(self, what: str) -> None:
+        """Called by a door about to do something it cannot take back and
+        that will need this gate before it ends (an erasure). Raises
+        `GateUnavailable` when the gate add-on is registered but not
+        loaded; an installed gate, and a household's own instance, answer
+        by returning."""
+        return None
+
     # ---- tenant status ----------------------------------------------------
     def reactivate(self, admin, tenant_id) -> str:
         """Lift an operator's suspension. Called inside the console's
@@ -217,8 +225,22 @@ class Gate:
     def on_email_verified(self, admin, tenant_id, user_id) -> None:
         """This user's current address was just stamped verified (inside
         the transaction that stamped it; read the users row for the
-        address). Nothing, by default."""
+        address). Nothing, by default.
+
+        Called later instead, by the nightly job, for an address confirmed
+        while this gate was not loaded: `users.verify_hook_owed_at` is then
+        set and says when, and `first_verified_at` may be earlier than
+        this transaction."""
         return None
+
+    def purge_due(self, admin, tenant_id) -> bool:
+        """May the nightly purge erase this household, whose date has
+        come? Asked under its row lock, just before it is claimed; False
+        keeps it for a later night, and so does raising. A gate that owes
+        the household something first (a warning that really went out)
+        answers here from what it has on record, because a sweep of its own
+        may have failed or never run."""
+        return True
 
     def on_tenant_purge(self, admin, tenant_id) -> None:
         """Just before a tenant's rows are erased: archive whatever the
@@ -297,7 +319,9 @@ class Gate:
 
     def on_tenant_restored(self, tenant_id) -> str | None:
         """The deletion was called off: lift whatever the schedule paused.
-        Returns an audit word, or None when there is nothing to report."""
+        Returns an audit word, or None when there is nothing to report.
+        Must be safe to call again: `RESTORE_UNFINISHED` words mean the
+        pause may still stand, and pressing Restore again asks once more."""
         return None
 
     # ---- intake capacity ---------------------------------------------------
@@ -317,13 +341,18 @@ class Gate:
         return "this instance is not taking new accounts right now."
 
 
+# `on_tenant_restored` words that leave a pause in place: the provider did
+# not answer, or the add-on is not loaded.
+RESTORE_UNFINISHED = frozenset({"resume_failed", "unavailable"})
+
+
 class GateUnavailable(RuntimeError):
     """A decision only the gate add-on can make was asked for while it is
     not loaded. Nothing was changed; the caller says so and the operator
     retries once the add-on loads.
 
-    Its own type, raised only by the fail-closed gate (reactivate,
-    on_tenant_purge, release_tenant, provision), so a caller can tell "the add-on is
+    Its own type, raised only by the fail-closed gate (require_available,
+    reactivate, purge_due, on_tenant_purge, release_tenant, provision), so a caller can tell "the add-on is
     missing, stop" from the add-on's own failures, which several callers
     deliberately log and step past. A caller that swallows add-on failures
     with a broad except must catch this one first and re-raise or report
@@ -352,6 +381,9 @@ class _FailClosedGate(Gate):
 
     name = "unavailable"
 
+    def require_available(self, what: str) -> None:
+        raise GateUnavailable(what)
+
     def reactivate(self, admin, tenant_id) -> str:
         # whether a trial ran out while the household was suspended is the
         # add-on's to say; landing it in 'active' could not be taken back
@@ -379,11 +411,29 @@ class _FailClosedGate(Gate):
         # nothing that charges the household could be paused
         return "unavailable"
 
+    def on_tenant_restored(self, tenant_id) -> str | None:
+        # what the schedule paused cannot be lifted: the caller records the
+        # restore as unfinished, never as having had nothing to lift
+        return "unavailable"
+
     def on_login_email_moved(self, admin, tenant_id, user_id,
                              old_email: str, new_email: str) -> None:
         # what the add-on keeps about the address being left cannot be
         # recorded; the move rolls back and the link stays usable
         raise GateUnavailable("recording the address an account leaves")
+
+    def on_email_verified(self, admin, tenant_id, user_id) -> None:
+        # the confirmation stands (the person proved their mailbox, and a
+        # broken add-on must not strand them), but what the add-on decides
+        # from it is owed: email_verify.replay_owed asks once it loads
+        admin.execute("UPDATE users SET verify_hook_owed_at = "
+                      "coalesce(verify_hook_owed_at, now()) WHERE id=%s",
+                      (user_id,))
+
+    def purge_due(self, admin, tenant_id) -> bool:
+        # what the household is still owed before it goes is the add-on's
+        # to say
+        raise GateUnavailable("deciding whether a deletion is due")
 
     def on_tenant_purge(self, admin, tenant_id) -> None:
         # what the add-on keeps beyond the account's life cannot be

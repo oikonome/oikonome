@@ -24,6 +24,7 @@ from ..envnum import env_flag
 from ..engine import alerts, anomalies, bills, budget, forecast, merchant_sql, savings
 from ..engine.categories import display_label
 from ..engine.compat import as_date, as_dict
+from ..notify import mailkit
 from .data import _as_array
 
 log = logging.getLogger("oikonome.email")
@@ -246,6 +247,13 @@ def gather(conn, today: dt.date, *, live: bool = True,
     # and once per tenant per email sweep, so a second identical
     # tenant_settings round trip here would be pure waste.
     cfg = budget.load_config(conn, memo=memo)
+    # before anything the forecast shares is read into the memo
+    if live:
+        try:
+            forecast.hold_stamps(conn, cfg, today, memo=memo)
+        except Exception as e:                   # noqa: BLE001
+            # as the forecast below: the page and the mail go without it
+            log.warning("forecast stamps not held: %s", e)
     # A past day's month has closed only when it has closed WHERE THE
     # HOUSEHOLD LIVES. The process clock is UTC on a hosted instance, so
     # near a month boundary it can sit in the household's next month (an
@@ -282,6 +290,16 @@ def gather(conn, today: dt.date, *, live: bool = True,
     status["savings_suggested"], status["savings_suggested_basis"] = (
         forecast.plan_savings_offer(conn, status, today, memo=memo, cfg=cfg)
         if live else (None, None))
+    # whose the stored budget is, and the words that name a starting one
+    # (budget.budget_origin): read once here so the page, the phone and
+    # both renders of the daily email say the same thing
+    status["budget_origin"] = budget.budget_origin(conn, memo=memo)
+    # which purchases each budget counts, in words (the planner's
+    # "Counts: …" line under each budget)
+    status["budget_counts"] = budget.budget_counts_words(cfg)
+    status["starting_budget"] = (
+        budget.starting_budget(conn, memo=memo)
+        if live and status["budget_origin"] == "starting" else None)
     # which hero face the PAGE shows (today_view setting; absent =
     # simple). The daily email's face is the separate
     # email_schedule.daily.summary setting — the email sweep passes its
@@ -386,6 +404,21 @@ def gather(conn, today: dt.date, *, live: bool = True,
         status["anomalies"] = anomalies.detect(conn, today) if live else []
     except Exception:
         status["anomalies"] = []
+    # open "which payee is this?" questions, newest first (a now-signal
+    # too): engine.payee_check decides them, alerts.build words the
+    # newest few, and the page and the mail both read them from here
+    try:
+        from ..engine import payee_check
+        status["payee_asks"] = payee_check.asks(conn, today) if live else []
+    except Exception:
+        status["payee_asks"] = []
+    # 1099 marks a split of their payee left behind, one question each
+    try:
+        from ..engine import selfemploy
+        status["vendor_marks"] = (selfemploy.marks_to_place(conn)
+                                  if live else [])
+    except Exception:
+        status["vendor_marks"] = []
     # recurring detection: pending-proposal count + auto-applied drifts
     try:
         status["recurring_pending"] = len(bills.pending_proposals(conn, today))
@@ -676,37 +709,47 @@ def gather(conn, today: dt.date, *, live: bool = True,
     return status
 
 
-def build(d: dict, *, summary: bool = False) -> tuple:
+def build(d: dict, *, summary: bool = False, face: str = "dark") -> tuple:
     """subject + plain-text mirror + HTML (the shared Today template in
     email mode — single source with the Today page).
+
+    `face` is the designed face the HTML and its chart are built in:
+    "dark" or "light" (the household's, `mailstyle.theme_face`). "plain"
+    is for a send whose every reader asked for text: the HTML is None and
+    no chart is drawn. The subject and the text mirror are the same
+    whichever face is asked for.
 
     summary=True (email_schedule.daily.summary) sends only the verdict
     pane — the hero card with the left-to-spend tiles and pinned bills —
     for households that want the answer without the report. Both renders
     cut at the same boundary so HTML and plain stay mirrors."""
     verdict, variance = d["verdict"], d["variance"]
+    from . import todayview as _tv
     # the recent list shows VARIABLE spend only — the subject $ matches it
-    fixed_ids = {r["txn_id"] for r in d["buckets"]["fixed"]["rows"]}
-    y_rest = [r for r in d["yesterday_rows"] if r["txn_id"] not in fixed_ids]
-    spent_yday = round(sum(r["amount"] for r in y_rest), 2)
+    spent_yday = round(sum(r["amount"] for r in _tv.recent_variable(d)), 2)
     yday_label = "Recent transactions"
 
-    if verdict == "ON BUDGET":
-        v_detail = "variable spending on pace"
-    elif verdict == "UNDER BUDGET":
-        v_detail = f"{_money(-variance)} less than planned on variable spending"
+    if verdict == "UNDER BUDGET":
+        v_detail = f"{_money(-variance)} less than planned on everyday spending"
     else:
-        v_detail = f"{_money(variance)} more than planned on variable spending"
+        v_detail = f"{_money(variance)} more than planned on everyday spending"
 
-    # on plan is green in the subject too — it is the same signal as the
-    # verdict pill, and amber there reads as a warning
-    emoji = {"UNDER BUDGET": "🟢", "ON BUDGET": "🟢", "OVER BUDGET": "🔴"}[verdict]
+    # the subject leads with the verdict's own words and a mark in their
+    # tone (todayview.verdict_words): green for on or under plan — the
+    # same signal as the page's sentence, and amber there reads as a
+    # warning — red for over, and a plain mark over a starting budget,
+    # which is named and not judged
+    words = _tv.verdict_words(d)
+    label = words["label"] if words else verdict.capitalize()
+    tone = words["tone"] if words else _tv._ENUM_TONE[verdict]
+    emoji = {"over": "🔴", "neutral": "⚪"}.get(tone, "🟢")
     win = (d["today"] - d["yesterday"]).days
     win_label = ("today" if win == 0 else "since yesterday" if win == 1
                  else f"last {win} days")
-    subject = (f"{emoji} {verdict.capitalize()} — {_d(d['today'])}: "
+    subject = (f"{emoji} {label} — {_d(d['today'])}: "
                f"{_money(spent_yday)} {win_label}"
-               + (f", {v_detail}" if verdict != "ON BUDGET" else ""))
+               + (f", {v_detail}"
+                  if verdict != "ON BUDGET" and tone != "neutral" else ""))
     # one number: the subject is the hero's own sentence
     one = d.get("one_number")
     if one is not None:
@@ -730,8 +773,9 @@ def build(d: dict, *, summary: bool = False) -> tuple:
     # send.
     from .todayview import (_moneyc, build_context,
                             render_email)
-    ctx = build_context(d, email=True)
-    html = render_email(d, summary=summary, ctx=ctx)
+    ctx = build_context(d, email=True, mail_face=face)
+    html = (None if face == "plain"
+            else render_email(d, summary=summary, ctx=ctx, face=face))
 
     # cash: quiet until it matters — the plain-text words for the notice
     # todayview decided (cash_notice); no threshold is judged here
@@ -774,9 +818,7 @@ def build(d: dict, *, summary: bool = False) -> tuple:
     # plan-vs-now daily note — same strings as the Today page and the
     # HTML, from the ONE build_context above, so nothing drifts
     day_ctx = ctx["day"]
-    state = ("Over budget" if verdict == "OVER BUDGET"
-             else "Under budget" if verdict == "UNDER BUDGET"
-             else "On budget")
+    state = label
     # the email face is the email_schedule.daily.summary choice, NOT the
     # page's today_view toggle: summary email = the
     # verdict pane with the simple face, detail email = the full report
@@ -808,9 +850,19 @@ def build(d: dict, *, summary: bool = False) -> tuple:
         # (no "left to spend today" tiles: the two sentences above are
         # the whole hero in this mode, as on the page)
     else:
-        plain += [f"{state} — {day_ctx['pace_line']} · "
-                  f"{_money(abs(remaining))} {day_ctx['month_words']}",
-                  f">> {day_ctx['left_label'].upper()}: {tile_line} <<"]
+        # the month in the one sentence the HTML and the page print
+        # (todayview.headline); without one, the words it stands in for
+        plain += [day_ctx["headline"]["text"] if day_ctx.get("headline")
+                  else f"{state} — {day_ctx['pace_line']} · "
+                       f"{_money(abs(remaining))} {day_ctx['month_words']}"]
+        # a budget the app guessed says so, under the headline (MIRRORS
+        # today_body.html)
+        if day_ctx.get("starting_budget"):
+            plain += [day_ctx["starting_budget"]["email"]]
+        plain += [f">> {day_ctx['left_label'].upper()}: {tile_line} <<"]
+        # what the number covers, once (MIRRORS today_body.html)
+        if day_ctx.get("left_covers"):
+            plain += [day_ctx["left_covers"]]
     # pinned bills (bill setting "pin to Today") — the same server-composed
     # card sentences the page and the HTML render
     if day_ctx["bill_cards"]:
@@ -819,12 +871,10 @@ def build(d: dict, *, summary: bool = False) -> tuple:
             f"{'left' if c['kind'] == 'envelope' else 'to go'} "
             f"({c['sub']}{'; ' + c['status'] if c['status'] else ''})"
             for c in day_ctx["bill_cards"])
-        plain += [f"Pinned: {card_line}"]
+        plain += [f"Pinned bills: {card_line}"]
     # the HTML's auto-scale sentence, where the HTML puts it
     if d.get("variable_scale"):
-        plain += ["Variable budgets auto-scaled from "
-                  f"{_money(d['variable_scale']['static_total'])} to fit "
-                  "this month's bills."]
+        plain += [_tv.tight_month_text(d["variable_scale"])]
     if cash_line:
         plain += [cash_line]
     # the WHY, over-budget only — a good day is quiet: merchant chips as
@@ -836,9 +886,9 @@ def build(d: dict, *, summary: bool = False) -> tuple:
             f"{c['payee'][:26]} {_money(c['amount'])}"
             + (f" ({c['count']}×)" if c["count"] > 1 else "")
             for c in day_ctx["why_chips"])
-        plain += [f"Driving it: {chip_txt}"]
+        plain += [f"Biggest spends: {chip_txt}"]
         for e in w.get("entries") or []:
-            plain += [f"  - {e['name']} {e['text']}"]
+            plain += [f"  - {e.get('title') or e['name']} {e['text']}"]
         # the over-budget way back — same server-composed sentence the
         # Today page, the app and the HTML above render
         if w.get("recovery"):
@@ -877,8 +927,13 @@ def build(d: dict, *, summary: bool = False) -> tuple:
         if pl["saved"] is not None:
             plan_flow += f" -> {_money(pl['saved'])} saved"
         # the excess in the Budget summary's words (plan_excess_words)
-        ex_words = (day_ctx.get("plan_excess_words") or {}).get("text")
-        plan_flow += f" -> {_money(pl['excess'])} {ex_words or 'excess'}"
+        _exw = day_ctx.get("plan_excess_words") or {}
+        ex_words = _exw.get("word") or _exw.get("text")
+        # "$900 spare", or "$200 short" for a plan past its income:
+        # the figure as the words print it, never a negative spare
+        ex_fig = (day_ctx.get("plan_excess_words") or {}).get("figure")
+        plan_flow += (f" -> {ex_fig or _money(pl['excess'])} "
+                      f"{ex_words or 'spare'}")
         # the sweep goals' line — the SAME server-composed sentence the
         # page and the HTML render, beside the chain (a sweep takes from
         # the excess only when the month provides it, so it is not a link)
@@ -890,7 +945,7 @@ def build(d: dict, *, summary: bool = False) -> tuple:
     # belong to the extensive version only
     if summary:
         plain += ["", "(summary email — open Oikonome for the full report)"]
-        return subject, "\n".join(plain), html
+        return subject, mailkit.text_lines(plain), html
     # savings goals — trackable ones, and the ones that need an account to
     # become trackable (their line is the prompt to pick it; any other
     # plan-only row has nothing to report), and the advanced face only: the
@@ -920,8 +975,8 @@ def build(d: dict, *, summary: bool = False) -> tuple:
                           f"saved — {pace}"]
                 continue
             pace = ("funded" if (g.get("pct") or 0) >= 100
-                    else "off pace" if g.get("on_pace") is False
-                    else "on pace" if g.get("on_pace")
+                    else "behind schedule" if g.get("on_pace") is False
+                    else "on track" if g.get("on_pace")
                     else (f"~{_d(g['eta'])} at the current rate"
                           if g.get("eta") else nothing))
             plain += [f"  {g['name']}: {_money(g.get('saved') or 0)} of "
@@ -938,7 +993,7 @@ def build(d: dict, *, summary: bool = False) -> tuple:
         pad = "    " if r["indent"] else "  "
         figs = (f"{r.get('actual_label') or _money(r['actual'])} / "
                 f"{'—' if r['unbudgeted'] else _money(r['budget'])}")
-        plain.append(f"{pad}{r['label']} {figs}"
+        plain.append(f"{pad}{r.get('title') or r['label']} {figs}"
                      + (f" — {r['delta']['text']}" if r["delta"] else ""))
         if r["unbudgeted"]:
             plain.append(f"{pad}  no budget set — set one on the Budget "
@@ -1029,7 +1084,7 @@ def build(d: dict, *, summary: bool = False) -> tuple:
                   + f"  [{display_label(r['category'])}]" for r in recent]
     else:
         plain += ["  (none)"]
-    return subject, "\n".join(plain), html
+    return subject, mailkit.text_lines(plain), html
 
 
 def _flag_on_unless_disabled(name: str) -> bool:
@@ -1235,14 +1290,20 @@ def resolve_smtp(conn) -> dict:
     return _env_smtp()
 
 
-def send_each(subject: str, plain: str, html: str, recipients: list[str],
+def send_each(subject: str, plain: str, html: str | None,
+              recipients: list[str],
               sender: str | None = None,
               attachments: list[tuple[str, bytes, str]] | None = None,
               smtp: dict | None = None,
               unsubscribe: str | None = None,
-              personal=None) -> list[dict]:
+              personal=None, cfg: dict | None = None) -> list[dict]:
     """Send household mail as ONE MESSAGE PER RECIPIENT, each addressed to
     that person. Returns [{email, ok, error}] — one row per recipient.
+
+    The face is chosen PER COPY. `cfg` is the sending household's config:
+    an address that asked for plain-text mail there (`mailstyle.face_for`)
+    gets the text body alone, with no HTML part and no inline images; the
+    others get `html`. `html=None` sends every copy as text.
 
     `personal(address) -> (plain, html)` adds a section that belongs to ONE
     copy — the daily verdict's "Needs you" block, whose buttons are signed
@@ -1287,6 +1348,10 @@ def send_each(subject: str, plain: str, html: str, recipients: list[str],
     for r in recipients:
         try:
             p, h, unsub_url = plain, html, None
+            if h is not None and cfg is not None:
+                from ..notify import mailstyle
+                if mailstyle.face_for(cfg, r) == mailstyle.PLAIN:
+                    h = None
             if personal is not None:
                 from ..notify import mailact
                 p, h = mailact.attach(p, h, *personal(r))
@@ -1297,6 +1362,7 @@ def send_each(subject: str, plain: str, html: str, recipients: list[str],
                  attachments=attachments, smtp=smtp, bcc=False,
                  list_unsubscribe=unsub_url or None)
             results.append({"email": r, "ok": True, "error": None})
+            delivery.note_accepted()
             # a delivery that the relay accepted is the only
             # evidence that an address works — spend it. This is
             # what makes a fixed address heal on its own instead of
@@ -1310,11 +1376,11 @@ def send_each(subject: str, plain: str, html: str, recipients: list[str],
             # once the provider suppresses an address there is no
             # bounce webhook any more — the refusal at submission is the
             # ONLY remaining signal, and this is where it is heard.
-            delivery.record_send_failure(r, err)
+            delivery.record_send_failure(r, e)
     return results
 
 
-def send(subject: str, plain: str, html: str, recipients: list[str],
+def send(subject: str, plain: str, html: str | None, recipients: list[str],
          sender: str | None = None,
          attachments: list[tuple[str, bytes, str]] | None = None,
          smtp: dict | None = None, bcc: bool = True,
@@ -1322,6 +1388,10 @@ def send(subject: str, plain: str, html: str, recipients: list[str],
     """SMTP delivery — settings from the `smtp` dict (resolve_smtp) when
     given, else env (self-hosted default).
     attachments: (filename, data, mime like "application/zip") tuples.
+
+    `html=None` sends a text-only message: one text/plain body, no
+    multipart/alternative and no inline image parts. Attachments still
+    attach (the message is then multipart/mixed around the text body).
 
     bcc=True (the daily-verdict default): To=sender, recipients Bcc'd so a
     household's several recipients don't see each other. bcc=False for
@@ -1370,7 +1440,7 @@ def send(subject: str, plain: str, html: str, recipients: list[str],
         msg["Bcc"] = ", ".join(recipients)
     else:
         msg["To"] = ", ".join(recipients)
-    msg["Subject"] = subject
+    msg["Subject"] = mailkit.one_line(subject)
     if list_unsubscribe:
         # RFC 2369 + RFC 8058: the client's own Unsubscribe button POSTs
         # `List-Unsubscribe=One-Click` to this URL — the same door the
@@ -1384,18 +1454,19 @@ def send(subject: str, plain: str, html: str, recipients: list[str],
     if "postmark" in (host or "").lower():
         msg["X-PM-TrackOpens"] = "false"
         msg["X-PM-TrackLinks"] = "None"
-    html, inline = inline_data_images(html)
     msg.set_content(plain)
-    msg.add_alternative(html, subtype="html")
-    # the images the HTML embeds (the brand mark, the cash chart) become
-    # multipart/related parts: Content-Disposition inline, no filename,
-    # referenced by cid. Clients that list every non-text part (Proton,
-    # Gmail) show them among the attachments too — accepted; the image is
-    # still never fetched from anywhere.
-    for cid, subtype, data in inline:
-        msg.get_payload()[-1].add_related(
-            data, maintype="image", subtype=subtype, cid=f"<{cid}>",
-            disposition="inline")
+    if html is not None:
+        html, inline = inline_data_images(html)
+        msg.add_alternative(html, subtype="html")
+        # the images the HTML embeds (the brand mark, the cash chart)
+        # become multipart/related parts: Content-Disposition inline, no
+        # filename, referenced by cid. Clients that list every non-text
+        # part show them among the attachments too — accepted; the image
+        # is still never fetched from anywhere.
+        for cid, subtype, data in inline:
+            msg.get_payload()[-1].add_related(
+                data, maintype="image", subtype=subtype, cid=f"<{cid}>",
+                disposition="inline")
     for name, data, mime in attachments or []:
         maintype, _, subtype = mime.partition("/")
         msg.add_attachment(data, maintype=maintype,

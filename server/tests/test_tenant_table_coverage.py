@@ -37,6 +37,9 @@ RESTORED = {
     "entity_membership", "equity_movement", "business_txn_class",
     "compliance_obligation", "mileage_log", "vendor_1099", "transaction_notes",
     "transaction_splits", "budget_snapshots",
+    # what a person said about which payee a charge is: nothing can ask
+    # them again once the hold that raised the question is gone
+    "payee_answers",
     # what the cash forecast said each night: nothing else can rebuild it
     "forecast_nights",
     # the household's own record of who changed what: nothing regenerates

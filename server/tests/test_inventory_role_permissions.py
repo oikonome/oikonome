@@ -58,6 +58,9 @@ MEMBER_OK = {
     "POST /api/transactions/{txn_id:path}/note",
     # whom a check paid: written as its note, the same bookkeeping
     "POST /api/transactions/{txn_id:path}/check-payee",
+    # which payee a charge was paid to, of the two the server offers: the
+    # same bookkeeping, behind the same edit check
+    "POST /api/transactions/{txn_id:path}/payee-answer",
     "POST /api/transactions/{txn_id:path}/owner",
     "POST /api/transactions/{txn_id:path}/entity",
     "POST /api/transactions/{txn_id:path}/receipt",
@@ -108,6 +111,9 @@ MEMBER_OK = {
     "POST /api/receipts/{rid}/same-slip",
     "POST /api/receipts/{rid}/two-purchases",
     "POST /api/budget/snapshots/backfill",
+    # keeping the starting budget as the household's own: the same act
+    # as saving the plan, which a member may
+    "POST /api/budget/starting/accept",
     # the debt payoff plan (method, extra payment, rate overrides) is a
     # budget the household keeps, not the account
     "POST /api/debt-plan", "POST /api/debt-plan/same-payment",
@@ -144,8 +150,8 @@ MEMBER_OK = {
     "POST /api/business/combine",
     "POST /api/business/{txn_id:path}/flag",
     "POST /api/business/{txn_id:path}/unflag",
-    "POST /api/accounts/{account_id}/entity",
-    "POST /api/accounts/{account_id}/owner",
+    "POST /api/accounts/{account_id:path}/entity",
+    "POST /api/accounts/{account_id:path}/owner",
     # the people money is for, and which person each tax role is: the
     # household's bookkeeping, like an account's owner label
     "DELETE /api/people/{person_id}",
@@ -158,7 +164,7 @@ MEMBER_OK = {
     # whose each charge is: a hand edit, a rule, an account's default
     "DELETE /api/people/rules/{rule_id}",
     "DELETE /api/transactions/{txn_id:path}/people",
-    "POST /api/accounts/{account_id}/person",
+    "POST /api/accounts/{account_id:path}/person",
     "POST /api/people/amazon-accounts",
     "POST /api/people/card-users",
     "POST /api/people/rules",
@@ -411,7 +417,7 @@ class RolePermissionInventoryTests(unittest.TestCase):
                     "DELETE /api/users/{user_id}",  # remove somebody
                     "POST /api/users/{user_id}/role",
                     "POST /api/accounts/plaid/keys",       # connections
-                    "POST /api/connections/{item_id}/disconnect"):
+                    "POST /api/connections/{item_id:path}/disconnect"):
             self.assertIn(key, self.routes, f"{key} vanished")
             self.assertTrue(self._owner_guarded(key),
                             f"{key} is no longer owner-only")

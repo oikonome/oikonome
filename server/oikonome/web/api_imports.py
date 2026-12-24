@@ -325,8 +325,12 @@ async def import_api(request: Request,
     # the demo flag can be a tenant checkout and a config read
     await run_in_threadpool(demoguard.deny, user)
     from ..sync import heartbeat
+    from .bulk_import import picked
     from .pages import (OVERSIZE_MSG, _dispatch_import_unlocked,
                         read_capped)
+    # a folder's file sent again on its own carries the pick its row had
+    account_id, new_account_name = picked(account_id, new_account_name)
+    account_id = account_id or ""
     # a client that can ask where each account of a multi-account YNAB
     # register goes says so; one that does not is refused such a file by
     # name rather than handed a card it cannot draw. Passed only when set,
@@ -676,12 +680,12 @@ async def taxdoc_analyze_api(user: dict = Depends(_user()),
                 raise HTTPException(400, str(e))
             # The W-2 image and 1040 paths ask the AI backend, and a backend
             # that is down, names a model it does not have, or sends back
-            # something unusable is a fault in Settings → AI, not in the
+            # something unusable is a fault in Settings → Advanced → AI, not in the
             # document. Say so, naming the kind of failure (never the reply),
             # instead of the bare 500 an uncaught error becomes.
             except httpx.TransportError as e:
                 raise HTTPException(
-                    503, "the AI backend in Settings → AI could not be "
+                    503, "the AI backend in Settings → Advanced → AI could not be "
                          f"reached ({type(e).__name__}) — check that the "
                          "endpoint is up")
             except (httpx.HTTPStatusError, LLMError, KeyError,
@@ -690,7 +694,7 @@ async def taxdoc_analyze_api(user: dict = Depends(_user()),
                          if isinstance(e, httpx.HTTPStatusError)
                          else type(e).__name__)
                 raise HTTPException(
-                    502, "the AI backend in Settings → AI could not read "
+                    502, "the AI backend in Settings → Advanced → AI could not read "
                          f"this document ({cause}) — check the vision model "
                          "and that the endpoint is up")
         finally:
@@ -1336,10 +1340,21 @@ def coinbase_link_api(user: dict = Depends(_user()),
     # link would succeed and every sync after it fail)
     if "," in sent["label"]:
         raise HTTPException(400, "label may not contain a comma")
+    # refused before it is stored: it would replace a key that works
+    problem = coinbase.key_problem(sent["private_key"])
+    if problem:
+        raise HTTPException(400, problem)
+    from ..sync.base import tenant_sync_lock
     conn = _conn(user)
     try:
-        item_id = coinbase.link(conn, sent["label"], sent["key_name"],
-                                sent["private_key"])
+        # a pull still running on the key this one replaces would write its
+        # wallets and its status over the new link
+        with tenant_sync_lock(conn, user["tenant_id"]) as held:
+            if not held:
+                raise HTTPException(409, "a sync is running for this "
+                                         "household — try again in a moment")
+            item_id = coinbase.link(conn, sent["label"], sent["key_name"],
+                                    sent["private_key"])
         return {"ok": True, "item_id": item_id}
     finally:
         conn.close()
@@ -1517,9 +1532,39 @@ def coinbase_import_api(user: dict = Depends(_user()),
 def amazon_import_api(user: dict = Depends(_user()),
                       body: Fields = Depends(json_fields)):
     """The Amazon-orders push door (script-token friendly) —
-    orders upsert + drift refresh + the app's own order↔txn matcher."""
+    orders upsert + drift refresh + the app's own order↔txn matcher.
+
+    A body that says `by_order` takes the other path: it only adds rows,
+    order by order, and changes nothing stored
+    (specs/store-orders-by-order.md). Without the flag the push is the
+    ordinary one; a dry run asked of it is refused, never written."""
     demoguard.deny(user)
     from ..sync import amazon_orders, heartbeat
+    # Read before anything is set or opened. Both flags are strict: a
+    # value that is not true or false is refused rather than guessed, and
+    # so is a dry run on the ordinary push, which has none. A sender who
+    # asked for nothing to be written must never reach the path that
+    # writes. A body with neither key is the ordinary push it always was.
+    by_order = bool(body.flag(
+        "by_order", False, msg="bad payload: by_order must be true or "
+                               "false"))
+    dry_run = bool(body.flag(
+        "dry_run", False, msg="bad payload: dry_run must be true or "
+                              "false"))
+    if dry_run and not by_order:
+        raise HTTPException(400, "bad payload: dry_run needs by_order")
+    source = new_account = None
+    if by_order:
+        source = body.one_of("source", amazon_orders.SOURCES, "export",
+                             msg="bad payload: source must be plugin or "
+                                 "export")
+        new_account = body.text("new_account", 200, default=None,
+                                strip=False,
+                                msg="bad payload: new_account must be a "
+                                    "label")
+        if body.json_type("orders") != "list":
+            raise HTTPException(
+                400, "bad payload: payload needs an orders list")
     _via = heartbeat.PUSH_VIA.set(
         "token" if user.get("script_token") else "app")
     _kind = _pin_kind(body)
@@ -1527,8 +1572,12 @@ def amazon_import_api(user: dict = Depends(_user()),
     try:
         try:
             with _push_write(conn, user):
-                return amazon_orders.import_orders(conn, _push_rows(
-                    body, "orders", amazon_orders.MAX_ORDERS))
+                rows = _push_rows(body, "orders", amazon_orders.MAX_ORDERS)
+                if by_order:
+                    return amazon_orders.import_by_order(
+                        conn, rows, dry_run=dry_run, source=source,
+                        new_account=new_account)
+                return amazon_orders.import_orders(conn, rows)
         except (KeyError, TypeError, ValueError) as e:
             raise HTTPException(400, f"bad payload: {e}")
     finally:

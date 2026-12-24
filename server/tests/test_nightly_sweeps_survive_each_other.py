@@ -135,6 +135,28 @@ class CronClockTests(unittest.TestCase):
             out = asyncio.run(worker.nightly_reboot({}))
         return out, calls
 
+    def test_the_reboot_waits_for_a_restore_an_import_or_a_bank_link(self):
+        """The in-app reboot defers on the same reasons the host's nightly
+        chain reads: a restore cut mid-way rolls back, a folder import's
+        file in hand is reported interrupted, a bank link being finished
+        is handed back."""
+        utc = dt.timezone.utc
+        at_nine = dt.datetime(2026, 7, 1, 9, 37, tzinfo=utc)
+        for reason in ("restore", "bulk-import"):
+            with self.subTest(reason=reason), \
+                 mock.patch.object(worker, "_busy_in_database",
+                                   return_value=reason):
+                out, calls = self._reboot_at(at_nine)
+                self.assertEqual((out, calls), (f"{reason}-running", []))
+        with mock.patch.object(worker, "_busy_in_process",
+                               return_value="plaid-link"), \
+             mock.patch.object(worker, "_busy_in_database", return_value=None):
+            out, calls = self._reboot_at(at_nine)
+        self.assertEqual((out, calls), ("plaid-link-running", []))
+        with mock.patch.object(worker, "_busy_in_database", return_value=None):
+            out, calls = self._reboot_at(at_nine)
+        self.assertEqual((out, calls), ("ran", [1]))
+
     def test_the_maintenance_reboot_runs_at_0937_utc_only(self):
         utc = dt.timezone.utc
         out, calls = self._reboot_at(dt.datetime(2026, 7, 1, 9, 37, tzinfo=utc))

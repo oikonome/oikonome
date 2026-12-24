@@ -262,6 +262,74 @@ class FileHistoryIsNotTheFeedsFloor(unittest.TestCase):
         self.assertEqual(sorted(named), sorted(base.FILE_IMPORT_ID_PREFIXES))
 
 
+class AFileAfterTheFeedDiedIsNotTheFeedsCeiling(unittest.TestCase):
+    """The old feed stopped in March and a statement covering June was
+    imported since: the months between are in neither, so the backfill's
+    charges there are kept, and only the days the file covers are matched."""
+
+    def setUp(self):
+        self.conn = make_db()
+        self.addCleanup(self.conn.close)
+        _item(self.conn, "old-item", "plaid", "restored", inst_id="ins_4",
+              inst_name="Acme")
+        _account(self.conn, "old-acct", "old-item", mask="5566")
+        _txn(self.conn, "feed-1", "old-acct", dt.date(2026, 1, 5), 10.0)
+        _txn(self.conn, "feed-2", "old-acct", dt.date(2026, 3, 31), 20.0)
+        _txn(self.conn, "csv:june-1", "old-acct", dt.date(2026, 6, 2), 35.0,
+             "BOOKSHOP")
+        _txn(self.conn, "csv:june-2", "old-acct", dt.date(2026, 6, 30), 45.0,
+             "GARDEN CENTRE")
+        _item(self.conn, "new-item", "plaid", "ok", inst_id="ins_4",
+              inst_name="Acme", token="live-token")
+        adopt.adopt_accounts(
+            self.conn, item_id="new-item", institution_id="ins_4",
+            institution_name="Acme",
+            incoming=[{"account_id": "new-acct", "mask": "5566",
+                       "type": "depository"}])
+
+    def _page(self, *rows):
+        """One page of the backfill, landed as a sync lands it: the feed's
+        raw record names the account it was delivered for."""
+        kept, stats = adopt.filter_incoming(
+            self.conn, "new-acct",
+            [_Txn("new-acct", d, amt, name, id=i) for i, d, amt, name in rows])
+        for t in kept:
+            self.conn.execute(
+                "INSERT INTO transactions (id, account_id, date, amount, "
+                "name, pending, removed, raw) VALUES (%s,'new-acct',%s,%s,%s,"
+                "0,0,jsonb_build_object('account_id','new-acct'))",
+                (t.id, t.date, t.amount, t.name))
+        return [t.id for t in kept], stats
+
+    def test_the_months_between_are_kept_and_the_files_days_matched(self):
+        kept, stats = self._page(
+            ("p-jan", dt.date(2026, 1, 20), 70.0, "PLUMBER"),
+            ("p-apr", dt.date(2026, 4, 10), 800.0, "ROOF REPAIR"),
+            ("p-may", dt.date(2026, 5, 12), 600.0, "DENTIST"),
+            ("p-june-1", dt.date(2026, 6, 2), 35.0, "Bookshop"),
+            ("p-june-2", dt.date(2026, 6, 30), 45.0, "Garden Centre"))
+        self.assertEqual(kept, ["p-apr", "p-may"])
+        # inside the feed's own span the date alone still settles it
+        self.assertEqual(stats["dropped_before_cutoff"], 1)
+        self.assertEqual(stats["deduped_overlap"], 2)
+
+    def test_a_charge_there_is_never_a_copy_of_one_an_earlier_page_kept(self):
+        # two same-price coffees two days apart, one on each page: the
+        # first is the new link's own row, not something the restore held
+        self.assertEqual(self._page(
+            ("p-c1", dt.date(2026, 5, 6), 4.0, "KIOSK"))[0], ["p-c1"])
+        self.assertEqual(self._page(
+            ("p-c2", dt.date(2026, 5, 4), 4.0, "KIOSK"))[0], ["p-c2"])
+
+    def test_a_later_page_still_keeps_them_once_the_file_rows_wear_bank_ids(
+            self):
+        self._page(("p-june-2", dt.date(2026, 6, 30), 45.0, "Garden Centre"),
+                   ("p-june-1", dt.date(2026, 6, 2), 35.0, "Bookshop"))
+        self.assertEqual(self._page(
+            ("p-apr", dt.date(2026, 4, 10), 800.0, "ROOF REPAIR"))[0],
+            ["p-apr"])
+
+
 class RowsTheNewLinkSentAreNotTheFloor(unittest.TestCase):
     """An adoption still open after the new link's first sync: the rows
     that sync inserted on the account are not restored history, so the

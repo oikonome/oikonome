@@ -317,7 +317,9 @@ def _engine(binp: Path, log: Path, *, app_up: bool = False,
         f'echo "$*" >> "{log}"\n'
         + ('if [ "$1" = "ps" ]; then echo app_1; exit 0; fi\n' if app_up
            else "")
-        + f'if [ "$1" = "compose" ] && [ "$2" = "run" ]; then exit {run_rc}; fi\n'
+        # `t`: this role may drop the database (asked before the banks go)
+        + 'if [ "$1" = "compose" ] && [ "$2" = "run" ]; then '
+          f'[ {run_rc} != 0 ] || echo t; exit {run_rc}; fi\n'
         "exit 0\n")
     (binp / "docker").chmod(0o755)
 
@@ -335,7 +337,7 @@ class ResetCarriesTheInstanceTests(unittest.TestCase):
     database the database itself is what gets wiped."""
 
     def _run(self, env_text: str, *args, typed="reset", app_up=False,
-             run_rc=0):
+             run_rc=0, override=None, beside=()):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -345,8 +347,16 @@ class ResetCarriesTheInstanceTests(unittest.TestCase):
         shutil.copytree(ROOT / "scripts", inst / "scripts")
         (inst / "docker").mkdir()
         (inst / "docker" / ".env").write_bytes(env_text.encode())
+        if override is not None:
+            (inst / "docker" / "compose.override.yaml").write_text(override)
         (inst / "data").mkdir()
         (inst / "data" / "PG_VERSION").write_text("18\n")
+        for name in beside:
+            if name.endswith(".ids"):
+                (inst / name).write_text("1 2\n")
+            else:
+                (inst / name).mkdir()
+                (inst / name / "PG_VERSION").write_text("18\n")
         (inst / "backups").mkdir()
         (inst / "backups" / "oikonome-20260101-000000.sql.gz").write_bytes(
             b"x")
@@ -408,6 +418,35 @@ class ResetCarriesTheInstanceTests(unittest.TestCase):
         self.assertNotEqual(kept, -1, r.stdout)
         self.assertLess(kept, prompt)
         self.assertIn("bind address", r.stdout[:prompt])
+
+    def test_an_interrupted_upgrades_copies_go_with_the_database(self):
+        """The next upgrade run picks up a copy it finds beside the data
+        folder, so one left standing would bring the erased ledger back. A
+        finished upgrade's old folder is never picked up: it stays, and is
+        named."""
+        working = ("data.pg18-reading", "data.pg18-loading",
+                   "data.pg18-verified", "data.pg18-verified.ids")
+        kept = ("data.pg17-20260101-000000", "data.set-aside-20260101-000000")
+        r, inst, _out, _log = self._run(
+            f"OIKONOME_MASTER_KEY={KEY}\n", beside=working + kept)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        for name in ("data", *working):
+            self.assertFalse((inst / name).exists(), name)
+        for name in kept:
+            self.assertTrue((inst / name).exists(), name)
+            self.assertIn(name, r.stdout + r.stderr)
+
+    def test_the_operators_own_compose_override_survives(self):
+        # a GPU for the model, an extra mount: the installer keeps a file it
+        # did not write, so a reset has no business deleting it
+        own = "services:\n  ollama:\n    mem_limit: 9g\n"
+        r, inst, _out, _log = self._run(
+            f"COMPOSE_PROJECT_NAME=acme\nOIKONOME_MASTER_KEY={KEY}\n",
+            override=own)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        kept = inst / "docker" / "compose.override.yaml"
+        self.assertTrue(kept.exists(), "the reset deleted the override")
+        self.assertEqual(kept.read_text(), own)
 
     def test_a_quoted_crlf_key_is_carried_and_saved_exactly(self):
         env = (f'COMPOSE_PROJECT_NAME=acme\r\nOIKONOME_MASTER_KEY="{KEY}"\r\n'
@@ -593,8 +632,8 @@ def _stage_installer(root: Path, *, info_rc=0, ps_rc=0, env_text=None):
     shutil.copy(ROOT / "install.sh", inst / "install.sh")
     shutil.copy(ROOT / "scripts" / "version-stamp.sh",
                 inst / "scripts" / "version-stamp.sh")
-    shutil.copy(ROOT / "scripts" / "env-file.sh",
-                inst / "scripts" / "env-file.sh")
+    for name in ("env-file.sh", "maint-lock.sh"):
+        shutil.copy(ROOT / "scripts" / name, inst / "scripts" / name)
     shutil.copy(ROOT / "docker" / ".env.example",
                 inst / "docker" / ".env.example")
     (inst / "scripts" / "check-prereqs.sh").write_text(

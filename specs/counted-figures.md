@@ -90,7 +90,11 @@ examples of the same contract.
   live only in `todayview`.
 - **Day meter** (`spent X of Y today`) is `todayview.simple_day_meter`,
   sent as `day_meter`. **Recent variable spending** is a server sum, the
-  same one the email prints.
+  same one the email prints and its subject names: the rows of the food and
+  other buckets dated in the window (`todayview.recent_variable`). A split
+  charge counts with the parts no envelope or bill claimed, a purchase past
+  an envelope's cap with the part past it. The page lists such a purchase
+  as its whole ledger row, the email with the part that counts.
 - **Plan rows** (Food, carve-outs, Everything else, Bills, Savings,
   Excess) are built once by `todayview._plan_rows` and sent; the web
   `PlanBars`, the phone money map and the email draw those rows.

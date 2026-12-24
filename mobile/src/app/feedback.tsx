@@ -79,7 +79,7 @@ export default function Feedback() {
         {testing.data && testing.data.enabled === false && (
           <Text style={{ color: C.warn, fontSize: 12, marginTop: 4 }}>
             Feedback is turned off on this instance — the owner can turn
-            it back on under Settings › Data.
+            it back on under Settings → App & display.
           </Text>
         )}
         {kind === "bug" ? (

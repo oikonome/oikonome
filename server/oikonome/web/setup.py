@@ -78,9 +78,10 @@ def _revive_disconnected_banks(conn) -> dict:
     from ..sync.base import BRIDGE_DISCONNECT
     rows = conn.execute(
         "SELECT id, archived_at FROM items WHERE aggregator='simplefin-org' "
-        "AND id LIKE %s AND status='archived' AND archived_reason=%s "
+        "AND starts_with(id, %s) AND status='archived' "
+        "AND archived_reason=%s "
         "AND EXISTS (SELECT 1 FROM accounts a WHERE a.item_id=items.id)",
-        (SIMPLEFIN_ITEM + ":%", BRIDGE_DISCONNECT)).fetchall()
+        (SIMPLEFIN_ITEM + ":", BRIDGE_DISCONNECT)).fetchall()
     for r in rows:
         _mark_returning(conn, r["id"], r["archived_at"])
     return {r["id"]: r["archived_at"] for r in rows}

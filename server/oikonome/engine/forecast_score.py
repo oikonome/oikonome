@@ -255,9 +255,12 @@ def record(conn, today: dt.date, *, memo: dict | None = None) -> bool:
                      acct)).fetchone()
         if moved is False:
             break
-        # the checkout's memo holds the settings and facts read before
-        # the move; the rebuild reads them again
+        # both memos hold the settings, facts and stamps read before the
+        # move, and a move committed on another connection drops nothing
+        # from this one's: the rebuild reads them again
         memo = None
+        if hasattr(conn, "_memo"):
+            conn._memo = None
     trim(conn, today)
     if landed is None:
         return False
@@ -1247,8 +1250,13 @@ def miss_kept(conn, day: dt.date, horizon: int, today: dt.date):
 
 
 def _payee_of(label: str) -> str:
-    """The payee an event's label names ("Rivertown Water (estimate)")."""
-    return label.split(" (", 1)[0]
+    """The payee an event's label names: the label less the words the
+    forecast adds after an estimate's ("Rivertown Water (estimate)"). A
+    payee's own parentheses are its name."""
+    for suffix in forecast.ESTIMATE_SUFFIXES:
+        if label.endswith(suffix):
+            return label[:-len(suffix)]
+    return label
 
 
 def matched_owners(conn, since: dt.date, until: dt.date,
@@ -1513,7 +1521,7 @@ def miss(conn, day: dt.date, horizon: int, today: dt.date) -> dict | None:
         if s["kind"] == "spending" and -s["cents"] >= 20000:
             items.append({"text": (
                 f"{s['payee']} {_money(-s['cents'] / 100)} on "
-                f"{_mmdd(s['date'])} — more than the usual pace allowed "
+                f"{_mmdd(s['date'])} — more than your usual spending allowed "
                 "for in one charge."),
                 "amount": s["cents"] / 100, "date": s["date"].isoformat()})
         elif s["kind"] == "income" and s["cents"] >= 10000:

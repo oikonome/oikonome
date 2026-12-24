@@ -1,8 +1,19 @@
 # Today: the daily verdict
 
 The Today page (and the daily email — same content, same math) answers
-one question: **are you on budget today, and what's the one number to
-hit?**
+one question: **are you on plan today, and what's the one number to
+hit?** Every word on it is explained in [What the words mean](words.md).
+
+The page is laid out in that order, on the web and in the phone app
+alike. The number comes first — **Left to spend today** — with one
+sentence under it saying how the month is going. Under that is **one
+row** for the single most important thing to do, if there is one. The
+rest is a tap away: the **View** switch, the lines behind the number,
+and on the Detail face three rows that open **Savings goals**, **Monthly
+budget** and **Cash timeline** as pages of their own. Only two things
+ever sit above the number, because they say whether it can be trusted:
+a notice that someone asked to remove your two-factor methods, and the
+"Viewing a past day" banner.
 
 ## Before you have a budget
 
@@ -15,36 +26,72 @@ first month the Budget page may show suggested figures drawn from the
 spending seen so far; those are a starting point, not a budget, until
 you save them.
 
-("Send today's email now" on the Daily email card in Settings still
+("Send today's email now", the owner's card under Settings → Notifications, still
 sends at any time, if you want to see what the message looks like
 before then.)
 
-## The setup checklist
+## The next thing, and the setup checklist
 
-Until setup is complete, Today opens with a five-step checklist (owners
-only; the phone app shows the same one): connect a bank or add an
+Under the number Today shows **one row** — never a stack of cards above
+it. It is the first of these that applies:
+
+1. **An alert.** "2 things need you" and the most serious of them; the
+   row opens the Alerts page (see [Alerts](alerts.md)).
+2. **A cash ask.** "Cash forecast is waiting on your balance" or "No
+   checking account linked" (both open Accounts), or "Add your paycheck
+   under Bills & Income…" (opens Bills & Income). When the cash notice
+   is critical — checking is about to run short — its ask comes before
+   alerts that are only news; a warning or worse still comes first.
+3. **Setup.** "3 setup steps left" opens the checklist; while the guided
+   setup is unfinished the row reads "Resume setup" and opens it
+   instead. (Setup is the owner's, so only the owner sees this row, on
+   the web and in the phone app.)
+
+When more than one applies, the row shows the first one's message and a
+single count of the rest — "· 2 more" — and the whole row opens **What
+needs you**, a page that lists them all: an **Alerts** row, the cash
+ask, and the whole setup checklist. The row's left edge is coloured by
+how serious it is, there as on Today. With nothing to do there is no row.
+
+The checklist has five steps: connect a bank or add an
 account, bring in history, find your recurring bills, set your two
 budgets, pick your primary checking. Each step is ticked by what is in
 the household's data, not by having walked past it in the wizard — at
 least one account, one transaction, one approved bill, a saved budget,
-and a primary checking account pinned (a household with no checking
-account at all has nothing to pin, so that step counts as done). The
-checking step lists your checking accounts right on the card — tap the
-one your bills and paychecks run through; closed accounts kept only for
+and a primary checking account pinned (a household whose accounts
+include no checking account has nothing to pin, so that step counts as
+done; with no account at all it stays open). The
+checking step lists your checking accounts right on the checklist — tap
+the one your bills and paychecks run through; closed accounts kept only for
 their history are not offered, and when at least two of them have had
-a transaction in the last 90 days, only those are offered. With two or fewer steps left the card
-folds to one slim line ("2 setup steps left") naming them, with **show all**
-to open it again. Live alerts sit in one line beside it — "2 things need
-you" and the most serious of them — which opens the Alerts page (see
-[Alerts](alerts.md)). The card goes away once all five are done; the
-wizard's last step shows where it stands.
+a transaction in the last 90 days, only those are offered. The checklist — and its row on Today — goes away once all five are done;
+the wizard's last step shows where it stands, and its heading counts what is
+still open ("Almost there — 2 things left") instead of saying "Done".
+In the wizard's row of dots a step you skipped is a hollow ring, not the
+green of a finished one.
+
+Until a budget is saved there is no plan to report on, so the number,
+its sentence and the **Monthly budget** row are left out. The owner
+sees one line in their place — "Set your budget to see today's
+number" — which opens the Budget page's planner. Anyone else sees one line saying the
+budget isn't set up yet and the numbers appear once the owner finishes
+setup.
+
+A budget the app set for you from your spending (you skipped the budget
+step) is a **starting budget**, and Today says so under the number:
+"Starting budget, guessed from your spending before March 2031."
+**Review ›** opens the Budget page to change it; **Looks right** keeps
+it as it is and makes it yours, and the line goes away. The daily email
+carries the same note. See the Budget guide.
 
 ## The verdict card
 
-The card opens with the verdict as a sentence — **On budget**, **Over
-budget**, or **Under budget**. (The Month and Year lenses show the same
-verdict as a chip: ON PLAN, OVER BUDGET, UNDER BUDGET.) It judges
-**variable spending only** — your Food and Everything-else budgets,
+The card opens with the number left to spend today, and under it the
+verdict as **one sentence** that leads with its words — **On plan**,
+**Under plan so far**, **Over plan so far**, or, only once the month's
+money is gone, **Over budget** — and wears their colour. (The Month and
+Year lenses show the same words as a chip.) It judges
+**everyday spending only** — your Food and Everything-else budgets,
 prorated to how much of the month has gone by:
 
 - expected-so-far = month budget × (days elapsed ÷ days in month) —
@@ -53,18 +100,27 @@ prorated to how much of the month has gone by:
 - variance = what you actually spent − expected-so-far
 - tolerance = the larger of $50 or 5% of expected-so-far
 
-Within tolerance you're on budget; past it you're over (or under). One
-exception: while less than a tenth of the month has elapsed — the first
-few days — "under" reads as on budget, because barely any month has
+Within tolerance you're on plan; past it you're over plan so far (or
+under). One exception: while less than a tenth of the month has elapsed
+— the first few days — "under" reads as on plan, because barely any month has
 passed to spend in and the good news would be about the calendar, not
-your spending. "Over" is never suppressed: blowing the budget on the 1st
+your spending. "Over" is never suppressed: running past the plan on the 1st
 is worth saying immediately.
 
 A ledger that starts partway through the month (a new account, a first
 import) counts its elapsed days from its first transaction rather than
 the 1st, and the month's budget is the share for the days from there to
 month end (see the Budget guide). Until it has at least a week of
-finished days behind it, "under" likewise reads as on budget.
+finished days behind it, "under" likewise reads as on plan.
+
+**"Over budget" means the month's money is gone.** While any of the
+month's everyday budgets is left, the words are about the plan so far:
+you can be over plan on the 10th and still have money for the month.
+Once what is left for the month is below zero the sentence says Over
+budget, in red, whatever the plan-so-far figure reads. A budget the app
+suggested and nobody has reviewed is named **Starting budget** and is
+not judged — until its money is gone: then the sentence says Over
+budget, in red, and the line under it still names the starting budget.
 
 **Fixed bills never make you "over."** A bill is an obligation with its
 own schedule — rent posting on the 3rd instead of the 1st is timing, not
@@ -77,32 +133,51 @@ left out of the plan and the verdict while a linked card carries a
 balance — the card's own payoff already covers it, and counting both
 would reserve the same money twice.
 
-Beside the verdict word, the same sentence says how today's pace
-compares to plan ("$120 less than planned by today"), with the month's
-remaining variable budget as small context beside it ("$1,200 of the
-month's $2,000 left · 10 days left", or "$300 over the month's $2,000")
-— what to do, not just what happened. The first figure is the pace by
-today, the second the whole month's budget. That month figure opens the
-Budget page, where the month's bars and the plan live.
+After the words, the same sentence says how spending so far compares
+to the plan and what is left of the month:
+
+- "Under plan so far — $120 less than planned by today; $1,200 of this
+  month's $2,000 left, 10 days to go."
+- "Over plan so far — $62 more than planned by today; $340 of this month's
+  $900 left, 9 days to go."
+- "On plan — $340 of this month's $900 left, 9 days to go." (On plan
+  is a band, not a point.)
+- "Over budget — this month's $900 is spent and $45 more, 9 days to
+  go." Once the month's whole budget is gone the sentence says that,
+  whatever the plan-so-far figure reads.
+
+The first figure is against the plan by today, the second the whole
+month's budget. The days count today, so the last one reads "last day of the
+month". On a past day the sentence is in the past tense and dated
+("Over plan — $62 more than planned by 06/08/26; $340 of the month's
+$900 was left."). Tapping the sentence opens **Monthly budget** for the
+day you are looking at, with that month's plan and budget bars. Both bodies of the daily email
+print the same sentence, and its subject leads with the same words
+("Over plan so far — 06/08/26: …"); text messages and the home-screen
+widget lead with them too.
+
+The sentence is written by the server. An app talking to a server from
+before it shows the three lines it replaced — the verdict word, the plan-so-far
+figure and the month's remainder — in its place.
 
 ### With a one-number budget
 
 If the household budgets by **One number** (see the Budget guide), the
-card is shorter. It says **"$1,870 of $2,000 left this month"** and
-**"$133 a day for the 14 days left"**, or **"Over by $130 this month"**
-once spending passes the figure. There are no category tiles and no
-"under budget": the verdict is On budget until you are over, then Over
-budget. The plan line reads as the sum itself, "$4,000 in − $1,500 bills
-− $500 savings = $2,000 for everything else", and the money map has one
-judged row, **Everything else**, which opens the purchases behind it.
+card is shorter. Its big figure is **"$133 a day for the 14 days left"**
+and its sentence **"$1,870 of $2,000 left this month"**, or **"Over by $130 this month"**
+once spending passes the figure. There are no category tiles and no "under": the words are **Within
+budget** until you are over, then **Over budget**. The plan line reads as the sum itself, "$4,000 in − $1,500 bills
+− $500 savings = $2,000 for everything else", and the Monthly budget card has one judged row, **Everyday spending**, which opens the purchases behind it.
 The daily email, the text, and the home-screen widget carry the same two
 sentences.
 
 ## The one number to hit
 
-On the **Summary** face (a new account opens on **Detail**; the **View** switch below changes it) the card shows it as literally one number: what's still
-spendable **today** across all your variable budgets, over a day
-meter (today's spend of today's allowance), with a small chip per
+The card's big figure is literally one number, on both faces: what's
+still spendable **today** across all your variable budgets. On the
+**Summary** face (a new account opens on **Detail**; the **View** switch
+changes it) a day meter follows it (today's spend of today's allowance),
+with a small chip per
 category ("Groceries $12
 today", "Dining over by $4 today"). A category already over contributes $0 —
 its allowance can't be borrowed by another bucket, and its chip says
@@ -110,14 +185,16 @@ so. Once the month's whole budget is spent, the label reads "Left to
 spend today, in budgets not yet over": the number is what the categories
 still under their budget hand out today.
 
-The **View** switch (**Summary** / **Detail**) above the cards scopes
-the whole page: Summary shows the verdict card alone; Detail brings back the plan line,
-savings goals, the Monthly budget map and the Cash timeline. The choice
+The **View** switch (**Summary** / **Detail**) sits below the number and
+the day's meter — it is a preference, not information — and scopes the
+whole page: Summary shows the number, its sentence and the day's meter;
+Detail lists each budget's day under the total and adds three rows that
+open **Savings goals**, **Monthly budget** and **Cash timeline**. The choice
 is remembered on your account and the mobile app follows it — except on
 a demo instance, whose shared login makes every settings write refuse, so
 there each browser and each phone remembers its own. The daily
-email does not — its Summary/Detail shape is its own **email face**
-setting on the daily row of your notification settings.
+email does not — its short or full shape is its own **Email style**
+setting on the daily row of Settings → Notifications → Household schedule.
 
 The email also ends differently from the page: the alerts sit at
 the **bottom**, in a *Needs you* section that adds one-tap buttons for
@@ -125,8 +202,12 @@ proposed bills and uncategorized charges (see [Alerts](alerts.md)). Only
 owners and members get that section; a viewer's or guest's copy stops at
 the timeline.
 
-In the detail view each category gets a full-width row — the same
-bar style as the money map — whose number is **left today**: today's
+The email wears the household's theme: light when the theme is
+**Light**, dark otherwise (**Auto** cannot follow a device in a mail, so
+it reads as dark), charts included. A person who ticked **Plain-text
+email** gets the same report as text alone, with no charts.
+
+In the detail view, under the total, each category gets a full-width row — the same bar style as the Monthly budget card — whose number is **left today**: today's
 allowance (fixed at the start of the day) minus what you've spent
 today. It moves the moment you spend, so it answers "can I spend more
 *today*?" Overspending a day shows red; tomorrow's allowance
@@ -141,9 +222,11 @@ and nothing spent today folds to one line — its name, "$0 today" and
 its daily note — instead of a big $0 over an empty bar. At phone width each row is one line — the name and what is left (or
 "over by $X") — over its bar. The bar is day-scoped — fill = today's
 spend against today's allowance, with overspend striped past the
-budget divider; there is no pace tick because the day is the unit.
-The month gauges (with their pace ticks) live in the Monthly budget
-card below.
+budget divider; there is no plan tick because the day is the unit.
+The month gauges (with their plan ticks) live on the Monthly budget
+page. Under them one line says which money is not counted: "Money sent
+by Venmo or Zelle and cash withdrawals are usually not counted as
+spending. To count one, open it and give it a spending category."
 
 The daily rate — (month budget − spent before today) ÷ the days left,
 today included — still drives every number (for a ledger that began
@@ -157,7 +240,8 @@ month lands on budget.
 
 Hit the daily, end the month on plan — that's the whole game.
 
-## Pinned
+## Pinned bills
+
 
 Bills flagged "pin to Today" (Bills page, edit a bill) get their own
 rows under the categories, in the daily email too. An envelope pin shows
@@ -169,11 +253,12 @@ when overdue. See the Bills guide.
 
 ## The Why block
 
-Only when you're **over budget**, a Why section appears inside the
-verdict card and names the drivers with dollars: top merchants in the
+Only when you're **over plan** (or over budget), a Why section —
+**Biggest spends** — appears with the lines
+behind the number and names the drivers with dollars: top merchants in the
 bucket that's running hot, envelope overflow, and charges that look
 like a bill but land beyond its schedule. Custom budget categories
-running over their own pace are named too. Open "by category ▸" and
+running over their own plan are named too. Open "by category ▸" and
 each category gets its own line, plus — while days remain — a way back:
 the most you can spend per remaining day in each bucket and still end
 the month inside its budget ("To get back on track over the 14 days left:
@@ -184,34 +269,60 @@ category" line is headed by its bucket's name, and that name opens the
 same rows its tile does.
 
 Every category and bill name on Today — the Food / Everything else
-tiles, the money map's rows, the Why's category lines, the pinned bills
+tiles, the Monthly budget rows, the Why's category lines, the pinned bills
 — opens the rows behind its number: the category's transactions for
-this month, or the bill's history. The money map's **Bills** row opens
+this month, or the bill's history. The Monthly budget card's **Bills** row opens
 the month's bill payments, and the **Envelopes** row the charges your
 pools took. Plain text at rest, a button on hover
 or a press on the phone.
 
+## Detail's three rows
+
+On the Detail face the foot of Today is up to three rows, each one line
+with one figure, each opening the full card on a page of its own:
+
+- **Savings goals — 2 of 3 on track ›** counts the goals that have a
+  target date (a funded one is on track). With none dated the row is
+  just its name. With no goals at all it reads "Savings goals — none
+  yet, add one ›" and opens Budget — for anyone who can edit; a viewer
+  sees no row. Goals that are only a plan, with no account to measure,
+  have no progress to show, so a household with nothing else has no
+  row either.
+- **Monthly budget — $340 of the month's $900 left · 9 days left ›**
+  is the month's remainder in the same words the sentence uses.
+- **Cash timeline — low point $1,200 on 06/19/26 ›** is the lowest
+  balance ahead with your usual card payments; "waiting on your balance"
+  or "link checking to see it" when there is no forecast yet. On a
+  past day there is no cash ahead to describe, so the row reads
+  "activity 06/07/26–06/08/26" and opens that day's recent activity.
+
+The pages are **Savings goals**, **Monthly budget** and **Cash
+timeline** — the same names on the web and in the app. Each shows the
+day you were looking at: step back to a past day on Today, open
+Monthly budget, and you get that day's card. In the daily email, which
+has no pages, the same three cards follow the hero as before.
+
 ## The plan, in one line
 
-The bottom of the verdict card shows the month's plan as a flow —
-**in → bills → to spend → saved → excess** — with a link to the
+The top of the **Monthly budget** page shows the month's plan as a flow —
+**in → bills → to spend → saved → spare** — with a link to the
 Budget page, which owns the detail (income, per-category budgets,
 carve-outs, the savings plan). Every figure on the line is the plan's
-own: **bills** is the bills evened over the year (a $600 annual premium
-counts $50) and **to spend** is the budgets as set, so the line adds up
-to its excess in every month. Beside the bills, a month whose schedule
+own: **bills** is the monthly average of the year's bills (a $600 annual
+premium counts $50) and **to spend** is the budgets as set, so the line adds up to what is **spare** in every month — or to
+"$200 short" when the plan assigns more than comes in. Beside the bills, a month whose schedule
 is well away from that average says so and gives its own bills —
-"evened out; this month lighter: $940" or "evened out; this month
-heavier: $1,420" (nothing within $100).
+"monthly average; this month lighter: $940" or "monthly average; this
+month heavier: $1,420" (nothing within $100).
 What this month's bills actually come to is the Bills row of the Monthly
 budget card. The "saved" step appears only when you
 have a fixed savings plan; a sweep-mode goal sits beside the chain as
 its own short sentence ("sweep up to $X — $Y available so far this
 month").
 
-In detail mode the **Savings goals** card — on the page, in the app and
-in the daily email's detail face — shows each goal's progress and pace.
-A goal with a target and a date reads *on pace for MM/DD* or *off pace
+The **Savings goals** page — and the card in the daily email's detail
+face — shows each goal's progress.
+A goal with a target and a date reads *on track for MM/DD* or *behind
 for MM/DD* against its schedule (the Budget guide has the rule); one with
 a target and no date reads *~MM/DD at the current rate*; one with no
 target reads what the last 3 months saved (*$1,000 in the last 3 months*).
@@ -225,10 +336,10 @@ Every budget line as a gauge of its own budget: green is posted
 spending, light green is what's still to come, amber is a bill that's
 due but hasn't posted, and anything past the budget divider renders
 striped (hover a segment for what it means; the email, which has no
-hover, keeps a one-line key). A red segment means the line is past its
-pace but still inside its budget. The words beside each spending line
-read against where it should be by today — "$270 over pace", "$120 under
-pace" or "on pace" — the same basis as the verdict's "more than planned
+hover, keeps a one-line key). A red segment means the line is past its plan so far but still inside
+its budget. The words beside each spending line
+read against where it should be by today — "$270 over plan so far", "$120 under
+plan so far" or "on plan" — the same basis as the verdict's "more than planned
 by today", and the dollars beside the lines add up to the **Variable
 spending** line's, which is the verdict's own figure. The **Bills** line
 reads posted / what the month's bills come to (posted plus still due),
@@ -255,18 +366,19 @@ counted once, in Food or Everything else — $Z is exactly what was
 counted there this month. The Year lens says the same for the whole
 year ("$450 past the pool in 2026"), and a pool resized during the year
 is a line of its own there.
-The plan line's bills leg is the bills and the pools together, evened
-out ("bills & envelopes" when you have a pool). A bill still unpaid from last month is in the still-due
+The plan line's bills leg is the bills and the pools together, as a
+monthly average ("bills & envelopes" when you have a pool). A bill still unpaid from last month is in the still-due
 figure but in none of this month's plan, so the table lists it below
 the total, with its month and year ("Late from Aug 2026"). A
 non-monthly bill already paid this month is listed at what it cost and
 marked paid ("annual, paid"). Plan-only lines with nothing
-measurable (a savings plan without a destination account, excess cash)
+measurable (a savings plan without a destination account, spare money)
 fold into a footnote instead of drawing empty bars.
 
 ## Cash: quiet until it matters
 
-Cash warnings have one home — the verdict card — and three states:
+Cash warnings have one home — the lines behind the number, under the
+**View** switch — and three states:
 
 - **OK** — no cash line at all. Silence is the signal.
 - **Tight** — one calm line: "Cash is tight — $X left until your next
@@ -283,13 +395,16 @@ Cash warnings have one home — the verdict card — and three states:
   cards and the bills due before your next paycheck (06/14/26). …").
   The lines that stop at the next paycheck name its date.
 - **No paycheck scheduled** — neither line appears. A forecast that
-  counts no income always runs short, so the card says "Add your paycheck
-  under Bills & Income to see what's safe to spend" (or that your income
-  is switched off there) and links to that page.
+  counts no income always runs short, so Today asks instead: "Add your
+  paycheck under Bills & Income to see what's left to spend" (or that
+  your income is switched off there). An ask is something to do, so it
+  is the next-thing row under the number, and opens that page.
 
 ## The cash timeline
 
-Cash lives in one card: **checking now**, **card debt**, **paychecks
+Cash lives in one card, on the **Cash timeline** page (Detail's third
+row opens it; the card scenario picker and "all events" are that page's
+own controls): **checking now**, **card debt**, **paychecks
 still due** (the paychecks your income series still have due this
 month, each at the size of its series' regular check (the latest
 deposit, less a bonus that came with it), with up to three of the
@@ -297,8 +412,7 @@ dates; a paycheck already posted as pending counts as landed, not still
 due), **checking at month end**, and the forecast's **low point**, over a
 60-day chart. **Checking at month end** is the balance the cash timeline
 ends the month on — the forecast's realistic walk on the month's last
-day, "after this month's bills, paychecks, card payments and spending at
-your usual pace" — and the timeline carries that day as its own
+day, "after this month's bills, paychecks, card payments and spending as you usually do" — and the timeline carries that day as its own
 **checking at month end** row, so the tile and the row are one figure.
 Under it a line says what is still on your cards that day and when the
 next card payment after the month comes ("with $1,240 still on your
@@ -321,8 +435,8 @@ chronological table: the month's paid bills and your recent
 transactions, a **TODAY** divider, then every scheduled event —
 bills on their due dates, envelopes spread evenly, paychecks on their
 cadence, card payoffs — with a running balance (the balance column
-appears only once checking has a balance to walk from; until then the
-verdict card asks you to set it); an event due today or
+appears only once checking has a balance to walk from; until then
+Today's next-thing row asks you to set it); an event due today or
 tomorrow is dated **today** or **tomorrow**. Events show through
 the forecast's low point; the rest sit behind an "all N events"
 control (the email says how many more there are instead). Paychecks are
@@ -356,7 +470,7 @@ pays, so a check due Saturday the 1st is next month's income there while
 "checking at month end" already holds it on Friday the 31st. The calendar is
 the US one; outside the US, only weekends and US holidays move dates.
 
-The forecast spends at your usual pace: your variable spending (Food,
+The forecast spends as you usually do: your everyday spending (Food,
 Everything else and their carve-outs) over the last 60 days, per day, so
 the 1st of a month is an ordinary day and one heavy week moves it only by
 its share of the 60. A ledger younger than 60 days is read over the days
@@ -372,7 +486,7 @@ the pace. The merchant must have no habit: a charge there before the
 window of a third of the purchase or more in the last six months, or two
 in the last year, keeps it in the pace. The sentence under the chart says
 the rate and what it leaves out ("The forecast spends $125 a day on
-everyday purchases — your last 60 days, less a one-off charge: … — plus
+everyday spending — your last 60 days, less a one-off charge: … — plus
 $33 a day of envelope money"): the envelopes' money is spent beside the
 everyday pace. The verdict,
 the tiles and "running $X/day" still read this month alone: they say how
@@ -393,7 +507,11 @@ the timeline show; the low point of all three sits side by side above it:
   A card you pay about two weeks after you buy is paid about two weeks
   after each charge, never later than the due date of the statement the
   charge is on; a card you pay at its due date (by autopay, say) is paid
-  at its statements' due dates. A card with too little history (two
+  at its statements' due dates. A card whose balance you carry from month to
+  month is paid what you have been paying, on the days you usually pay it,
+  and the rest stays on the card; a payment you already made for that day
+  is not taken again, and one that is late stays in the forecast for about
+  two weeks. A card with too little history (two
   months of activity, two payments, $300 of charges in the last 90 days)
   is read as paid at its due dates. A sentence under the chart says how
   long card spending takes to reach checking on each card.
@@ -594,15 +712,17 @@ tomorrow — but gets no line, because a marked date nothing is known to
 happen on would read as fact. Cards due the same day share one line.
 
 If any account still sits at an unset $0 balance, the forecast hides
-rather than present $0 as truth; the verdict card says so instead
-("Cash forecast is waiting on your balance", with a link to Accounts).
-Set real balances on the Accounts page and it appears.
+rather than present $0 as truth; Today's next-thing row says so instead
+("Cash forecast is waiting on your balance", opening Accounts;
+the daily email links it too, when the instance has a public https
+address). Set real balances on the Accounts page and it appears.
 
 The forecast starts from your checking balance, so with no checking
 account linked (only cards, or only savings) there is nothing to start
-from. The forecast and the cash warnings stay off, and the verdict card
-and the daily email say "No checking account linked" with a pointer to
-Accounts instead of reporting a shortfall against an account you do not
+from. The forecast and the cash warnings stay off, and Today's
+next-thing row and the daily email say "No checking account linked" with a pointer to
+Accounts (in the email a link to the Accounts page, when the instance
+has a public https address) instead of reporting a shortfall against an account you do not
 have. Link your checking account and the cash picture appears.
 
 ## On your phone's home screen

@@ -31,7 +31,7 @@ import datetime as dt
 import math
 import re
 
-from ..engine.compat import MAX_AMOUNT, as_date, strip_nul
+from ..engine.compat import MAX_AMOUNT, as_date, key_fits, strip_nul
 from . import base
 
 MAX_ROWS = 20_000
@@ -107,6 +107,19 @@ def ledger_amount(raw) -> float | None:
     return -n if n else 0.0
 
 
+# what Coinbase calls a record that will never move money
+_VOID = frozenset({"failed", "canceled", "cancelled", "expired"})
+
+
+def is_void(raw) -> bool:
+    """Whether a Coinbase record moved no money and never will. Anything
+    but "completed" reads as pending, so a stored one would stay pending
+    for good. Same statuses as reporting._crypto_void, which keeps the
+    ones stored before out of the wallet's figures."""
+    return (isinstance(raw, dict) and isinstance(raw.get("status"), str)
+            and raw["status"].lower() in _VOID)
+
+
 def transfer_label(amount: float) -> str:
     """Money moved, by the ledger's sign: arriving is TRANSFER_IN."""
     return "TRANSFER_IN" if amount < 0 else "TRANSFER_OUT"
@@ -129,6 +142,14 @@ def _text(value, what: str, *, required: bool = False) -> str | None:
     if not isinstance(value, str):
         raise ValueError(f"{what}: must be a string")
     return value
+
+
+def _id(value, what: str) -> str:
+    """An id as stored. One past an index entry's size would fail the
+    whole push as a bare server error naming nothing."""
+    if not key_fits(value):
+        raise ValueError(f"{what} {str(value)[:40]!r}… is too long")
+    return str(value)
 
 
 def _obj(value, what: str) -> dict:
@@ -199,14 +220,14 @@ def import_payload(conn, payload: dict) -> dict:
     # --- namespace enforcement, before a single row is written ---------
     # The prefix is DERIVED here, never read from the request.
     prefix = TXN_PREFIX
-    acct_ids = [str(a["id"]) for a in accounts]
+    acct_ids = [_id(a["id"], "account id") for a in accounts]
     for it in items:
-        iid = str(it["id"])
+        iid = _id(it["id"], "item id")
         if not iid.startswith(ITEM_PREFIX):
             raise ValueError(f"item id {iid!r} outside the coinbase namespace")
         _text(it.get("institution_name"), f"item {iid} institution_name")
     for a in accounts:
-        aid, a_item = str(a["id"]), str(a["item_id"])
+        aid, a_item = str(a["id"]), _id(a["item_id"], "item id")
         if not aid.startswith(ITEM_PREFIX):
             raise ValueError(
                 f"account id {aid!r} outside the coinbase namespace")
@@ -224,7 +245,7 @@ def import_payload(conn, payload: dict) -> dict:
                 f"account {aid!r} item {a_item!r} outside the coinbase "
                 "namespace")
     for t in txns_in:
-        tid, t_acct = str(t["id"]), str(t["account_id"])
+        tid, t_acct = _id(t["id"], "transaction id"), str(t["account_id"])
         if not tid.startswith(TXN_PREFIX):
             raise ValueError(
                 f"transaction id {tid!r} outside the coinbase namespace")
@@ -246,6 +267,17 @@ def import_payload(conn, payload: dict) -> dict:
             "refusing to overwrite account "
             f"{foreign[0]['id']!r} owned by aggregator "
             f"{foreign[0]['aggregator']!r}")
+    # An account names an item of this push or one already stored. Refused
+    # here it is a 400 naming the item, not an integrity error mid-import.
+    known = {str(it["id"]) for it in items}
+    known |= {r["id"] for r in conn.execute(
+        "SELECT id FROM items WHERE id = ANY(%s)",
+        ([str(a["item_id"]) for a in accounts],)).fetchall()}
+    for a in accounts:
+        if str(a["item_id"]) not in known:
+            raise ValueError(
+                f"account {str(a['id'])!r} names item {str(a['item_id'])!r}, "
+                "which is not in this push")
 
     def counts():
         return {r["account_id"]: r["n"] for r in conn.execute(
@@ -272,6 +304,10 @@ def import_payload(conn, payload: dict) -> dict:
         raw=_obj(a.get("raw"), f"account {a['id']} raw")))
         for a in accounts]
     txns = [_pushed_txn(t) for t in txns_in]
+    # a record that turned void takes its pending row with it, whatever
+    # dates the push restates
+    void = [t.id for t in txns if is_void(t.raw)]
+    txns = [t for t in txns if not is_void(t.raw)]
 
     before = counts()
     # One transaction for the whole push. The connection is autocommit,
@@ -292,6 +328,10 @@ def import_payload(conn, payload: dict) -> dict:
         # and is itself waiting on a row this push has just restated.
         from ..engine import merchant_identity
         merchant_identity._lock_identity(conn)
+        # and the people lock, for the same reason: a merchant whose charges
+        # the resolver moves takes its person rule along
+        from ..engine import people
+        people._lock(conn)
         for it in items:
             # Stamp the honest source. aggregator='coinbase' (not
             # 'csv') so the item's origin is visible everywhere the value is
@@ -338,7 +378,10 @@ def import_payload(conn, payload: dict) -> dict:
                     "SELECT id FROM transactions WHERE account_id = %s"
                     " AND id LIKE %s AND removed=0 AND date = ANY(%s)",
                     (aid, prefix + "%", sorted(dates))).fetchall()
-        stale = [r["id"] for r in candidates if r["id"] not in pushed]
+        candidates += conn.execute(
+            "SELECT id FROM transactions WHERE account_id = ANY(%s)"
+            " AND id = ANY(%s) AND removed=0", (acct_ids, void)).fetchall()
+        stale = sorted({r["id"] for r in candidates} - pushed)
         if stale:
             conn.execute(
                 "UPDATE transactions SET removed=1 WHERE id = ANY(%s)",

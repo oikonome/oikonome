@@ -1,6 +1,9 @@
-// Settings — who you are, this device, the add-on's account section,
-// support access, script tokens (self-host), sign out.
-// Deeper posture changes live on the Security & household screen.
+// Settings — one list of screens, each a short page where every control
+// has exactly one home (lib/settings-index.ts names them, as the web does).
+// This file is the list itself and the cards the screens are built from;
+// the screens are settings-household, settings-banks, settings-display,
+// settings-advanced and settings-subscription beside it, with Your account
+// (security.tsx) and Notifications (notifications.tsx).
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Constants from "expo-constants";
 import { useEffect, useRef, useState } from "react";
@@ -11,11 +14,10 @@ import { SecretCopyButtons } from "../components/secret-copy";
 
 import { FailedLine, StaleLine } from "../components/loaded";
 import { OfflineNote, offlineGrey, useOffline } from "../components/offline";
-import { Card, H, HelpLink, KV, SharedLock, Note } from "../components/ui";
+import { Card, H, HelpLink, KV, Note } from "../components/ui";
+import { NavRow } from "../components/settings-kit";
 import { ext } from "../ext";
 
-// the add-on's account card, fixed for the life of the bundle
-const AccountCard = ext.account?.Card;
 import * as DocumentPicker from "expo-document-picker";
 import { router, useLocalSearchParams, useRouter } from "expo-router";
 
@@ -23,63 +25,32 @@ import { ApiError, Continuity, errText, Me, People, PeopleAccount, PeopleAmazonA
          WebhookEvent } from "../lib/api";
 import { invalidateAiRoute, patchQuery, removeFromList, saveSettings,
          SETTINGS_SAVES, useQueuedSettingsSave } from "../lib/cache";
-import { amazonOpenLine, amazonStartWords, amazonWords, cardUserWords, droppedCredentialsNote, EMAIL_KIND_LABEL, EMAIL_KINDS, kindOffNote,
+import { useHouseholdThemeSave } from "../lib/theme-save";
+import { accountTheme, amazonOpenLine, amazonStartWords, amazonWords, cardUserWords, droppedCredentialsNote, EMAIL_KIND_LABEL, EMAIL_KINDS, kindOffNote,
          localDayOf, myDailyLine,
-         peopleOpenLine, prefOn, saveWaits, SettingsMovedError, signOutAction,
-         themeFollowsHousehold }
+         peopleOpenLine, PLAIN_KIND, PLAIN_LABEL, plainOffered, plainOn, prefOn, saveWaits, SettingsMovedError }
   from "../lib/pure";
 import { useSingleFlight } from "../lib/single-flight";
 import { INVEST_STALE_STATUS, investChanges, investFormOf, investSeenOf,
-         llmBackendsSeed, storedEnrichCap,
+         aiCardFollows, bundledName, documentRoute, llmBackendsSeed,
+         removesCustomEndpoint,
+         storedEnrichCap,
          type BasisRow, type FeeRow, type InvestForm, type InvestSeen }
   from "../lib/settings-pure";
+import { hourLabel, ROLE_WORDS, searchSettings, searchSuggestions,
+         screensFor, themePick, themeScopeLine, type Role, type ScreenId }
+  from "../lib/settings-index";
 import { wizardRestartMarks } from "../components/wizard-logic";
-import { registerNativePush } from "../lib/push";
 import { useSession } from "../lib/session";
 import { useOwner, useSharedLock, useViewer } from "../lib/viewer";
 import { C, ThemeMode, getThemeMode, mmddyy, setThemeMode,
-         themeRestartPending } from "../lib/theme";
+         setThemeOwnChoice, setThemePendingPick, themeOwnChoice,
+         themePendingPick, themeRestartPending }
+  from "../lib/theme";
 import { fieldA11y } from "../components/field";
 import { byPersonChanged } from "../lib/people";
 import { HouseholdRules } from "../components/person-rules";
 import DatePicker, { DateField } from "../components/date-picker";
-
-// the web Settings' section headers — same names, same order
-function SectionHead({ children }: { children: React.ReactNode }) {
-  return (
-    <Text style={{ color: C.mut, fontSize: 11,
-                   textTransform: "uppercase", letterSpacing: 1,
-                   marginHorizontal: 12, marginTop: 16 }}>
-      {children}
-    </Text>
-  );
-}
-function NavRow({ label, sub, href, warn }: {
-  label: string; sub: string; href: string; warn?: boolean;
-}) {
-  const router = useRouter();
-  return (
-    <Pressable accessibilityRole="button" onPress={() => router.push(href as never)}
-               style={({ pressed }) => [{
-                 backgroundColor: pressed ? C.hover : C.card,
-                 borderColor: C.border, borderWidth: 1,
-                 borderRadius: C.r, marginHorizontal: 12, marginTop: 8,
-                 paddingHorizontal: 14, paddingVertical: 11,
-                 flexDirection: "row", alignItems: "center", gap: 8 }]}>
-      <View style={{ flex: 1 }}>
-        <Text style={{ color: C.text, fontSize: 14,
-                       fontWeight: "600" }}>{label}</Text>
-        <Text style={{ color: warn ? C.warn : C.mut, fontSize: 12 }}>
-          {sub}
-        </Text>
-      </View>
-      <Text style={{ color: C.mut, fontSize: 18 }}>›</Text>
-    </Pressable>
-  );
-}
-
-const cents = (c?: number) =>
-  c == null ? "—" : `$${(c / 100).toFixed(c % 100 === 0 ? 0 : 2)}`;
 
 // the guarded cards share one error shape: translate the raw error into
 // the card's own message (first matching phrase wins). Identity itself is
@@ -97,7 +68,7 @@ function stepUpMsg(e: unknown, phrases: [string, string][] = []): string {
 // The export is the household's whole ledger, so the ticket door wants
 // FRESH elevation (the sheet shows even inside a live window) behind a
 // native confirm; a session alone can never fetch it.
-function ExportDownloads({ dump }: { dump: boolean }) {
+function ExportDownloads({ only }: { only: "zip" | "dump" }) {
   const { client } = useSession();
   const [busy, setBusy] = useState<"zip" | "dump" | null>(null);
   const [msg, setMsg] = useState<{ text: string; bad?: boolean } | null>(
@@ -129,20 +100,12 @@ function ExportDownloads({ dump }: { dump: boolean }) {
       <Pressable accessibilityRole="button"
                  style={[s.btn, { alignSelf: "flex-start", marginTop: 6 },
                          !!busy && { opacity: 0.5 }]}
-                 disabled={!!busy} onPress={() => ask("zip")}>
+                 disabled={!!busy} onPress={() => ask(only)}>
         <Text style={s.btnText}>
-          {busy === "zip" ? "downloading…" : "Download export ZIP"}</Text>
+          {busy ? "downloading…"
+            : only === "zip" ? "Download export ZIP"
+            : "Download database dump (.sql.gz)"}</Text>
       </Pressable>
-      {dump && (
-        <Pressable accessibilityRole="button"
-                   style={[s.btn, { alignSelf: "flex-start", marginTop: 6 },
-                           !!busy && { opacity: 0.5 }]}
-                   disabled={!!busy} onPress={() => ask("dump")}>
-          <Text style={s.btnText}>
-            {busy === "dump" ? "downloading…"
-              : "Download database dump (.sql.gz)"}</Text>
-        </Pressable>
-      )}
       {msg && <Note bad={!!msg.bad} style={[s.hint, msg.bad && { color: C.warn }]}>
         {msg.text}</Note>}
     </View>
@@ -381,7 +344,7 @@ const COLOUR_NAMES: Record<string, string> = {
 const colourName = (c: string, n: number) =>
   COLOUR_NAMES[c.toLowerCase()] ?? `Colour ${n + 1}`;
 
-function PeopleCard() {
+export function PeopleCard() {
   const offline = useOffline();
   const { client } = useSession();
   const qc = useQueryClient();
@@ -488,7 +451,7 @@ function PeopleCard() {
     </Pressable>);
   return (
     <Card>
-      <H>People</H>
+      <H>Whose money</H>
       <Text style={s.hintL}>Who the household's money is for. Anything not
         given to a person is Shared.</Text>
       {live.length === 0 && (
@@ -977,7 +940,7 @@ function HouseholdAmazon({ people, edit }: { people: Person[]; edit: boolean }) 
     </View>);
 }
 
-function ContinuityCard() {
+export function ContinuityCard() {
   // offline, the saves here are greyed with "You're offline." beside them
   const offline = useOffline();
   const { client } = useSession();
@@ -1142,263 +1105,113 @@ function ContinuityCard() {
   );
 }
 
+/** The role as the shared index asks for it; null until /api/me says. */
+export function roleOf(me: Me | undefined): Role | null {
+  const r = me?.role;
+  return r === "owner" || r === "member" || r === "viewer" ? r : null;
+}
+
+/** What kind of instance this is, for the shared index. */
+export function whereOf(me: Me | undefined, addonOn = true) {
+  return { hosted: !!me?.hosted, demo: !!me?.demo,
+           addon: !!ext.account && addonOn, features: me?.features };
+}
+
+// whether this household has the add-on's account section: the add-on's
+// own hook, fixed for the life of the bundle, so calling it is
+// unconditional (the web's ext.account.useEnabled)
+const useAlways = () => true;
+export const useAccountSection: () => boolean =
+  ext.account ? (ext.account.useEnabled ?? useAlways) : () => false;
+
 export default function Settings() {
-  const { client, serverUrl, signOut } = useSession();
-  const [testMsg, setTestMsg] = useState<string | null>(null);
-  // the test reaches every member's devices: not the shared login's to send
-  const pushTestLock = useSharedLock("grant");
-  const testPush = useMutation({
-    // a token the relay marked dead is revived by registering again, and
-    // the launch-time registration runs once per sign-in: re-check it
-    // here, or the test answers "no live push subscription" to a phone
-    // that is signed in and allowed notifications
-    mutationFn: async () => {
-      await registerNativePush(client!, { recheck: true });
-      return client!.notifyTest("push");
-    },
-    onSuccess: (d) => setTestMsg(
-      d.delivered ? `Sent — delivered to ${d.delivered} target${
-        d.delivered === 1 ? "" : "s"}.` : "Sent."),
-    onError: (e) => setTestMsg(errText(e)),
-  });
-  const qc = useQueryClient();
+  const { client } = useSession();
   const me = useQuery({
     queryKey: ["me"],
     queryFn: () => client!.me(),
     enabled: !!client, staleTime: 5 * 60_000,
   });
-  const devices = useQuery({
-    queryKey: ["devices"],
-    queryFn: () => client!.devices(),
-    enabled: !!client, staleTime: 5 * 60_000,
-  });
-  // the sign-out dialog promised a revoked token; when that can't be
-  // delivered, the broken promise is said out loud instead of papered over
-  const offerLocalSignOut = () => {
-    Alert.alert("Couldn't revoke this device's token",
-      "The server couldn't confirm the revocation. Signing out locally "
-      + "leaves this device's token active until it expires or is "
-      + "revoked from another device (Security & household → Sessions).",
-      [{ text: "Cancel", style: "cancel" },
-       { text: "Sign out locally anyway", style: "destructive",
-         onPress: () => signOut() }]);
-  };
-  const revoke = useMutation({
-    mutationFn: (id: string) => client!.revokeSelf(id),
-    onSuccess: (_d, id) => {
-      const current = devices.data?.devices.find((d) => d.id === id)?.current;
-      if (current) signOut();
-      else removeFromList(qc, ["devices"], "devices",
-                          (d: { id: string }) => d.id === id);
-    },
-    // a failed revoke must not strand the user with no way out — but
-    // signing out locally over it has to be a stated choice, because
-    // the token it leaves behind stays valid
-    onError: offerLocalSignOut,
-  });
-
-  // the web's settings search + status subtitles — computed from
-  // queries the app already keeps warm, never extra fetches per row
-  // a door elsewhere may open Settings on one section (?find=…, e.g. the
-  // Assistant's "set one up" → the AI section)
+  // a door elsewhere may open Settings on a search (?find=…): it lands on
+  // the first thing the words find, not on a list to pick from
   const { find } = useLocalSearchParams<{ find?: string }>();
-  const [filter, setFilter] = useState(typeof find === "string" ? find : "");
-  // reads are demo-safe — the sections render (untouchable) on demo too
-  const owner = me.data?.role === "owner";
-  // the shared demonstration login may not mint a token, a hook or a
-  // support window, nor point mail, the AI endpoint or a restored bundle
-  // anywhere new; those cards stay visible, switched off, saying why
-  const lockGrant = useSharedLock("grant");
+  const nav = useRouter();
+  const [filter, setFilter] = useState("");
+  const role = roleOf(me.data);
+  const addonOn = useAccountSection();
+  const where = whereOf(me.data, addonOn);
+  const owner = role === "owner";
+  const addon = ext.account && addonOn
+    ? { label: ext.account.label, keywords: ext.account.keywords } : undefined;
+  const sent = useRef(false);
+  useEffect(() => {
+    if (sent.current || typeof find !== "string" || !find || !role) return;
+    sent.current = true;
+    const hit = searchSettings(find, role, where, "phone", addon)[0];
+    if (hit) nav.replace(hit.route as never);
+    else setFilter(find);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [find, role]);
+
+  // the status lines, from queries the app already keeps warm — never an
+  // extra fetch per row, and never a guess: a row with nothing honest to
+  // say gets no line
   const connsQ = useQuery({ queryKey: ["connections"],
     queryFn: () => client!.connections(), enabled: !!client && owner });
-  // who the daily email actually reaches is the server's line
-  // (notify/reach) — the web's Settings list prints the same one
-  const schedQ = useQuery({ queryKey: ["settings"],
-    queryFn: () => client!.settingsFull(),
-    select: (v) => v.email_reach ?? null,
-    enabled: !!client && owner });
-  const q2 = filter.trim().toLowerCase();
-  const hit = (words: string) =>
-    q2 === "" || words.toLowerCase().includes(q2);
-  const hits = {
-    conn: hit("connections providers plaid mx simplefin bank keys "
-      + "scripts manage accounts rename hide remove add link reconnect"),
-    tokens: hit("script tokens api bearer collectors community push import"),
-    invest: hit("investment fees basis advisory fee robo advisor net worth "
-      + "money in cost basis self-directed exempt brokerage"),
-    webhooks: hit("webhooks webhook events post url signature home assistant "
-      + "automation matrix integrations outbound"),
-    readtokens: hit("integration tokens read token api bearer prometheus "
-      + "metrics grafana home assistant sensor mcp assistant scrape "
-      + "endpoints summary"),
-    move: hit("move fresh environment bundle passphrase connections "
-      + "backup import"),
-    continuity: hit("continuity packet if i die spouse partner survivor "
-      + "estate emergency pdf where things are will print"),
-    smtp: hit("email delivery smtp host port password sender test"),
-    daily: hit("daily email verdict recipients schedule cadence monthly "
-      + "monthly report send email now sms push"),
-    family: hit("users family household members invite viewer role"),
-    people: hit("people person shared whose money primary earner spouse "
-      + "children colour archive"),
-    billing: !!ext.account && hit(ext.account.keywords),
-    support: hit("support access grant operator help data consent"),
-    feedback: hit("feedback bug report reports"),
-    system: hit("system health doctor checks diagnostics collectors "
-      + "scripts bundle"),
-    rules: hit("rules categorization learn model seed correct disable rename "
-      + "custom category"),
-    merchants: hit("merchant merchants payee rename merge logos icons "
-      + "minimal location map where details"),
-    llm: hit("ai assistant smart categorization llm ollama openai model "
-      + "endpoint api key extra body vision receipts"),
-    setup: hit("setup wizard walkthrough guided onboarding welcome tour "
-      + "re-run rerun restart redo first run retirement retire business "
-      + "birthdate"),
-    // the two on-device switches (biometric gate, capture block) live on
-    // the Security & household screen with everything else security, so
-    // their words point there too
-    security: hit("security password two-factor totp 2fa passkeys "
-      + "sessions devices signed in sign out delete account erase "
-      + "biometric face id fingerprint lock screenshot screen recording "
-      + "capture this device"),
-    prefs: hit("preferences theme dark light appearance home page default "
-      + "landing screen opens"),
-  };
-  // the web's status board, on the rows the app can answer cheaply
+  const settingsQ = useQuery({ queryKey: ["settings"],
+    queryFn: () => client!.settingsFull(), enabled: !!client });
+  const membersQ = useQuery({ queryKey: ["members"],
+    queryFn: () => client!.members(),
+    enabled: !!client && !!role && role !== "viewer" });
   // a removed link linked again since is history, not a connection; the
-  // count that needs a hand is the server's (the web's header and list)
+  // count that needs a hand is the server's
   const nConns = (connsQ.data?.connections ?? [])
     .filter((c) => !c.replaced).length;
   const nBad = connsQ.data?.attention ?? 0;
-  const connSub = connsQ.data
-    ? `${nConns} linked${nBad ? ` · ${nBad} need${
-        nBad === 1 ? "s" : ""} attention` : ""}`
-    : null;
-  const connWarn = nBad > 0;
-  const schedSub = schedQ.data ? schedQ.data.daily.text : null;
-  const schedWarn = !!schedQ.data?.daily.warn;
-
-  // The dialog promises "this device's token is revoked", so the
-  // decision can't ride whatever the devices query happens to hold at
-  // tap time — a fast tap or a failed fetch would silently take the
-  // local-only path and leave the 90-day bearer valid server-side.
-  // signOutAction (pure, tested) names the three honest outcomes; an
-  // unloaded list gets one refetch before anything is decided.
-  const doSignOut = async () => {
-    let plan = signOutAction(devices.isSuccess, devices.data?.devices);
-    if (plan.kind === "ask") {
-      const r = await devices.refetch();
-      plan = signOutAction(!!r.data, r.data?.devices);
-    }
-    if (plan.kind === "revoke") revoke.mutate(plan.id);
-    else if (plan.kind === "local") signOut();
-    else offerLocalSignOut();
+  const reach = settingsQ.data?.email_reach?.daily ?? null;
+  const d = me.data?.daily_email;
+  const nPeople = membersQ.data?.users.length ?? 0;
+  const status: Partial<Record<ScreenId, { text: string; warn?: boolean }>> = {
+    security: me.data
+      ? { text: me.data.totp_enabled || me.data.hosted
+            ? me.data.email : `${me.data.email} · two-step sign-in is off`,
+          warn: !me.data.totp_enabled && !me.data.hosted }
+      : undefined,
+    // the household's schedule is the owner's to read; anyone else is told
+    // about their own daily email
+    email: owner
+      ? (reach ? { text: reach.text, warn: !!reach.warn } : undefined)
+      : d ? { text: !d.on ? "daily email off"
+                : d.muted || d.prefs?.daily === false
+                  ? "daily email off for you"
+                  : `daily email at ${hourLabel(d.hour)}` }
+          : undefined,
+    household: membersQ.data
+      ? { text: `${nPeople} ${nPeople === 1 ? "person" : "people"} can sign in` }
+      : undefined,
+    banks: connsQ.data
+      ? { text: `${nConns} linked${nBad ? ` · ${nBad} need${
+            nBad === 1 ? "s" : ""} attention` : ""}`, warn: nBad > 0 }
+      : undefined,
+    display: { text: `theme: ${themeWords(getThemeMode())}` },
+    advanced: me.data
+      ? { text: `version ${me.data.version ?? "…"}` } : undefined,
   };
-  const confirmSignOut = () => {
-    Alert.alert("Sign out", "This device's token is revoked and the app "
-      + "returns to the login screen.", [
-      { text: "Cancel", style: "cancel" },
-      { text: "Sign out", style: "destructive",
-        onPress: () => { void doSignOut(); } },
-    ]);
-  };
-
+  const screens = screensFor(role, where, "phone", addon?.label);
+  const q = filter.trim();
+  const hits = q ? searchSettings(q, role, where, "phone", addon) : [];
+  const tries = q && !hits.length
+    ? searchSuggestions(role, where, "phone") : [];
   return (
     <ScrollView style={s.wrap} contentContainerStyle={{ paddingBottom: 32 }}
+      keyboardShouldPersistTaps="handled"
       refreshControl={<PullRefresh tintColor={C.accent} colors={[C.accent]}
                                       progressBackgroundColor={C.card}
                                       onRefresh={() => Promise.all([
-                                        me.refetch(), devices.refetch()])} />}>
+                                        me.refetch(), settingsQ.refetch()])} />}>
       <OutboundPausedBanner />
       {/* the account read kept from before a refresh that failed */}
       <StaleLine query={me} />
-      <Card>
-        <H>Account</H>
-        <KV k="Signed in as" v={me.data?.email ?? "…"} />
-        <KV k="Role" v={me.data?.role ?? "…"} tone="mut" />
-        <KV k="Server" v={serverUrl ?? "…"} tone="mut" />
-        <KV k="Server version" v={me.data?.version ?? "…"} tone="mut" />
-        {/* read from app.json at build time — the fast way to check
-            what's actually installed, and it can't drift from the
-            version the build was cut with */}
-        <KV k="App build" v={Constants.expoConfig?.version ?? "…"}
-            tone="mut" />
-      </Card>
-      <Card>
-        <H>This household's devices</H>
-        <StaleLine query={devices} />
-        {devices.data === undefined && devices.isError && (
-          <FailedLine q={devices} what="the devices" />)}
-        {(devices.data?.devices ?? []).map((d) => (
-          <KV key={d.id}
-              k={`${d.device_name}${d.current ? " (this device)" : ""}`}
-              v={d.last_seen ? `seen ${mmddyy(localDayOf(d.last_seen))}`
-                             : `added ${mmddyy(localDayOf(d.created_at))}`}
-              tone={d.current ? undefined : "mut"} />
-        ))}
-        <Text style={s.hint}>
-          Revoke another device under Security &amp; household →
-          Sessions; this phone&apos;s biometric lock and screenshot block
-          are there too.
-        </Text>
-      </Card>
-      {/* a member's own daily-email switch — the web's MyEmailCard: the
-          household schedule is the owner's, whether it reaches THIS inbox
-          is the member's */}
-      {me.data?.role !== "owner" && <><MyEmailCard /><MyPushCard /></>}
-      {/* owner chrome, like the web — a viewer reads the household but
-          does not walk off with its full export */}
-      {me.data?.role === "owner" && (
-        <Card>
-          <H>Your data</H>
-          <Text style={s.hintL}>
-            Everything is exportable, always: the full export ZIP
-            {me.data && !me.data.hosted
-              ? ", or the exact database dump — restore one with "
-                + "./oikonome.sh restore <file>"
-              : ""}
-            .
-          </Text>
-          <ExportDownloads dump={!me.data.hosted && me.data.role === "owner"} />
-        </Card>
-      )}
-      {me.data?.role === "owner" && !me.data.demo && hits.continuity && (
-        <ContinuityCard />
-      )}
-      <Card>
-        <H>Notifications</H>
-        <Text style={s.hint}>
-          Cadences and channels live under More → Email &amp; Push;
-          this phone receives push once signed in.
-        </Text>
-        {/* the test is the owner's, as on the web, and it reaches every
-            phone and browser registered in the household, not this
-            phone alone */}
-        {owner && !me.data?.demo && (
-          <Pressable accessibilityRole="button"
-                     style={[s.testBtn, (testPush.isPending || !!pushTestLock)
-                                        && { opacity: 0.5 }]}
-                     disabled={testPush.isPending || !!pushTestLock}
-                     onPress={() => { setTestMsg(null); testPush.mutate(); }}>
-            <Text style={{ color: C.text, fontWeight: "600" }}>
-              Send test push to every household device
-            </Text>
-          </Pressable>
-        )}
-        {testMsg && (
-          <Note style={[s.hint, { color: C.good }]}
-                onPress={() => setTestMsg(null)}>{testMsg}</Note>
-        )}
-      </Card>
-      {/* owner-only, never on demo — the web shows viewers only
-          Users + Security, and demo is read-only at the server. The
-          sections mirror the web Settings page; a card lives inline,
-          a full screen links out — same /api/settings keys, so a
-          change here IS a change there. */}
-      {/* demo shows the whole page, untouchable, under the banner —
-          the web renders the same cards inside a disabled fieldset */}
-      {me.data?.demo && me.data.role === "owner" && (
+      {me.data?.demo && (
         <Text style={[s.hint, { color: C.warn }]}>
           Demo instance — settings are read-only. Everything here is
           shown exactly as the real app renders it, but nothing can be
@@ -1406,171 +1219,88 @@ export default function Settings() {
           next visitor. Explore freely; the data is synthetic.
         </Text>
       )}
-      {/* A member gets the settings that are the household's MONEY —
-          rules, merchants, the roster, their own security. The rows left
-          out are the ACCOUNT: connections and their keys, the mail
-          plumbing, exports and bundles, the AI endpoint, billing, the
-          instance's health, the setup wizard. Each of those 403s on
-          save, and a control that quietly does nothing is worse than one
-          that is not there. */}
-      {!!me.data && me.data.role !== "viewer" && (
-      <View pointerEvents={me.data.demo ? "none" : "auto"}
-            style={me.data.demo ? { opacity: 0.55 } : undefined}>
-      <>
-        {/* the web's settings search — the same keyword index, so the
-            two pages find things by the same words */}
-        <TextInput {...fieldA11y("Search settings")} style={s.search} placeholder="Search settings…"
-                   placeholderTextColor={C.mut} autoCapitalize="none"
-                   value={filter} onChangeText={setFilter} />
-        {owner && (hits.conn || hits.tokens || hits.move || hits.invest) && (
-          <SectionHead>Connections</SectionHead>
-        )}
-        {owner && hits.conn && (<>
-          <NavRow label="Bank connections"
-                  sub={connSub
-                    ?? "link, fix, sync, remove — on the Accounts tab"}
-                  warn={connWarn}
-                  href="/accounts" />
-          <NavRow label="Where should your data come from?"
-                  sub="providers compared · Plaid/MX keys · SimpleFIN"
-                  href="/connect-hub" />
-          {/* the plan may not include the cross-check; the server
-              refuses the setting then, so the switch is not offered */}
-          {me.data.features?.plaid_recurring !== false
-            && <PlaidRecurringCard />}
-          {!me.data.demo && me.data.features?.enrich !== false
-            && <EnrichCard />}
-        </>)}
-        {/* the web's Investment fees & basis card, under Connections like
-            the web */}
-        {owner && hits.invest && <InvestmentFeesCard />}
-        {/* hosted included — the web renders script tokens everywhere */}
-        {owner && hits.tokens && (
-          <SharedLock note={lockGrant}><ScriptTokensCard /></SharedLock>)}
-        {owner && hits.move && !me.data.hosted && (
-          <SharedLock note={lockGrant}>
-            <ConnectionsBackupCard />
-          </SharedLock>)}
-        {owner && (hits.smtp || hits.daily)
-          && <SectionHead>Email &amp; Push</SectionHead>}
-        {owner && hits.smtp && !me.data.hosted && (
-          <SharedLock note={lockGrant}><SmtpCard /></SharedLock>)}
-        {owner && hits.daily && (
-          <NavRow label="Email & Push"
-                  sub={schedSub
-                    ?? "cadences, recipients, email, SMS + push channels"}
-                  warn={schedWarn}
-                  href="/notifications" />
-        )}
-        {/* the web's Settings → Integrations: what the instance tells
-            other programs — webhooks out, the read doors in */}
-        {owner && (hits.webhooks || hits.readtokens)
-          && <SectionHead>Integrations</SectionHead>}
-        {owner && hits.webhooks && !me.data.demo && (
-          <SharedLock note={lockGrant}><WebhooksCard /></SharedLock>)}
-        {owner && hits.readtokens && !me.data.demo && (
-          <SharedLock note={lockGrant}>
-            <ScriptTokensCard scope="read" />
-          </SharedLock>)}
-        {owner && hits.readtokens && <EndpointsCard />}
-        {(hits.family || hits.people) && <SectionHead>Household</SectionHead>}
-        {hits.family && (
-          <NavRow label="Members & invites"
-                  sub="members, one-time invite links"
-                  href="/security" />)}
-        {hits.people && (
-          <SharedLock note={lockGrant}><PeopleCard /></SharedLock>)}
-        {/* the web's Settings → Preferences: how the app presents itself
-            (theme is this phone's own; the home pages are the household's) */}
-        {hits.prefs && (<>
-          <SectionHead>Preferences</SectionHead>
-          <ThemeCard />
-          <HomePageCard />
-        </>)}
-        {(hits.feedback || (owner && hits.system))
-          && <SectionHead>Data</SectionHead>}
-        {/* Feedback is a member-visible toggle (the web and the server
-            both allow it) — only System health below stays owner-only */}
-        {hits.feedback && <FeedbackToggleCard />}
-        {owner && hits.system && !me.data.hosted && (
-          <NavRow label="System health"
-                  sub="doctor checks, collectors" href="/doctor" />
-        )}
-        {hits.rules && (<>
-          <SectionHead>Categorization</SectionHead>
-          <NavRow label="Rules"
-                  sub="learned rules, rename a custom category"
-                  href="/rules" />
-        </>)}
-        {hits.merchants && (<>
-          {/* its own section, like the web's Settings → Merchants */}
-          <SectionHead>Merchants</SectionHead>
-          <NavRow label="Merchants"
-                  sub="rename or merge payees, details and where they are"
-                  href="/merchants" />
-          <LogosToggleCard />
-        </>)}
-        {owner && hits.llm && (<>
-          <SectionHead>AI</SectionHead>
-          <SharedLock note={lockGrant}>
-            <LlmCard hosted={!!me.data.hosted} />
-          </SharedLock>
-        </>)}
-        {owner && hits.setup && (<>
-          <SectionHead>Wizards</SectionHead>
-          <WizardsCard />
-        </>)}
-        {owner && hits.billing && AccountCard && (<>
-          <SectionHead>{ext.account!.label}</SectionHead>
-          {ext.settingsCards.map((Card, i) => <Card key={i} />)}
-          <AccountCard />
-        </>)}
-        {owner && me.data.hosted && hits.support && (<>
-          <SectionHead>Support</SectionHead>
-          <SharedLock note={lockGrant}>
-            <SupportAccessCard owner />
-          </SharedLock>
-        </>)}
-        {hits.security && (<>
-          <SectionHead>Security</SectionHead>
-          <NavRow label="Security & household"
-                  sub={me.data.totp_enabled
-                    ? "2FA on · password, sessions, delete account"
-                    : "no 2FA — password, sessions, delete account"}
-                  warn={!me.data.totp_enabled}
-                  href="/security" />
-        </>)}
-        {filter.trim() !== ""
-          && !Object.values(hits).some(Boolean) && (
+      {/* every role searches: the index holds only what they have */}
+      <TextInput {...fieldA11y("Search settings")} style={s.search}
+                 placeholder="Search settings…"
+                 placeholderTextColor={C.mut} autoCapitalize="none"
+                 value={filter} onChangeText={setFilter} />
+      {q ? (<>
+        {hits.map((h) => (
+          <NavRow key={`${h.screen}/${h.card}/${h.title}`} label={h.title}
+                  href={h.route} />
+        ))}
+        {!hits.length && (
           <Text style={s.hint}>
-            Nothing matches “{filter.trim()}” — try “smtp”, “2fa”,
-            “export”.
+            Nothing matches “{q}”.
+            {tries.length
+              ? ` Try ${tries.map((t) => `“${t}”`).join(", ")}.` : ""}
           </Text>
         )}
-      </>
-      </View>
-      )}
-      <Pressable accessibilityRole="button"
-                 style={[s.signOut, revoke.isPending && { opacity: 0.5 }]}
-                 disabled={revoke.isPending} onPress={confirmSignOut}>
-        <Text style={s.signOutText}>
-          {revoke.isPending ? "Signing out…" : "Sign out on this device"}
-        </Text>
-      </Pressable>
-      {/* passkeys exist on a hosted instance only; a self-hosted web app
-          has no passkey card to send anyone to */}
-      {!!me.data?.hosted && (
-        <Text style={s.hint}>
-          Passkey enrollment is managed on the web app.
-        </Text>
-      )}
+      </>) : screens.map((sc) => (
+        <NavRow key={sc.id} label={sc.label} href={sc.route}
+                sub={status[sc.id]?.text ?? sc.helper}
+                warn={status[sc.id]?.warn} />
+      ))}
     </ScrollView>
+  );
+}
+
+const themeWords = (m: ThemeMode) =>
+  m === "auto" ? "match phone" : m;
+
+/** Everything in the household in one file — the export a restore reads. */
+export function ExportCard() {
+  return (
+    <Card>
+      <H>Download all my data</H>
+      <Text style={s.hintL}>
+        Everything is exportable, always: one ZIP with every account,
+        transaction, bill, budget and setting.
+      </Text>
+      <ExportDownloads only="zip" />
+    </Card>
+  );
+}
+
+/** The exact database, for a household running its own server. */
+export function DatabaseDumpCard() {
+  return (
+    <Card>
+      <H>Database dump</H>
+      <Text style={s.hintL}>
+        The exact database — restore one with ./oikonome.sh restore
+        &lt;file&gt;.
+      </Text>
+      <ExportDownloads only="dump" />
+    </Card>
+  );
+}
+
+/** Who is signed in here, what they may do, and what is running: the
+ *  first things support asks for, shown to every role. */
+export function AboutCard() {
+  const { client, serverUrl } = useSession();
+  const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
+    enabled: !!client, staleTime: 5 * 60_000 });
+  return (
+    <Card>
+      <H>About</H>
+      <KV tone="mut" k="Signed in as" v={me.data?.email ?? "…"} />
+      <KV tone="mut" k="Role" v={me.data ? ROLE_WORDS[me.data.role] ?? me.data.role
+                                  : "…"} />
+      <KV tone="mut" k="Server" v={serverUrl ?? "…"} />
+      <KV tone="mut" k="Server version" v={me.data?.version ?? "…"} />
+      {/* read from app.json at build time — the fast way to check
+          what's actually installed, and it can't drift from the
+          version the build was cut with */}
+      <KV tone="mut" k="App build" v={Constants.expoConfig?.version ?? "…"} />
+    </Card>
   );
 }
 
 // ---- SMTP (self-host) — where the daily verdict and alerts go OUT
 // through; blank password keeps the stored one ----
-function SmtpCard() {
+export function SmtpCard() {
   // offline, the saves here are greyed with "You're offline." beside them
   const offline = useOffline();
   const { client } = useSession();
@@ -1748,7 +1478,7 @@ const LLM_TASKS: [string, string][] = [
   ["assistant", "Assistant"], ["categorize", "Categorization & tags"],
   ["vision", "Receipts & documents"]];
 
-function LlmCard({ hosted }: { hosted: boolean }) {
+export function LlmCard({ hosted }: { hosted: boolean }) {
   // offline, the saves here are greyed with "You're offline." beside them
   const offline = useOffline();
   const { client } = useSession();
@@ -1759,7 +1489,10 @@ function LlmCard({ hosted }: { hosted: boolean }) {
   const [seeded, setSeeded] = useState(false);
   const [backends, setBackends] = useState<Backend[]>([]);
   const [roles, setRoles] = useState<Record<string, string>>({});
-  const [taxOk, setTaxOk] = useState(false);
+  // the yes to sending tax documents and checks, held as the endpoints it
+  // was given for: a draft that sends them elsewhere shows the switch off,
+  // and going back to where they went shows it on again
+  const [yesFor, setYesFor] = useState<string | null>(null);
   const [bundledVision, setBundledVision] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -1767,18 +1500,26 @@ function LlmCard({ hosted }: { hosted: boolean }) {
   // with the save, so a list another device saved since is merged rather
   // than replaced. The cached view moves on every refetch; this does not.
   const [basis, setBasis] = useState<SettingsView | null>(null);
+  const storedRoute = (v: Record<string, unknown>) =>
+    documentRoute(v.llm_url as string | null, llmBackendsSeed(v),
+      (v.llm_roles as Record<string, string> | null) ?? {});
   if (d && !seeded) {
     setBasis(d as SettingsView);
     // a legacy single-endpoint config shows as one synthetic row
     setBackends(llmBackendsSeed(d));
     setRoles((d.llm_roles as Record<string, string> | null) ?? {});
-    setTaxOk(!!d.taxdocs_allow_remote_llm);
+    setYesFor(d.taxdocs_allow_remote_llm ? storedRoute(d) : null);
     setBundledVision(String(d.llm_vision_model ?? ""));
     setSeeded(true);
   }
-  const bundled = !!d?.llm_bundled;
-  const bundledModel = (d?.llm_bundled as { model?: string } | undefined)
-    ?.model ?? "";
+  const route = documentRoute(basis?.llm_url, backends, roles,
+    !((basis?.llm_backends as unknown[] | null | undefined) ?? []).length);
+  const routeMoved = !!basis
+    && route !== storedRoute(basis as Record<string, unknown>);
+  const taxOk = yesFor === route;
+  const install = d?.llm_bundled as
+    { model: string; url: string; local: boolean } | null | undefined;
+  const bundled = !!install;
   // the web's local/cloud tag — where the merchant names actually go
   const isLocal = (url: string) => {
     const h = (url.split("//")[1] ?? "").split(/[/:]/)[0].toLowerCase();
@@ -1790,15 +1531,29 @@ function LlmCard({ hosted }: { hosted: boolean }) {
   // before then would post that empty list over them
   const waits = saveWaits(seeded, settings.isError);
   const effective = (d?.llm_effective ?? {}) as
-    Record<string, { model?: string; url?: string } | undefined>;
+    Record<string,
+      { model?: string; url?: string; local?: boolean } | undefined>;
   const save = useMutation({
     scope: SETTINGS_SAVES,
     mutationFn: () => saveSettings(qc, client!, {
       llm_backends: backends.map(
-        ({ api_key_set, extra_body_set, ...rest }) => rest),
+        ({ api_key_set: _key, extra_body_set: _body, ...rest }) => rest),
       llm_roles: roles,
-      taxdocs_allow_remote_llm: taxOk ? "1" : "",
-      ...(bundled ? { llm_vision_model: bundledVision.trim() } : {}) },
+      ...(removesCustomEndpoint(basis, backends) ? { llm_url: "" } : {}),
+      // sent only when it was changed here: an import can withdraw the
+      // consent while this card is open, and saving something else must
+      // not give it back
+      ...(taxOk !== !!basis?.taxdocs_allow_remote_llm
+        ? { taxdocs_allow_remote_llm: taxOk ? "1" : "" } : {}),
+      // and said again when the documents go somewhere new: the server
+      // drops a stored yes there unless this save carries one
+      ...(taxOk && routeMoved ? { taxdocs_allow_remote_llm: "1" } : {}),
+      // only when it was changed here, so a value saved on another device
+      // stands; the save that folds the single custom endpoint into the
+      // list retires the key, so that one always says it
+      ...(bundled && (basis?.llm_url
+          || bundledVision.trim() !== (basis?.llm_vision_model ?? ""))
+        ? { llm_vision_model: bundledVision.trim() } : {}) },
       basis),
     onSuccess: () => {
       setMsg("LLM settings saved.");
@@ -1814,6 +1569,23 @@ function LlmCard({ hosted }: { hosted: boolean }) {
       setMsg(errText(e));
     },
   });
+  if (d && basis && seeded && d !== basis && !save.isPending) {
+    const was = basis as Record<string, unknown>;
+    const yesOf = (v: Record<string, unknown>) =>
+      v.taxdocs_allow_remote_llm ? storedRoute(v) : null;
+    const follows = aiCardFollows(
+      editing !== null || yesFor !== yesOf(was)
+      || JSON.stringify(backends) !== JSON.stringify(llmBackendsSeed(was))
+      || JSON.stringify(roles) !== JSON.stringify(was.llm_roles ?? {})
+      || bundledVision !== String(was.llm_vision_model ?? ""), was, d);
+    if (follows === "all") setSeeded(false);
+    else if (follows === "consent") {
+      // a switch not saved yet is theirs and stays
+      if (yesFor === yesOf(was)) setYesFor(yesOf(d));
+      setBasis({ ...basis, taxdocs_allow_remote_llm:
+                 d.taxdocs_allow_remote_llm } as SettingsView);
+    }
+  }
   const patch = (id: string, p: Partial<Backend>) =>
     setBackends((bs) => bs.map((b) =>
       b.id === id ? { ...b, ...p } : b));
@@ -1835,14 +1607,18 @@ function LlmCard({ hosted }: { hosted: boolean }) {
                 "/help?topic=assistant" as never)}>
           How this works</Text>
       </Text>
-      {bundled && (
+      {install && (
         <>
           <Text style={{ color: C.text, fontSize: 13, marginTop: 6,
                          fontWeight: "700" }}>
-            Bundled Ollama{" "}
+            {bundledName(install)}{" "}
             <Text style={s.hintL2}>
-              {bundledModel || "(no model)"} · local · built-in ·
-              managed by the install
+              {install.model || "(no model)"}{" · "}
+              <Text style={{ color: install.local ? C.good : C.warn }}>
+                {install.local ? "local" : "cloud"}
+              </Text>
+              {" · "}{install.local ? "built-in · managed by the install"
+                : `${install.url} · set by the install`}
             </Text>
           </Text>
           <Text style={s.hintL2}>
@@ -2009,7 +1785,15 @@ function LlmCard({ hosted }: { hosted: boolean }) {
       </Text>
       {LLM_TASKS.map(([role, label]) => (
         <View key={role} style={{ marginTop: 4 }}>
-          <Text style={s.hintL2}>{label}</Text>
+          <Text style={s.hintL2}>
+            {label}
+            {effective[role] ? (
+              <Text style={{ color: effective[role]!.local
+                               ? C.good : C.warn }}>
+                {effective[role]!.local ? " · local" : " · cloud"}
+              </Text>
+            ) : null}
+          </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap",
                          gap: 6, marginTop: 2 }}>
             <Pressable accessibilityRole="button" style={[s.chip, !roles[role] && s.chipOn]}
@@ -2023,14 +1807,14 @@ function LlmCard({ hosted }: { hosted: boolean }) {
                        || effective[role]!.url})` : " (off)"}
               </Text>
             </Pressable>
-            {bundled && (
+            {install && (
               <Pressable accessibilityRole="button" style={[s.chip,
                            roles[role] === "bundled" && s.chipOn]}
                          onPress={() => setRoles((r) =>
                            ({ ...r, [role]: "bundled" }))}>
                 <Text style={{ color: roles[role] === "bundled"
                                  ? C.text : C.mut, fontSize: 11 }}>
-                  Bundled Ollama
+                  {bundledName(install)}
                 </Text>
               </Pressable>
             )}
@@ -2062,10 +1846,16 @@ function LlmCard({ hosted }: { hosted: boolean }) {
         </Text>
         <Switch value={taxOk}
                 accessibilityLabel="Allow sensitive documents to be sent to my remote model"
-                onValueChange={setTaxOk}
+                onValueChange={(on) => setYesFor(on ? route : null)}
                 trackColor={{ true: C.accent, false: C.hover }}
                 thumbColor={C.text} />
       </View>
+      {routeMoved && !taxOk && basis?.taxdocs_allow_remote_llm ? (
+        <Text style={{ color: C.warn, fontSize: 12, marginTop: 4 }}>
+          These documents would now go to a different endpoint, so turn
+          this on again if you want them sent there.
+        </Text>
+      ) : null}
       {msg ? (
         <Note bad={!(msg.includes("saved"))} style={{ color: msg.includes("saved") ? C.good : C.bad,
                        fontSize: 12, marginTop: 4 }}
@@ -2089,7 +1879,7 @@ function LlmCard({ hosted }: { hosted: boolean }) {
 
 // passphrase-sealed .oikx credentials bundle — move to a fresh
 // environment with banks/email/LLM still wired
-function ConnectionsBackupCard() {
+export function ConnectionsBackupCard() {
   const { client } = useSession();
   const qc = useQueryClient();
   // the bundle's own passphrases — secrets being SET, not re-auth; the
@@ -2140,7 +1930,7 @@ function ConnectionsBackupCard() {
      { text: "Cancel", style: "cancel" }]);
   return (
     <Card>
-      <H>Move to a fresh environment</H>
+      <H>Move to a new server</H>
       <Text style={s.hintL}>
         A passphrase-sealed bundle of your instance credentials —
         Plaid/MX provider keys, the LLM endpoint + key, SMTP mail
@@ -2204,7 +1994,7 @@ function ConnectionsBackupCard() {
 }
 
 // re-enter the guided walkthroughs
-function WizardsCard() {
+export function WizardsCard() {
   const { client } = useSession();
   const qc = useQueryClient();
   const router = useRouter();
@@ -2216,7 +2006,7 @@ function WizardsCard() {
     <Card>
       {/* the web card's name and order: Guided setup, with its
           nothing-is-deleted promise up front */}
-      <H>Guided setup</H>
+      <H>Setup wizards</H>
       <Text style={s.hintL}>
         Walkthroughs you can re-run any time — nothing is deleted, and
         you can skip out at any step.
@@ -2257,7 +2047,7 @@ function WizardsCard() {
 }
 
 // instance feedback on/off (self-host owner)
-function EnrichCard() {
+export function EnrichCard() {
   // offline, the saves here are greyed with "You're offline." beside them
   const offline = useOffline();
   // the web's "Describe imported history with Plaid" card — billed per
@@ -2316,7 +2106,7 @@ function EnrichCard() {
   return (
     <Card>
       <Text style={{ color: C.text, fontSize: 14, fontWeight: "600" }}>
-        Describe imported history with Plaid
+        Fill in missing details (Plaid)
       </Text>
       <Text style={{ color: C.mut, fontSize: 12, marginTop: 2 }}>
         Rows from files and other providers get Plaid's merchant, logo,
@@ -2374,7 +2164,7 @@ function EnrichCard() {
 }
 
 
-function InvestmentFeesCard() {
+export function InvestmentFeesCard() {
   // offline, the saves here are greyed with "You're offline." beside them
   const offline = useOffline();
   // the web's "Investment fees & basis" card: the Net Worth page's fee
@@ -2450,7 +2240,7 @@ function InvestmentFeesCard() {
   return (
     <Card>
       <Text style={{ color: C.text, fontSize: 14, fontWeight: "600" }}>
-        Investment fees &amp; basis
+        Investment fees
       </Text>
       <Text style={sub}>
         Used by the Net Worth page. Robo-advisors take their fee out of the
@@ -2611,7 +2401,7 @@ function useSettingToggle(key: string,
   };
 }
 
-function PlaidRecurringCard() {
+export function PlaidRecurringCard() {
   // the web's "Cross-check bills against Plaid's recurring streams" box
   const { client } = useSession();
   const settings = useQuery({ queryKey: ["settings"],
@@ -2624,7 +2414,7 @@ function PlaidRecurringCard() {
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
         <View style={{ flex: 1 }}>
           <Text style={{ color: C.text, fontSize: 14 }}>
-            Cross-check bills against Plaid's recurring streams
+            Check bills with Plaid too
           </Text>
           <Text style={{ color: C.mut, fontSize: 12 }}>
             Plaid's own recurring detection, offered nightly as bill
@@ -2632,7 +2422,7 @@ function PlaidRecurringCard() {
           </Text>
         </View>
         <Switch value={on}
-                accessibilityLabel="Cross-check bills against Plaid's recurring streams"
+                accessibilityLabel="Check bills with Plaid too"
                 onValueChange={(v) => toggle.set(v)}
                 trackColor={{ true: C.accent, false: C.hover }}
                 thumbColor={C.text} />
@@ -2642,7 +2432,7 @@ function PlaidRecurringCard() {
 }
 
 
-function LogosToggleCard() {
+export function LogosToggleCard() {
   // the web's "Show merchant logos" checkbox (Settings → Merchants)
   const { client } = useSession();
   const settings = useQuery({ queryKey: ["settings"],
@@ -2660,7 +2450,7 @@ function LogosToggleCard() {
                      gap: 10 }}>
         <View style={{ flex: 1 }}>
           <Text style={{ color: C.text, fontSize: 14 }}>
-            Show merchant logos
+            Show store logos
           </Text>
           <Text style={{ color: C.mut, fontSize: 12 }}>
             on the ledger, merchants, spending and accounts; off for a
@@ -2668,7 +2458,7 @@ function LogosToggleCard() {
           </Text>
         </View>
         <Switch value={on}
-                accessibilityLabel="Show merchant logos"
+                accessibilityLabel="Show store logos"
                 onValueChange={(v) => {
                   patchQuery<Me>(qc, ["me"], { merchant_logos: v });
                   toggle.set(v);
@@ -2681,7 +2471,7 @@ function LogosToggleCard() {
 }
 
 
-function FeedbackToggleCard() {
+export function FeedbackToggleCard() {
   const { client } = useSession();
   const qc = useQueryClient();
   const settings = useQuery({ queryKey: ["settings"],
@@ -2696,10 +2486,10 @@ function FeedbackToggleCard() {
       <View style={{ flexDirection: "row", alignItems: "center",
                      gap: 10 }}>
         <Text style={{ color: C.text, fontSize: 14, flex: 1 }}>
-          Feedback &amp; bug reports enabled on this instance
+          Show the Feedback &amp; bug reports page
         </Text>
         <Switch value={on}
-                accessibilityLabel="Feedback and bug reports enabled on this instance"
+                accessibilityLabel="Show the Feedback and bug reports page"
                 onValueChange={(v) => toggle.set(v)}
                 trackColor={{ true: C.accent, false: C.hover }}
                 thumbColor={C.text} />
@@ -2712,9 +2502,10 @@ function FeedbackToggleCard() {
 // import it through here, so keep the old path working
 export { DownloadButton } from "../components/download-button";
 
-// ---- theme — resolved at bundle load, so a change applies on the
-// next launch (every screen's styles capture the palette at import) ----
-function MyEmailCard() {
+// ---- my own copy of the household's mail: every role's, the owner's
+// included — the household's schedule is one thing, whether it reaches
+// THIS inbox another ----
+export function MyEmailCard() {
   // offline, the saves here are greyed with "You're offline." beside them
   const offline = useOffline();
   const { client } = useSession();
@@ -2761,8 +2552,6 @@ function MyEmailCard() {
     },
   });
   if (!d) return null;
-  const hourLabel = (h: number) =>
-    h === 0 ? "12am" : h < 12 ? `${h}am` : h === 12 ? "12pm" : `${h - 12}pm`;
   const sv = settings.data as Record<string, unknown> | undefined;
   const line = myDailyLine({
     me: me.data?.email ?? "", on: d.on, muted: d.muted, prefs: d.prefs,
@@ -2772,18 +2561,23 @@ function MyEmailCard() {
     onList: sv?.email_on_list as boolean | undefined,
     status: sv?.email_recipient_status as
       Parameters<typeof myDailyLine>[0]["status"],
-    needBaseUrl: notify.data?.invites_need_base_url });
+    needBaseUrl: notify.data?.invites_need_base_url,
+    owner: me.data?.role === "owner" });
+  const owner = me.data?.role === "owner";
   return (
     <Card>
-      <H>Daily email</H>
+      <H>My email and push</H>
       <Text style={s.hintL}>
-        The household's verdict email goes out at {hourLabel(d.hour)} as{" "}
-        {d.summary ? "the verdict-only card" : "the full report"} —
-        whether it reaches your inbox is yours:
+        The household's daily email goes out at {hourLabel(d.hour)} as{" "}
+        {d.summary ? "the short email" : "the full email"} — whether
+        household email reaches your inbox is yours:
       </Text>
       {!d.on && (
-        <Text style={s.hintL}>The owner has the daily email turned off for
-          the household right now.</Text>
+        <Text style={s.hintL}>
+          {owner ? "The daily email is turned off for the household right "
+                   + "now — Household schedule turns it on."
+                 : "The owner has the daily email turned off for the "
+                   + "household right now."}</Text>
       )}
       <Text style={[s.hintL, { color: C.text, marginTop: 6 }]}>
         {line.text}
@@ -2814,17 +2608,32 @@ function MyEmailCard() {
           return (
             <Pressable key={k} disabled={d.muted || pref.isPending || !!off}
               accessibilityRole="checkbox"
-              accessibilityLabel={`${EMAIL_KIND_LABEL[k]} email`}
+              accessibilityLabel={`${EMAIL_KIND_LABEL[k]} to me`}
               accessibilityState={{ checked: on, disabled: d.muted || !!off }}
               style={[s.chip, on && s.chipOn, off ? { opacity: 0.5 } : null]}
               onPress={() => pref.mutate({ kind: k, on: !on })}>
               <Text style={{ color: on ? C.text : C.mut, fontSize: 12 }}>
                 {on ? "☑" : "☐"} {EMAIL_KIND_LABEL[k]}
-                {off ? (k === "daily" ? " · email off" : " · report off") : ""}
+                {off ? " · off" : ""}
               </Text>
             </Pressable>
           );
         })}
+        {plainOffered(d.prefs) && (
+          <Pressable disabled={d.muted || pref.isPending}
+            accessibilityRole="checkbox"
+            accessibilityLabel={PLAIN_LABEL}
+            accessibilityState={{ checked: plainOn(d.prefs),
+                                  disabled: d.muted }}
+            style={[s.chip, plainOn(d.prefs) && s.chipOn]}
+            onPress={() => pref.mutate({ kind: PLAIN_KIND,
+                                         on: !plainOn(d.prefs) })}>
+            <Text style={{ color: plainOn(d.prefs) ? C.text : C.mut,
+                           fontSize: 12 }}>
+              {plainOn(d.prefs) ? "☑" : "☐"} {PLAIN_LABEL}
+            </Text>
+          </Pressable>
+        )}
       </View>
       {err && <Note bad style={[s.hint, { color: C.warn }]}>{err}</Note>}
     </Card>
@@ -2836,7 +2645,7 @@ function MyEmailCard() {
  *  THIS person's phones and browsers; the phone stays registered and
  *  notices about their own login still arrive. POST /api/me/push, a door
  *  every role holds; the owner's roster reads the same switch. */
-function MyPushCard() {
+export function MyPushCard() {
   const { client } = useSession();
   const qc = useQueryClient();
   const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
@@ -2856,85 +2665,117 @@ function MyPushCard() {
   const muted = !!me.data.push_muted;
   return (
     <Card>
-      <H>Push</H>
+      <View style={{ flexDirection: "row", alignItems: "center",
+                     justifyContent: "space-between" }}>
+        <Text style={{ color: C.text, fontSize: 14, flex: 1 }}>
+          Household push to my phones and browsers
+        </Text>
+        <Switch value={!muted} disabled={set.isPending}
+                accessibilityLabel="Household push to my phones and browsers"
+                onValueChange={(on) => set.mutate(!on)} />
+      </View>
       <Text style={s.hintL}>
-        Whether the household's push notices — the daily verdict, alerts,
-        reports — reach your phones and browsers is yours. Notices about
-        your own login, household security warnings and your own test push
-        always arrive.{" "}
+        The daily email's push, alerts and reports. Notices about your own
+        sign-in, household security warnings and your own test push always
+        arrive. This phone gets push once you are signed in and
+        notifications are allowed.{" "}
         <Text style={{ color: C.accent }}
               onPress={() => router.push(
                 "/help?topic=security" as never)}>
           How this works</Text>
       </Text>
-      <View style={{ flexDirection: "row", alignItems: "center",
-                     justifyContent: "space-between", marginTop: 8 }}>
-        <Text style={{ color: C.text, fontSize: 14, flex: 1 }}>
-          {muted ? "Household push is off for you"
-                 : "You receive household push"}
-        </Text>
-        <Switch value={!muted} disabled={set.isPending}
-                accessibilityLabel="household push notices to my devices"
-                onValueChange={(on) => set.mutate(!on)} />
-      </View>
       {err && <Note bad style={[s.hint, { color: C.warn }]}>{err}</Note>}
     </Card>
   );
 }
 
-function ThemeCard() {
+export function ThemeCard() {
   const { client } = useSession();
   const qc = useQueryClient();
-  // two theme taps a moment apart commit in the order they were made
-  const saveQueued = useQueuedSettingsSave(qc, client);
+  // two theme taps a moment apart commit in the order they were made,
+  // and so does one settled at launch (lib/theme-save.ts)
+  const saveTheme = useHouseholdThemeSave(qc, client);
   const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
     enabled: !!client, staleTime: 5 * 60_000 });
   const [mode, setMode] = useState<ThemeMode>(getThemeMode());
   const [pending, setPending] = useState(themeRestartPending());
-  // the web rule: an owner's or member's theme follows the HOUSEHOLD
-  // (settings.theme, reconciled across devices); a viewer and the demo
-  // keep a per-device choice — their POST would 403
-  const persist = themeFollowsHousehold(me.data);
+  const settings = useQuery({ queryKey: ["settings"],
+    queryFn: () => client!.settingsFull(), enabled: !!client,
+    staleTime: 5 * 60_000 });
+  const [own, setOwn] = useState(themeOwnChoice());
+  // lib/settings-index.ts themePick: the owner picks for the household
+  // (settings.theme, followed by every device and the emails); anyone
+  // else picks for this phone, which then stops following the household.
+  // The demonstration login writes nothing and follows nothing.
+  const settle = (m0: ThemeMode, who: ReturnType<typeof themePick>,
+                  waited: boolean) => {
+    if (who === "device") { setThemeOwnChoice(true); setOwn(true); }
+    if (who !== "household") return;
+    saveTheme(m0, { waited });
+  };
+  // a pick made before the account read answered: shown at once, and
+  // saved or kept to this phone once it is known whose pick it was — an
+  // owner's is not dropped, and a member's is never written
+  // It waits on the device, not in this screen: leaving the screen, or
+  // an account read that never answers this launch, must not lose it (the
+  // launch-time reconcile settles one left over).
+  const who = themePick(me.data);
+  useEffect(() => {
+    const m0 = themePendingPick();
+    if (who === "wait" || m0 === null) return;
+    setThemePendingPick(null);
+    settle(m0, who, true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [who]);
+  const pick = (m0: ThemeMode) => {
+    setThemeMode(m0); setMode(m0);
+    setPending(themeRestartPending());
+    if (who === "wait") { setThemePendingPick(m0); return; }
+    setThemePendingPick(null);
+    settle(m0, who, false);
+  };
+  // the way back for someone who picked for this phone: the household's
+  // theme again, now and at every launch
+  const follow = () => {
+    setThemeOwnChoice(false); setOwn(false);
+    const server = accountTheme(settings.data?.theme) ?? "auto";
+    setThemeMode(server); setMode(server);
+    setPending(themeRestartPending());
+  };
   return (
     <Card>
-      <H>Appearance</H>
+      <H>Theme</H>
       <View style={{ flexDirection: "row", gap: 8, marginTop: 4 }}>
-        {(["auto", "dark", "light"] as ThemeMode[]).map((m0) => (
-          <Pressable accessibilityRole="button" key={m0} style={[s.chip, mode === m0 && s.chipOn]}
-                     onPress={() => { setThemeMode(m0); setMode(m0);
-                                      setPending(themeRestartPending());
-                                      if (persist) {
-                                        // the launch-time reconcile reads the
-                                        // cached settings: they must carry the
-                                        // new theme from the tap, or the next
-                                        // launch writes the old one back
-                                        patchQuery<SettingsView>(qc,
-                                          ["settings"], { theme: m0 });
-                                        saveQueued(
-                                          { theme: m0 }).catch(() =>
-                                          qc.invalidateQueries(
-                                            { queryKey: ["settings"] }));
-                                      }
-                                    }}>
+        {(["light", "dark", "auto"] as ThemeMode[]).map((m0) => (
+          <Pressable accessibilityRole="button" key={m0}
+                     accessibilityState={{ selected: mode === m0 }}
+                     style={[s.chip, mode === m0 && s.chipOn]}
+                     onPress={() => pick(m0)}>
             <Text style={{ color: mode === m0 ? C.text : C.mut,
                            fontSize: 13 }}>
-              {m0 === "auto" ? "match system" : m0}
+              {m0 === "auto" ? "Match phone" : m0 === "light" ? "Light"
+                : "Dark"}
             </Text>
           </Pressable>
         ))}
       </View>
       <Text style={s.hintL}>
-        {pending
-          ? "Close and reopen the app to apply."
-          : "Auto follows the system setting at each launch."}
-        {persist ? " Saved for the household, like the web." : ""}
+        {themeScopeLine(me.data)}
+        {pending ? " Close and reopen the app to apply." : ""}
       </Text>
+      {who === "device" && own && (
+        <Pressable accessibilityRole="button" onPress={follow}
+                   style={{ minHeight: 44, justifyContent: "center" }}>
+          <Text style={{ color: C.accent, fontSize: 13 }}>
+            Follow the household</Text>
+        </Pressable>
+      )}
     </Card>
   );
 }
 
 // ---- support access (hosted) ----
-function SupportAccessCard({ owner }: { owner: boolean }) {
+export function SupportAccessCard({ owner }: { owner: boolean }) {
   const { client } = useSession();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["support-access"],
@@ -3040,7 +2881,7 @@ function SupportAccessCard({ owner }: { owner: boolean }) {
 // One card, two scopes (the web's shape): Connections renders the push
 // half (a collector's credential), Integrations the read half (a scraper's,
 // a sensor's, an MCP server's).
-function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
+export function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
   // offline, the saves here are greyed with "You're offline." beside them
   const offline = useOffline();
   const { client } = useSession();
@@ -3053,6 +2894,11 @@ function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
     useState<{ name: string; token: string } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const read = scope === "read";
+  // the scripts these tokens feed: how often each is expected, and its
+  // stale email, are set on the collectors list — a hosted household's
+  // only way there
+  const scripts = useQuery({ queryKey: ["doctor-scripts"],
+    queryFn: () => client!.doctorScripts(), enabled: !!client && !read });
   // a token is a durable grant, so minting/revoking one is elevation-
   // gated — the same sheet the support-access grant raises
   const mint = useMutation({
@@ -3099,6 +2945,14 @@ function ScriptTokensCard({ scope = "push" }: { scope?: TokenScope }) {
                       : "/help?topic=community-scripts") as never)}>
           How this works</Text>
       </Text>
+      {!read && (scripts.data?.scripts.length ?? 0) > 0 && (
+        <Text style={s.hintL}>
+          Retired a script, or want an email when one goes quiet?{" "}
+          <Text style={{ color: C.accent }}
+                onPress={() => router.push("/doctor" as never)}>
+            Set what is expected of each collector</Text>
+        </Text>
+      )}
       {fresh && (
         <View style={{ backgroundColor: C.bg, borderColor: C.good,
                        borderWidth: 1, borderRadius: 8, padding: 8,
@@ -3303,7 +3157,7 @@ function WebhookRow({ hook }: { hook: Webhook }) {
   );
 }
 
-function WebhooksCard() {
+export function WebhooksCard() {
   // offline, the saves here are greyed with "You're offline." beside them
   const offline = useOffline();
   const { client } = useSession();
@@ -3414,7 +3268,7 @@ function WebhooksCard() {
 
 // where the read doors are, with this instance's address filled in; the
 // paste-ready snippets live on the web card and in the guide
-function EndpointsCard() {
+export function EndpointsCard() {
   const { serverUrl } = useSession();
   const base = (serverUrl ?? "").replace(/\/$/, "");
   return (
@@ -3473,7 +3327,7 @@ const MOBILE_HOMES: [string, string][] = [
   ["index", "Today"], ["transactions", "Transactions"], ["bills", "Bills"],
   ["accounts", "Accounts"], ["more", "More"],
 ];
-function HomePageCard() {
+export function HomePageCard() {
   const { client } = useSession();
   const qc = useQueryClient();
   // two picks a moment apart commit in the order they were made; the
@@ -3531,7 +3385,7 @@ function HomePageCard() {
   );
   return (
     <Card>
-      <H>Home page</H>
+      <H>Opens on</H>
       {row("This app opens on", MOBILE_HOMES,
            q.data.home_mobile || "index", "home_mobile")}
       {row("Web app opens on", webHomes, q.data.home_web || "/",
@@ -3546,7 +3400,7 @@ function HomePageCard() {
 /** A credential rotation paused the household's own outbound settings —
  *  the relay, extra recipients, the AI endpoint — until the owner says
  *  they are theirs (mirrors the web banner). */
-function OutboundPausedBanner() {
+export function OutboundPausedBanner() {
   const { client } = useSession();
   const qc = useQueryClient();
   // only the owner may resume, and not on the shared demonstration login;

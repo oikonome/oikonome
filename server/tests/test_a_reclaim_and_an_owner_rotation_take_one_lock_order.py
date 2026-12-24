@@ -65,6 +65,7 @@ class ReclaimMeetsARotationTests(unittest.TestCase):
     def setUp(self):
         patches = [
             mock.patch.dict(os.environ, {"OIKONOME_HOSTED": "1",
+                                         "OIKONOME_HOSTED_BILLING": "none",
                                          "OIKONOME_OPEN_SIGNUP": "1"}),
             mock.patch.object(self.appmod, "DEV_MODE", False),
             mock.patch.object(self.appmod, "_deliver_verification"),

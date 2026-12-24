@@ -44,7 +44,8 @@ export function markAttempt(e: unknown, started: number): unknown {
  *  the one place the phone puts a limit on a read (specs/screen-states.md,
  *  "A read that never answers"): a GET with no answer in READ_LIMIT_MS
  *  fails as a request with no answer does, and so marks the phone
- *  offline like one. A write is never timed (fetchRead says why). The
+ *  offline like one. A write is never timed (fetchRead says why),
+ *  a receipt's upload apart (fetchUpload). The
  *  caller hands the response to readFinished once its body is read. */
 export async function fetchStamped(input: string, init?: RequestInit,
                                    fetchFn: typeof fetch = fetch)
@@ -53,6 +54,30 @@ export async function fetchStamped(input: string, init?: RequestInit,
   try {
     return await fetchRead((signal) => fetchFn(input, { ...init, signal }),
                            init?.method, init?.signal);
+  } catch (e) {
+    throw markAttempt(e, started);
+  }
+}
+
+/** How long an upload of one receipt or check may take. The largest the
+ *  server takes, 5 MB, needs about nine minutes at 10 KB/s, and the server
+ *  may hold a photo a while behind another change, so this is long: it ends
+ *  a send that will never finish, not a slow one. */
+export const UPLOAD_LIMIT_MS = 10 * 60_000;
+
+/** A receipt upload under UPLOAD_LIMIT_MS. The platforms' own fetch sets no
+ *  limit on Android, where a dead connection would leave "Uploading…" up
+ *  for good. Unlike other writes it may be cut off, because the server
+ *  stores the same file sent again once. It fails like a read that got no
+ *  answer (fetchRead), so the photo is kept and offered again. */
+export async function fetchUpload(input: string, init: RequestInit,
+                                  ms = UPLOAD_LIMIT_MS,
+                                  fetchFn: typeof fetch = fetch)
+    : Promise<Response> {
+  const started = attemptStarted();
+  try {
+    return await fetchRead((signal) => fetchFn(input, { ...init, signal }),
+                           "GET", init.signal, ms);
   } catch (e) {
     throw markAttempt(e, started);
   }

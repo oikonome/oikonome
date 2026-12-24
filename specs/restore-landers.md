@@ -27,8 +27,10 @@ restore's behaviour.
    `rekey_numbered_accounts`, `key_file_import_ids`,
    `account_sources.backfill`, `cut_detected_keys`, `cut_stored_names`.
 5. **`after_commit(conn, ctx, out)`**: the AI-route notice, the merge onto
-   live accounts, the recipient invites (admin connection), the merchant
-   resolve — each its own transaction, a failure costing only itself.
+   live accounts, the recipient invites (admin connection), the payee
+   answers applied to their rows (`payee_check.apply`,
+   specs/payee-answers.md), then the merchant resolve — each its own
+   transaction, a failure costing only itself.
 
 ## The lander
 
@@ -45,6 +47,7 @@ class Lander:
     remap, pre, parents, parents_last, queried
     spellings, batch, sequential, allocates_ids
     source, plan, locks, landed, write, after_land
+    set_of, kept                      # "A parent already here", below
     reads, writes                     # Ctx fields, checked against ORDER
 ```
 
@@ -66,6 +69,76 @@ class Lander:
 - `Group(why)` — rows travel as one group per identity (a charge's split),
   written whole by the lander's `write`.
 
+A held row is not rewritten, with one exception: an account or a charge
+already here takes the archive's business, and a charge whose it is, where
+it has none of its own, so the household's books come back over statements
+imported again first. The summary says how many did.
+
+## A parent already here
+
+Most archived rows hang on another: a note on a charge, a line on a
+receipt, a position in an account, a link between a charge and a deposit.
+A held row is recognised by its identity, but a parent the household went
+on using since the export holds newer children under other identities, and
+the archive's would land beside them. One rule covers every such table:
+
+**Where the household holds the parent, what it holds now wins. The archive
+only adds what cannot contradict it. What is left out is counted `present`
+and told. Where the parent has nothing of that kind now, a child removed on
+purpose and one lost by accident look the same, so it comes back, and the
+summary says so, to be removed again.**
+
+Only something newer can contradict. Rows the archive holds together stood
+together when it was exported, whatever they look like side by side (two
+members of one name, shares past 100, an order on two charges, a mark beside
+a link), so a row here that the archive holds as it is rules out none of the
+archive's others. The exception is a set (the first two rows below): half of
+one reading beside half of another adds up to neither, so what is held stays
+whole, and the summary says so.
+
+A parent this restore wrote itself is never judged (`ctx.was_here`), so a
+restore into an empty household lands exactly what the archive holds.
+
+What contradicts, per table:
+
+| Table | Left out when |
+|---|---|
+| `holdings`, `crypto_holdings` | the account holds any position: they are one set, as its source last sent it (`Lander.set_of`) |
+| `receipt_items` | the receipt holds any line: they are one reading of it (`set_of`) |
+| `reimbursements` | a link the archive does not hold as it is names the charge or the deposit (`ctx.relinked`), and, for a full pair, the links here already repay any of the charge or leave the deposit less than it, past the door's own slack (`_FULL_LINK_SLACK_ABS`); for a partial one, either side has nothing left (`over_cap`; the rest is trimmed, "Payback past a charge") |
+| `reimburse_flags` | a link made since has answered it: nothing is left to come back, what was expected has, or the row is a deposit that is linked |
+| `account_links` | a member is in another link here; or two or more members are here unlinked on the very connections the archive has them on (nothing but Unlink does that). Judged by group, so a link of one is never left |
+| `amazon_matches`, `costco_matches` | the order is on a charge here that the archive does not have it on |
+| `entity_membership` | a member made since has that name (it stands for one archived member), or, with a member made or changed since, the share would take the shares past 100, or past what the archive's came to where that is more. Movements recorded for a member left out name the one of that name here, else none |
+| `manual_categories` | the charge left the ledger here and its live row has a category of its own (a bill's gives way to a person's); or only a reimbursement pair that is left out wrote it |
+
+**A pair takes its categories with it** (`_judge_pairs`). A full pair files
+the charge as TRANSFER_OUT and the deposit as TRANSFER_IN, and those travel
+as pins and as `category_override`, apart from the pair. Left to land
+without it, a deposit's TRANSFER_IN takes it out of income for a charge it
+did not repay. So the pairs are judged once the charges have landed and
+before any category does. An archive without `link_made` is read as
+`classify_link_made_pins` reads one.
+
+**A charge that left the ledger here** (a hold that posted, a re-numbered
+row) hands what the archive hangs on it to the live row it became
+(`_FOLLOWS`, found by `reanchor.find_twin`). Landed on the old row, the
+nightly pass would carry it over later and add an old note to one rewritten
+since. The archive's own row for the live charge comes first, and where that
+is what is here, the old row keeps its own as well. So does a posted row
+retired as the second copy of a live one; a hold a person retired by hand
+waits for the charge that names it. A row that lands on a charge off the
+ledger with no live one to follow is told apart from what was put back,
+since nobody sees it until the charge returns.
+
+The tables not named hold the rule by their identity: one row per parent,
+or per parent and day, month, year or name, and the held one stays
+(liabilities, net worth, budget months, forecast nights, splits, notes,
+business marks and expense lines, payee answers, 1099 marks, W-2 and yearly
+income, bills, people and their rules). Deadlines, trips and movements of a
+business are records of their own, which contradict nothing: they come back
+and are told.
+
 **Per row**, `_prepare` asks in this order: required
 cells (blank → malformed), maps (`remap`), the **pre-query cell check**
 (`_fit_cells`: parent and `queried` cells judged against their columns
@@ -76,7 +149,9 @@ column again (`_fit_row`) as a backstop.
 
 **Hooks**: `source` reads a member whole when a row's fate is decided over
 all of them (bill moves, the equity keep-first order, the rename journal,
-split groups, counted documents) and counts its own refusals; `plan` sets
+split groups, counted documents) and counts its own refusals (it reads
+through `restore._held_rows`, which bounds what the member costs in
+memory); `plan` sets
 up a lander's state where it starts; `locks` are taken first; `landed`
 sees each write's per-row results (one per input row, `_fit_row` refusals
 included; `out.last_misfits` says which were refused); `write` replaces
@@ -200,6 +275,20 @@ migration that adds a table fails here until it does.
 
 - compliance_obligation lands with the door's checks (URL scheme,
   recurrence, fee bounds).
+- An account or charge already here takes the archive's business only when
+  it has none and that business came with this restore. One that was here
+  before (`ctx.entities_here`), open or archived, takes nothing: a row
+  without it was returned to personal, or never given to it, since the
+  backup. A charge whose account was in a business here also stays. The
+  summary counts what stayed. A movement recorded for a charge the archive
+  has in its business and this household does not is left out too
+  (`ctx.apart_links`): without the cost it is capital from nothing. A
+  charge off the ledger takes no answer from
+  an archive, or the nightly re-anchoring would carry it onto the posted
+  charge.
+- A live account that takes a business from the restored copy merged onto
+  it is no longer the pinned primary checking, unless entities are
+  combined.
 - Bounded NUMERIC columns are parsed against their bounds: a value that
   would overflow refuses its row, never the whole restore.
 - liabilities, holdings, crypto_holdings land only for accounts the
@@ -210,6 +299,10 @@ migration that adds a table fails here until it does.
   (`blank_is_any`), so a re-restore appends no duplicate.
 - income_documents builds its identity one way (jsonb and json.dumps
   disagree on NaN), so neither document of a non-finite pair is lost.
+- payee_answers lands one row per charge the archive carries, with the
+  two verdicts and two rules the door writes; any other value refuses its
+  row. The charge's own name cells land with the transaction, and
+  `after_commit` makes rows and answers agree both ways.
 - An unreadable REQUIRED date refuses that row (`malformed`, listed in
   the summary) and the rest lands; an unreadable OPTIONAL date keeps the
   row without it. No table refuses the whole archive over a date.

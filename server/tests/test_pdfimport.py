@@ -2,16 +2,19 @@
 two amount columns, year inference), confidence scoring, extract_text
 errors, and end-to-end import with cross-source dedup."""
 
+import contextvars
 import datetime as dt
 import io
 import resource
+import threading
 import time
 import tracemalloc
+import random
 import unittest
 import zlib
 from unittest import mock
 
-from oikonome.sync import batches, pdf_sandbox, pdfimport
+from oikonome.sync import batches, pdf_sandbox, pdfimport, rowcap
 
 from .util import add_txn, make_db, write_config
 
@@ -285,6 +288,12 @@ def image_stream(width: int, height: int, data: bytes, double=False,
 
 
 # ---- pure parser tests (no DB) ----------------------------------------------
+
+
+
+def _draw_first_page(pdf: bytes) -> bytes:
+    """The rasterizer's door, as a receipt or W-2 PDF goes through it."""
+    return pdf_sandbox.first_page_png(pdf, 1568)
 
 
 class ParseStatementTests(unittest.TestCase):
@@ -603,6 +612,34 @@ def _layout_statement():
     ]])
 
 
+class ParseCostTests(unittest.TestCase):
+    """The parse runs in the shared process, so its cost must stay in line
+    with the text it is given."""
+
+    def test_a_period_line_of_month_names_is_read_in_linear_time(self):
+        import time
+        text = ("period:" + "jan" * 330 + "\n") * 1_000
+        t0 = time.process_time()
+        pdfimport.parse_statement(text)
+        self.assertLess(time.process_time() - t0, 3.0)
+
+    def test_every_spelling_of_a_month_still_dates_a_period(self):
+        for a, b in (("Jun 1, 2026", "Jun. 30, 2026"),
+                     ("September 1, 2026", "Sept 30, 2026")):
+            start, end = pdfimport.parse_statement(
+                f"Statement Period: {a} - {b}\n")["period"]
+            self.assertEqual((start.day, end.day), (1, 30))
+
+    def test_too_many_rows_are_refused_before_their_signs_are_solved(self):
+        with mock.patch.object(rowcap, "MAX_IMPORT_ROWS", 5), \
+                mock.patch.object(pdfimport, "_balance_hints",
+                                  side_effect=AssertionError("solved")), \
+                self.assertRaises(ValueError) as caught:
+            pdfimport.parse_statement(
+                "01/05/2026 EXAMPLE STORE 4.00 96.00\n" * 6)
+        self.assertIn("too many transactions", str(caught.exception))
+
+
 class ColumnLayoutSignTests(unittest.TestCase):
     """The sign of an unsigned line comes from the column it is drawn
     under, before any keyword: the statement itself says so."""
@@ -623,6 +660,486 @@ class ColumnLayoutSignTests(unittest.TestCase):
         # a printed minus still wins over the column
         self.assertEqual(rows["DEPOSIT REVERSAL"]["amount"], 25.00)
         self.assertEqual(r["warnings"], [])
+
+    def _card_statement(self):
+        return make_layout_pdf([[
+            PERIOD,
+            (740, [(36, "Date"), (100, "Description"), (380, "Payments"),
+                   (460, "Charges"), (540, "Balance")]),
+            (720, [(36, "06/03"), (100, "ONLINE PAYMENT THANK YOU"),
+                   (380, "500.00"), (540, "250.00")]),
+            (708, [(36, "06/05"), (100, "BRANCH REMITTANCE"),
+                   (380, "60.00"), (540, "190.00")]),
+            (696, [(36, "06/07"), (100, "EXAMPLE STORE"), (460, "42.00"),
+                   (540, "232.00")]),
+        ]])
+
+    def _signed(self, pdf, kind):
+        text, hints = pdfimport.extract_statement(pdf)
+        return {r["name"]: (r["amount"], r["flow"])
+                for r in pdfimport.parse_statement(
+                    text, kind=kind, hints=hints)["rows"]}
+
+    def test_a_cards_payments_column_is_money_in(self):
+        rows = self._signed(self._card_statement(), "card")
+        self.assertEqual(rows["ONLINE PAYMENT THANK YOU"],
+                         (-500.00, "credit card payment"))
+        self.assertEqual(rows["BRANCH REMITTANCE"], (-60.00, None))
+        self.assertEqual(rows["EXAMPLE STORE"], (42.00, None))
+
+    def test_a_bank_accounts_payments_column_is_money_out(self):
+        pdf = make_layout_pdf([[
+            PERIOD,
+            (740, [(36, "Date"), (100, "Description"), (380, "Payments"),
+                   (460, "Deposits"), (540, "Balance")]),
+            (720, [(36, "06/03"), (100, "CASH BACK REWARD EXAMPLE"),
+                   (380, "50.00")]),
+        ]])
+        self.assertEqual(
+            self._signed(pdf, "bank")["CASH BACK REWARD EXAMPLE"][0], 50.00)
+
+    def test_reimport_corrects_a_card_payment_stored_as_spending(self):
+        conn = make_db()
+        self.addCleanup(conn.close)
+        write_config(conn)
+        pdf = self._card_statement()
+        text, hints = pdfimport.extract_statement(pdf)
+        # the reading that took every Payments column as money out
+        old = [h[0] if isinstance(h, tuple) else h for h in hints]
+        with mock.patch.object(pdfimport, "extract_statement",
+                               return_value=(text, old)):
+            pdfimport.import_pdf(conn, "card", pdf, amount_sign="card")
+        r = pdfimport.import_pdf(conn, "card", pdf, amount_sign="card")
+        self.assertEqual((r["imported"], r["corrected"]), (0, 2))
+        got = {x["name"]: (x["amount"], x["category_detailed"])
+               for x in conn.execute(
+                   "SELECT name, amount, category_detailed FROM transactions"
+                   " WHERE id LIKE 'pdf:%'").fetchall()}
+        self.assertEqual(got, {
+            "ONLINE PAYMENT THANK YOU":
+                (-500.0, "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT"),
+            "BRANCH REMITTANCE": (-60.0, None),
+            "EXAMPLE STORE": (42.0, None)})
+
+    def _phrase_statement(self, received, spent):
+        """A card statement whose column headings are phrases, with every
+        figure under its heading's right end."""
+        def cell(text, right):
+            return (right - 5 * len(text), text)
+        return make_layout_pdf([[
+            PERIOD,
+            (740, [(36, "Date"), (100, "Description"),
+                   cell(received, 420), cell(spent, 520)]),
+            (720, [(36, "06/03"), (100, "ONLINE PAYMENT THANK YOU"),
+                   cell("500.00", 420)]),
+            (708, [(36, "06/05"), (100, "EXAMPLE STORE"),
+                   cell("42.00", 520)]),
+        ]])
+
+    def test_a_card_column_is_as_wide_as_its_heading(self):
+        for received in ("Payments and Credits", "Payments/Credits",
+                         "Payments & Credits", "Payments and Adjustments"):
+            for spent in ("Purchases", "Charges", "Charges/Debits",
+                          "Purchases and Debits"):
+                with self.subTest(received=received, spent=spent):
+                    rows = self._signed(
+                        self._phrase_statement(received, spent), "card")
+                    self.assertEqual(
+                        rows, {"ONLINE PAYMENT THANK YOU":
+                               (-500.00, "credit card payment"),
+                               "EXAMPLE STORE": (42.00, None)})
+
+    def test_a_charge_under_a_long_heading_is_not_the_next_columns(self):
+        header = "Purchases and Cash Advances  Payments and Credits"
+        charge = "06/05 EXAMPLE STORE  42.00"
+        both = "Payments and Purchases     Balance"
+        self.assertEqual(
+            pdfimport._column_hints([header, charge],
+                                    pdfimport._card_columns), [None, "out"])
+        # one column for money each way names no direction
+        self.assertEqual(
+            pdfimport._column_hints([both, "06/05 EXAMPLE  42.00"],
+                                    pdfimport._card_columns), [None, None])
+
+    def test_a_summary_box_is_not_the_transaction_tables_columns(self):
+        """The box at the top of a card statement heads its figures with the
+        same words a two-column table does. The lines of a table with one
+        Amount column take no direction from it."""
+        def line(*cells):
+            out = ""
+            for text, right in cells:
+                out = out.ljust(right - len(text)) + text
+            return out
+        box = (("Previous Balance", 20), ("Payments", 36),
+               ("Purchases", 52), ("New Balance", 70))
+        values = line(("$700.00", 20), ("-$700.00", 36), ("$95.00", 52),
+                      ("$95.00", 70))
+        for right in (36, 52):              # under Payments, under Purchases
+            rows = [line(("06/03 ONLINE PAYMENT", 22), ("700.00", right)),
+                    line(("06/05 EXAMPLE STORE", 21), ("35.00", right))]
+            table = line(("Date  Description", 18), ("Amount", right))
+            for columns in (pdfimport._card_columns,
+                            pdfimport._bank_columns):
+                for lines in ([line(*box), values, table, *rows],
+                              # the box's figures lost, or its table's header
+                              [line(*box), table, *rows],
+                              [line(*box), "", values, *rows]):
+                    with self.subTest(right=right, columns=columns,
+                                      lines=len(lines)):
+                        self.assertEqual(
+                            pdfimport._column_hints(lines, columns),
+                            [None] * len(lines))
+
+    def test_any_table_header_ends_a_wrapped_summary_boxs_columns(self):
+        """A box whose headings run over two lines ("Previous" over
+        "Balance") ends at the table's header whatever that header calls its
+        money, so a payment is not a charge by a total printed above it."""
+        line = self._line
+        box = [line(("Previous", 17), ("-", 33), ("+", 51), ("= New", 70)),
+               line(("Balance", 17), ("Payments", 36), ("Purchases", 54),
+                    ("Balance", 71)),
+               line(("$700.00", 17), ("$700.00", 36), ("95.00", 54),
+                    ("95.00", 71))]
+        paid = "06/03  ONLINE PAYMENT THANK YOU"
+        for table, want in (
+                (line(("Date  Description", 18), ("Payment/Credit", 56),
+                      ("Purchase", 72)), ["in", "out"]),
+                (line(("Date  Description", 18), ("Total", 56)),
+                 [None, None]),
+                (line(("Posting Date  Transaction", 26), ("USD", 56)),
+                 [None, None])):
+            rows = [line((paid, len(paid)), ("323.00", 56)),
+                    line(("06/05  EXAMPLE STORE", 20), ("35.00", 72))]
+            got = pdfimport._column_hints([*box, table, *rows],
+                                          pdfimport._card_columns)
+            self.assertEqual(got[-2:], want, table)
+            self.assertEqual(got[:-2], [None] * 4)
+
+    def test_a_boxs_words_with_no_table_beside_them_start_no_columns(self):
+        """With no header of its own the table takes nothing from the box
+        above it, however the box is worded or wrapped."""
+        line = self._line
+        row = line(("06/03 PAYMENT RECEIVED", 22), ("20.00", 52))
+        for box in (
+                [line(("Payment Information", 19), ("Payments and Credits", 40),
+                      ("Purchases", 54)),
+                 line(("95.00", 19), ("70.00", 40), ("95.00", 54))],
+                [line(("New", 10), ("Payment Due", 26), ("Credit", 40),
+                      ("Available", 54)),
+                 line(("Balance", 10), ("Date", 26), ("Limit", 40),
+                      ("Credit", 54)),
+                 line(("95.00", 10), ("07/24/26", 26), ("5,000.00", 40),
+                      ("4,905.00", 54))],
+                [line(("Total Credits", 20), ("Total Debits", 54)),
+                 line(("Cycle", 6), ("70.00", 20), ("95.00", 54))]):
+            for columns in (pdfimport._card_columns, pdfimport._bank_columns):
+                self.assertEqual(
+                    pdfimport._column_hints([*box, row], columns),
+                    [None] * (len(box) + 1), box)
+
+    def test_money_columns_alone_over_a_transaction_are_a_header(self):
+        line = self._line
+        for columns in (pdfimport._card_columns, pdfimport._bank_columns):
+            self.assertEqual(pdfimport._column_hints(
+                [line(("Debits", 50), ("Credits", 70)), "ACTIVITY",
+                 line(("06/03 EXAMPLE", 13), ("42.00", 70)),
+                 line(("06/04 EXAMPLE", 13), ("42.00", 50))], columns),
+                [None, None, "in", "out"])
+
+    def test_an_amount_where_two_long_headings_touch_is_left_to_its_words(self):
+        """The second heading was pushed right of its own amounts, so a
+        credit stands under the far half of the first."""
+        line = self._line
+        head = line(("Date  Description", 18),
+                    ("Purchases and Cash AdvancesPayments and Credits", 107))
+        rows = [line(("06/03 EXAMPLE STORE", 21), ("35.00", 72)),
+                line(("06/04 ONLINE PAYMENT", 22), ("1,200.00", 84)),
+                line(("06/05 SAMPLE REFUND", 21), ("35.00", 100))]
+        self.assertEqual(
+            pdfimport._column_hints([head, *rows], pdfimport._card_columns),
+            [None, "out", None, "in"])
+
+    def test_a_card_line_read_from_its_words_is_counted_in_a_warning(self):
+        def warned(text, hints=None):
+            return [w for w in pdfimport.parse_statement(
+                text, kind="card", hints=hints)["warnings"]
+                if "read from the wording" in w]
+        bare = ("06/03/2026 EXAMPLE STORE 35.00\n"
+                "06/04/2026 STATEMENT ADJUSTMENT 20.00")
+        # no line marks a credit: said once for the statement
+        self.assertEqual(len(warned(bare)), 1)
+        self.assertIn("marks no payments or refunds", warned(bare)[0])
+        # the columns settle one line and not the other
+        self.assertIn("1 line(s)", warned(bare, ["out", None])[0])
+        self.assertEqual(warned(bare, ["out", "in"]), [])
+        # a statement that marks its credits says a bare figure is a charge
+        self.assertEqual(
+            warned(bare + "\n06/05/2026 ONLINE PAYMENT -50.00"), [])
+
+    def test_a_card_month_of_charges_alone_that_adds_up_is_not_questioned(
+            self):
+        def warned(*lines):
+            r = pdfimport.parse_statement("\n".join(lines), kind="card")
+            return any("wording" in w for w in r["warnings"])
+        shops = ("06/03/2026 EXAMPLE STORE 35.00",
+                 "06/04/2026 SAMPLE FOODS 20.00")
+        self.assertFalse(warned("Purchases 55.00", *shops))
+        self.assertFalse(warned(*shops, "TOTAL NEW CHARGES $55.00"))
+        # no total, or one the charges do not come to
+        self.assertTrue(warned(*shops))
+        self.assertTrue(warned("Purchases 15.00", *shops))
+        self.assertTrue(warned("New Balance 55.00", *shops))
+        # a line that may be a credit, read as one or not
+        for words in ("ONLINE PAYMENT", "STATEMENT ADJUSTMENT"):
+            self.assertTrue(warned("Purchases 65.00", *shops,
+                                   f"06/05/2026 {words} 10.00"), words)
+
+    def test_a_wrapped_header_and_a_bare_balance_keep_the_columns(self):
+        head = "Date  Description      Charges   Payments   Balance"
+        under = " " * head.index("Charges") + "5.00"
+        read = lambda *lines: pdfimport._column_hints(  # noqa: E731
+            list(lines), pdfimport._card_columns)[-1]
+        self.assertEqual(
+            read(head, "                       Amount    Amount", under),
+            "out")
+        self.assertEqual(
+            read(head, "The amount is posted on the date shown", under),
+            "out")
+        opening = " " * head.index("Balance") + "90.00"
+        self.assertEqual(read(head, opening, under), "out")
+
+    @staticmethod
+    def _line(*cells):
+        """One layout line, each (text, right end) cell in its place."""
+        out = ""
+        for text, right in cells:
+            out = out.ljust(right - len(text)) + text
+        return out
+
+    def test_a_cards_limit_is_no_column_of_money_in(self):
+        """An unsigned purchase under "Available Credit" is a purchase."""
+        line = self._line
+        box = line(("New Balance", 14), ("Minimum Payment", 34),
+                   ("Payment Due Date", 54), ("Credit Limit", 70),
+                   ("Available Credit", 90))
+        values = line(("$95.00", 14), ("$25.00", 34), ("07/24/26", 54),
+                      ("$5,000.00", 70), ("$4,905.00", 90))
+        rows = [line(("06/03 EXAMPLE STORE", 21), ("35.00", 90)),
+                line(("06/05 SAMPLE FOODS", 20), ("15.00", 90))]
+        for table in ([line(("Date  Description", 18), ("Amount", 90))],
+                      [line(("Posted  Merchant", 18), ("Amount", 90))], []):
+            for columns in (pdfimport._card_columns, pdfimport._bank_columns):
+                lines = [box, values, *table, *rows]
+                self.assertEqual(pdfimport._column_hints(lines, columns),
+                                 [None] * len(lines))
+        # nor beside a real money column
+        for words in ("Credit Limit", "Available Credit", "Credit Line",
+                      "Credit Available"):
+            got = pdfimport._column_hints(
+                [line(("Balance", 20), (words, 50)), line(("35.00", 50))],
+                pdfimport._card_columns)
+            self.assertEqual(got, [None, None], words)
+
+    def test_an_overdrawn_balance_keeps_its_own_minus(self):
+        """"500.00 -120.00" is a deposit and the balance below zero after
+        it. The minus is not the deposit's."""
+        def amounts(text, kind="bank", hints=None):
+            return [r["amount"] for r in pdfimport.parse_statement(
+                text, kind=kind, hints=hints)["rows"]]
+        for balance in ("-120.00", "-$120.00", "$-120.00", "120.00-",
+                        "(120.00)", "-$1,120.00"):
+            line = f"01/05/2026 EXAMPLE PAYROLL 500.00 {balance}"
+            for kind in ("bank", "investment"):
+                with self.subTest(balance=balance, kind=kind):
+                    self.assertEqual(amounts(line, kind, ["in"]), [-500.0])
+                    self.assertEqual(amounts(line, kind, ["out"]), [500.0])
+        # the balance itself is read below zero, so it proves the signs
+        self.assertEqual(amounts(
+            "Beginning balance -620.00\n"
+            "01/05/2026 EXAMPLE ONE 500.00 -120.00\n"
+            "01/06/2026 EXAMPLE TWO 30.00 -150.00\n"
+            "01/09/2026 EXAMPLE ONE 500.00 350.00"),
+            [-500.0, 30.0, -500.0])
+        # a minus that is the amount's own stays with it
+        for printed in ("500.00-", "500.00 -", "-500.00", "500.00- 120.00",
+                        "500.00 - 120.00", "500.00- -120.00",
+                        "-500.00 -120.00", "(500.00) -120.00"):
+            self.assertEqual(
+                amounts(f"01/05/2026 EXAMPLE PAYROLL {printed}"), [500.0],
+                printed)
+        # nor is the billed amount beside a foreign one a balance
+        self.assertEqual(amounts(
+            "01/05/2026 EXAMPLE STORE 40.00 -44.00\n"
+            "01/06/2026 DEPOSIT CORRECTION 20.00 -22.00\n"
+            "01/09/2026 EXAMPLE PAYROLL 60.00 66.00"), [40.0, 20.0, -60.0])
+        # and a card's foreign credit is still one by the amount billed
+        self.assertEqual(amounts("01/05/2026 EXAMPLE STORE 20.00 -22.00",
+                                 "card"), [-20.0])
+
+    def test_reimport_moves_a_deposit_stored_by_the_balances_minus(self):
+        pdf = make_layout_pdf([[
+            PERIOD,
+            (700, [(36, "06/03 EXAMPLE PAYROLL 500.00 -120.00")]),
+            (688, [(36, "06/04 EXAMPLE STORE 30.00 -150.00")])]])
+        conn = make_db()
+        self.addCleanup(conn.close)
+        write_config(conn)
+        text, _ = pdfimport.extract_statement(pdf)
+        rows = pdfimport.parse_statement(text)["rows"]
+        self.assertEqual([r["prior_amounts"] for r in rows],
+                         [[500.0] * 4 + [-500.0], [30.0] * 5])
+        real = pdfimport.parse_statement
+
+        def before(*a, **k):
+            got = real(*a, **k)
+            for r in got["rows"]:
+                r["amount"] = r["prior_amounts"][0]
+            return got
+
+        def stored():
+            return sorted(r["amount"] for r in conn.execute(
+                "SELECT amount FROM transactions WHERE id LIKE 'pdf:%'"
+                " AND removed=0").fetchall())
+        with mock.patch.object(pdfimport, "parse_statement", before):
+            pdfimport.import_pdf(conn, "chk", pdf)
+        self.assertEqual(stored(), [30.0, 500.0])
+        for _ in range(2):
+            pdfimport.import_pdf(conn, "chk", pdf)
+            self.assertEqual(stored(), [-500.0, 30.0])
+
+    def test_headings_that_touch_are_still_two_headings(self):
+        line = self._line
+        for first in ("ForeignPurchases", "Foreign Purchases"):
+            lines = [line((first, 77), ("Payments and Credits", 103)),
+                     line(("Posted  Description", 20), ("Amount(USD)", 77),
+                          ("(USD)", 103)),
+                     line(("06/03 RETURN EXAMPLE", 20), ("20.00", 103)),
+                     line(("06/04 SAMPLE FOODS", 18), ("13.37", 77))]
+            self.assertEqual(
+                pdfimport._column_hints(lines, pdfimport._card_columns),
+                [None, None, "in", "out"], first)
+        # an amount where the two touch may be either's
+        self.assertEqual(pdfimport._column_hints(
+            ["Payments and AdjustmentsPurchases and Debits",
+             line(("06/03 EXAMPLE", 13), ("42.00", 28)),
+             line(("06/03 EXAMPLE", 13), ("42.00", 44))],
+            pdfimport._card_columns), [None, None, "out"])
+
+    def test_a_box_with_a_date_or_one_balance_is_still_a_box(self):
+        line = self._line
+        rows = [line(("06/03 EXAMPLE STORE", 21), ("35.00", 36))]
+        for box, values in (
+                (line(("Previous Balance", 20), ("Payments", 36),
+                      ("Purchases", 52), ("New Balance", 70)),
+                 line(("$70.00", 20), ("$70.00", 36), ("$95.00", 52),
+                      ("$95.00", 70), ("07/24/26", 84))),
+                (line(("Payments", 36), ("Purchases", 52),
+                      ("New Balance", 70)),
+                 line(("$70.00", 36), ("$95.00", 52), ("$95.00", 70)))):
+            lines = [box, values, *rows]
+            self.assertEqual(
+                pdfimport._column_hints(lines, pdfimport._card_columns),
+                [None] * 3)
+
+    def test_two_column_tables_of_every_header_shape_keep_their_columns(self):
+        """A wrapped header, a banner over the columns, column totals or an
+        opening balance under them, a summary box above: the figures are
+        still read by the column they stand under."""
+        line = self._line
+        rng = random.Random(20)
+        label = ("Date  Description", 20)
+        for n in range(600):
+            out, into = rng.choice((("Withdrawals", "Deposits"),
+                                    ("Debits", "Credits"),
+                                    ("Money Out", "Money In")))
+            a, b = rng.randrange(60, 70), rng.randrange(84, 96)
+            tail = [("Balance", 115)] if rng.random() < .5 else []
+            head = rng.choice((
+                [line(label, (out, a), (into, b), *tail)],
+                [line(("Foreign", 40), (out, a), (into, b), *tail),
+                 line(label, ("Amount", 40), ("(USD)", a), ("(USD)", b))],
+                [line((out, a), (into, b), *tail),
+                 line(label, ("Amount", a), ("Amount", b))],
+                [line((out, a), (into, b), *tail),
+                 line(label, ("Amount", (a + b) // 2))],
+                [line(label, ("Transaction Amount", (a + b) // 2)),
+                 line((out, a), (into, b), *tail)],
+                [line((out, a), (into, b), *tail), line(label)]))
+            under = rng.choice((
+                [], [line(("555.55", a), ("333.33", b))],
+                [line(("Totals", 14), ("555.55", a), ("333.33", b))],
+                [line(("Opening balance", 24), ("90.00", 115))]
+                if tail else []))
+            box = rng.choice(([], [
+                line(("Previous Balance", 20), ("Payments", 40),
+                     ("Purchases", 60), ("New Balance", 80)),
+                line(("70.00", 20), ("70.00", 40), ("95.00", 60),
+                     ("95.00", 80))]))
+            rows, want = [], []
+            for _ in range(4):
+                side = rng.random() < .5
+                rows.append(line(("06/05 EXAMPLE", 14),
+                                 ("42.00", a if side else b)))
+                want.append("out" if side else "in")
+            for columns in (pdfimport._bank_columns,
+                            pdfimport._card_columns):
+                with self.subTest(n=n, columns=columns.__name__):
+                    self.assertEqual(pdfimport._column_hints(
+                        box + head + under + rows, columns)[-4:], want)
+
+    def test_reimport_moves_a_pair_an_earlier_reading_took_as_credits(self):
+        """A charge and a credit of one amount on one day, both stored as
+        money in by a summary box's column, are two rows after the statement
+        is imported again, not three."""
+        def cell(text, right):
+            return (right - 5 * len(text), text)
+        pdf = make_layout_pdf([[
+            PERIOD,
+            (740, [cell("Previous Balance", 120), cell("Payments", 420),
+                   cell("New Balance", 540)]),
+            (728, [cell("$70.00", 120), cell("$70.00", 420),
+                   cell("$95.00", 540)]),
+            (700, [(36, "Date"), (100, "Description"),
+                   cell("Amount", 420)]),
+            (688, [(36, "06/03"), (100, "EXAMPLE STORE"),
+                   cell("42.00", 420)]),
+            (676, [(36, "06/03"), (100, "EXAMPLE STORE"),
+                   cell("42.00 CR", 420)])]])
+        conn = make_db()
+        self.addCleanup(conn.close)
+        write_config(conn)
+        text, hints = pdfimport.extract_statement(pdf)
+        self.assertTrue(any(isinstance(h, tuple) for h in hints))
+        old = [(h[2], h[3]) * 2 if isinstance(h, tuple) else h for h in hints]
+        amounts = lambda: sorted(r["amount"] for r in conn.execute(  # noqa: E731
+            "SELECT amount FROM transactions WHERE id LIKE 'pdf:%'"
+            " AND removed=0").fetchall())
+        with mock.patch.object(pdfimport, "extract_statement",
+                               return_value=(text, old)):
+            pdfimport.import_pdf(conn, "card", pdf, amount_sign="card")
+        self.assertEqual(amounts(), [-42.0, -42.0])
+        for _ in range(2):
+            pdfimport.import_pdf(conn, "card", pdf, amount_sign="card")
+            self.assertEqual(amounts(), [-42.0, 42.0])
+
+    def test_reimport_leaves_a_payment_under_a_phrase_heading_alone(self):
+        conn = make_db()
+        self.addCleanup(conn.close)
+        write_config(conn)
+        pdf = self._phrase_statement("Payments and Credits", "Purchases")
+        text, hints = pdfimport.extract_statement(pdf)
+        old = [h[0] if isinstance(h, tuple) else h for h in hints]
+        with mock.patch.object(pdfimport, "extract_statement",
+                               return_value=(text, old)):
+            pdfimport.import_pdf(conn, "card", pdf, amount_sign="card")
+        read = ("SELECT id, name, amount, category_detailed FROM transactions"
+                " WHERE id LIKE 'pdf:%' ORDER BY id")
+        stored = [dict(r) for r in conn.execute(read).fetchall()]
+        self.assertIn(-500.0, [r["amount"] for r in stored])
+        r = pdfimport.import_pdf(conn, "card", pdf, amount_sign="card")
+        self.assertEqual((r["imported"], r["corrected"]), (0, 0))
+        self.assertEqual([dict(r) for r in conn.execute(read).fetchall()],
+                         stored)
 
     def test_a_page_without_its_own_header_gets_no_hints(self):
         """The layout rendering scales each page on its own, so page 1's
@@ -861,26 +1378,182 @@ class ExpansionLimitTests(unittest.TestCase):
         r = pdfimport.parse_statement(text, kind="bank")
         self.assertEqual(len(r["rows"]), 5)
 
-    def test_pypdf_decoders_are_capped_at_import(self):
-        import pypdf.filters
-        self.assertLessEqual(pypdf.filters.ZLIB_MAX_OUTPUT_LENGTH,
-                             pdfimport.STREAM_LIMIT)
-        self.assertLessEqual(pypdf.filters.MAX_DECLARED_STREAM_LENGTH,
-                             pdfimport.STREAM_LIMIT)
-
     def test_every_decoder_limit_exists_and_is_lowered(self):
-        import pypdf.filters
-        for name in pdfimport.DECODER_LIMITS:
-            with self.subTest(name=name):
-                self.assertTrue(hasattr(pypdf.filters, name))
-                self.assertLessEqual(getattr(pypdf.filters, name),
-                                     pdfimport.STREAM_LIMIT)
+        from pypdf import get_configuration
+        with pdf_sandbox._capped_decoders():
+            for name in pdfimport.DECODER_LIMITS:
+                with self.subTest(name=name):
+                    self.assertLessEqual(getattr(get_configuration(), name),
+                                         pdfimport.STREAM_LIMIT)
 
-    def test_declared_pypdf_floor_has_the_limits_the_importer_sets(self):
-        # pdfimport imports LimitReachedError and lowers the decoder
-        # limits above; both first ship together in pypdf 6.11, so a lower
-        # declared floor lets an install keep a pypdf the server cannot
-        # import (or one that leaves decoders uncapped).
+    def test_decoders_are_capped_in_every_thread(self):
+        # pypdf's configuration belongs to the thread (or task) that set
+        # it. A request is served by a thread that never imported this
+        # module, so caps set once at import would not hold there: both
+        # entry points must apply them on whatever thread runs them.
+        from pypdf import get_configuration
+        pdf = make_pdf(CHECKING_TEXT)
+        real, seen = pdf_sandbox.PdfReader, []
+
+        def reader(*a, **kw):
+            cfg = get_configuration()
+            seen.append([getattr(cfg, n) for n in pdfimport.DECODER_LIMITS])
+            return real(*a, **kw)
+
+        def work():
+            _draw_first_page(pdf)
+            pdfimport.extract_text(pdf)
+        with mock.patch.object(pdf_sandbox, "IN_PROCESS", True), \
+                mock.patch.object(pdf_sandbox, "PdfReader", reader):
+            # an empty context is what a new server thread starts with
+            thread = threading.Thread(
+                target=lambda: contextvars.Context().run(work))
+            thread.start()
+            thread.join()
+        self.assertEqual(len(seen), 2)
+        for limits in seen:
+            self.assertLessEqual(max(limits), pdfimport.STREAM_LIMIT)
+
+    @staticmethod
+    def _in_fresh_thread(fn):
+        """`fn()` on a new thread holding an empty context, as a request
+        thread does; its result, or the exception it raised."""
+        out = []
+
+        def work():
+            try:
+                out.append(contextvars.Context().run(fn))
+            except Exception as e:                        # noqa: BLE001
+                out.append(e)
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join()
+        return out[0]
+
+    def test_each_decoder_stops_at_the_limit_through_both_doors(self):
+        """One stream per filter, as a font's character map: 3.9 MB decoded
+        is accepted and 4.1 MB refused, so it is STREAM_LIMIT that decides
+        and no other budget (a page may hold 24 MB of font data). Asked from
+        a fresh thread, through the rasterizer's child and the extraction
+        one."""
+        from pypdf._codecs._codecs import LzwCodec
+
+        def runs(n):
+            return b"\x81\x00" * (n // 128) + b"\x80"
+        encoders = {
+            b"FlateDecode": lambda n: zlib.compress(b"\0" * n),
+            b"LZWDecode": lambda n: LzwCodec().encode(b"\0" * n),
+            b"RunLengthDecode": runs,
+            b"ASCII85Decode": lambda n: b"z" * (n // 4) + b"~>",
+            None: lambda n: b"\0" * n,          # the declared /Length
+        }
+        fonts = (b"/F1 4 0 R /F2 << /Type /Font /Subtype /Type1 "
+                 b"/BaseFont /Helvetica /ToUnicode 6 0 R >>")
+        self.assertFalse(pdf_sandbox.IN_PROCESS)
+        for name, encode in encoders.items():
+            for size, fits in ((3_900_000, True), (4_100_000, False)):
+                data = encode(size)
+                pdf = page_pdf(fonts=fonts, objs=(
+                    b"<< /Length %d %s>>\nstream\n%s\nendstream" % (
+                        len(data),
+                        b"/Filter /%s " % name if name else b"", data),))
+                for door in (_draw_first_page,
+                             pdfimport.extract_text):
+                    with self.subTest(filter=name, size=size,
+                                      door=door.__name__):
+                        got = self._in_fresh_thread(lambda: door(pdf))
+                        if fits:
+                            self.assertNotIsInstance(got, Exception)
+                        else:
+                            self.assertIsInstance(got, ValueError)
+                            self.assertIn("size limit", str(got))
+
+    def test_brotli_stops_at_the_limit_where_its_library_is_installed(self):
+        """pypdf decodes this filter only when the optional library is
+        there, which is an install's own choice; a stand-in answers for it,
+        honouring the output limit pypdf hands it as the real one does."""
+        import types
+
+        class Decompressor:
+            def process(self, data, output_buffer_limit):
+                return b"\0" * min(int(data), output_buffer_limit + 1)
+        library = types.SimpleNamespace(Decompressor=Decompressor,
+                                        error=RuntimeError)
+        fonts = (b"/F1 4 0 R /F2 << /Type /Font /Subtype /Type1 "
+                 b"/BaseFont /Helvetica /ToUnicode 6 0 R >>")
+        with mock.patch.dict("sys.modules", brotli=library), \
+                mock.patch("pypdf.filters.BrotliDecode"
+                           "._check_brotli_available"), \
+                mock.patch.object(pdf_sandbox, "IN_PROCESS", True):
+            for size, fits in ((3_900_000, True), (4_100_000, False)):
+                pdf = page_pdf(fonts=fonts, objs=(
+                    b"<< /Length 7 /Filter /BrotliDecode >>\nstream\n%d\n"
+                    b"endstream" % size,))
+                for door in (_draw_first_page,
+                             pdfimport.extract_text):
+                    with self.subTest(size=size, door=door.__name__):
+                        got = self._in_fresh_thread(lambda: door(pdf))
+                        if fits:
+                            self.assertNotIsInstance(got, Exception)
+                        else:
+                            self.assertIsInstance(got, ValueError)
+                            self.assertIn("size limit", str(got))
+
+    def test_an_inline_image_past_the_buffer_limit_is_refused(self):
+        def pdf(side):
+            return page_pdf(content=(
+                b"BT /F1 12 Tf 20 700 Td (Total 12.00) Tj ET\n"
+                b"BI /W %d /H %d /BPC 8 /CS /G ID abc EI\n" % (side, side)))
+        self.assertIn("Total 12.00", self._in_fresh_thread(
+            lambda: pdfimport.extract_text(pdf(1_990))))
+        got = self._in_fresh_thread(lambda: pdfimport.extract_text(pdf(2_010)))
+        self.assertIsInstance(got, ValueError)
+        self.assertIn("size limit", str(got))
+
+    def test_limits_no_door_reaches_first_still_hold_under_the_caps(self):
+        """A page's joined content and a JBIG2 image meet a tighter budget,
+        or no decoder, before these two; they are lowered all the same."""
+        import os
+        import tempfile
+
+        from pypdf import apply_configuration
+        from pypdf.errors import LimitReachedError
+        from pypdf.filters import JBIG2Decode
+        from pypdf.generic import (ArrayObject, ContentStream,
+                                   DecodedStreamObject)
+
+        def joined(each):
+            part = DecodedStreamObject()
+            part.set_data(b" " * each)
+            with pdf_sandbox._capped_decoders():
+                return ContentStream(ArrayObject([part, part]), None)
+        self.assertNotIsInstance(
+            self._in_fresh_thread(lambda: joined(1_950_000)), Exception)
+        self.assertIsInstance(
+            self._in_fresh_thread(lambda: joined(2_050_000)),
+            LimitReachedError)
+
+        # pypdf hands the JBIG2 limit to an external tool; a stand-in
+        # records the arguments it was called with
+        with tempfile.TemporaryDirectory() as tmp:
+            tool, log = os.path.join(tmp, "tool"), os.path.join(tmp, "log")
+            with open(tool, "w") as f:
+                f.write(f'#!/bin/sh\necho "$@" >> {log}\n'
+                        'echo "jbig2dec 0.20"\n')
+            os.chmod(tool, 0o700)
+
+            def decode():
+                with apply_configuration(jbig2dec_binary=tool), \
+                        pdf_sandbox._capped_decoders():
+                    return JBIG2Decode.decode(b"x")
+            self._in_fresh_thread(decode)
+            with open(log) as f:
+                self.assertIn(f"-M {pdfimport.STREAM_LIMIT}", f.read())
+
+    def test_declared_pypdf_range_has_the_limits_the_importer_sets(self):
+        # The floor is the first release that measures a font's character
+        # map before splitting it; a lower one lets an install keep a
+        # pypdf that a crafted map can drive to any amount of memory.
         import pathlib
         import re as re_
         pyproject = (pathlib.Path(__file__).resolve().parents[1]
@@ -888,11 +1561,11 @@ class ExpansionLimitTests(unittest.TestCase):
         m = re_.search(r'"pypdf>=([0-9.]+),<([0-9]+)"', pyproject)
         self.assertIsNotNone(m)
         floor = tuple(int(x) for x in m.group(1).split("."))
-        self.assertGreaterEqual(floor + (0,) * (3 - len(floor)), (6, 11, 0))
-        # and a ceiling: a later major line renamed a limit the sandbox
-        # lowers at import (reading the old name raises), so an image built
-        # the day it was released could read no PDF at all. The ceiling
-        # moves only together with the names in pdf_sandbox.DECODER_LIMITS.
+        self.assertGreaterEqual(floor + (0,) * (3 - len(floor)), (7, 2, 0))
+        # and a ceiling: a later major line may rename a limit the sandbox
+        # lowers (reading the old name raises), so an image built the day
+        # it was released could read no PDF at all. The ceiling moves only
+        # together with the names in pdf_sandbox.DECODER_LIMITS.
         import pypdf
         self.assertLess(int(pypdf.__version__.split(".")[0]), int(m.group(2)))
 
@@ -930,7 +1603,7 @@ class PageBudgetTests(unittest.TestCase):
     def test_measuring_many_inflating_forms_holds_one_at_a_time(self):
         pdf = many_inflating_forms_pdf(200)
         self.assertLess(len(pdf), 100_000)
-        for fn in (pdfimport.extract_text, pdfimport.first_page_within_budget):
+        for fn in (pdfimport.extract_text, _draw_first_page):
             with self.subTest(fn=fn.__name__):
                 self._refused_within(fn, pdf)
 
@@ -1000,21 +1673,21 @@ class PageBudgetTests(unittest.TestCase):
         pdf = image_page_pdf(30_000, 30_000, image_stream(
             30_000, 30_000, b"\x80" * 3))
         self.assertLess(len(pdf), 2_000)
-        self._refused_within(pdfimport.first_page_within_budget, pdf)
+        self._refused_within(_draw_first_page, pdf)
         # text extraction never decodes an image, so it reads the page
         self.assertIn("Total 12.00", pdfimport.extract_text(pdf))
 
     def test_image_data_inflating_past_its_dimensions_is_refused(self):
         pdf = image_page_pdf(10, 10, image_stream(
             10, 10, b"\0" * 3_900_000, double=True))
-        self._refused_within(pdfimport.first_page_within_budget, pdf)
+        self._refused_within(_draw_first_page, pdf)
 
     def test_a_large_honest_scan_is_not_refused(self):
         # 2500x1500 RGB inflates past the per-stream decoder cap, but a
         # single filter is decoded row by row into the declared image
         w, h = 2_500, 1_500
         pdf = image_page_pdf(w, h, image_stream(w, h, b"\xf0" * (w * h * 3)))
-        pdfimport.first_page_within_budget(pdf)
+        _draw_first_page(pdf)
 
     def test_every_stream_the_rasterizer_draws_counts(self):
         big = 2_000_000          # over the content budget, under the cap
@@ -1061,7 +1734,7 @@ class PageBudgetTests(unittest.TestCase):
         for name, parts in placements.items():
             with self.subTest(placement=name):
                 pdf = page_pdf(**parts)
-                self._refused_within(pdfimport.first_page_within_budget, pdf)
+                self._refused_within(_draw_first_page, pdf)
                 # none of these is parsed by text extraction
                 self.assertIn("Total 12.00", pdfimport.extract_text(pdf))
 
@@ -1339,6 +2012,28 @@ class RunningBalanceSignTests(unittest.TestCase):
         self.assertEqual(rows, [("CORNER MARKET", 60.00)])
         self.assertTrue(any("running balance and the column disagreed" in w
                             for w in r["warnings"]), r["warnings"])
+
+    def test_columns_the_balance_contradicts_settle_no_other_line(self):
+        """The first line has no balance before it to prove its sign. When a
+        later one shows the columns are not where they seemed, the first is
+        read from its heading or its words, and counted in the warning."""
+        text = ("06/03/2026 POS PURCHASE EXAMPLE FUEL 140.00 -417.00\n"
+                "06/04/2026 POS PURCHASE EXAMPLE FUEL 20.00 -437.00\n"
+                "06/05/2026 EXAMPLE PAYROLL 500.00 63.00")
+        hints = ["in", "in", "in"]
+        got = pdfimport.parse_statement(text, hints=hints)
+        self.assertEqual([r["amount"] for r in got["rows"]],
+                         [140.0, 20.0, -500.0])
+        self.assertTrue(any("disagreed" in w for w in got["warnings"]))
+        self.assertTrue(any(w.startswith("1 line(s) printed no sign")
+                            for w in got["warnings"]))
+        under = pdfimport.parse_statement(
+            "Withdrawals\n" + text.replace("POS PURCHASE", "DEPOSIT"),
+            hints=[None, *hints])
+        self.assertEqual(under["rows"][0]["amount"], 140.0)
+        # columns nothing contradicts still settle the first line
+        self.assertEqual(pdfimport.parse_statement(
+            text, hints=["in", "out", "in"])["rows"][0]["amount"], -140.0)
 
     def test_a_line_on_a_page_the_layout_budget_skipped_takes_the_balance(self):
         text = ("Statement Period: 09/01/2026 - 09/30/2026\n"

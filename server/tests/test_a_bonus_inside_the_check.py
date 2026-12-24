@@ -300,6 +300,21 @@ class NeverABonus(_Base):
         self.assertIsNone(self.rule())
         self.assertEqual(self.walked(), [])
 
+    def test_a_varying_check_with_three_strong_months_is_never_a_bonus(
+            self):
+        # a monthly check that moves with the month (commission, hours):
+        # its ordinary months alone spread a tenth and more around their
+        # middle, and three of its strong months fall a quarter apart.
+        # A check that varies this much has no size of its own for a
+        # bonus to sit on top of
+        days = _months(28)
+        q = _quarters(days, last=3)
+        swing = [3300.0, 3600.0, 2950.0, 3500.0, 3050.0, 3550.0]
+        self.monthly(28, amount=lambda d: 4900.0 if d in q
+                     else swing[days.index(d) % len(swing)])
+        self.assertIsNone(self.rule())
+        self.assertEqual(self.walked(), [])
+
     def test_quarter_end_overtime_is_never_a_bonus(self):
         # weekly hours, and weeks of overtime around every quarter-end
         d = D(2025, 6, 6)
@@ -319,6 +334,34 @@ class NeverABonus(_Base):
                  last_seen=d - dt.timedelta(days=7))
         self.assertIsNone(self.rule())
         self.assertEqual(self.walked(), [])
+
+
+class TheNextCheckOfAVaryingSeries(_Base):
+    def test_a_strong_latest_check_still_sizes_the_next_at_the_ordinary(
+            self):
+        # a biweekly check that moves with the hours, its latest a strong
+        # one: the check still due this month is expected at the ordinary
+        # size, never at the strong one, even though a check that varies
+        # this much carries no bonus a quarter could repeat
+        swing = [1700.0, 2000.0, 2300.0]
+        d = D(2026, 7, 10)
+        days = []
+        while d > D(2025, 7, 1):
+            days.append(d)
+            d -= dt.timedelta(days=14)
+        days.reverse()
+        # ... 1700, 2000, 2300, then the strong 3500
+        first = len(days) - 4
+        for k, day in enumerate(days[:-1]):
+            _dep(self.conn, day, swing[(k - first) % 3])
+        _dep(self.conn, days[-1], 3500.0)
+        add_bill(self.conn, PAYER, 2000.0, frequency="WEEKLY", interval=2,
+                 next_due=D(2026, 7, 24), income=True, last_seen=days[-1])
+        self.assertAlmostEqual(budget.expected_income_remaining(
+            self.conn, budget.load_config(self.conn), TODAY), 2000.0,
+            places=2)
+        # and the check itself is still never a bonus to walk
+        self.assertIsNone(self.rule())
 
 
 if __name__ == "__main__":

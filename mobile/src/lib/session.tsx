@@ -11,17 +11,21 @@
 // the enclave and reading it IS the prompt; elsewhere the device
 // credential check stands in front of a plain read.
 import * as LocalAuthentication from "expo-local-authentication";
-import { router } from "expo-router";
 import { ext } from "../ext";
 import { createContext, useCallback, useContext, useEffect, useMemo,
          useRef, useState } from "react";
 import { Alert, AppState, Platform, TurboModuleRegistry,
          type TurboModule } from "react-native";
 
-import { Client, makeClient, PINNED_SERVER_URL, revokeDeviceToken,
+import { Client, forgetHandOffs, makeClient, PINNED_SERVER_URL, revokeDeviceToken,
          SHARE_GRACE_S, sweepDownloads } from "./api";
+import { setInFront, setUnlocked } from "./lock-gate";
 import { lockQueryCache, unlockQueryCache, wipeQueryCache, warmQueryStore } from "./query";
+import { resetPendingLinks } from "./plaid";
 import { queueUnrevoked } from "./pure";
+import { clearUnsent } from "./unsent";
+import { setThemeOwnChoice, setThemePendingPick } from "./theme";
+import { forgetWaitingThemeSave } from "./theme-save";
 import { canBindTokenToBiometrics, clearCredentials, loadCredentialShape,
          loadGateOff, loadCaptureAllowed, saveCaptureAllowed, readBioToken, readPlainToken, saveGateOff,
          saveServerUrl, saveToken, TokenMode, loadUnrevoked,
@@ -78,8 +82,22 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   // the token is gone from the enclave (revoked elsewhere and cleared,
   // or invalidated by a biometric enrollment change): back to login
   const credentialsLost = useCallback(async () => {
+    // the bank links this person was waiting on are not the next one's
+    resetPendingLinks();
+    // nor is a row or a bill fit on its way to a screen
+    forgetHandOffs();
+    // before the credentials go, so an app closed part-way through a
+    // sign-out cannot offer this person's unsent photo to the next one:
+    // without its note the launch sweep deletes it
+    await clearUnsent();
     await clearCredentials();
     await wipeQueryCache();
+    // a theme someone picked for this phone was theirs: the next person
+    // to sign in follows their household until they pick
+    setThemeOwnChoice(false);
+    setThemePendingPick(null);
+    // and a save of one still in flight does not put it back
+    forgetWaitingThemeSave();
     // the next login is a new device row server-side; let it register push
     import("./push").then(({ resetPushRegistration }) =>
       resetPushRegistration()).catch(() => {});
@@ -134,8 +152,10 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     // the last session's final download was never swept by a next one —
-    // clear it now that its share has long been read
-    void sweepDownloads(SHARE_GRACE_S);
+    // clear it now that its share has long been read. A picked file is
+    // cleared whatever its age, except one that app was still sending: it
+    // may be the only copy, and is offered again (unsent-photos.tsx)
+    void sweepDownloads(SHARE_GRACE_S, 0);
     void retryRevokes();
     warmQueryStore();
     (async () => {
@@ -183,15 +203,22 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const backgroundAt = useRef<number | null>(null);
   useEffect(() => {
     const sub = AppState.addEventListener("change", (st) => {
-      if (st === "background") backgroundAt.current = Date.now();
+      if (st === "background") {
+        backgroundAt.current = Date.now();
+        setInFront(false);
+      }
       if (st === "active") {
         void retryRevokes();
         const away = backgroundAt.current
           ? Date.now() - backgroundAt.current : 0;
         backgroundAt.current = null;
         if (away > LOCK_AFTER_MS && !SKIP_LOCK && !gateOffRef.current) {
+          // shut before the app counts as in front again: a share sheet
+          // held while it was away must not open ahead of the lock screen
+          setUnlocked(false);
           setPhase((p) => (p === "ready" ? "locked" : p));
         }
+        setInFront(true);
       }
     });
     return () => sub.remove();
@@ -301,6 +328,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   // sign-in, so there it lands in the plain home and the first unlock
   // binds it (that unlock is a prompt anyway).
   const completeLogin = useCallback(async (u: string, t: string) => {
+    resetPendingLinks();
     const mode: TokenMode = Platform.OS === "ios" && !SKIP_LOCK
       && !gateOffRef.current && canBindTokenToBiometrics() ? "bio" : "plain";
     // three independent stores — the wipe must only finish before the
@@ -360,10 +388,17 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     Alert.alert("Account is read-only", message, [{ text: "OK" }]);
   }, []);
 
+  // a request still out when its person signed out answers 401 later: that
+  // is the old token's end, never the session of whoever signed in since
+  const tokenNow = useRef(token);
+  tokenNow.current = token;
+
   // no token in memory → no client: while locked nothing can call out
   const client = useMemo(
     () => (serverUrl && token
-      ? makeClient(serverUrl, token, onAuthLost, onPaywall)
+      ? makeClient(serverUrl, token,
+                   () => { if (tokenNow.current === token) onAuthLost(); },
+                   onPaywall)
       : null),
     [serverUrl, token, onAuthLost, onPaywall]);
 
@@ -381,6 +416,15 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       }
     }
   }, [phase, client, serverUrl]);
+
+  // What waited for the unlock (a share sheet) goes ahead a moment after it:
+  // iOS presents a sheet from the topmost screen, and until the lock
+  // screen's own modal is gone that is the one being taken down.
+  useEffect(() => {
+    if (phase !== "ready" || !client) { setUnlocked(false); return; }
+    const t = setTimeout(() => setUnlocked(true), 500);
+    return () => clearTimeout(t);
+  }, [phase, client]);
 
   const setCaptureAllowed = useCallback(async (ok: boolean) => {
     if (ok && !(await provePresence("Allow screenshots"))) return;

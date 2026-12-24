@@ -1,14 +1,18 @@
-"""A string clean that splits a merchant never changes what a bill, a
-category rule or a 1099 vendor mark covers.
+"""A string clean that splits a merchant never changes what a bill or a
+category rule covers, and never puts a tax number on a payee by itself.
 
 An older clean folded two businesses into one merchant (both bank lines
 came out as one shared word). A better clean tells them apart, and the
 nightly pass moves each line's rows to its own merchant. Retiring the old
-merchant into whichever part sorts first would hand the bill, the rule and
-the mark to that part alone: the other part's charges would stop matching
-the bill, lose the household's category and drop off the year-end 1099
-list, silently. So every part gets a copy, each moved line is journalled so
-the Merchants page can undo it, and undoing re-joins them.
+merchant into whichever part sorts first would hand the bill and the rule
+to that part alone: the other part's charges would stop matching the bill
+and lose the household's category, silently. So every part gets a copy, each
+moved line is journalled so the Merchants page can undo it, and undoing
+re-joins them.
+
+A 1099 mark carries one payee's tax number, and nothing says which part that
+payee is. It goes along only with a part that took every charge it was made
+for; else it stays where it was made and an alert asks whose it is.
 
 A clean that moves only some lines away (the old merchant keeps rows) is
 the same case with the old merchant as one of the parts.
@@ -130,15 +134,44 @@ class WholeSplitTests(_Split):
                               "source": "user"})
         self.assertIsNone(self._rule(OLD))
 
-    def test_both_parts_carry_the_mark_and_the_total_is_unchanged(self):
-        v = self._vendors()
-        for name in (A, B):
-            self.assertTrue(v[name]["reportable"])
-            self.assertEqual(v[name]["tin_last4"], "4321")
-        self.assertEqual(round(v[A]["paid"] + v[B]["paid"], 2), self.total)
-        notes = {r["note"] for r in self.conn.execute(
-            "SELECT note FROM vendor_1099").fetchall()}
-        self.assertEqual(notes, {f"carried from {OLD} on split"})
+    def _marks(self):
+        return [(r["name"], r["tin_last4"]) for r in self.conn.execute(
+            "SELECT m.name, v.tin_last4 FROM vendor_1099 v JOIN merchants m "
+            "ON m.id = v.merchant_id ORDER BY 1").fetchall()]
+
+    def test_neither_part_takes_the_tax_number(self):
+        for _ in range(2):
+            self.assertEqual(self._marks(), [(OLD, "4321")])
+            v = self._vendors()
+            for name in (A, B):
+                self.assertFalse(v[name]["reportable"])
+                self.assertIsNone(v[name]["tin_last4"])
+            self.assertEqual(round(v[A]["paid"] + v[B]["paid"], 2),
+                             self.total)
+            merchant_dedup.apply(self.conn)
+
+    def _asked(self):
+        from oikonome.engine import alerts
+        return [a for a in alerts.build(
+            {"vendor_marks": selfemploy.marks_to_place(self.conn)})
+            if a["kind"] == "vendor-mark"]
+
+    def test_the_household_is_asked_whose_the_mark_is(self):
+        (a,) = self._asked()
+        for name in (OLD, A, B):
+            self.assertIn(name, a["message"])
+        self.assertNotIn("4321", a["message"])
+        self.assertEqual(a["link"], "/business")
+        selfemploy.mark_vendor(self.conn, self.eid, A, tin_last4="4321")
+        self.assertEqual(self._asked(), [])
+
+    def test_undoing_the_split_withdraws_the_question(self):
+        for r in self.conn.execute(
+                "SELECT id FROM merchant_renames ORDER BY id").fetchall():
+            with self.conn.transaction():
+                merchant_dedup.undo(self.conn, r["id"])
+        self.assertEqual(self._asked(), [])
+        self.assertEqual(self._marks(), [(OLD, "4321")])
 
     def test_each_moved_line_is_journalled(self):
         rows = {(r["raw_merchant"], r["from_canonical"], r["to_canonical"])
@@ -189,12 +222,14 @@ class PartialSplitTests(_Split):
         self.assertEqual(self._id(OLD), self.old)
         self.assertEqual(self._bill_ids(), {self.old, self.a})
 
-    def test_both_keep_the_rule_and_the_mark(self):
+    def test_both_keep_the_rule_and_only_the_old_one_the_mark(self):
         for name in (OLD, A):
             self.assertEqual(self._rule(name)["category_primary"],
                              "HOME_IMPROVEMENT")
         v = self._vendors()
-        self.assertTrue(v[OLD]["reportable"] and v[A]["reportable"])
+        self.assertEqual(v[OLD]["tin_last4"], "4321")
+        self.assertIsNone(v[A]["tin_last4"])
+        self.assertFalse(v[A]["reportable"])
         self.assertEqual(self._paid_total(), self.total)
 
     def test_undo_drops_the_copies_and_leaves_the_old_merchant_whole(self):
@@ -211,6 +246,37 @@ class PartialSplitTests(_Split):
         before = self._state()
         merchant_dedup.apply(self.conn)
         self.assertEqual(self._state(), before)
+
+
+class WholeMarkTests(_Split):
+    """The mark was made for one contractor; a merge brought another line
+    in, and a clean then moved both apart."""
+
+    def setUp(self):
+        super().setUp()
+        self.conn.execute("DELETE FROM vendor_1099")
+
+    def test_the_part_that_took_all_a_contractor_was_paid_takes_his_mark(self):
+        add_txn(self.conn, f"{YEAR}-06-10", 70.0, "DOVER GLASS",
+                account="biz", txn_id="dover")
+        merchant_identity.resolve(self.conn)
+        name = self.conn.execute(
+            "SELECT m.name FROM transactions t JOIN merchants m "
+            "ON m.id = t.merchant_id WHERE t.id = 'dover'").fetchone()["name"]
+        selfemploy.mark_vendor(self.conn, self.eid, name, tin_last4="8765")
+        with self.conn.transaction():
+            merchant_dedup.rename(self.conn, name, OLD)
+        was = {r["raw_merchant"]: r["merchant_id"] for r in self.conn.execute(
+            "SELECT raw_merchant, merchant_id FROM merchant_canonical"
+        ).fetchall()}
+        self.conn.execute(
+            "UPDATE merchant_canonical SET canonical = CASE raw_merchant "
+            "WHEN 'DOVER GLASS' THEN 'Glazing' ELSE 'Pipework' END")
+        merchant_identity.re_resolve_recleaned(self.conn, was)
+        self.assertEqual([dict(r) for r in self.conn.execute(
+            "SELECT m.name, v.tin_last4 FROM vendor_1099 v "
+            "JOIN merchants m ON m.id = v.merchant_id").fetchall()],
+            [{"name": "Glazing", "tin_last4": "8765"}])
 
 
 class SingleSurvivorTests(_Split):

@@ -37,9 +37,13 @@ class ImportOverlapWindowTests(unittest.TestCase):
                     10 + i, f"OLD SHOP {i}", txn_id=f"csv:old-{i}")
         add_txn(self.conn, D0, 42.0, "CORNER MARKET", txn_id="csv:recent-a")
         add_txn(self.conn, D0, 42.0, "CORNER MARKET", txn_id="csv:recent-b")
+        # the import goes on past the window under test: the day after D0
+        # is one the file covers
+        add_txn(self.conn, D0 + dt.timedelta(days=30), 7.0, "LATER SHOP",
+                txn_id="csv:later")
 
     def _indexed(self, guard):
-        return {c["id"] for cands in guard._by_cents.values() for c in cands}
+        return {c["id"] for cands in guard._by_cell.values() for c in cands}
 
     def test_nothing_is_read_before_a_page_brings_rows(self):
         guard = ImportOverlapGuard(self.conn)

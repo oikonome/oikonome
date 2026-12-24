@@ -196,13 +196,21 @@ def balance_sheet(conn, entity_id: str) -> dict:
             "reconcile": reconcile_lines(
                 gap, cap.get("paid_personally") or 0.0,
                 books.unrecorded_owner_money(lifetime),
-                has_accounts=bool(rows))
-            + pairing_lines(cap.get("questions") or 0),
+                has_accounts=bool(rows),
+                # a loan listed above already shows its debt paid down
+                principal=(0.0 if any(r["type"] == "loan" for r in rows)
+                           else books.known_principal(lifetime)))
+            + pairing_lines(cap.get("questions") or 0)
+            # records waiting on a transfer the bank withdrew, which no
+            # question asks about
+            + ([cap["withdrawn_note"]] if cap.get("withdrawn_note")
+               else []),
             "questions": cap.get("questions") or 0,
             # the household member's share of it, when one is marked and
             # carries an ownership percentage
             "household_share_pct": cap.get("household_share_pct"),
-            "household_capital": cap.get("household_capital")}
+            "household_capital": cap.get("household_capital"),
+            "principal_note": cap.get("principal_note")}
 
 
 def _cents(v: float) -> str:
@@ -210,12 +218,14 @@ def _cents(v: float) -> str:
 
 
 def reconcile_lines(gap: float, paid_personally: float, unrecorded: float,
-                    *, has_accounts: bool = True) -> list[str]:
+                    *, has_accounts: bool = True,
+                    principal: float = 0.0) -> list[str]:
     """Why the capital account and the business's net assets differ, in
     the sentences the page, the phone and balance-sheet.csv print
     (specs/business-books.md → Why capital and cash differ). `gap` is net
     less capital, `unrecorded` the owner transfers with no contribution or
-    draw recorded (money in less money out)."""
+    draw recorded (money in less money out), `principal` the loan
+    principal paid that no loan account on the sheet shows."""
     out = []
     if paid_personally >= 0.005:
         out.append(f"Capital includes {_cents(paid_personally)} of business "
@@ -231,6 +241,11 @@ def reconcile_lines(gap: float, paid_personally: float, unrecorded: float,
             + ("in, not yet recorded as a contribution"
                if unrecorded > 0 else "out, not yet recorded as a draw")
             + " — record it under Owner equity.")
+    if principal >= 0.005:
+        rest = round(rest + principal, 2)
+        out.append(f"{_cents(principal)} is loan principal paid: it is not a "
+                   "cost, and no loan account is linked to this business to "
+                   "show the debt going down.")
     if abs(rest) >= 0.005:
         out.append(f"{_cents(abs(rest))} the books cannot see: balances from "
                    "before the ledger begins, or money moved outside the "
@@ -298,7 +313,7 @@ def _amount(v) -> float | None:
         return None
     try:
         v = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     from .taxdocs import _money
     # beyond what the tax-document doors accept (a restored 9e14, say) is
@@ -850,6 +865,18 @@ def _profit(conn, entity_id: str, year: int, today: dt.date,
     else:
         method, added_back, mileage = ("actual" if car > 0 else None), 0.0, 0.0
     vehicle_adj = round(mileage - added_back, 2)
+    # the loan payments this profit counts whole: the year's operating
+    # ones, and the capitalized ones of any year while a deduction for
+    # their bucket is being taken. Keyed, so an estimate made of several
+    # profits (last year's, another business's) counts each one once.
+    deducting = tuple(k for k, d in (
+        ("organizational", p["organizational_deduction"]),
+        ("startup_195", p["startup_deduction"]))
+        if d.get("deductible_this_year", 0.0) > 0)
+    principal = {k: v for k, v in (
+        ((entity_id, year), books.principal_unknown(ytxns, ("operating",))),
+        ((entity_id, None), books.principal_unknown(lifetime, deducting)))
+        if v}
     taxable = max(0.0, round(p["net_operating"] - vehicle_adj - home
                              - startup, 2))
     projected = taxable
@@ -868,7 +895,7 @@ def _profit(conn, entity_id: str, year: int, today: dt.date,
             "p": p, "mileage": mileage, "logged": logged, "method": method,
             "added_back": added_back, "home": home, "startup": startup,
             "taxable": taxable, "projected_taxable": projected,
-            "rate": rate}
+            "rate": rate, "principal": principal}
 
 
 def _household_se_earnings(conn, entity_id: str, structure: str | None,
@@ -932,12 +959,14 @@ def person_se_room(conn, person: str, year: int, w2_ss_wages: float, *,
 
     Returns {room, combined, combined_projected (the shared earnings so
     far and projected), businesses: {entity_id: {earnings, room,
-    projected_room}}}; `estimated_tax` is the only caller."""
+    projected_room}}, principal: the loan payments those profits count
+    whole (`_profit`)}; `estimated_tax` is the only caller."""
     today = today or dt.date.today()
     known = known or {}
     room = max(0.0, ss_wage_base(year) - max(0.0, w2_ss_wages or 0.0))
     so_far: dict[str, float] = {}
     ahead: dict[str, float] = {}
+    principal: dict = {}
     for r in conn.execute(
             "SELECT id, structure FROM business_entity WHERE owner = %s "
             "AND status = 'active' AND structure <> 's_corp' ORDER BY id",
@@ -946,6 +975,7 @@ def person_se_room(conn, person: str, year: int, w2_ss_wages: float, *,
         if _household_se_earnings(conn, eid, r["structure"], 0.0) is None:
             continue
         f = known.get(eid) or _profit(conn, eid, year, today)
+        principal.update(f["principal"])
         so_far[eid] = _household_se_earnings(conn, eid, r["structure"],
                                              f["taxable"])
         ahead[eid] = _household_se_earnings(conn, eid, r["structure"],
@@ -956,7 +986,8 @@ def person_se_room(conn, person: str, year: int, w2_ss_wages: float, *,
             "combined_projected": round(sum(ahead.values()), 2),
             "businesses": {k: {"earnings": so_far[k], "room": rooms[k],
                                "projected_room": rooms_ahead[k]}
-                           for k in so_far}}
+                           for k in so_far},
+            "principal": principal}
 
 
 def estimated_tax(conn, entity_id: str, year: int | None = None, *,
@@ -980,7 +1011,50 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
     installment — a quarter of last year's tax, never more than is still
     unpaid — not a quarter of the new year's projection.
     `covers` says whose tax the figure is: `owner`, or `all_members` for a
-    structure that can have several owners."""
+    structure that can have several owners.
+    `principal_unknown` and `principal_note` say how much of the loan
+    payments behind the figure is counted whole, principal included
+    (books.principal_unknown): this year's, last year's when the estimate
+    stands on it, and those of the person's other businesses that share
+    its wage base."""
+    from . import books
+    est = _estimated_tax(conn, entity_id, year, today=today,
+                         _lifetime=_lifetime)
+    principal = est.pop("_principal")
+    unknown = books.merge_principal(principal.values())
+    est["principal_unknown"] = unknown
+    est["principal_note"] = books.principal_note(
+        unknown, where=_principal_elsewhere(principal, entity_id,
+                                            est["year"]))
+    return est
+
+
+def _principal_elsewhere(principal: dict, entity_id: str, year: int) -> str:
+    """Which of an estimate's undivided loan payments are not in this
+    business's own year, so the person knows where to enter them; empty
+    when all of them are."""
+    from . import books
+
+    def total(keys) -> float:
+        got = books.merge_principal(principal[k] for k in keys)
+        return got["amount"] + got["capitalized_amount"] if got else 0.0
+
+    parts = [f"{_cents(total([k]))} was paid in {k[1]}"
+             for k in sorted((k for k in principal
+                              if k[0] == entity_id and k[1] is not None
+                              and k[1] != year), key=lambda k: k[1])
+             if total([k]) > 0]
+    others = total([k for k in principal if k[0] != entity_id])
+    if others > 0:
+        parts.append(f"{_cents(others)} was paid by your other businesses")
+    return f"Of that, {' and '.join(parts)}." if parts else ""
+
+
+def _estimated_tax(conn, entity_id: str, year: int | None = None, *,
+                   today: dt.date | None = None, _lifetime=None) -> dict:
+    """estimated_tax's figures, with `_principal`: the loan payments each
+    profit behind them counts whole, by (business, year), a None year for
+    the capitalized ones (`_profit`)."""
     today = today or dt.date.today()
     year = year or today.year
     f = _profit(conn, entity_id, year, today, _lifetime)
@@ -997,6 +1071,8 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
                              known={entity_id: f})
               if wages["owner"] in _PERSON else None)
     mine = shared["businesses"].get(entity_id) if shared else None
+    # another business's payments matter only while the two share a base
+    principal = {**(shared["principal"] if mine else {}), **f["principal"]}
     so_far = _tax_on(taxable, year, rate, structure, members, w2,
                      {"room": mine["room"], "combined": shared["combined"]}
                      if mine else None)
@@ -1011,10 +1087,11 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
     if annualized:
         elapsed = (today - dt.date(year, 1, 1)).days + 1
         if elapsed < MIN_PROJECTION_DAYS or today <= dt.date(year, 1, 15):
-            prior = estimated_tax(conn, entity_id, year - 1, today=today,
-                                  _lifetime=lifetime)
+            prior = _estimated_tax(conn, entity_id, year - 1, today=today,
+                                   _lifetime=lifetime)
         if elapsed < MIN_PROJECTION_DAYS and prior["total_estimated"] > 0:
             basis = "prior_year"
+            principal.update(prior["_principal"])
             a_taxable = prior["taxable_profit"]
             projected = {"total": prior["total_estimated"]}
         else:
@@ -1046,8 +1123,9 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
         if nyr == year:
             next_payment = quarterly
         else:
-            prior = prior or estimated_tax(conn, entity_id, nyr, today=today,
-                                           _lifetime=lifetime)
+            prior = prior or _estimated_tax(conn, entity_id, nyr, today=today,
+                                            _lifetime=lifetime)
+            principal.update(prior["_principal"])
             # set against the payments on the same footing as the estimate:
             # the household's share of them when the estimate is the
             # household's share
@@ -1075,6 +1153,7 @@ def estimated_tax(conn, entity_id: str, year: int | None = None, *,
     before_floor = round(p["net_operating"] - startup - mileage - home
                          + added_back, 2)
     return {"year": year, "net_profit": p["net_operating"],
+            "_principal": principal,
             "covered_profit": covered_profit,
             "covered_tax_paid": covered_paid,
             # what is deducted for the vehicle: `mileage_deduction` is the
@@ -1267,7 +1346,10 @@ def vendor_totals(conn, entity_id: str, year: int | None = None) -> list[dict]:
     # cost, not its payments to one payee. A deposit is the vendor's when
     # it resolves to the same merchant the charge does. That holds for a
     # full pair too: it repays the charge with the whole deposit, so only
-    # a full pair with the vendor itself takes the deposit off.
+    # a full pair with the vendor itself takes the deposit off. And only a
+    # deposit of the payment's own year: the form counts each calendar
+    # year's payments, so a January refund of a December payment leaves
+    # December's year as it was paid (as in _vendor_refunds).
     paid_to_vendor = f"""GREATEST(t.amount - COALESCE((
         SELECT SUM(CASE WHEN pr.partial = 1 THEN pr.amount
                         ELSE ABS(d.amount) END)
@@ -1277,6 +1359,7 @@ def vendor_totals(conn, entity_id: str, year: int | None = None) -> list[dict]:
                  ON dmc.raw_merchant = {raw_key("d")}
           LEFT JOIN merchants dm ON dm.id = d.merchant_id
          WHERE pr.expense_id = t.id AND d.removed = 0
+           AND EXTRACT(YEAR FROM d.date) = EXTRACT(YEAR FROM t.date)
            AND lower(COALESCE(dm.name, dmc.canonical, {raw_key("d")}))
                = lower({DISPLAY_MERCHANT})), 0), 0)"""
     # A full reimbursement link stamps the charge TRANSFER_OUT so spend
@@ -1396,8 +1479,8 @@ def _vendor_refunds(conn, entity_id: str, year: int, by_card: str,
             {"eid": entity_id, "lo": dt.date(year, 1, 1)
              - books._REFUND_LOOKBACK,
              "hi": dt.date(year, 12, 31)}).fetchall():
-        payments.setdefault(p["payee"], []).append(
-            (p["date"], round(float(p["amount"]), 2)))
+        books._list_cost(payments, p["payee"],
+                         (p["date"], round(float(p["amount"]), 2)))
     out: dict = {}
     for r in rows:
         t = dict(r)
@@ -1465,18 +1548,40 @@ def _merchant_named(conn, name: str) -> str | None:
     return ids[0] if len(ids) == 1 else None
 
 
+def hold_vendor_marks(conn) -> None:
+    """One person's save of a 1099 mark at a time, to the end of the
+    transaction. A save that keeps what it does not name reads the row
+    first, so nothing may write the row in between.
+
+    The lock is the one a merge or rename holds while it moves the marks of
+    the payees it folds together: a save that read its row before the merge
+    wrote it would put the old, empty number over the one just moved in.
+    Taken before the business row, the order those writers have: a save
+    waiting here with the business row in hand would stop the merge's own
+    write to that business."""
+    from . import merchant_identity
+    merchant_identity.lock_identity_for_request(conn)
+
+
 def vendor_tin(conn, entity_id: str, merchant: str) -> str | None:
-    """The TIN last four on file for the payee shown as `merchant`, found
-    the way mark_vendor finds its mark (by the merchant behind the name,
-    else the name), or None."""
+    """The TIN last four on file for the payee shown as `merchant`, or
+    None."""
+    row = vendor_on_file(conn, entity_id, merchant)
+    return row["tin_last4"] if row else None
+
+
+def vendor_on_file(conn, entity_id: str, merchant: str) -> dict | None:
+    """The mark on file (`reportable`, `tin_last4`) for the payee shown as
+    `merchant`, found the way mark_vendor finds it (by the merchant behind
+    the name, else the name), or None."""
     mid = _merchant_named(conn, merchant)
     row = conn.execute(
-        "SELECT tin_last4 FROM vendor_1099 WHERE entity_id = %s"
+        "SELECT reportable, tin_last4 FROM vendor_1099 WHERE entity_id = %s"
         " AND (merchant = %s OR (%s::text IS NOT NULL"
         "      AND merchant_id::text = %s::text))"
         " ORDER BY (merchant_id::text = %s::text) DESC NULLS LAST LIMIT 1",
         (entity_id, merchant, mid, mid, mid)).fetchone()
-    return row["tin_last4"] if row else None
+    return dict(row) if row else None
 
 
 def mark_vendor(conn, entity_id: str, merchant: str, *, reportable: bool = True,
@@ -1488,15 +1593,15 @@ def mark_vendor(conn, entity_id: str, merchant: str, *, reportable: bool = True,
     # store ONLY the last 4 — never a full TIN/SSN in this column. Accept a
     # full number but keep only its last 4 digits; reject junk.
     if tin_last4 not in (None, ""):
-        import re as _re
-        digits = _re.sub(r"\D", "", str(tin_last4))
-        if not digits:
+        tin_last4 = tin_ending(tin_last4)
+        if not tin_last4:
             raise ValueError("TIN must contain digits")
-        tin_last4 = digits[-4:]
     else:
         tin_last4 = None
     mid = _merchant_named(conn, merchant)
     with conn.transaction():
+        if tin_last4:
+            _number_given(conn, tin_last4)
         same = None
         if mid is not None:
             # a mark already made for this merchant under an older name.
@@ -1528,6 +1633,15 @@ def mark_vendor(conn, entity_id: str, merchant: str, *, reportable: bool = True,
                 "reportable = %s, tin_last4 = %s WHERE id = %s",
                 (same["merchant"] if clash else merchant, mid, reportable,
                  tin_last4, same["id"]))
+            row = conn.execute(f"SELECT {_MARK_COLS} FROM vendor_1099 "
+                               "WHERE id = %s", (same["id"],)).fetchone()
+            own, parts = _parts(row)
+            if _has_own(row):
+                # said about the merged payee: it stands for all of it until
+                # a merge is undone, and stays this payee's afterwards
+                _store_mark(conn, same["id"], {
+                    "reportable": bool(reportable), "tin_last4": tin_last4,
+                    "note": (own or {}).get("note"), "spoken": True}, parts)
             return
         conn.execute(
             """INSERT INTO vendor_1099 (entity_id, merchant, merchant_id,
@@ -1541,24 +1655,359 @@ def mark_vendor(conn, entity_id: str, merchant: str, *, reportable: bool = True,
             (entity_id, merchant, mid, reportable, tin_last4))
 
 
-def _fold_marks(conn, keep_id, extra_ids: list) -> None:
-    """Fold extra marks into the one kept for their merchant, the way
-    follow_merchant_rename folds a merge: each folded mark is journalled
-    in the kept mark's `merged_from`, with its flags and the raw strings
-    that carried its merchant here, so undoing that merge brings it back;
-    its own journal comes along, so undos it was holding still work; and
-    the kept mark takes the first TIN and note on file. Then the extras
-    go."""
+# ---- what a mark is made of --------------------------------------------------
+# A mark on a payee other payees were merged into stands for several marks a
+# person made. `merged_from` keeps every one of them whole:
+#
+#   {"own": {reportable, tin_last4, note}}   what was said about this payee
+#                                            itself; null when nothing was
+#   {"from", "id", "raws", "mark": {...}}    what was said about a payee merged
+#                                            in, and the bank strings that were
+#                                            that payee's (`copied`: a copy a
+#                                            string clean's split made).
+#                                            `mark` is null when nothing was
+#                                            said: its strings are then known
+#                                            not to be the marked payee's
+#
+# and the mark's own columns are what they come to together. A string belongs
+# to one of them only, so an undo, which moves one string at a time, takes
+# along exactly the marks whose strings all left, and in whichever order the
+# undos are made each mark ends on the payee it was made for. A mark nothing
+# was merged into has no such entry: its columns are its own, and {"known":
+# true} says a rename since was noted this way too. Beside them
+# {"moved_to": [merchant ids]} says where a feed took its payments
+# (note_payments_moved), and {"numbers": [...]} whose each tax number is on a
+# mark an older release moved (number_holders).
+
+_MARK_COLS = ("id, entity_id, merchant, merchant_id::text AS mid, "
+              "reportable, tin_last4, note, merged_from")
+
+
+def tin_ending(v) -> str | None:
+    """The last four digits of a tax number, all this app keeps of one, or
+    None for what holds none."""
+    if isinstance(v, bool) or not isinstance(v, (str, int)):
+        return None
+    return "".join(c for c in str(v) if c in "0123456789")[-4:] or None
+
+
+def archived_notes(notes: list, said: dict, merchant_here, known) -> list:
+    """`merged_from` as a restore may write it: every reader indexes these
+    notes by key, so one that is not in its shape is left out, and a tax
+    number in them keeps its last four. `said` is what the mark's own columns
+    say, `merchant_here(id)` the id an archived merchant has here, `known` the
+    ids of the merchants there are."""
+    def strings(v) -> bool:
+        return isinstance(v, list) and all(isinstance(r, str) for r in v)
+
+    def word(v) -> dict:
+        """What was said about a payee; only the keys it came with."""
+        out = dict(v)
+        if "tin_last4" in out:
+            out["tin_last4"] = tin_ending(out["tin_last4"])
+        if "reportable" in out:
+            out["reportable"] = out["reportable"] is True
+        if not isinstance(out.get("note"), (str, type(None))):
+            out["note"] = None
+        return out
+
+    newer = any(isinstance(n, dict) and "own" in n for n in notes)
+    out: list = []
+    for n in notes:
+        if not isinstance(n, dict):
+            continue
+        n = dict(n)
+        if "own" in n:
+            own = n["own"]
+            n["own"] = ({**_said_of(said), **word(own)}
+                        if isinstance(own, dict) else None)
+        elif "from" in n:
+            n["raws"] = n.get("raws") or []
+            if (not isinstance(n["from"], str) or not strings(n["raws"])
+                    or not isinstance(n.get("id"), (str, type(None)))
+                    or (newer and "mark" not in n)
+                    or not all(isinstance(n.get(k), (dict, type(None)))
+                               for k in ("mark", "into_prior"))):
+                continue
+            n["id"] = merchant_here(n["id"]) if n.get("id") else None
+            for k in ("mark", "into_prior"):
+                if n.get(k) is not None:
+                    n[k] = word(n[k])
+        elif "numbers" in n:
+            n["numbers"] = [
+                {**h, "tin": tin_ending(h["tin"]),
+                 "sure": h.get("sure") is True,
+                 **({"or": [o for o in h["or"] if isinstance(o, list)
+                            and len(o) == 2 and isinstance(o[0], str)
+                            and strings(o[1])]
+                     if isinstance(h["or"], list) else []}
+                    if "or" in h else {})}
+                for h in (n["numbers"] if isinstance(n["numbers"], list)
+                          else [])
+                if isinstance(h, dict) and tin_ending(h.get("tin"))
+                and isinstance(h.get("payee"), str)
+                and strings(h.get("raws"))]
+        elif "moved_to" in n:
+            n = {"moved_to": [i for i in map(merchant_here, moved_to(n))
+                              if i in known]}
+        out.append(n)
+    if newer and not any(n.get("own") or ("from" in n and n["mark"])
+                         for n in out):
+        # none of what the mark was made of could be read: its columns are
+        # what is left of it, and stand as the payee's own
+        out = [{"own": _said_of(said)} if "own" in n else n for n in out]
+    return out
+
+
+def _said_of(m) -> dict:
+    return {"reportable": bool(m["reportable"]), "tin_last4": m["tin_last4"],
+            "note": m["note"]}
+
+
+def _part(name: str, mid, raws, mark: dict, parts=(), **more) -> dict:
+    """What was said about one payee, as part of the mark it is merged into.
+    A string already another part's stays that one's."""
+    mine = set(raws) - {r for p in parts for r in p["raws"]}
+    return {"from": name, "id": mid and str(mid),
+            "raws": sorted(mine or raws), "had_into": True, "mark": mark,
+            **more}
+
+
+def _is_older(m) -> bool:
+    """Was what this mark was merged from noted by an older release? It wrote
+    no `own`, and which strings were whose cannot be told from it, so such a
+    mark is followed and undone as that release did (`_follow_older`,
+    `_undo_older`) until its last note is gone."""
+    notes = [n for n in m["merged_from"] or [] if isinstance(n, dict)]
+    return any("from" in n for n in notes) \
+        and not any("own" in n for n in notes)
+
+
+def _knows(m) -> bool:
+    """Was this mark there for a rename made since each payee's own strings
+    are noted? One that was not says nothing of them; its undos only relabel
+    it, as they did when those renames were made."""
+    return not _is_older(m) and any(
+        isinstance(n, dict) and ("own" in n or "known" in n)
+        for n in m["merged_from"] or [])
+
+
+def _has_own(m) -> bool:
+    return any(isinstance(n, dict) and "own" in n
+               for n in m["merged_from"] or [])
+
+
+def _parts(m) -> tuple[dict | None, list]:
+    """(what was said about the payee itself, the parts merged in)."""
+    notes = [n for n in m["merged_from"] or [] if isinstance(n, dict)]
+    own = next((n["own"] for n in notes if "own" in n), _said_of(m))
+    parts = [dict(n) for n in notes if "own" not in n and "from" in n]
+    if any("own" in n for n in notes) or not parts:
+        return own, parts
+    return _older_parts(m, parts)
+
+
+def _older_parts(m, notes: list) -> tuple[dict | None, list]:
+    """_parts for a journal an older release wrote: one entry per merge in
+    the order they were made, each with every string that moved and what the
+    survivor said before (`into_prior`); `had_into` false is a mark that
+    moved onto a payee without one. An entry whose strings a later one moved
+    again was merged into that later one's payee, not into this mark's."""
+    blank = {"reportable": True, "tin_last4": None, "note": None}
+
+    def before(entries):
+        """What the payee `entries` were merged into said about itself."""
+        if entries and entries[0].get("had_into"):
+            return {**blank, **(entries[0].get("into_prior") or {})}
+        return None
+
+    # a mark that moved whole left no `mark` in its note: it is what the mark
+    # said until another was merged into it, or says now
+    base = next((n.get("into_prior") for n in notes
+                 if n.get("had_into") and n.get("into_prior")), _said_of(m))
+    out: list = []
+    onto: dict = {}
+    for i, n in enumerate(notes):
+        raws = set(n.get("raws") or [])
+        onto.setdefault(next(
+            (j for j in range(i + 1, len(notes))
+             if raws and raws <= set(notes[j].get("raws") or [])), None),
+            []).append(n)
+    for i, n in enumerate(notes):
+        said = {**blank, **(n.get("mark") or base)}
+        if i in onto:
+            said = before(onto[i])
+        if said is not None:
+            out.append(_part(n["from"], n.get("id"), n.get("raws") or [],
+                             said, out,
+                             **({"copied": True} if n.get("copied") else {})))
+    own = before(onto.get(None, []))
+    # what was said on the merged payee after the merge is its own
+    now, was = _said_of(m), _together(own, out)
+    later = {k: now[k] for k in ("tin_last4", "note")
+             if now[k] not in {None, *(p["mark"].get(k) for p in out)}}
+    if later.keys() - {k for k in later if later[k] == was[k]} \
+            or now["reportable"] != was["reportable"]:
+        own = {**blank, **(own or {}), **later,
+               "reportable": now["reportable"], "spoken": True}
+    return own, out
+
+
+def _together(own: dict | None, parts: list) -> dict:
+    """What a mark's columns say: 1099-reportable when any of it is, the
+    payee's own TIN and note, else the first on file."""
+    parts = [p for p in parts if p["mark"] is not None]
+    said = ([own] if own is not None else []) + [p["mark"] for p in parts]
+    notes = ([own.get("note")] if own is not None else []) + [
+        f"carried from {p['from']} on split"
+        + (f": {p['mark']['note']}" if p["mark"].get("note") else "")
+        if p.get("copied") else p["mark"].get("note") for p in parts]
+    note = next((n for n in notes if n), None)
+    if own is not None and own.get("spoken"):
+        # the person marked the merged payee itself: their word is the flags
+        return {**_said_of(own), "note": note}
+    return {"reportable": any(s.get("reportable") for s in said),
+            "tin_last4": next((s["tin_last4"] for s in said
+                               if s.get("tin_last4")), None),
+            "note": note}
+
+
+def _store_mark(conn, mark_id, own: dict | None, parts: list) -> None:
+    """Write a mark back from what it is made of; with nothing left of it,
+    the row goes."""
     from .compat import jsonb
-    keep = conn.execute(
-        "SELECT id, reportable, tin_last4, note, merged_from FROM vendor_1099 "
-        "WHERE id = %s FOR UPDATE", (keep_id,)).fetchone()
-    notes = list(keep["merged_from"] or [])
-    tin, note = keep["tin_last4"], keep["note"]
-    prior = {"reportable": keep["reportable"], "tin_last4": keep["tin_last4"]}
+    if own is None and all(p["mark"] is None for p in parts):
+        conn.execute("DELETE FROM vendor_1099 WHERE id = %s", (mark_id,))
+        return
+    s = _together(own, parts)
+    conn.execute(
+        "UPDATE vendor_1099 SET reportable = %s, tin_last4 = %s, note = %s, "
+        # beside what the mark is made of: where a feed took its payments, and
+        # whose the numbers are that an older release moved
+        "merged_from = %s || jsonb_path_query_array(merged_from, "
+        "'$[*] ? (exists(@.moved_to) || exists(@.numbers))') WHERE id = %s",
+        (s["reportable"], s["tin_last4"], s["note"],
+         jsonb([{"own": own}, *parts] if parts else [{"known": True}]),
+         mark_id))
+
+
+def _is_home(p: dict, mid: str, name: str) -> bool:
+    return p["id"] == mid or p["from"].lower() == name.lower()
+
+
+def _name_taken_again(conn, p: dict) -> bool:
+    """Can a string of this part still be undone to a time before it lost
+    the payee's name and got it back? Then the part is not the payee's own
+    again yet: the merchant of that name is another one until it is."""
+    return conn.execute(
+        "SELECT 1 FROM merchant_renames lost JOIN merchant_renames got "
+        "    ON got.raw_merchant = lost.raw_merchant AND got.id > lost.id "
+        " WHERE lost.raw_merchant = ANY(%s) "
+        "   AND lower(got.to_canonical) = lower(%s) "
+        "   AND (lost.from_canonical IS NULL "
+        "        OR lower(lost.from_canonical) = lower(%s)) LIMIT 1",
+        (p["raws"], p["from"], p["from"])).fetchone() is not None
+
+
+def _add_parts(own: dict | None, parts: list, new: list, home, *,
+               apart: bool = False) -> tuple:
+    """(own, parts) with `new` added; `home(p)` says a part is the payee's
+    own mark come back (or another spelling of the payee itself). `apart`
+    (an undo): a payee with a word of its own by now is another one that
+    took the name, and what comes back stays beside its word."""
+    if new and own is not None:
+        own = {k: v for k, v in own.items() if k != "spoken"}
+    parts = list(parts)
+    for p in new:
+        same = next((q for q in parts if (q["id"], q["from"]) ==
+                     (p["id"], p["from"]) and q.get("copied")
+                     and p.get("copied")), None)
+        if home(p) and not (apart and own is not None
+                            and not p.get("copied")):
+            if p["mark"] is None or own is None:
+                own = own or p["mark"]
+            elif not p.get("copied"):      # else it kept its own all along
+                own = {"reportable": bool(own.get("reportable")
+                                          or p["mark"].get("reportable")),
+                       **{k: own.get(k) or p["mark"].get(k)
+                          for k in ("tin_last4", "note")}}
+        elif same is not None:
+            same["raws"] = sorted({*same["raws"], *p["raws"]})
+        else:
+            parts.append(p)
+    return own, parts
+
+
+def _give_mark(conn, entity_id, payee: tuple, new: list, home, *,
+               apart: bool = False) -> None:
+    """Add parts to the mark of `payee`, (id, name), making it one when it
+    has none. A mark made for that name alone is this payee's too."""
+    mid, name = str(payee[0]), payee[1]
+    m = conn.execute(
+        f"SELECT {_MARK_COLS} FROM vendor_1099 WHERE entity_id = %s "
+        "AND (merchant_id::text = %s "
+        "     OR (merchant_id IS NULL AND lower(merchant) = lower(%s))) "
+        "ORDER BY (merchant_id IS NULL), created_at, id LIMIT 1 FOR UPDATE",
+        (entity_id, mid, name)).fetchone()
+    if m is None:
+        if all(p["mark"] is None for p in new):
+            return
+        m = conn.execute(
+            f"INSERT INTO vendor_1099 (entity_id, merchant, merchant_id) "
+            f"VALUES (%s, %s, %s) RETURNING {_MARK_COLS}",
+            (entity_id, _free_label(conn, entity_id, name), mid)).fetchone()
+        own, parts = None, []
+    else:
+        own, parts = _parts(m)
+        if m["mid"] is None:
+            conn.execute("UPDATE vendor_1099 SET merchant_id = %s "
+                         "WHERE id = %s", (mid, m["id"]))
+    _store_mark(conn, m["id"], *_add_parts(own, parts, new, home, apart=apart))
+
+
+def _free_label(conn, entity_id, name: str, besides=None) -> str:
+    """`name`, or with a number when another payee's mark has that label. A
+    mark is found by its merchant either way."""
+    label, n = name, 1
+    while conn.execute(
+            "SELECT 1 FROM vendor_1099 WHERE entity_id = %s AND merchant = %s "
+            "AND id IS DISTINCT FROM %s", (entity_id, label, besides)
+            ).fetchone():
+        n += 1
+        label = f"{name} ({n})"
+    return label
+
+
+def _label_mark(conn, m, name: str) -> None:
+    if m["merchant"] != name:
+        conn.execute("UPDATE vendor_1099 SET merchant = %s WHERE id = %s",
+                     (_free_label(conn, m["entity_id"], name, m["id"]),
+                      m["id"]))
+
+
+def _all_of(m, raws) -> list:
+    """Everything a mark is made of, as parts of the one it folds into:
+    `raws` are the strings that move with it."""
+    own, parts = _parts(m)
+    if own is not None:
+        said = {k: v for k, v in own.items() if k != "spoken"}
+        parts.append(_part(m["merchant"], m["mid"], raws, said, parts))
+    elif set(raws) - {r for p in parts for r in p["raws"]}:
+        # nobody spoke of the payee the marks were merged into: where they go
+        # now, his strings are known to be none of the marked payee's
+        parts.append(_part(m["merchant"], m["mid"], raws, None, parts))
+    return parts
+
+
+def _fold_marks(conn, keep_id, extra_ids: list) -> None:
+    """Fold extra marks into the one kept for their merchant (a merge that
+    never reached follow_merchant left them side by side), so undoing that
+    merge brings each back as it was."""
+    keep = conn.execute(f"SELECT {_MARK_COLS} FROM vendor_1099 WHERE id = %s "
+                        "FOR UPDATE", (keep_id,)).fetchone()
+    new: list = []
     for m in conn.execute(
-            "SELECT id, merchant, merchant_id::text AS mid, reportable, "
-            "tin_last4, note, merged_from FROM vendor_1099 "
+            f"SELECT {_MARK_COLS} FROM vendor_1099 "
             "WHERE id = ANY(%s) ORDER BY created_at, id FOR UPDATE",
             (list(extra_ids),)).fetchall():
         # the strings whose rows were this mark's merchant before the merge
@@ -1570,19 +2019,11 @@ def _fold_marks(conn, keep_id, extra_ids: list) -> None:
             "UNION SELECT raw_merchant FROM merchant_renames "
             "WHERE lower(from_canonical) = lower(%s)",
             (m["mid"] or "", m["merchant"])).fetchall()})
-        notes.extend(m["merged_from"] or [])
-        notes.append({"from": m["merchant"], "id": m["mid"], "raws": raws,
-                      "had_into": True,
-                      "mark": {"reportable": m["reportable"],
-                               "tin_last4": m["tin_last4"]},
-                      "into_prior": prior})
-        tin = tin or m["tin_last4"]
-        note = note or m["note"]
+        new += _all_of(m, raws)
     conn.execute("DELETE FROM vendor_1099 WHERE id = ANY(%s)",
                  (list(extra_ids),))
-    conn.execute(
-        "UPDATE vendor_1099 SET tin_last4 = %s, note = %s, merged_from = %s "
-        "WHERE id = %s", (tin, note, jsonb(notes), keep_id))
+    _store_mark(conn, keep_id, *_add_parts(*_parts(keep), new,
+                                           lambda p: False))
 
 
 # ---- marks follow the merchant ---------------------------------------------
@@ -1591,17 +2032,15 @@ def _fold_marks(conn, keep_id, extra_ids: list) -> None:
 # unfollow_merchant_rename after it puts one raw string back — the same
 # pair bills keeps for bill chips.
 
-def follow_merchant_rename(conn, display: str, old_ids, raws: list[str]) -> int:
+def follow_merchant_rename(conn, display: str, old_ids, raws: list[str],
+                           survivor: tuple) -> int:
     """Re-key every vendor mark made for the payee `display` to the merchant
     its rows were just filed under. A plain rename keeps the merchant and
-    only the name changes. A merge onto a merchant that has no mark of its
-    own moves the mark; onto one that has, folds into it (reportable when
-    either was, the TIN on file kept), and the folded mark is journalled in
-    `merged_from` so undo can put it back. Returns how many marks changed."""
-    from .bills import _merchant_of_raw
-    survivor = _merchant_of_raw(conn, raws[0]) if raws else None
-    if survivor is None:
-        return 0
+    only the name changes. A merge folds the mark into the survivor's
+    (reportable when either was, a TIN on file kept), which keeps what each
+    was made of in `merged_from` so undo can put them back. `raws` are the
+    strings that were its own and moved to `survivor`. Returns how many
+    marks changed."""
     return follow_merchant(conn, display, old_ids, survivor, raws)
 
 
@@ -1616,184 +2055,510 @@ def follow_merchant(conn, display: str, old_ids, survivor: tuple,
     from . import attribution
     attribution.follow_merchant(conn, old_ids, sid, sname, raws)
     old = {str(i) for i in old_ids if i}
-    rows = conn.execute(
-        "SELECT id, entity_id, merchant, merchant_id::text AS mid, "
-        "reportable, tin_last4, merged_from FROM vendor_1099 "
-        "WHERE merchant_id::text = ANY(%s) OR merchant_id::text = %s "
-        "OR (merchant_id IS NULL AND lower(merchant) IN (lower(%s), lower(%s))) "
-        "ORDER BY created_at, id FOR UPDATE",
-        (sorted(old), sid, display, sname)).fetchall()
-    by_ent: dict = {}
-    for r in rows:
-        by_ent.setdefault(str(r["entity_id"]), []).append(dict(r))
+    def marks():
+        return conn.execute(
+            f"SELECT {_MARK_COLS} FROM vendor_1099 "
+            "WHERE merchant_id::text = ANY(%s) OR merchant_id::text = %s "
+            "OR (merchant_id IS NULL "
+            "    AND lower(merchant) IN (lower(%s), lower(%s))) "
+            "ORDER BY created_at, id FOR UPDATE",
+            (sorted(old), sid, display, sname)).fetchall()
+
+    rows = marks()
+    # the journal id of the rename being followed
+    made = conn.execute(
+        "SELECT min(id) AS id FROM merchant_renames WHERE raw_merchant = "
+        "ANY(%s) AND to_canonical = %s GROUP BY at ORDER BY at DESC LIMIT 1",
+        (list(raws), sname)).fetchone()
+    made = made and made["id"]
+    older = {r["entity_id"] for r in rows if _is_older(r)}
+    # whose the numbers are is written down while the journal and the notes
+    # still tell: the marks are about to become one
+    _note_numbers(conn, number_holders(
+        conn, [r for r in rows if r["entity_id"] in older],
+        {r["id"]: (raws, made) for r in rows if r["mid"] != sid
+         or r["merchant"].lower() == display.lower() != sname.lower()}))
+    both = older & {r["entity_id"] for r in rows if _has_own(r)}
+    if both:
+        # one noted each way: they become one of the newer kind
+        older -= both
+    first = [r for r in rows if raws and r["entity_id"] not in older
+             and not _knows(r)]
+    for m in first:
+        # the first rename noted on it: strings that renames before it can
+        # still be undone to take away were never this payee's
+        moves = m["mid"] in old or (
+            m["mid"] is None and m["merchant"].lower() == display.lower())
+        held = set(raws) if moves else {r["raw"] for r in conn.execute(
+            "SELECT raw_merchant AS raw FROM merchant_canonical "
+            "WHERE merchant_id::text = %s", (sid,)).fetchall()} - set(raws)
+        came = held - set(_first_strings(
+            conn, *((display, held, made) if moves else (sname, held)))[1])
+        _store_mark(conn, m["id"], _said_of(m), [
+            _part(r, None, [r], None) for r in sorted(came)])
+    if first or older or both:
+        rows = marks()
+
+    def home(p):
+        # the payee itself: its own id, or its name with nothing (a mark made
+        # by name) or nothing a person can undo (two rows of one name) apart
+        return p["id"] == sid or (p["from"].lower() == sname.lower()
+                                  and (p["id"] is None or not raws))
+
     changed = 0
-    for ms in by_ent.values():
-        moving = [m for m in ms if m["mid"] in old or (
-            m["mid"] is None and m["merchant"].lower() == display.lower())]
-        into = [m for m in ms if m not in moving]
-        if not moving:
+    for eid in older:
+        changed += _follow_older(conn, [
+            r for r in rows if r["entity_id"] == eid], old - {sid}, sid,
+            sname, display, raws)
+    for m in rows:
+        if m["entity_id"] in older:
             continue
-        if not into:
-            into = [moving.pop(0)]
-            tgt = into[0]
-            notes = list(tgt["merged_from"] or [])
-            if tgt["mid"] != sid:
-                notes.append({"from": tgt["merchant"], "id": tgt["mid"],
-                              "raws": sorted(raws), "had_into": False})
-            tgt.update(mid=sid, merged_from=notes)
-        else:
-            # only one mark per merchant may stand: the one already holding
-            # the survivor is kept, and any other mark of the business on
-            # its name (a name-only one an earlier merge left beside it)
-            # folds into it first, as mark_vendor folds them
-            tgt = next((m for m in into if m["mid"] == sid), into[0])
-            extra = [m["id"] for m in into if m is not tgt]
-            if extra:
-                _fold_marks(conn, tgt["id"], extra)
-                tgt = dict(conn.execute(
-                    "SELECT id, entity_id, merchant, "
-                    "merchant_id::text AS mid, reportable, tin_last4, "
-                    "merged_from FROM vendor_1099 WHERE id = %s",
-                    (tgt["id"],)).fetchone())
-        for m in moving:
-            tgt["merged_from"] = list(tgt["merged_from"] or []) + [{
-                "from": m["merchant"], "id": m["mid"], "raws": sorted(raws),
-                "had_into": True,
-                "mark": {"reportable": m["reportable"],
-                         "tin_last4": m["tin_last4"]},
-                "into_prior": {"reportable": tgt["reportable"],
-                               "tin_last4": tgt["tin_last4"]}}]
-            tgt["reportable"] = tgt["reportable"] or m["reportable"]
-            tgt["tin_last4"] = tgt["tin_last4"] or m["tin_last4"]
-            conn.execute("DELETE FROM vendor_1099 WHERE id = %s", (m["id"],))
-            changed += 1
-        from .compat import jsonb
-        # another merchant's mark that happens to share the name keeps it;
-        # this one is found by its merchant either way
-        clash = conn.execute(
-            "SELECT 1 FROM vendor_1099 WHERE entity_id = %s AND merchant = %s "
-            "AND id <> %s", (tgt["entity_id"], sname, tgt["id"])).fetchone()
-        conn.execute(
-            "UPDATE vendor_1099 SET merchant = %s, merchant_id = %s, "
-            "reportable = %s, tin_last4 = %s, merged_from = %s WHERE id = %s",
-            (tgt["merchant"] if clash else sname, sid, tgt["reportable"],
-             tgt["tin_last4"], jsonb(tgt["merged_from"] or []), tgt["id"]))
+        if m["mid"] == sid:                # it stays; a rename re-labels it
+            _label_mark(conn, m, sname)
+            changed += m["merchant"] != sname
+            if raws and old - {sid} and not any(
+                    r["entity_id"] == m["entity_id"] and r is not m
+                    for r in rows):
+                # nobody said anything about the payee merged in
+                own, parts = _parts(m)
+                _store_mark(conn, m["id"], own, [*parts, _part(
+                    display, min(old - {sid}), raws, None, parts)])
+            continue
+        if m["mid"] is None and m["merchant"].lower() == sname.lower() \
+                and not any(r["mid"] == sid and r["entity_id"] ==
+                            m["entity_id"] for r in rows):
+            _give_mark(conn, m["entity_id"], (sid, sname), [], home)
+            continue
+        new = _all_of(m, raws)
+        conn.execute("DELETE FROM vendor_1099 WHERE id = %s", (m["id"],))
+        _give_mark(conn, m["entity_id"], (sid, sname), new, home)
         changed += 1
     return changed
+
+
+def _older_notes(m) -> list:
+    return [n for n in m["merged_from"] or [] if "known" not in n]
+
+
+def _follow_older(conn, marks: list, old: set, sid: str, sname: str,
+                  display: str, raws: list) -> int:
+    """follow_merchant for the marks of one business when an older release
+    noted what one of them was merged from: the note this move adds is one of
+    the same kind, so that `_undo_older` reads them all alike."""
+    from .compat import jsonb
+    moving = [m for m in marks if m["mid"] in old or (
+        m["mid"] is None and m["merchant"].lower() == display.lower())]
+    into = [m for m in marks if m not in moving]
+    if not moving:
+        for m in into:
+            _label_mark(conn, m, sname)
+        return 0
+    if into:
+        tgt = dict(next((m for m in into if m["mid"] == sid), into[0]))
+        notes = _older_notes(tgt)
+    else:
+        tgt = dict(moving.pop(0))
+        notes = [*_older_notes(tgt),
+                 {"from": tgt["merchant"], "id": tgt["mid"],
+                  "raws": sorted(raws), "had_into": False}]
+    for m in moving:
+        notes.append({"from": m["merchant"], "id": m["mid"],
+                      "raws": sorted(raws), "had_into": True,
+                      "mark": {k: m[k] for k in ("reportable", "tin_last4")},
+                      "into_prior": {k: tgt[k] for k in
+                                     ("reportable", "tin_last4")}})
+        for n in notes:
+            if "numbers" in n:
+                n["numbers"] = [*n["numbers"], *_numbers_of(m)]
+        tgt["reportable"] = tgt["reportable"] or m["reportable"]
+        tgt["tin_last4"] = tgt["tin_last4"] or m["tin_last4"]
+        conn.execute("DELETE FROM vendor_1099 WHERE id = %s", (m["id"],))
+    conn.execute(
+        "UPDATE vendor_1099 SET merchant = %s, merchant_id = %s, "
+        "reportable = %s, tin_last4 = %s, merged_from = %s WHERE id = %s",
+        (_free_label(conn, tgt["entity_id"], sname, tgt["id"]), sid,
+         tgt["reportable"], tgt["tin_last4"], jsonb(notes), tgt["id"]))
+    return 1 + len(moving)
 
 
 def follow_merchant_split(conn, old_id, old_name: str, parts: list,
                           keep_old: bool) -> int:
     """A string clean split one merchant into several (or moved part of it
-    away): its vendor marks are COPIED to every part, never handed to one,
-    so no payment the year-end list counted drops off it. `parts` is
-    [(survivor id, survivor name, raw strings it took)]. A part with no
-    mark of its own gets a copy, noted as carried on the split because the
-    TIN may not be that vendor's; one that has a mark keeps it, made
-    reportable when the old one was, and the flags it had are journalled
-    so undo can give them back. The old mark goes once the old merchant
-    has nothing left (`keep_old` false). Returns how many marks changed."""
+    away). `parts` is [(survivor id, survivor name, raw strings it took)].
+
+    A mark carries one payee's tax number, so it is never copied: what was
+    said about a payee goes along only with the one part that took every
+    charge of that payee. Otherwise nothing says which part he is, and it
+    stays on the old merchant, held there even with no charge left, while
+    an alert asks (marks_to_place). Returns how many marks changed."""
     # the household's person rules are held by merchant id too and are
     # copied in the same step
-    from . import attribution
+    from . import attribution, merchant_sql
     attribution.follow_merchant_split(conn, old_id, [p[0] for p in parts],
                                       keep_old)
-    from .compat import jsonb
     old_id = str(old_id)
     olds = conn.execute(
-        "SELECT id, entity_id, merchant, reportable, tin_last4, note "
-        "  FROM vendor_1099 "
+        f"SELECT {_MARK_COLS} FROM vendor_1099 "
         " WHERE merchant_id::text = %s "
         "    OR (merchant_id IS NULL AND lower(merchant) = lower(%s)) "
         " ORDER BY created_at, id FOR UPDATE", (old_id, old_name)).fetchall()
+    if not olds:
+        return 0
+    left = {r["raw"] for r in conn.execute(
+        f"SELECT DISTINCT {merchant_sql.RAW_KEY} AS raw FROM transactions t "
+        " WHERE t.merchant_id::text = %s AND t.removed = 0",
+        (old_id,)).fetchall()}
+    took = {str(sid): (sname, set(raws)) for sid, sname, raws in parts}
+
+    def heir(raws):
+        """The one part all of these strings went to, or None."""
+        to = [sid for sid, (_n, mine) in took.items() if mine & raws]
+        return to[0] if len(to) == 1 and not raws & left else None
+
     changed = 0
     for o in olds:
-        carried = f"carried from {old_name} on split"
-        note = f"{carried}: {o['note']}" if o["note"] else carried
-        for sid, sname, raws in parts:
-            sid = str(sid)
-            there = conn.execute(
-                "SELECT id, reportable, tin_last4, merged_from FROM vendor_1099 "
-                " WHERE entity_id = %s AND (merchant_id::text = %s "
-                "       OR (merchant_id IS NULL AND merchant = %s)) "
-                " ORDER BY (merchant_id IS NULL), created_at, id "
-                " LIMIT 1 FOR UPDATE", (o["entity_id"], sid, sname)).fetchone()
-            if there is None:
-                taken = conn.execute(
-                    "SELECT 1 FROM vendor_1099 WHERE entity_id = %s "
-                    "AND merchant = %s", (o["entity_id"], sname)).fetchone()
-                conn.execute(
-                    """INSERT INTO vendor_1099 (entity_id, merchant,
-                           merchant_id, reportable, tin_last4, note,
-                           merged_from)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                    (o["entity_id"],
-                     f"{sname} ({old_name})" if taken else sname, sid,
-                     o["reportable"], o["tin_last4"], note,
-                     jsonb([{"from": old_name, "id": old_id,
-                             "raws": sorted(raws), "had_into": False,
-                             "copied": True}])))
+        own, inner = _parts(o)
+        stay: list = []
+        go: dict = {}
+        for p in inner:
+            to = heir(set(p["raws"]))
+            if to is None:
+                stay.append(p)
             else:
-                notes = list(there["merged_from"] or []) + [{
-                    "from": old_name, "id": old_id, "raws": sorted(raws),
-                    "had_into": True, "copied": True,
-                    "mark": {"reportable": o["reportable"],
-                             "tin_last4": o["tin_last4"]},
-                    "into_prior": {"reportable": there["reportable"],
-                                   "tin_last4": there["tin_last4"]}}]
-                conn.execute(
-                    "UPDATE vendor_1099 SET merchant_id = %s, "
-                    "reportable = %s, tin_last4 = %s, merged_from = %s "
-                    "WHERE id = %s",
-                    (sid, there["reportable"] or o["reportable"],
-                     there["tin_last4"] or o["tin_last4"], jsonb(notes),
-                     there["id"]))
-            changed += 1
-        if not keep_old:
-            conn.execute("DELETE FROM vendor_1099 WHERE id = %s", (o["id"],))
-            changed += 1
+                go.setdefault(to, []).append(p)
+        # a string no part answers for was the payee's own
+        rest = (left | {r for _n, mine in took.values() for r in mine}) - {
+            r for p in inner for r in p["raws"]}
+        to = heir(rest) if own is not None else None
+        if to is not None:
+            go.setdefault(to, []).append(_part(
+                old_name, old_id, rest,
+                {k: v for k, v in own.items() if k != "spoken"}))
+            own = None
+        if o["mid"] is None:           # held by id, as every mark that stays
+            conn.execute("UPDATE vendor_1099 SET merchant_id = %s "
+                         "WHERE id = %s", (old_id, o["id"]))
+        if not go:
+            continue
+        _store_mark(conn, o["id"], own, stay)
+        for sid, new in go.items():
+            _give_mark(conn, o["entity_id"], (sid, took[sid][0]), new,
+                       lambda p, to=sid: p["id"] == to)
+        changed += 1
     return changed
 
 
-def unfollow_merchant_rename(conn, raw_key: str, into: str) -> int:
-    """The undo of follow_merchant_rename for one raw string whose rename
-    to `into` was just reversed. A mark that only moved goes back to the
-    merchant the string is filed under again; a mark that was folded into
-    another comes back as it was, and the one it folded into gets its own
-    flags back — once no other string of that merge still files there (an
-    undo runs one string at a time). Names follow merchants: a plain
-    rename's mark simply takes the restored name. Returns marks changed."""
+def moved_to(note) -> list[str]:
+    """The merchants a mark's note says a feed took its payments to; of a
+    note that is not in that shape (a hand-edited archive), nothing."""
+    to = note.get("moved_to") if isinstance(note, dict) else None
+    return [i for i in to if isinstance(i, str)] if isinstance(to, list) else []
+
+
+def note_payments_moved(conn, old_id, old_name: str, to: list[str]) -> None:
+    """A feed filed charges of the merchant `old_id`, under their own bank
+    line, with the new merchants `to`, and it is not clear they are the same
+    payee: its marks stay, and remember where to for `marks_to_place`."""
+    from .compat import jsonb
+    for m in conn.execute(
+            "SELECT id, merged_from FROM vendor_1099 "
+            "WHERE merchant_id::text = %s "
+            "   OR (merchant_id IS NULL AND lower(merchant) = lower(%s)) "
+            "ORDER BY created_at, id FOR UPDATE",
+            (str(old_id), old_name)).fetchall():
+        notes = [n for n in m["merged_from"] or [] if isinstance(n, dict)]
+        been = {i for n in notes for i in moved_to(n)}
+        conn.execute(
+            "UPDATE vendor_1099 SET merchant_id = %s, merged_from = %s "
+            "WHERE id = %s",
+            (old_id, jsonb([*(n for n in notes if "moved_to" not in n),
+                            {"moved_to": sorted(been | {str(i) for i in to})}
+                            ]), m["id"]))
+
+
+def marks_to_place(conn) -> list[dict]:
+    """The 1099 marks whose payments a string clean's split or a feed's new
+    name took elsewhere, one question each: {"payee", "now": [the payees its
+    charges are filed under]}. It is answered once any of those payees is
+    marked, reportable or not, and gone when the charges are back."""
+    from . import books, merchant_identity, merchant_sql
+    out = []
+    for m in conn.execute(
+            """SELECT v.entity_id, m.name, v.merchant_id, v.merged_from
+                 FROM vendor_1099 v
+                 JOIN merchants m ON m.id = v.merchant_id
+                 JOIN business_entity e ON e.id = v.entity_id
+                WHERE (v.reportable OR v.tin_last4 IS NOT NULL)
+                  AND e.status = 'active'
+                  AND (EXISTS (SELECT 1 FROM merchant_renames r
+                               WHERE lower(r.from_canonical) = lower(m.name))
+                       OR jsonb_path_exists(v.merged_from,
+                                            '$[*].moved_to[*]'))
+                ORDER BY m.name, v.entity_id""").fetchall():
+        moved = [str(i) for i in merchant_identity._survivors(
+            conn, [r["id"] for r in conn.execute(
+                "SELECT id FROM merchants WHERE id::text = ANY(%s)",
+                ([i for n in m["merged_from"] or [] for i in moved_to(n)],)
+                ).fetchall()]).values()
+            if i is not None and str(i) != str(m["merchant_id"])]
+        now = conn.execute(
+            f"""SELECT DISTINCT n.name, EXISTS (
+                         SELECT 1 FROM vendor_1099 v
+                          WHERE v.entity_id = %(eid)s
+                            AND v.merchant_id = n.id) AS marked
+                  FROM transactions t
+                  JOIN merchants n ON n.id = t.merchant_id
+                 WHERE (n.id::text = ANY(%(moved)s)
+                        OR {merchant_sql.RAW_KEY} IN (
+                               SELECT r.raw_merchant FROM merchant_renames r
+                                WHERE lower(r.from_canonical)
+                                      = lower(%(name)s)))
+                   AND n.name <> %(name)s AND t.removed = 0 AND t.amount > 0
+                   AND {books._BIZ_TXN}
+                 ORDER BY n.name""",
+            {"eid": m["entity_id"], "name": m["name"], "moved": moved}
+            ).fetchall()
+        if now and not any(r["marked"] for r in now):
+            out.append({"payee": m["name"], "now": [r["name"] for r in now]})
+    return out
+
+
+def _first_strings(conn, name: str, raws, before=None) -> tuple:
+    """(the name, the strings) of the payee a merchant shown as `name` began
+    as, of the strings `raws` it holds: those a later merge brought in left
+    out, and its own renames followed back; and [[name, strings], ...] of
+    those merges. `before` is the journal id of the
+    rename that is asked about, when it is not today that is."""
+    raws, merged = sorted(raws), []
+    for _ in range(50):
+        # a rename takes every string of a name, so one away from it is where
+        # another merchant of that name ended
+        steps = conn.execute(
+            "SELECT min(id) AS id, from_canonical AS was, "
+            "       array_agg(DISTINCT raw_merchant) AS raws "
+            "  FROM merchant_renames "
+            " WHERE raw_merchant = ANY(%(raws)s) AND to_canonical = %(name)s "
+            "   AND from_canonical IS DISTINCT FROM to_canonical "
+            "   AND (%(before)s::bigint IS NULL OR id < %(before)s) "
+            "   AND id > coalesce((SELECT max(id) FROM merchant_renames "
+            "        WHERE from_canonical = %(name)s "
+            "          AND to_canonical <> %(name)s "
+            "          AND (%(before)s::bigint IS NULL OR id < %(before)s)), 0)"
+            " GROUP BY at, from_canonical ORDER BY 1",
+            {"raws": raws, "name": name, "before": before}).fetchall()
+        here = [r for r in raws if not any(r in s["raws"] for s in steps)]
+        merged += [[s["was"] or s["raws"][0], s["raws"]]
+                   for s in (steps if here else steps[1:])]
+        if here or not steps:
+            return name, here, merged
+        raws, before = steps[0]["raws"], steps[0]["id"]
+        if not steps[0]["was"]:
+            break
+        name = steps[0]["was"]
+    return name, raws, merged
+
+
+def number_holders(conn, marks=None, moved=None) -> dict:
+    """Called by an undo before its rename leaves the journal: whose each tax
+    number is on the marks an older release's renames moved, {mark id:
+    [{"tin", "payee", "raws", "sure"}]}. It moves nothing; `_check_numbers`
+    reads it when the undo is done. It is worked out once, at the first undo,
+    and kept in `merged_from` as {"numbers": [...]}: the journal says less
+    with every undo, and is `sure` only while nothing has left it. A payee
+    whose mark was itself made of several when it was merged left no note of
+    them: `or` are the payees merged into him before, [[name, strings], ...],
+    one of whom the number can be. `marks` limits it to some; `moved` says of
+    those a rename has just taken the strings of, {id: (strings, journal
+    id)}."""
+    from .bills import _journal_whole
+    out: dict = {}
+    if marks is None:
+        marks = conn.execute(f"SELECT {_MARK_COLS} FROM vendor_1099").fetchall()
+    for m in marks:
+        notes = [n for n in m["merged_from"] or [] if isinstance(n, dict)]
+        if _knows(m) or any("numbers" in n for n in notes):
+            continue
+        notes = [n for n in notes if "from" in n]
+        filed = [r["raw"] for r in conn.execute(
+            "SELECT raw_merchant AS raw FROM merchant_canonical "
+            "WHERE merchant_id::text = %s", (m["mid"],)).fetchall()]
+        filed, before_it = (moved or {}).get(m["id"]) or (filed, None)
+        since = conn.execute(
+            "SELECT min(at) AS at FROM merchant_renames "
+            "WHERE raw_merchant = ANY(%s)",
+            ([*filed, *(r for n in notes for r in n.get("raws") or [])],)
+            ).fetchone()["at"]
+        if since and not notes:
+            # what was undone before the mark was made did not touch it
+            since = max(since, conn.execute(
+                "SELECT created_at AS at FROM vendor_1099 WHERE id = %s",
+                (m["id"],)).fetchone()["at"])
+        sure = _journal_whole(conn, since) if since else True
+        # the rename each note is of: the notes are in the order they were
+        # made, and each names every string that moved
+        at: dict = {}
+        last = 0
+        for n in notes:
+            raws = sorted(set(n.get("raws") or []))
+            step = conn.execute(
+                "SELECT min(id) AS id FROM merchant_renames "
+                "WHERE raw_merchant = ANY(%s) AND id > %s "
+                "  AND (from_canonical IS NULL OR from_canonical = %s) "
+                "GROUP BY at, to_canonical "
+                "HAVING count(DISTINCT raw_merchant) = %s ORDER BY 1 LIMIT 1",
+                (raws, last, n["from"], len(raws))).fetchone()
+            at[id(n)] = step and step["id"]
+            last = step["id"] if step else last
+            sure = sure and step is not None
+        found = []
+
+        def add(tin, name, raws, note=None):
+            before = at[id(note)] if note else before_it
+            who, own, others = _first_strings(conn, name, raws, before)
+            others = others if note and note.get("had_into") else []
+            if tin and own:
+                found.append({"tin": tin, "payee": who, "raws": own,
+                              "sure": sure and not others,
+                              **({"or": others} if others else {})})
+
+        # merged into a payee who was then merged into this one: it says
+        # nothing of this one's
+        inner = {id(n) for i, n in enumerate(notes) for o in notes[i + 1:]
+                 if o.get("had_into")
+                 and set(n.get("raws") or []) <= set(o.get("raws") or [])}
+        base = next((n["into_prior"].get("tin_last4") for n in notes
+                     if n.get("had_into") and n.get("into_prior")
+                     and id(n) not in inner),
+                    m["tin_last4"])
+        # the payee the mark was made for is the one it first moved from
+        moved = next((n for n in notes if not n.get("had_into")
+                      and not n.get("copied") and id(n) not in inner), None)
+        if moved:
+            add(base, moved["from"], moved.get("raws") or [], moved)
+        else:
+            add(base, m["merchant"], filed)
+        for n in notes:
+            if n.get("had_into"):
+                add((n.get("mark") or {}).get("tin_last4"), n["from"],
+                    n.get("raws") or [], n)
+        out[m["id"]] = found
+    return out
+
+
+def _note_numbers(conn, holders: dict) -> None:
+    from .compat import jsonb
+    for mark_id, found in holders.items():
+        conn.execute(
+            "UPDATE vendor_1099 SET merged_from = merged_from || %s "
+            "WHERE id = %s", (jsonb([{"numbers": found}]), mark_id))
+
+
+def _number_given(conn, tin: str) -> None:
+    """A number a person gives a payee is that payee's, whoever had it."""
+    from .compat import jsonb
+    for m in conn.execute(
+            f"SELECT {_MARK_COLS} FROM vendor_1099 WHERE merged_from @> %s "
+            "ORDER BY id FOR UPDATE",
+            (jsonb([{"numbers": [{"tin": tin}]}]),)).fetchall():
+        conn.execute(
+            "UPDATE vendor_1099 SET merged_from = %s WHERE id = %s",
+            (jsonb([{"numbers": [h for h in n["numbers"] if h["tin"] != tin]}
+                    if "numbers" in n else n for n in m["merged_from"]]),
+             m["id"]))
+
+
+def _numbers_of(m) -> list:
+    return next((n["numbers"] for n in m["merged_from"] or []
+                 if isinstance(n, dict) and "numbers" in n), [])
+
+
+def _strings_at(conn, mid) -> set:
+    from . import merchant_identity
+    return {r["raw"] for r in conn.execute(
+        "SELECT raw_merchant AS raw FROM merchant_canonical "
+        "WHERE merchant_id::text = %s",
+        (str(merchant_identity._survivor(conn, mid)),)).fetchall()}
+
+
+def _check_numbers(conn, raw_key: str, had: dict, ask: list) -> None:
+    """A tax number never ends on a payee who did not have it. One that none
+    of its payee's strings are filed with after an undo comes off and is
+    remembered, to be back once a string of his is; `ask` gets the payees
+    whose number came off or is on no mark any more. Where the journal had
+    already lost something, or he is one of several, nothing is proven, and
+    they are only named. `had` is
+    {last four: its holders} from before the undo."""
+    from .compat import jsonb
+    have = set()
+    for m in conn.execute(f"SELECT {_MARK_COLS} FROM vendor_1099 "
+                          "ORDER BY id").fetchall():
+        numbers = _numbers_of(m)
+        # merged into it still: an undo that is to come brings it back
+        have |= {(n.get(k) or {}).get("tin_last4")
+                 for n in m["merged_from"] or [] for k in ("mark", "own")}
+        tin = m["tin_last4"]
+        if m["mid"] is None or not (numbers or tin in had):
+            have.add(tin)
+            continue
+        here = _strings_at(conn, m["mid"])
+        if tin is None:
+            tin = next((h["tin"] for h in numbers if h.get("off")
+                        and here & set(h["raws"])), None)
+        mine = had.get(tin, [])
+        for h in mine:
+            who = [[h["payee"], h["raws"]], *h.get("or", [])]
+            if h.get("or") and any(raw_key in raws for _n, raws in who) \
+                    and not all(here & set(raws) for _n, raws in who):
+                ask.extend(n for n, _raws in who)
+            elif not h["sure"] and raw_key in {*h["raws"], *here}:
+                ask.append(h["payee"])
+        if mine and not any(here & set(h["raws"]) for h in mine):
+            ask.extend(h["payee"] for h in mine)
+            if all(h["sure"] for h in mine):
+                tin = None
+                numbers = [{**h, "off": True} if h["tin"] == m["tin_last4"]
+                           else h for h in numbers]
+        if tin != m["tin_last4"]:
+            conn.execute(
+                "UPDATE vendor_1099 SET tin_last4 = %s, merged_from = %s "
+                "WHERE id = %s",
+                (tin, jsonb([{"numbers": numbers} if "numbers" in n else n
+                             for n in m["merged_from"] or []]), m["id"]))
+        have.add(tin)
+    for tin, holders in had.items():
+        if tin not in have:
+            ask.extend(n for h in holders if h["kept"]
+                       for n in (h["payee"], *(o[0] for o in h.get("or", []))))
+
+
+def _undo_older(conn, marks: list, raw_key: str, back: tuple) -> int:
+    """unfollow_merchant_rename for the marks of one business when an older
+    release noted what one of them was merged from. This is that release's own
+    undo, step for step: its notes do not say whose each string was, and a guess
+    could put a mark on the wrong payee, so this gives back what those notes
+    were written to give back."""
     from .bills import _merchant_of_raw
     from .compat import jsonb
-    back = _merchant_of_raw(conn, raw_key)
-    if back is None:
-        return 0
     bid, bname = back
     changed = 0
-    for m in conn.execute(
-            "SELECT id, entity_id, merchant, merchant_id::text AS mid, "
-            "reportable, tin_last4, merged_from FROM vendor_1099 "
-            "WHERE merged_from @> %s OR merchant_id::text = %s "
-            "ORDER BY created_at, id FOR UPDATE",
-            (jsonb([{"raws": [raw_key]}]), bid)).fetchall():
+    for m in marks:
+        # read again: one of these may have been folded into another
+        m = conn.execute(f"SELECT {_MARK_COLS} FROM vendor_1099 "
+                         "WHERE id = %s", (m["id"],)).fetchone()
+        if m is None:
+            continue
         notes = list(m["merged_from"] or [])
         mine = [n for n in notes if raw_key in (n.get("raws") or [])]
         if not mine:
             # the merchant itself was renamed back: its mark takes the name
             if m["mid"] == bid and m["merchant"] != bname:
-                taken = conn.execute(
-                    "SELECT 1 FROM vendor_1099 WHERE entity_id = %s "
-                    "AND merchant = %s AND id <> %s",
-                    (m["entity_id"], bname, m["id"])).fetchone()
-                if not taken:
-                    conn.execute("UPDATE vendor_1099 SET merchant = %s "
-                                 "WHERE id = %s", (bname, m["id"]))
-                    changed += 1
+                _label_mark(conn, m, bname)
+                changed += 1
             continue
         keep = [n for n in notes if n not in mine]
         rep, tin = m["reportable"], m["tin_last4"]
         mid, name = m["mid"], m["merchant"]
-        drop = False
+        drop = came = False
         for n in mine:
             left = [r for r in n.get("raws") or [] if r != raw_key
                     and (_merchant_of_raw(conn, r) or ("",))[0] == m["mid"]]
@@ -1805,26 +2570,55 @@ def unfollow_merchant_rename(conn, raw_key: str, into: str) -> int:
                 rep = bool(prior.get("reportable", rep))
                 tin = prior.get("tin_last4", tin)
                 was = n.get("mark") or {}
-                conn.execute(
+                came |= bool(conn.execute(
                     """INSERT INTO vendor_1099 (entity_id, merchant,
-                           merchant_id, reportable, tin_last4)
-                       VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                           merchant_id, reportable, tin_last4, merged_from)
+                       VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                     (m["entity_id"], bname, bid,
-                     bool(was.get("reportable", True)), was.get("tin_last4")))
+                     bool(was.get("reportable", True)), was.get("tin_last4"),
+                     jsonb([n for n in notes if "numbers" in n]))).rowcount)
             elif n.get("copied") and conn.execute(
                     "SELECT 1 FROM vendor_1099 WHERE entity_id = %s "
                     "AND merchant_id::text = %s AND id <> %s",
                     (m["entity_id"], bid, m["id"])).fetchone():
                 # a copy a split made, going back to a merchant that holds
-                # its own mark again (the old one kept it, or another part
-                # went back first): the copy has nothing left to carry
+                # its own mark again: it has nothing left to carry
                 drop = True
             else:
                 mid, name = bid, bname
-        if drop and not keep:
+        if drop and not any("from" in n for n in keep):
             conn.execute("DELETE FROM vendor_1099 WHERE id = %s", (m["id"],))
             changed += 1
             continue
+        there = conn.execute(
+            f"SELECT {_MARK_COLS} FROM vendor_1099 WHERE entity_id = %s "
+            "AND merchant_id::text = %s AND id <> %s",
+            (m["entity_id"], mid, m["id"])).fetchone()
+        if there and _knows(there):
+            conn.execute("DELETE FROM vendor_1099 WHERE id = %s", (m["id"],))
+            _give_mark(conn, m["entity_id"], back, [_part(
+                bname, bid, [raw_key], {"reportable": bool(rep),
+                                        "tin_last4": tin, "note": m["note"]})],
+                lambda p: _is_home(p, bid, bname), apart=True)
+            changed += 1
+            continue
+        if there:
+            # this undo or an earlier one left a mark there, for what it brought:
+            # that release stopped with an error here. A merchant has one
+            # mark, so that one is merged into this, noted as it noted merges
+            others = [raw_key] if came else sorted(
+                _strings_at(conn, mid) - {raw_key})
+            if others:
+                keep.append({
+                    "from": there["merchant"], "id": there["mid"],
+                    "raws": others, "had_into": True,
+                    "mark": {k: there[k] for k in ("reportable", "tin_last4")},
+                    "into_prior": {"reportable": rep, "tin_last4": tin}})
+            rep, tin = rep or there["reportable"], tin or there["tin_last4"]
+            keep += [n for n in there["merged_from"] or []
+                     if "numbers" not in n and n not in keep]
+            conn.execute("DELETE FROM vendor_1099 WHERE id = %s",
+                         (there["id"],))
         if name != m["merchant"] and conn.execute(
                 "SELECT 1 FROM vendor_1099 WHERE entity_id = %s "
                 "AND merchant = %s AND id <> %s",
@@ -1835,4 +2629,163 @@ def unfollow_merchant_rename(conn, raw_key: str, into: str) -> int:
             "reportable = %s, tin_last4 = %s, merged_from = %s WHERE id = %s",
             (name, mid, rep, tin, jsonb(keep), m["id"]))
         changed += 1
+    return changed
+
+
+def unfollow_merchant_rename(conn, raw_key: str, into: str, left=None,
+                             holders=None, ask=None) -> int:
+    """`_unfollow`, and then no tax number on a payee who did not have it.
+    `holders` is what `number_holders` read before the journal let the rename
+    go; `ask` takes the names of the payees a person should look at."""
+    _note_numbers(conn, holders or {})
+    had: dict = {}
+    for m in conn.execute(f"SELECT {_MARK_COLS} FROM vendor_1099").fetchall():
+        kept = {m["tin_last4"]} | {
+            (n.get(k) or {}).get("tin_last4") for n in m["merged_from"] or []
+            for k in ("mark", "into_prior", "own")}
+        for h in _numbers_of(m):
+            had.setdefault(h["tin"], []).append(
+                {**h, "kept": h["tin"] in kept})
+    changed = _unfollow(conn, raw_key, into, left)
+    _check_numbers(conn, raw_key, had, ask if ask is not None else [])
+    return changed
+
+
+def _unfollow(conn, raw_key: str, into: str, left=None) -> int:
+    """The undo of follow_merchant_rename for one raw string whose rename
+    to `into` was just reversed. What the mark it left holds for that
+    string's payee goes with it, once no other string of that payee still
+    files there (an undo runs one string at a time): home, as the mark it
+    was, or onto the payee the string is back with, when that one is itself
+    a merge still standing. What stays is what it was without it. Names
+    follow merchants: a plain rename's mark simply takes the restored name.
+    `left` is the merchant the string was taken back from: what was said
+    about that payee itself goes along when this was his last string there,
+    so no mark is left on a merchant nothing is filed under. Returns marks
+    changed."""
+    from .bills import _merchant_of_raw
+    from .compat import jsonb
+    back = _merchant_of_raw(conn, raw_key)
+    if back is None:
+        return 0
+    bid, bname = back
+
+    def home(p):
+        return (not crowded and _is_home(p, bid, bname)
+                and not _name_taken_again(conn, p))
+
+    def own_strings(m, parts):
+        """The strings filed with the mark's merchant that no payee merged
+        into it brought: what the mark itself was made for."""
+        return {r["raw"] for r in conn.execute(
+            "SELECT raw_merchant AS raw FROM merchant_canonical "
+            "WHERE merchant_id::text = %s", (m["mid"],)).fetchall()
+            } - {r for p in parts for r in p["raws"]}
+
+    # On its way further back a string can pass through a name another payee
+    # has by now: what it brings then stays beside that payee, not as his.
+    crowded = bool(own_strings({"mid": bid}, []) - {raw_key}) and conn.execute(
+        "SELECT 1 FROM merchant_renames WHERE raw_merchant = %s LIMIT 1",
+        (raw_key,)).fetchone() is not None
+    # the marks that were its new payee's own word before it came
+    theirs = {m["id"] for m in conn.execute(
+        f"SELECT {_MARK_COLS} FROM vendor_1099 "
+        "WHERE merchant_id::text = %s", (bid,)).fetchall()
+        if _parts(m)[0] is not None}
+    changed = 0
+    marks = conn.execute(
+        f"SELECT {_MARK_COLS} FROM vendor_1099 "
+        "WHERE merged_from @> %s OR merchant_id::text = ANY(%s) "
+        "ORDER BY created_at, id FOR UPDATE",
+        (jsonb([{"raws": [raw_key]}]),
+         [bid, *([str(left)] if left else [])])).fetchall()
+    older = {m["id"] for m in marks if _is_older(m)}
+    changed += _undo_older(conn, [m for m in marks if m["id"] in older],
+                           raw_key, back)
+    for m in marks:
+        # read again: an older mark may have come to it
+        m = conn.execute(f"SELECT {_MARK_COLS} FROM vendor_1099 "
+                         "WHERE id = %s", (m["id"],)).fetchone()
+        if m is None or m["id"] in older:
+            continue
+        if not _knows(m):
+            if m["mid"] == bid:
+                changed += m["merchant"] != bname
+                _label_mark(conn, m, bname)
+            continue
+        own, parts = _parts(m)
+        if m["mid"] != bid and own is not None \
+                and not any(raw_key in p["raws"] for p in parts):
+            # one of the payee's own strings: with the last of them gone,
+            # so is he, and nothing is filed here that the mark was made for
+            if not own_strings(m, parts):
+                said = {k: v for k, v in own.items() if k != "spoken"}
+                _store_mark(conn, m["id"], None, parts)
+                _give_mark(conn, m["entity_id"], back, [
+                    _part(m["merchant"], m["mid"], [raw_key], said) if crowded
+                    else _part(bname, bid, [raw_key], said)], home,
+                    apart=True)
+                changed += 2
+            continue
+        if m["mid"] == bid:
+            # read again: a mark this string brought along may be in it
+            m = conn.execute(f"SELECT {_MARK_COLS} FROM vendor_1099 "
+                             "WHERE id = %s", (m["id"],)).fetchone()
+            own, parts = _parts(m)
+            # the merchant itself was renamed back: its mark takes the name,
+            # and one made for that name is its own again
+            changed += m["merchant"] != bname
+            _label_mark(conn, m, bname)
+            if any(home(p) for p in parts):
+                _store_mark(conn, m["id"], *_add_parts(
+                    own, [p for p in parts if not home(p)],
+                    [p for p in parts if home(p)], home, apart=True))
+            continue
+        stay, leave = [], []
+        for p in parts:
+            if raw_key not in p["raws"]:
+                stay.append(p)
+                continue
+            left = [r for r in p["raws"] if r != raw_key
+                    and (_merchant_of_raw(conn, r) or ("",))[0] == m["mid"]]
+            if left:
+                stay.append({**p, "raws": left})
+            else:
+                leave.append({**p, "raws": [raw_key]})
+        if len(stay) == len(parts) and stay == parts:
+            continue
+        if leave:
+            _store_mark(conn, m["id"], own, stay)
+            _give_mark(conn, m["entity_id"], back, leave, home, apart=True)
+            changed += 2
+        else:
+            conn.execute("UPDATE vendor_1099 SET merged_from = %s "
+                         "WHERE id = %s",
+                         (jsonb([{"own": own}, *stay]), m["id"]))
+            changed += 1
+    if str(left) == bid:
+        return changed
+    for m in conn.execute(f"SELECT {_MARK_COLS} FROM vendor_1099 "
+                          "WHERE merchant_id::text = %s", (bid,)).fetchall():
+        if m["id"] in older or not _knows(m):
+            continue
+        own, parts = _parts(m)
+        others = own_strings(m, parts) - {raw_key}
+        if own is None or not others or any(
+                raw_key in p["raws"] for p in parts):
+            continue
+        if m["id"] in theirs:
+            # it is back with a payee who took the name meanwhile, and is
+            # none of his: his mark is not to wait for it when he leaves
+            guests = {raw_key}
+        else:
+            # the mark came with it, to a name other strings still pass
+            # through on their own way back: they are none of its payee's
+            guests = {r["raw"] for r in conn.execute(
+                "SELECT DISTINCT raw_merchant AS raw FROM merchant_renames "
+                "WHERE raw_merchant = ANY(%s)", (sorted(others),)).fetchall()}
+        for g in sorted(guests):
+            parts.append(_part(g, None, [g], None, parts))
+        if guests:
+            _store_mark(conn, m["id"], own, parts)
     return changed

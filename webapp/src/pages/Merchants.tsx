@@ -156,11 +156,11 @@ export default function Merchants({ embedded = false }:
   });
   const undo = useMutation({
     mutationFn: (id: number) => api.merchantUndo(id),
-    onSuccess: (_r, id) => {
+    onSuccess: (r, id) => {
       // the undone entry leaves the journal at once; the catalog rows it
       // moved come back with the refetch
       removeFromList<Catalog, Catalog["recent"][number]>(qc, key, "recent", (x) => x.id === id);
-      done("Change undone.");
+      done(["Change undone.", r.note].filter(Boolean).join(" "));
     },
     onError: (e) => toast(`Couldn't undo — ${errText(e)}`),
   });
@@ -232,7 +232,7 @@ export default function Merchants({ embedded = false }:
     <>
       {!embedded && (
         <div className="sub" style={{ marginBottom: ".2rem" }}>
-          <Link to="/settings/merchants">← Settings · Merchants</Link>
+          <Link to="/settings/display?card=categorize">← Settings · App &amp; display</Link>
         </div>
       )}
       {!embedded && <h1>Merchants</h1>}

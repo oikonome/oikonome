@@ -71,11 +71,11 @@ below; `./oikonome.sh help` prints the full usage line.
 
 The installer generates the database passwords and the encryption master key
 (protects bank tokens at rest), builds, and starts everything (SMTP for
-the daily email is not asked for here — Settings → Email & Push or
+the daily email is not asked for here — Settings → Notifications or
 `docker/.env` takes it later). Re-running it is always safe —
 it keeps your `.env` and data. Prefer doing it by hand? Copy
-`docker/.env.example` to `docker/.env`, fill every value (passwords keep to
-letters, digits and `- _ . ~`, as the note there says; the master key is
+`docker/.env.example` to `docker/.env`, fill every value (a password may
+hold any character — wrap one holding a `$` in single quotes; the master key is
 32 random bytes, **urlsafe** base64: `openssl rand -base64 32 | tr '+/' '-_'`),
 then `docker compose up -d` from `docker/`.
 
@@ -92,7 +92,10 @@ the token is the key). Then, in order:
    computer's light/dark setting), **Light** or **Dark**. A tap applies at
    once and is saved for the household, so every device you sign in on
    matches. Change it later from the account menu (**Theme:**) in the
-   browser or Settings → Appearance on the phone.
+   browser or Settings → App & display on the phone. The household's email
+   follows it too: **Light** sends light email, **Auto** and **Dark**
+   send dark (a mail client cannot be asked what the device prefers).
+   Anyone can switch their own address to plain-text email instead.
 2. **Connect** — **Connect an account** links a bank, card, or brokerage
    (hosted goes straight to Plaid; self-host gets the provider grid —
    Plaid / MX / SimpleFIN / scripts / files). Linking pulls transactions,
@@ -127,7 +130,7 @@ the token is the key). Then, in order:
    card also says how many of the allowed institutions are connected, and
    the Connect button is disabled once they're spent (see the accounts
    guide); self-host is never capped.
-3. **Bills & budgets** — first a question:
+3. **Bills & paychecks** — first a question:
    - **Find them for me, I'll adjust** (recommended) — waits for your
      bank's history to arrive (delivered minutes after linking; you see
      each connection's count and how far back it reaches), then the finder
@@ -142,7 +145,8 @@ the token is the key). Then, in order:
      proposals wait for you on Bills & Income. (The Today page's checklist
      ticks **Find your recurring bills** once at least one bill is
      approved.)
-   - **I'll enter them myself** — an empty list and a short form (name,
+   - **I'll enter them myself — bills and budget start blank** — an
+     empty list and a short form (name,
      amount, cadence, due day; bill or paycheck). Each one matches its
      charges by merchant from then on. This also turns off the nightly
      search for *new* bills and paychecks (see the Bills guide); you can
@@ -151,12 +155,21 @@ the token is the key). Then, in order:
    approved bills and income above and savings as what's left. On the
    finder path the figures are pre-filled from your history; on the
    enter-them-myself path they start blank, with a suggestion from your
-   history beside each one to tap if you want it. Only a category spent
+   history beside each one to tap if you want it. With no bank linked
+   yet the step asks for the two figures — what you spend each month on
+   food and on everything else — or you can skip it until a bank is
+   linked; while a bank's history is still arriving it says so and
+   marks its figures as early ones. **Continue** saves what the step
+   shows and moves on (there is no separate save to remember); it waits
+   only when there is no figure at all — "Type a figure, or skip this
+   step." If you skip, the app later sets a starting budget from your
+   spending and says it is a guess (see the Budget guide). Only a category spent
    in at least half the finished months is suggested as a budget of its
    own, so a one-off purchase stays in Everything else. Run the wizard
-   again later (Settings → Wizards) and this step opens on the plan you
-   saved, with history's figures beside each row as hints. That's all
-   the daily verdict needs.
+   again later (Settings → App & display → Setup wizards) and this step opens on the plan you
+   saved, with history's figures beside each row as hints; Continue
+   then changes nothing unless you changed a figure. That's all the
+   daily verdict needs.
 5. **Email & push** — the same on every instance. **Daily verdict**:
    **Email**, **Push**, **Both** or **Off**, and the hour it sends. For
    email, **Short summary instead of the full report** sends just the
@@ -168,7 +181,7 @@ the token is the key). Then, in order:
    invites one more — a new address gets one confirmation email first and
    can unsubscribe from any message. A self-hosted instance also shows
    whether its outbound mail account (SMTP) is set up, with a link to
-   Settings → Email & Push; until it is, nothing can be emailed.
+   Settings → Advanced → Email server (SMTP); until it is, nothing can be emailed.
 6. **Done** — a summary of what you set up (appearance, accounts and
    history window, bills and paychecks approved, budgets, delivery and
    recipients), what the Today page's setup checklist will say (**Today
@@ -178,7 +191,7 @@ the token is the key). Then, in order:
    **Go to Today**. Every step but the Appearance choice and the history
    wait is skippable, and the green **Finish setup** pill in the nav
    resumes at the first unfinished step — so does **Finish setup** under
-   Settings → Wizards, in the browser and the phone app — until
+   Settings → App & display → Setup wizards, in the browser and the phone app — until
    everything setup creates exists. Opening a step writes nothing: the
    bill search runs only on **Continue** or **Scan again**, and its offers
    read as they do on the Bills page.
@@ -194,8 +207,8 @@ A self-hosted instance is claimed once, through the setup link the
 installer prints, and stays a single household from then on: `/signup`
 sends visitors to the sign-in page rather than letting anyone reachable
 on the network create a second account on your box. To give a partner
-their own login, invite them under **Settings → Household** (the same card
-is **Security & household** in the mobile app) — that shares *this*
+their own login, invite them under **Settings → Household** (web and
+phone) — that shares *this*
 household, with its accounts and history, which is almost always what
 "add my partner" means. (Someone who really wants a separate household
 runs their own instance.)
@@ -281,7 +294,7 @@ text and no category:
    Amazon order summaries. Receipt images/PDFs parse with a **vision-capable** model:
    the bundled chat tiers are text-only, so run
    `./oikonome.sh llm vision` (pulls qwen2.5vl:3b) and set it under
-   Settings → AI → Vision model.
+   Settings → Advanced → AI → Vision model.
 
 If the model backend stops answering (a model removed from Ollama, a
 host that is down), the nightly run says so instead of failing quietly:
@@ -313,11 +326,13 @@ recurring-bill tagging). Three ways to run the LLM, easiest first:
   use noticeable CPU/RAM during a sync; a GPU makes it much faster (see the
   note in `docker/compose.yaml`). The Ollama container's memory cap is sized
   to the model you enable (up to ~10 GB for the 7B vision tier — parsing a
-  receipt photo genuinely peaks that high); `OLLAMA_MEM_LIMIT` in
-  `docker/.env` overrides it.
+  receipt photo genuinely peaks that high), read from the size in its name
+  (`llama3.1:8b`). A name that gives no size (`mistral`), or a tag with wider
+  weights (`…-q8_0`), leaves the cap as it is and says so; `OLLAMA_MEM_LIMIT`
+  in `docker/.env` sets it by hand.
 
 - **Bring your own local endpoint**: already run llama.cpp, Ollama, or LM
-  Studio elsewhere? Point the wizard (or Settings → AI) at its URL + model
+  Studio elsewhere? Point the wizard (or Settings → Advanced → AI) at its URL + model
   name, no API key. The URL is resolved from INSIDE the app container, so
   `localhost` there is the container itself, not the machine running it:
   for a model server on the same host use `http://host.docker.internal:11434`
@@ -383,10 +398,10 @@ password-reset or sign-in link is written to the app log instead
 
 STARTTLS certificates are verified. If your relay presents a
 self-signed certificate — Proton Mail Bridge on your own network is the
-common case — set `OIKONOME_SMTP_NO_VERIFY=1` in `.env` and restart to skip
-verification (the connection is still encrypted, just not authenticated).
+common case — set `OIKONOME_SMTP_NO_VERIFY=1` in `docker/.env` and apply it
+(`cd docker && docker compose up -d`) to skip verification (the connection is still encrypted, just not authenticated).
 The flag applies to the relay in `.env`, and to one saved in the setup
-wizard or Settings → Email delivery when that relay is on your own
+wizard or Settings → Advanced → Email server when that relay is on your own
 network — `localhost`, a private address (`192.168.x.x`, `10.x.x.x`,
 `172.16–31.x.x`) or a bare hostname with no dot — so a Bridge you
 configured there works too. A relay saved there under a public or dotted
@@ -439,8 +454,12 @@ instance beyond your LAN (Secure cookies and remote access):
 ```
 
 This stands up a Caddy reverse proxy that fetches a real certificate
-automatically and pins `OIKONOME_BASE_URL`. `https off` stops the proxy
-and clears the base URL and proxy trust that `https <domain>` wrote, so
+automatically and pins `OIKONOME_BASE_URL`. From then on the plain port
+(8042) answers on this machine only, so open the instance by its https
+address; to keep the plain port on your network as well, set
+`OIKONOME_BIND_ADDRESS=0.0.0.0` in `docker/.env` and re-run
+`./oikonome.sh install`. `https off` stops the proxy and clears the base
+URL, proxy trust and port binding that `https <domain>` wrote, so
 emailed links stop pointing at the old domain; values you set yourself in
 `.env` are kept. Caddy needs to complete a cert challenge, so:
 
@@ -462,7 +481,7 @@ without `podman compose` profile support, use Tailscale or a host Caddy.)
 
 (Rootless Podman note: the app cannot see real client addresses there —
 auto-ban, per-address limits and `OIKONOME_ADMIN_IPS` all see the pod
-network instead, and with HTTPS on the app port stays open to the LAN.
+network instead.
 `./oikonome.sh` warns when it detects this; the remedies are in
 `docs/reverse-proxy.md` → "Rootless Podman hides client addresses".)
 
@@ -500,8 +519,7 @@ installed web app has no widget.
 ## Other programs (optional)
 
 Webhooks, a Prometheus `/metrics` endpoint, Home Assistant sensors and a
-local MCP server for an AI assistant are all in **Settings →
-Integrations**, each on a read-only token you mint there. Nothing to set
+local MCP server for an AI assistant are all in **Settings → Advanced**, each on a read-only token you mint there. Nothing to set
 in `.env`. See [integrations.md](integrations.md).
 
 ## Upgrades
@@ -512,10 +530,15 @@ in `.env`. See [integrations.md](integrations.md).
 (It pulls the latest code first when the folder is a git checkout, then
 rebuilds — safe to re-run anytime. `./oikonome.sh upgrade` is the same
 command, and so is **Upgrade to the latest release** in the admin console.)
+**On Podman, run `git pull` yourself first, then `./oikonome.sh install`.**
+Older versions there can wait ten minutes for their own maintenance lock and
+stop before they fetch the new code
+([troubleshooting](troubleshooting.md#an-upgrade-stops-with-another-backuprestorereset-is-still-running)).
 Migrations run automatically at start (advisory-locked; multi-node safe).
 The image applies Debian's pending security updates when its package
-layer is built — a fresh install, or an upgrade that pulls a newer base
-image — so it carries OS fixes published after the Python base image it
+layer is built — a fresh install, an upgrade that pulls a newer base
+image, or an upgrade to a release whose image carries a newer refresh
+stamp — so it carries OS fixes published after the Python base image it
 starts from.
 
 Before it changes anything, an upgrade that brings in new code saves a
@@ -526,8 +549,10 @@ successfully on this instance, however it arrived: the upgrade's own pull,
 a `git pull` you ran first, a downloaded release, or `main` checked out
 again after a rollback. If the database has accounts in it
 and the snapshot cannot be written (a full disk, say), the upgrade stops
-with nothing changed. When the database is not running there is nothing
-to snapshot; the upgrade says so and points at your newest backup.
+with nothing changed. It stops the same way when the database is running
+but does not answer, or cannot say whether it has accounts. When the
+database is not running there is nothing to snapshot; the upgrade says so
+and points at your newest backup.
 
 **Rolling back.** The image is rebuilt in place, so there is no previous
 image to switch back to: going back means the previous code plus the
@@ -570,6 +595,10 @@ instance when nobody is using it. The transaction search indexes are
 built concurrently, so the ledger keeps working while they run, and an
 upgrade interrupted mid-build is repaired by starting the instance again;
 older index builds still run inside their migration's transaction.
+
+**If the app opens empty after an interrupted upgrade**, do not set it up
+again: run `./oikonome.sh upgrade` again, and it names the folder with your
+real data ([troubleshooting](troubleshooting.md), "Postgres major upgrade").
 
 Some migrations tidy data already stored, once. Upgrading cuts any full
 account, routing or loan number left in the raw copy of an account, loan
@@ -715,7 +744,23 @@ timeline's look back at your spending reads those earlier days without
 it too; every pool you had before the upgrade reads as it did. On Today, Budget
 and the Month and Year views, envelopes then show as their own row
 under Bills, and the Bills row counts the bills that have a due date;
-the plan, the verdict and the excess read as before.
+the plan, the verdict and what is spare read as before.
+
+Three more cuts reach what is already stored. A full number inside a
+bank's own name for an account is cut to its last four digits, also for a
+bank you have disconnected; a date or a year in the name stays. A stored
+W-2 loses the employee's Social Security number and the employer's EIN if
+the reader had kept them among its boxes; the wages and tax boxes stay.
+And the raw copy of an account or transaction that MX sent keeps only the
+fields the app uses. Restoring an older backup makes the same cuts.
+
+Some figures can move after this upgrade. A fee or interest your bank
+labelled as such, which the app had filed as a transfer between your own
+accounts, gets the bank's label back and counts again; a category you set
+by hand is kept. A retirement, education or health account linked through
+MX, until now stored as an ordinary brokerage, gets its own type with the
+next sync, so net worth and the retirement page treat it as what it is; a
+type you set yourself is kept.
 
 One more lets a Plaid sign-in connect several banks in one go. It adds a
 small table for the household's Plaid user (made the first time you link
@@ -767,6 +812,20 @@ in single quotes in `docker/.env` (`POSTGRES_PASSWORD='as issued'`):
 compose reads a `$` in an unquoted or double-quoted value as the start of
 a variable, and only a single-quoted value is taken literally.
 
+**This needs Docker's compose.** `podman-compose` does not read
+`COMPOSE_FILE` from `docker/.env`, only from the environment of each
+command, so there the setting does nothing: the app runs on the bundled
+database in `data/postgres`. The scripts look at what compose really does.
+A first install stops and says so. An instance already running this way
+keeps running on the bundled database, `backup` and `restore` work on that
+one, and `status` tells you. `reset` and `uninstall` stop, because the only
+copy of your data is in the install folder: take the `COMPOSE_FILE` line
+out of `docker/.env` first (the app stays on the same database). Moving
+such an instance to the external server is not automatic. If you started
+the stack with `COMPOSE_FILE` exported, every later command needs it
+exported too; one without it stops rather than start the app on the bundled
+database, and `start-at-boot` cannot be used.
+
 ## Backups
 
 Dump the `oikonome` database nightly; that's the whole state:
@@ -774,13 +833,21 @@ Dump the `oikonome` database nightly; that's the whole state:
 ./oikonome.sh backup    # → ./backups inside this install folder
 ```
 (equivalent to `docker compose exec postgres pg_dump -U postgres oikonome | gzip`
-via `scripts/backup.sh`, which also prunes dumps older than 30 days).
+via `scripts/backup.sh`, which also prunes its own dumps older than 30
+days). The newest three always stay, whatever their age. The
+`oikonome-pre-upgrade-…` and `oikonome-pre-restore-…` snapshots are kept
+longer: after a successful upgrade or restore, one is deleted only when it
+is older than 30 days and there are five newer ones of its kind. A dump you
+renamed and anything in a subfolder are never deleted; remove those
+yourself when you no longer need them.
 A backup is only published once it is whole: the dump is written under a
 temporary name, checked (pg_dump's own exit status, gzip integrity, and
 that there is actual schema and data inside), and only then renamed into
 place. A backup interrupted halfway — the database stopped or dropped
 mid-dump — fails loudly and leaves nothing behind, so the newest file in
 your backup directory is always one you can restore.
+Two installs that share one backup folder are counted together, so give each
+its own.
 
 Restore any dump with `./oikonome.sh restore` — it lists what's available,
 refuses a file that can't be a real backup before touching anything,
@@ -789,7 +856,12 @@ instead of leaving you empty; if that snapshot can't be taken and the
 database has data, the restore refuses to proceed), swaps the database in
 place, and then checks the restored database really has your tables and
 accounts rather than trusting that nothing errored. If the app then does
-not come back up on it, the restore loads its snapshot back. A dump
+not come back up on it, the restore loads its snapshot back. A restore
+signs everyone out on every device, so a phone or browser you signed out
+after the dump was taken stays out, and it ends any support access a
+household had granted and every invite link not used yet (send a new one). Passwords, second factors, household
+members and script tokens go back to what they were on the dump's date, so
+remove again any you had removed since. A dump
 taken from a managed Postgres service restores too: the column options
 such a service stamps on its own tables, which a stock Postgres refuses,
 are left out of the load and nothing else is.
@@ -798,7 +870,9 @@ Backups live **inside the install folder** by default — the whole install
 stays one self-contained directory. Because of that, `./oikonome.sh
 uninstall` offers to move them out to `~/oikonome-backups-<project>-<date>/`
 before deleting the folder (Enter keeps them; deleting them is the
-explicit opt-in). For scheduled backups, run `scripts/backup.sh` from
+explicit opt-in). Backups in an `OIKONOME_BACKUP_DIR` outside the folder
+stay where they are, and the uninstall writes their master key beside
+them. For scheduled backups, run `scripts/backup.sh` from
 cron/systemd with a destination **outside** the install — ideally another
 disk or machine — and set that same absolute path as
 `OIKONOME_BACKUP_DIR` in `docker/.env` (then `./oikonome.sh install`;
@@ -810,7 +884,7 @@ That one setting is the folder `./oikonome.sh backup` and `restore` use
 and the one the admin console's backup card watches and restores from;
 the card names it. Dumps written anywhere else still restore by path
 (`./oikonome.sh restore /path/to/dump.sql.gz`), but the console cannot
-see them and will report no recent backup. Backup, restore, reset, uninstall and an upgrade (from
+see them and will report no recent backup. Backup, restore, reset, uninstall, `https`, `llm` (not its model download) and an upgrade (from
 its pull and pre-upgrade snapshot through the rebuild, and any Postgres
 major-version migration) share one lock (`.maintenance.lock` in
 the install folder), so a scheduled dump never starts under a restore or
@@ -819,6 +893,14 @@ says so and exits instead of racing. The wait is `OIKONOME_MAINT_LOCK_WAIT`
 (seconds), read from the shell environment of the command — not from
 `docker/.env` — so set it inline (`OIKONOME_MAINT_LOCK_WAIT=1200
 ./oikonome.sh backup`) or in the cron/systemd unit's environment. Whatever
+takes the lock keeps it from the containers it starts. Older versions did
+not, and under Podman a stack they started holds it for as long as it
+runs, so every later backup is skipped; the first backup or upgrade by this
+version takes the lock back without touching the containers. If the older
+version's `./oikonome.sh install` itself stops at that lock, see
+[troubleshooting](troubleshooting.md#an-upgrade-stops-with-another-backuprestorereset-is-still-running).
+A skipped backup exits
+with an error, and `./oikonome.sh status` names it until one succeeds. What
 takes the lock records itself in `.maintenance.lock.holder` (process,
 time, operation) and removes that file when it lets go, so a skipped
 backup names what it waited for. A holder that still has the lock open

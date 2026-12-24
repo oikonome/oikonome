@@ -113,7 +113,11 @@ class QifImportTests(unittest.TestCase):
         qif = ("!Type:Bank\n"
                "D07/10/2026\nT-500.00\nPTRANSFER TO SAVINGS\nL[Savings]\n^\n"
                "D07/11/2026\nT500.00\nPTRANSFER FROM SAVINGS\nL[Savings]\n^\n"
-               "D07/12/2026\nT-42.50\nPSAFEWAY\nLGroceries\n^\n")
+               "D07/12/2026\nT-42.50\nPSAFEWAY\nLGroceries\n^\n"
+               # Quicken appends the record's class after a slash
+               "D07/13/2026\nT-75.00\nPTO THE TRIP FUND\n"
+               "L[Savings]/Vacation\n^\n"
+               "D07/14/2026\nT-9.00\nPMARKET\nLGroceries/Vacation\n^\n")
         qifimport.import_qif(self.conn, "chk", qif)
         rows = {r["name"]: r["category_primary"] for r in self.conn.execute(
             "SELECT name, category_primary FROM transactions "
@@ -121,6 +125,8 @@ class QifImportTests(unittest.TestCase):
         self.assertEqual(rows["TRANSFER TO SAVINGS"], "TRANSFER_OUT")
         self.assertEqual(rows["TRANSFER FROM SAVINGS"], "TRANSFER_IN")
         self.assertIsNone(rows["SAFEWAY"])
+        self.assertEqual(rows["TO THE TRIP FUND"], "TRANSFER_OUT")
+        self.assertIsNone(rows["MARKET"])
 
 
 YNAB = """"Account","Flag","Date","Payee","Category Group/Category","Category Group","Category","Memo","Outflow","Inflow","Cleared"

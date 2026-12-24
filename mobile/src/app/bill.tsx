@@ -12,11 +12,14 @@ import { OfflineNote, useOffline } from "../components/offline";
 import { Card, H, Skeleton, Note } from "../components/ui";
 import type { Bill, BillDetail, BillsData, BillsHistoryData } from "../lib/api";
 import { patchList, patchQuery } from "../lib/cache";
-import { TWICE_A_MONTH, cadenceFields, cadencePick, withSeveralDays } from "../lib/monthdays";
+import { TWICE_A_MONTH, cadencePick, changedTerms, fitDaysFor, withSeveralDays } from "../lib/monthdays";
 import { useSession } from "../lib/session";
 import { useViewer } from "../lib/viewer";
 import { C } from "../lib/theme";
-import { billToggleNote, cadenceChoices, catLabel, missedBillPill, parseMoneyDraft }
+import { billToggleNote, cadenceChoices, catLabel, missedBillPill, parseMoneyDraft,
+         categoryPickerGroups, OWN_CATEGORIES, envelopeCategoryBody,
+         envelopeCategoryChoices, envelopeCategoryIsFood,
+         ENVELOPE_FOOD_WARNING }
   from "../lib/pure";
 import { ApiError, errText, takeBillPrefill } from "../lib/api";
 import { fieldA11y } from "../components/field";
@@ -26,15 +29,20 @@ import { billRefusedWords, billSavePlan } from "../lib/person-rules";
 // the server refuses a fee's words past this length (POST /api/bills/save)
 const FEE_WORDS_MAX = 80;
 
-/** The bill's own fields, as the form holds them, in one fixed order: the
- *  one Save compares them with the seeded bill's to know whether the bill
- *  itself changed. */
-const fieldsOf = (f: { name: string; amount: string; cadence: string;
-                       nextDue: string; cap: string; category: string;
-                       matchCat: boolean; showToday: boolean; txnCat: string;
-                       fees: { tokens: string; amount: string;
-                               window_days: string }[];
-                       merchants: string[]; loan: string; part: string }) =>
+/** The bill's own fields, as the form holds them. */
+interface BillForm {
+  name: string; amount: string; cadence: string;
+  // the days the cadence picker's several-days option stands for
+  days: number[] | null;
+  nextDue: string; cap: string; category: string;
+  matchCat: boolean; showToday: boolean; txnCat: string;
+  fees: { tokens: string; amount: string; window_days: string }[];
+  merchants: string[]; loan: string; part: string;
+}
+
+/** The fields in one fixed order: the one Save compares them with the
+ *  seeded bill's to know whether the bill itself changed. */
+const fieldsOf = (f: BillForm) =>
   [f.name, f.amount, f.cadence, f.nextDue, f.cap, f.category, f.matchCat,
    f.showToday, f.txnCat, f.fees, f.merchants, f.loan, f.part];
 
@@ -68,6 +76,8 @@ export default function BillEdit() {
   // the days the picker's several-days option stands for: a ledger-fit
   // prefill speaks for itself, else the bill's own rule
   const [days, setDays] = useState<number[] | null>(null);
+  // the ledger fit's own next date, when a fit filled the form
+  const [fitDue, setFitDue] = useState<string | null>(null);
   const [nextDue, setNextDue] = useState("");
   const [cap, setCap] = useState("");
   const [category, setCategory] = useState("");
@@ -124,9 +134,14 @@ export default function BillEdit() {
   // query itself changes, not on every keystroke elsewhere on this form
   const txnCatOptions = useMemo(() => {
     const flow = new Set(cats.data?.plaid_flow ?? []);
-    return [...new Set([...(cats.data?.categories ?? []),
-                        ...(cats.data?.plaid_spend ?? [])])]
-      .filter((c) => !flow.has(c));
+    // the household's own names get their own labelled row of chips
+    // (the web's group), so one that prints like a standard category is
+    // told apart from it; no key is dropped
+    return categoryPickerGroups(
+      [...new Set([...(cats.data?.categories ?? []),
+                   ...(cats.data?.plaid_spend ?? [])])]
+        .filter((c) => !flow.has(c)),
+      cats.data?.plaid_spend ?? []);
   }, [cats.data]);
   const [err, setErr] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -134,15 +149,13 @@ export default function BillEdit() {
   // refetch (focusManager refetches on app-foreground), and reseeding
   // from it would silently revert whatever the user had typed since
   const seededPayee = useRef<string | null>(null);
-  // the due date the stored bill had when the form was seeded: a save
-  // sends next_due only when the field differs from it, so an amount or
-  // name edit leaves the date to the server, which may have rolled it on
-  // since this copy was read
-  const seededDue = useRef("");
   // the bill's own fields as stored when the form was seeded (a ledger-fit
   // prefill differs from them, so it counts as a change): the one Save
-  // sends the bill only when one of them moved
-  const [fieldsAtSeed, setFieldsAtSeed] = useState<string | null>(null);
+  // sends the bill only when one of them moved, and only the ones that
+  // did. The seed can be an old copy and `d` refetches behind the form, so
+  // a field nobody touched is left to the server: another member's edit,
+  // the nightly amount update or a rolled due date stands
+  const [was, setWas] = useState<BillForm | null>(null);
   useEffect(() => {
     if (!d || seededPayee.current === payee) return;
     seededPayee.current = String(payee);
@@ -151,8 +164,8 @@ export default function BillEdit() {
     setAmount(fit?.amount || String(d.amount));
     const seedDays = (fit ? fit.by_month_day : d.by_month_day) ?? null;
     setDays(seedDays);
+    setFitDue(fit ? fit.next_due : null);
     setCadence(cadencePick(fit?.cadence || d.cadence, seedDays));
-    seededDue.current = d.next_due ?? "";
     setNextDue(fit?.next_due || (d.next_due ?? ""));
     setCap(d.cap !== null ? String(d.cap) : "");
     setCategory(d.category ?? "");
@@ -171,23 +184,25 @@ export default function BillEdit() {
     const seedPart = d.loan_part != null ? String(d.loan_part)
       : String((d.loans ?? []).find((l) => l.id === d.loan_account_id)?.prefill ?? "");
     setPart(seedPart);
-    setFieldsAtSeed(JSON.stringify(fieldsOf({
+    setWas({
       name: d.payee, amount: String(d.amount),
       cadence: cadencePick(d.cadence, d.by_month_day ?? null),
+      days: d.by_month_day ?? null,
       nextDue: d.next_due ?? "", cap: d.cap !== null ? String(d.cap) : "",
       category: d.category ?? "", matchCat: d.match_category,
       showToday: d.show_today, txnCat: d.txn_category ?? "",
       fees: (d.companions ?? []).map((c) => ({ tokens: c.tokens,
         amount: String(c.amount), window_days: String(c.window_days) })),
       merchants: d.merchants ?? [], loan: d.loan_account_id ?? "",
-      part: seedPart })));
+      part: seedPart });
   }, [d, payee]);
-  const fieldsNow = JSON.stringify(fieldsOf({ name, amount, cadence, nextDue,
-    cap, category, matchCat, showToday, txnCat, fees, merchants, loan, part }));
-  const billChanged = fieldsAtSeed !== null && fieldsNow !== fieldsAtSeed;
+  const form: BillForm = { name, amount, cadence, days, nextDue, cap, category,
+    matchCat, showToday, txnCat, fees, merchants, loan, part };
+  const billChanged = was !== null
+    && JSON.stringify(fieldsOf(form)) !== JSON.stringify(fieldsOf(was));
   // whose the bill is: picked and counted here, saved by the same Save;
   // held while an unsaved field moves what a pick would name
-  const bp = useBillPerson(String(payee), fieldsAtSeed !== null && d
+  const bp = useBillPerson(String(payee), was !== null && d
     ? { merchants: d.merchants ?? [],
         cadence: cadencePick(d.cadence, d.by_month_day ?? null),
         matchCat: d.match_category, category: d.category ?? "" } : null,
@@ -226,22 +241,27 @@ export default function BillEdit() {
     refreshAround(o);
     router.back();
   };
-  // category + its pool flag only travel on envelope saves, so an
-  // occurrence edit can never strip detection's category from the row
-  const saveBill = () => client!.billsSave({
+  // what a save sends of the fields the cached copies below also hold
+  const changed = (was: BillForm) => ({
+      ...changedTerms({ ...was, pinned: was.showToday },
+                      { ...form, pinned: showToday, days: fitDue === null
+                          ? days : fitDaysFor(days, fitDue, nextDue,
+                                              { cadence: was.cadence,
+                                                due: was.nextDue }) },
+                      nextDue),
+      ...(nextDue && nextDue !== was.nextDue ? { next_due: nextDue } : {}),
+      // category + its pool flag only travel on envelope saves, so an
+      // occurrence edit can never strip detection's category from the
+      // row — and only when one of them was changed, so saving something
+      // else never re-sends the stored value (envelopeCategoryBody)
+      ...(isEnv ? envelopeCategoryBody(
+        { category: was.category, match_category: was.matchCat },
+        { category, matchCat }) : {}),
+      ...(txnCat !== was.txnCat ? { txn_category: txnCat } : {}) });
+  const saveBill = async (sent: ReturnType<typeof changed>) => {
+    const body = {
       payee: name.trim() || d!.payee, orig_payee: d!.payee,
-      amount, ...cadenceFields(cadence, d!.by_month_day, days, nextDue),
-      ...(nextDue && nextDue !== seededDue.current
-        ? { next_due: nextDue } : {}),
-      income: d!.income,
-      ...(cadence !== "ENVELOPE:1"
-        ? { cap: cap === "" ? null : cap } : {}),
-      ...(isEnv ? { match_category: matchCat && !!category.trim(),
-                    category: category.trim() || null }
-                : { category: d!.category,
-                    match_category: d!.match_category }),
-      ...(d!.income ? {} : { show_today: showToday }),
-      ...(txnCat !== (d!.txn_category ?? "") ? { txn_category: txnCat } : {}),
+      income: d!.income, ...sent,
       // only sent when edited, so a save from elsewhere keeps the identity
       ...(merchantsDirty ? { merchants } : {}),
       ...(loanDirty ? { loan_account_id: loan,
@@ -249,43 +269,51 @@ export default function BillEdit() {
       ...(feesDirty ? { companions: fees
           .filter((f) => f.tokens.trim() && f.amount.trim())
           .map((f) => ({ tokens: f.tokens.trim(), amount: parseMoneyDraft(f.amount) ?? NaN,
-                         window_days: Number(f.window_days || 3) })) } : {}) });
-  const showSaved = (r: { payee: string }) => {
+                         window_days: Number(f.window_days || 3) })) } : {}) };
+    try {
+      return await client!.billsSave(body);
+    } catch (e) {
+      // older-server path: stands in for an edit without `amount`, which
+      // such a server refuses before it writes anything
+      if (sent.amount === undefined && e instanceof ApiError
+          && e.status === 400 && e.detail.startsWith("amount must be"))
+        return client!.billsSave({ ...body, amount });
+      throw e;
+    }
+  };
+  const showSaved = (r: { payee: string }, sent: ReturnType<typeof changed>) => {
       // the screens behind this one show the saved values at once; the
       // refetches that follow only confirm them
       if (r.payee === d!.payee) {
-        const amt = Number(amount);
-        const sent = cadenceFields(cadence, d!.by_month_day, days, nextDue).cadence;
+        const { amount: typed, cap: capSent, ...rest } = sent;
+        const amt = typed === undefined ? NaN : Number(typed);
         patchQuery<BillDetail>(qc, ["bill", payee], {
-          amount: Number.isFinite(amt) ? amt : d!.amount, cadence: sent,
-          ...(nextDue && nextDue !== seededDue.current
-            ? { next_due: nextDue } : {}),
-          show_today: showToday, txn_category: txnCat,
+          ...rest,
+          ...(Number.isFinite(amt) ? { amount: amt } : {}),
+          ...(capSent !== undefined
+            ? { cap: capSent === null ? null : Number(capSent) } : {}),
           ...(loanDirty ? { loan_account_id: loan || null,
-                            loan_part: loan && part !== "" ? Number(part) : null } : {}),
-          ...(isEnv ? { category: category.trim() || null,
-                        match_category: matchCat && !!category.trim() }
-                    : { cap: cap === "" ? null : Number(cap) }) });
+                            loan_part: loan && part !== "" ? Number(part) : null } : {}) });
         // every window of the history page holds the same bill header
         qc.setQueriesData<BillsHistoryData>({ queryKey: ["payee-history", payee] },
           (old) => old && old.bill ? { ...old, bill: { ...old.bill,
             amount: Number.isFinite(amt) ? amt : old.bill.amount,
-            cadence: sent,
-            ...(nextDue && nextDue !== seededDue.current
-              ? { due_on: nextDue } : {}) } } : old);
+            ...(sent.cadence ? { cadence: sent.cadence } : {}),
+            ...(sent.next_due ? { due_on: sent.next_due } : {}) } } : old);
       }
   };
   // the one Save: the bill's own fields when one changed, then the
   // counted person calls — a bill refused sends no call
   const save = useMutation({
     mutationFn: async () => {
-      const bill = plan.bill ? await saveBill() : null;
-      return { bill, ...(await bp.send(plan.rules)),
+      const sent = plan.bill && was ? changed(was) : null;
+      const bill = sent ? await saveBill(sent) : null;
+      return { bill, sent, form, ...(await bp.send(plan.rules)),
                rulesSent: plan.rules.length > 0 };
     },
     onMutate: () => { setErr(null); setNote(null); },
     onSuccess: (r) => {
-      if (r.bill) showSaved(r.bill);
+      if (r.bill && r.sent) showSaved(r.bill, r.sent);
       if (r.rulesSent) bp.saved();
       if (r.why === null) { done({ renamedTo: r.bill?.payee }); return; }
       // a person call refused: the screen stays with the one line saying
@@ -295,7 +323,8 @@ export default function BillEdit() {
       if (r.bill) {
         refreshAround({ renamedTo: r.bill.payee });
         if (r.bill.payee !== payee) router.setParams({ payee: r.bill.payee });
-        else setFieldsAtSeed(fieldsNow);
+        else setWas({ ...r.form,
+          days: r.form.cadence === TWICE_A_MONTH ? r.form.days : null });
       }
     },
     onError: (e) => setErr(errText(e)),
@@ -398,10 +427,33 @@ export default function BillEdit() {
                          keyboardType="number-pad" />
             </>)}
             {isEnv && (<>
-              <Text style={s.lbl}>Envelope category (blank = none)</Text>
-              <TextInput {...fieldA11y("Envelope category (blank = none)")}
-                         style={s.input} value={category}
-                         onChangeText={setCategory} autoCapitalize="none" />
+              <Text style={s.lbl}>Envelope category</Text>
+              {/* a list, storing the category's own key; a value typed
+                  in an earlier version stays as its own choice
+                  ("Custom: …") so opening the bill never loses it */}
+              <View style={s.cadRow}>
+                {envelopeCategoryChoices(
+                  [...txnCatOptions.standard, ...txnCatOptions.own],
+                  d.category, catLabel).map((c) => (
+                  <Pressable accessibilityRole="button" key={c.value}
+                             accessibilityState={{ selected: category === c.value }}
+                             style={[s.cad, category === c.value && s.cadOn]}
+                             onPress={() => {
+                               setCategory(c.value);
+                               // "count all … spending" was granted for
+                               // one category: another starts unticked
+                               // (the web's rule)
+                               setMatchCat(c.value === (d.category ?? "").trim()
+                                 ? d.match_category : false);
+                             }}>
+                    <Text style={{ color: C.text, fontSize: 13 }}>
+                      {c.label}</Text>
+                  </Pressable>
+                ))}
+              </View>
+              {envelopeCategoryIsFood(category) && (
+                <Text style={{ color: C.warn, fontSize: 12, marginTop: 4 }}>
+                  {ENVELOPE_FOOD_WARNING}</Text>)}
               <View style={s.switchRow}>
                 <Text style={{ color: C.text, fontSize: 14, flex: 1 }}>
                   Count all {category.trim() ? catLabel(category.trim()) : "category"} spending
@@ -435,7 +487,7 @@ export default function BillEdit() {
                   <Text style={{ color: C.text, fontSize: 13 }}>
                     merchant&apos;s category</Text>
                 </Pressable>
-                {txnCatOptions.map((c) => (
+                {txnCatOptions.standard.map((c) => (
                   <Pressable accessibilityRole="button"
                              key={c} style={[s.cad, txnCat === c && s.cadOn]}
                              onPress={() => setTxnCat(c)}>
@@ -444,6 +496,19 @@ export default function BillEdit() {
                   </Pressable>
                 ))}
               </View>
+              {txnCatOptions.own.length > 0 && (<>
+                <Text style={s.lbl}>{OWN_CATEGORIES}</Text>
+                <View style={s.cadRow}>
+                  {txnCatOptions.own.map((c) => (
+                    <Pressable accessibilityRole="button"
+                               key={c} style={[s.cad, txnCat === c && s.cadOn]}
+                               onPress={() => setTxnCat(c)}>
+                      <Text style={{ color: C.text, fontSize: 13 }}>
+                        {catLabel(c)}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </>)}
             </>)}
             {/* older-server path: stands in for `loans` (no picker) */}
             {!d.income && !isEnv && (d.loans ?? []).length > 0 && (<>

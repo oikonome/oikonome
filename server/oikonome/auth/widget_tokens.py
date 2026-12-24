@@ -68,10 +68,13 @@ def lookup(conn, token: str) -> dict | None:
         (_h(token),)).fetchone()
     if row is None:
         return None
+    # bookkeeping: a busy row is skipped (device_tokens.lookup)
     conn.execute(
         """UPDATE widget_tokens SET last_seen = now()
-           WHERE token_hash = %s AND (last_seen IS NULL
-                 OR last_seen < now() - interval '60 seconds')""",
+           WHERE token_hash = (SELECT token_hash FROM widget_tokens
+                        WHERE token_hash = %s AND (last_seen IS NULL
+                          OR last_seen < now() - interval '60 seconds')
+                          FOR NO KEY UPDATE SKIP LOCKED)""",
         (_h(token),))
     out = dict(row)
     out["widget"] = True

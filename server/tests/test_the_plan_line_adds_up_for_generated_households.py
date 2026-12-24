@@ -133,12 +133,13 @@ class ThePlanLineAddsUp(unittest.TestCase):
                     r"Plan: \$([\d,]+) in -> \$([\d,]+) " + re.escape(label)
                     + r"(?: \(.*?\))? -> "
                     r"\$([\d,]+) to spend(?: -> \$([\d,]+) saved)? -> "
-                    r"(-?)\$([\d,]+) planned excess(?: · none this month)?",
+                    r"\$([\d,]+) (spare|short)(?: · used up this month)?",
                     s.email_text)
                 self.assertIsNotNone(m, s.email_text)
                 n = [int(g.replace(",", "")) if g else 0
-                     for g in (m[1], m[2], m[3], m[4], m[6])]
-                n[4] = -n[4] if m[5] else n[4]
+                     for g in (m[1], m[2], m[3], m[4], m[5])]
+                # "$200 short" is the plan line's negative figure
+                n[4] = -n[4] if m[6] == "short" else n[4]
                 self.assertEqual(n[0] - n[1] - n[2] - n[3], n[4])
                 self.assertEqual(n, [pl["income"], pl["bills"],
                                      pl["to_spend"], saved, pl["excess"]])
@@ -151,11 +152,13 @@ class ThePlanLineAddsUp(unittest.TestCase):
                                 ("saved", pl["saved"]),
                                 # the Budget summary's words for it
                                 # (todayview.plan_excess_words)
-                                ("planned excess(?: · none this month)?",
+                                ("(?:spare|short)(?: · used up this month)?",
                                  pl["excess"])):
                     if v is None:
                         continue
-                    money = ("-" if v < 0 else "") + f"${abs(v):,}"
+                    # what is left prints unsigned: "$200 short"
+                    money = (("-" if v < 0 and not word.startswith("(?:spare")
+                              else "") + f"${abs(v):,}")
                     self.assertRegex(html, re.escape(money)
                                      + r"</b>\s*" + word + "</span>", word)
         self.assertTrue(lines)

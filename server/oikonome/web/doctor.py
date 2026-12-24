@@ -118,7 +118,8 @@ def _service_rows(conn, now, demo: bool = False,
                         f"query failed ({type(e).__name__})"))
     try:
         import redis as _redis
-        _redis.from_url(os.environ.get("REDIS_URL", "redis://redis:6379/0"),
+        from ..envurls import redis_url
+        _redis.from_url(redis_url("redis://redis:6379/0"),
                         socket_connect_timeout=1,
                         socket_timeout=1).ping()
         out.append(_row("Services", "redis (job queue)", True, "responding"))
@@ -673,14 +674,15 @@ def checks(tenant_id: str, public: bool = False,
                 out.append(_row("Jobs", "daily email (worker)", True,
                                 d + " · nobody is sent it: every recipient "
                                 "turned the daily email off (Settings → "
-                                "Email → Who gets which email)"))
+                                "Notifications → Who gets household "
+                                "email and push)"))
             elif ok and note == _worker.NO_RECIPIENTS:
                 # the worker ran and found no confirmed, unmuted address:
                 # a decision about who to mail, not a relay failure
                 out.append(_row("Jobs", "daily email (worker)", True,
                                 d + " · nobody is sent it: there is no "
                                 "confirmed, unmuted address to mail "
-                                "(Settings → Email)"))
+                                "(Settings → Notifications)"))
             elif ok and note == _worker.NO_BUDGET:
                 # the daily verdict judges a budget; with none set there is
                 # nothing to judge, so the worker stamps the day and sends
@@ -688,25 +690,27 @@ def checks(tenant_id: str, public: bool = False,
                 # wrong way
                 out.append(_row("Jobs", "daily email (worker)", True,
                                 d + " · not sent: no budget is set yet, so "
-                                "there is no daily verdict to mail "
+                                "there is no daily email to send "
                                 "(set one on the Budget page)"))
             elif _daily_reach is not None and _daily_reach["warn"]:
                 # switched on, and nothing would arrive anywhere — the
                 # worker's own reason above, when it stamped one, says it
                 # better; otherwise the Settings list's words (notify/reach)
                 _txt = _daily_reach["text"]
-                why = ("no mail relay is configured (Settings → Email)"
+                why = ("no mail relay is configured (Settings → Advanced → "
+                       "Email server)"
                        if _reach.NO_RELAY in _txt else
                        f"the {_reach.RELAY_HELD} (the banner on Settings)"
                        if _reach.RELAY_HELD in _txt else
-                       f"the {_reach.RELAY_REFUSED} (Settings → Email)"
+                       f"the {_reach.RELAY_REFUSED} (Settings → Advanced → "
+                       "Email server)"
                        if _reach.RELAY_REFUSED in _txt else
                        "every address is muted, unconfirmed or has turned "
                        "it off")
                 out.append(_row("Jobs", "daily email (worker)", False,
                                 d + f" · {_reach.NOBODY}: {why}, and "
                                 f"{_reach.NO_PUSH_TARGET} "
-                                "(Settings → Email & Push)", "warn"))
+                                "(Settings → Notifications)", "warn"))
             else:
                 out.append(_row("Jobs", "daily email (worker)", ok,
                                 d + " · expected daily; check SMTP settings",
@@ -741,8 +745,8 @@ def checks(tenant_id: str, public: bool = False,
                 f"{s['expected_hours']}h · via "
                 f"{_via.get(s.get('via') or '', s.get('via') or 'unknown')}"
                 + (f" — its script token was revoked "
-                   f"{gone.strftime('%m/%d/%y')}; mint a new one under "
-                   f"Settings → Connections → Script tokens and update the host" if gone else
+                   f"{gone.strftime('%m/%d/%y')}; make a new one under "
+                   f"Settings → Advanced → Script tokens and update the host" if gone else
                    "" if fresh else
                    " — check the host-side script's timer/journal"),
                 "warn"))
@@ -802,7 +806,7 @@ def checks(tenant_id: str, public: bool = False,
                             else f"delivery via {smtp['host']}"))
         else:
             out.append(_row("Email", "SMTP", False,
-                            "no SMTP configured (Settings → Email delivery, "
+                            "no SMTP configured (Settings → Advanced → Email server, "
                             "or OIKONOME_SMTP_* in docker/.env) — email "
                             "cannot send", "warn"))
 
@@ -950,7 +954,7 @@ def checks(tenant_id: str, public: bool = False,
                 f"{names}: linked accounts answered with different people "
                 "— the most recently answered one is used; answer "
                 + ("it" if len(split) == 1 else "each") + " once under "
-                "Settings → Household → Accounts so they agree", "warn"))
+                "Settings → Household → Whose money so they agree", "warn"))
     finally:
         conn.close()
     # latest first, so each insertion leaves the earlier positions put

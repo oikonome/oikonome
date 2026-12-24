@@ -14,7 +14,7 @@ import { useSession } from "../lib/session";
 import { useOwner } from "../lib/viewer";
 import { C } from "../lib/theme";
 import { HISTORY_CHOICES, type HistoryMonths, historyMonthsOf, historyPhrase,
-  latestWins, windowNarrower } from "./wizard-logic";
+  latestWins, shortOfHistory } from "./wizard-logic";
 import { PillRow, ws } from "./wizard-ui";
 import { FailedLine } from "./loaded";
 import { Note } from "./ui";
@@ -86,8 +86,7 @@ export function HistoryChoice({ fallback, footnote = true, onBusy,
   const conns = useQuery({ queryKey: ["connections"],
     queryFn: () => client!.connections(), enabled: !!client });
   const narrower = (conns.data?.connections ?? []).filter((c) =>
-    c.aggregator === "plaid" && (c.status || "") !== "reaped"
-    && windowNarrower(c.history_months, current));
+    shortOfHistory(c, current));
   return (
     <View style={[ws.section, style]}>
       <Text style={ws.h2}>How much history should come in?</Text>
@@ -116,7 +115,7 @@ export function HistoryChoice({ fallback, footnote = true, onBusy,
       ) : null}
       {footnote && (
         <Text style={ws.mut}>Banks share up to two years. You can pull
-          in older history later from Accounts → Import.</Text>)}
+          in older history later from More → Import &amp; sync.</Text>)}
       {narrower.length > 0 && (
         <Text style={[ws.mut, { color: C.warn }]}>
           A bank keeps the window it was linked with:{" "}

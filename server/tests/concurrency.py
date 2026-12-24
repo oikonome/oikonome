@@ -32,7 +32,7 @@ After every schedule the oracle holds:
   each serial order run on a fresh household built the same way (n <= 4,
   so at most 24 of them);
 * L4 busy, never broken: an actor that loses a race answers busy (a 409,
-  or the LockNotAvailable the web layer answers 409) within
+  or the LockNotAvailable the web layer answers 503) within
   `reanchor.REQUEST_LOCK_WAIT_MS` and a margin, and only an actor the
   scenario names as a door may; anything else raised is a failure, apart
   from the stated refusals the scenario lists;

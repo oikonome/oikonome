@@ -5,7 +5,7 @@
 // new account with empty pages and no route through them.
 //
 // Same steps, same order, same words as the web (Appearance → Connect →
-// Bills & budgets → Budgets → Email & push → Done, on every instance),
+// Bills & paychecks → Budgets → Email & push → Done, on every instance),
 // and — the part that matters — the same marks in tenant config under
 // `wizard_steps`. Start on the
 // phone, finish in a browser, or the reverse: each client resumes at the
@@ -34,10 +34,12 @@ import { BillsQuestion, ManualBills, ProposalsInline, type SetupMode }
 import { ManualBudgets } from "../components/wizard-budgets";
 import { EmailPane } from "../components/wizard-email";
 import { accountsSummary, billsContinue, billsSummary, budgetsStepKept,
-         budgetsSummary, planSaved,
+         budgetsSummary, planSaved, BILLS_STEP_LABEL, BILLS_STEP_QUESTION,
+         type BudgetsContinue, budgetsStepBlurb, plannerContinue,
          checklistSummary, connectDoneHint, historyRowNote,
          windowNarrower,
-         finishBlurb, reachLine, type HistoryMonths, historyMonthsOf,
+         finishBlurb, finishTitle, checklistLeft, wizardDot,
+         billsQuestionBlurb, reachLine, type HistoryMonths, historyMonthsOf,
          THEME_LABEL, type ThemeChoice, WIZARD_STEPS, type WizardStep,
          backfillFailsOpen, wizardThemeChoice }
   from "../components/wizard-logic";
@@ -45,15 +47,19 @@ import { HistoryChoice, useLatestWins } from "../components/wizard-history";
 import { PrimaryCheckingPick } from "../components/wizard-primary-checking";
 import { TAP, ws } from "../components/wizard-ui";
 import type { Onboarding, SettingsView } from "../lib/api";
-import { patchQuery, removeFromList, SETTINGS_SAVES, saveSettings,
-         useQueuedSettingsSave } from "../lib/cache";
+import { patchQuery, removeFromList, SETTINGS_SAVES, saveSettings }
+  from "../lib/cache";
+import { useHouseholdThemeSave } from "../lib/theme-save";
 import { bankAwaitsConfirm, institutionAllowance,
-         FIRST_SYNC_RUNNING, scanAlreadyRunning,
+         connectionStateWords, FIRST_SYNC_RUNNING, lastPullWords,
+         scanAlreadyRunning,
          SCAN_RUNNING_RETRY_MS, saveWaits, failLine, UNKNOWN_FIGURE }
   from "../lib/pure";
 import { ext } from "../ext";
 import { useSession } from "../lib/session";
-import { C, setThemeMode, themeRestartPending } from "../lib/theme";
+import { C, setThemeMode, setThemeOwnChoice, themeRestartPending }
+  from "../lib/theme";
+import { themePick } from "../lib/settings-index";
 import { useSharedLock } from "../lib/viewer";
 import { markLeftWizard } from "../lib/storage";
 import { type PlaidLinkOutcome, startPlaidLink,
@@ -75,7 +81,8 @@ export default function Welcome() {
   const router = useRouter();
   const qc = useQueryClient();
   // two theme taps a moment apart commit in the order they were made
-  const saveQueued = useQueuedSettingsSave(qc, client);
+  // (lib/theme-save.ts)
+  const saveTheme = useHouseholdThemeSave(qc, client);
   // poll like the web: counts move while the user is off in Connect or
   // Bills, and the step's own primary button unlocks off them
   const ob = useQuery({ queryKey: ["onboarding"],
@@ -178,18 +185,16 @@ export default function Welcome() {
   const [themeOv, setThemeOv] = useState<ThemeChoice | null>(null);
   const theme = themeOv ?? wizardThemeChoice(sv?.theme);
   const [restartPending, setRestartPending] = useState(false);
-  // the owner's theme follows the ACCOUNT (the Settings card's rule);
-  // the shared demonstration login keeps a per-device choice, as there
+  // only the owner's pick is the household's; anyone else's is for
+  // this phone alone, and the demonstration login writes nothing
   const persistTheme = (m: ThemeChoice) => {
     setThemeMode(m);
     setRestartPending(themeRestartPending());
-    if (me.data?.demo || !client) return;
-    // the launch-time reconcile reads the cached settings: they must
-    // carry the new theme from the tap, or the next launch writes the
-    // old one back
-    patchQuery<SettingsView>(qc, ["settings"], { theme: m });
-    saveQueued({ theme: m }).catch(() =>
-      qc.invalidateQueries({ queryKey: ["settings"] }));
+    if (!client) return;
+    const who = themePick(me.data);
+    if (who === "device") setThemeOwnChoice(true);
+    if (who !== "household") return;
+    saveTheme(m);
   };
   const pickTheme = (m: ThemeChoice) => { setThemeOv(m); persistTheme(m); };
 
@@ -199,7 +204,7 @@ export default function Welcome() {
   const history: HistoryMonths = historyMonthsOf(
     sv && "history_months" in sv ? sv.history_months : d?.history_months);
 
-  // ---- Bills & budgets: find them for me, or I'll enter them myself ----
+  // ---- Bills & paychecks: find them for me, or I'll enter them myself ----
   const [billsPane, setBillsPane] = useState<BillsPane>("question");
   const [modeOv, setModeOv] = useState<SetupMode | null>(null);
   const [modeErr, setModeErr] = useState<string | null>(null);
@@ -232,10 +237,28 @@ export default function Welcome() {
   // a save made in this wizard makes the re-seeded planner show what was
   // saved, not the live suggestion again
   const [plannerSaved, setPlannerSaved] = useState(false);
-  // the planner holds figures it has not saved: Continue would keep the
-  // stored plan and Done would report a figure the step did not show last
-  // (the web's rule), so the step waits for a save or a discard
+  // the planner holds figures it has not saved: Continue saves them
+  // before it leaves (the web's rule), and Discard puts the stored plan
+  // back
   const [budgetDirty, setBudgetDirty] = useState(false);
+  // what Continue does on the budgets step (wizard-logic plannerContinue
+  // / manualContinue): the hand-entry form reports its own answer, the
+  // planner what the answer is worked out from. null until the form on
+  // screen has opened.
+  const [manualCont, setManualCont] = useState<BudgetsContinue | null>(null);
+  const [planState, setPlanState] = useState<
+    { hasFigure: boolean; waits: string | null } | null>(null);
+  // the planner tells after every render: keep the last answer unless it
+  // moved
+  const onPlanState = useRef((p: { hasFigure: boolean;
+                                   waits: string | null } | null) =>
+    setPlanState((q) => (q === p || (q && p && q.hasFigure === p.hasFigure
+                                     && q.waits === p.waits) ? q : p))).current;
+  const budgetSave = useRef<(() => Promise<boolean>) | null>(null);
+  const [budgetSaving, setBudgetSaving] = useState(false);
+  // the history behind the step's figures, for its opening words
+  const budgetHistory = useQuery({ queryKey: ["budgets-suggest"],
+    queryFn: () => client!.budgetsSuggest(), enabled: !!client });
   // resume at the first step with no done/skipped mark — the web's rule,
   // and why a wizard started in a browser continues correctly here
   // …and not from a stale settings snapshot: a remount right after a
@@ -380,12 +403,12 @@ export default function Welcome() {
         setTimeout(() => detect.mutate(), SCAN_RUNNING_RETRY_MS);
     },
   });
-  // either planner's save: Continue unlocks now (the refetch only
-  // confirms it), and the full planner re-seeds from what was saved
-  // `set` is the server's own read-back (the manual step passes it; the
-  // planner always stores a budget): a save that left nothing stored must
-  // not mark the step done for the moment before the refetch corrects it
-  const onBudgetsSaved = async (set: boolean = true) => {
+  // either form's save: the full planner re-seeds from what was saved.
+  // `set` is what the save stored, as the form that made it reports it
+  // (the manual step's read-back, the planner's saved figures) — never
+  // assumed: a save that left nothing stored must not read as a kept
+  // plan for the moment before the refetch corrects it
+  const onBudgetsSaved = async (set: boolean) => {
     setPlannerSaved(set);
     setBudgetDirty(false);
     patchQuery<{ budgets_set: boolean; budgets_saved_by_user: boolean }>(
@@ -394,22 +417,36 @@ export default function Welcome() {
     qc.invalidateQueries({ queryKey: ["onboarding"] });
     setPlannerGen((g) => g + 1);
   };
+  // Continue on an untouched planner found a plan saved since the
+  // screen opened (another member, another device) and wrote nothing:
+  // the fresh read becomes the cached one and the planner re-seeds from
+  // the stored plan
+  const onPlanKept = async (fresh: Onboarding) => {
+    qc.setQueryData(["onboarding"], fresh);
+    await qc.invalidateQueries({ queryKey: ["settings"] });
+    setPlannerGen((g) => g + 1);
+  };
+  // a viewer saves nothing here: Continue only moves on
+  const budgetCont: BudgetsContinue | null = viewer
+    ? { action: "advance", disabled: false }
+    : setupMode === "manual" ? manualCont
+    : d && planState ? plannerContinue({
+        kept: budgetsStepKept(d), dirty: budgetDirty, ...planState })
+    : null;
   const billsOut = billsContinue(d?.pending_proposals ?? 0);
   const askChecking = connectDoneHint(d?.checking_candidates?.length ?? 0,
                                       !!d?.primary_checking_id);
   type Primary = { label: string; disabled?: boolean; hint?: string;
                    // a pane change inside the step instead of advancing
                    onPress?: () => void } | null;
-  const billsTitle = !backfillReady ? "Bills & budgets"
+  const billsTitle = !backfillReady ? BILLS_STEP_LABEL
     : billsPane === "question"
-      ? "Bills & budgets — how do you want to set them up?"
+      ? BILLS_STEP_QUESTION
     : billsPane === "auto" ? "Confirm bills & income"
     : "Enter bills & income";
   const billsBlurb = !backfillReady ? ""
     : billsPane === "question"
-      ? "Your history is in. Oikonome can read it and propose your "
-        + "recurring bills, paychecks and a starting budget — or you can "
-        + "enter them yourself."
+      ? billsQuestionBlurb(d?.transactions)
     : billsPane === "auto"
       ? "The finder scanned your ledger for recurring bills and "
         + "paychecks. Approve what's right, dismiss what isn't — approved "
@@ -463,7 +500,7 @@ export default function Welcome() {
                    : !connected ? "connect at least one source, or skip"
                    : askChecking },
       skippable: true },
-    { key: "bills", label: "Bills & budgets", title: billsTitle,
+    { key: "bills", label: BILLS_STEP_LABEL, title: billsTitle,
       blurb: billsBlurb,
       // the door only opens once the history is in — see BackfillGate,
       // the same wait the web's step makes; then the question, then the
@@ -492,32 +529,45 @@ export default function Welcome() {
         ? () => setBillsPane("question") : null,
       skippable: backfillReady },
     { key: "budgets", label: "Set your budgets", title: "Set your budgets",
-      blurb: setupMode === "manual"
-        ? "Your monthly plan: income and bills from the last step, a "
-          + "number for each kind of spending, and what's left as savings. "
-          + "The figures start blank — tap a suggestion from your history to "
-          + "use it. The daily verdict only judges the variable spending."
-        : "Your monthly plan, pre-filled from your real data: income "
-          + "and bills from the last step, spending budgets from your "
-          + "history, and what's left as savings. The daily verdict only "
-          + "judges the variable spending.",
+      // the words follow what is really there: nothing connected, early
+      // figures, or whole months behind a pre-filled plan (the web's)
+      blurb: budgetsStepBlurb({
+        mode: setupMode, kept: !!d && planSaved(d),
+        connected: d ? connected : null, history: budgetHistory.data }),
       // the planner is inline (the web's step), not a detour to the
       // Budget page — same Planner the page uses
       go: null,
-      primary: { label: "Continue →",
-                 disabled: !d || !budgetsStepKept(d) || budgetDirty,
-                 hint: !d || !budgetsStepKept(d) ? "save budgets first"
-                   : budgetDirty ? BUDGET_UNSAVED : undefined },
+      // Continue saves what the form holds, then leaves; on a kept plan
+      // nobody changed it leaves and writes nothing. A save that stored
+      // no budget, or failed, keeps the step open with the form's own
+      // message.
+      primary: { label: budgetSaving ? "saving…" : "Continue →",
+                 disabled: !budgetCont || budgetCont.disabled || budgetSaving,
+                 hint: !budgetCont ? undefined : budgetCont.hint,
+                 onPress: () => {
+                   if (!budgetCont || budgetCont.disabled) return;
+                   if (budgetCont.action === "advance") {
+                     advance("done"); return;
+                   }
+                   const run = budgetSave.current;
+                   if (!run) return;
+                   setBudgetSaving(true);
+                   run().then((ok) => { if (ok) advance("done"); })
+                     .catch(() => { /* the form shows its own refusal */ })
+                     .finally(() => setBudgetSaving(false));
+                 } },
       skippable: true },
     { key: "email", label: "Email & push", title: "Email & push",
       blurb: "One message a day with your verdict, and alerts when "
         + "something needs you. Choose how it reaches you, when, and who "
         + "else in the household gets it.",
       primary: { label: "Continue →" }, skippable: true },
-    { key: "finish", label: "Done", title: "Done",
+    { key: "finish", label: "Done", title: finishTitle(checklistLeft(d)),
       // the first-message promise only when the server says it reaches
-      // someone (email_reach), as on the web
-      blurb: finishBlurb(sv?.email_reach?.daily, daily?.hour ?? 7),
+      // someone (email_reach), as on the web; "that's everything" only
+      // when the Today checklist has nothing open
+      blurb: finishBlurb(sv?.email_reach?.daily, daily?.hour ?? 7,
+                         checklistLeft(d)),
       primary: null, skippable: false },
   ];
   const step = steps[idx];
@@ -573,12 +623,21 @@ export default function Welcome() {
         {/* passive progress dots — position, not navigation, exactly as
             the web's row of dots reports it */}
         <View style={{ flexDirection: "row", gap: 6, marginVertical: 8 }}>
-          {steps.map((x, n) => (
-            <View key={x.key}
-                  style={{ width: 10, height: 10, borderRadius: 5,
-                           backgroundColor: n === idx ? C.warn
-                             : marks[x.key] ? C.good : C.border }} />
-          ))}
+          {steps.map((x, n) => {
+            // a skipped step is a hollow ring, never the green of a
+            // finished one (the web's dots draw the same four states)
+            const dot = wizardDot(marks[x.key], n === idx);
+            return (
+              <View key={x.key}
+                    style={{ width: 10, height: 10, borderRadius: 5,
+                             borderWidth: dot === "skipped" ? 1.5 : 0,
+                             borderColor: C.mut,
+                             backgroundColor: dot === "current" ? C.warn
+                               : dot === "done" ? C.good
+                               : dot === "skipped" ? "transparent"
+                               : C.border }} />
+            );
+          })}
         </View>
         <Text style={s.h1}>{step.title}</Text>
         {!!step.blurb && <Text style={s.mut}>{step.blurb}</Text>}
@@ -671,14 +730,17 @@ export default function Welcome() {
           <Text style={s.mut}>{modeWaits}</Text>
         )}
         {step.key === "budgets" && setupMode === "manual" && (
-          <ManualBudgets viewer={viewer} onSaved={onBudgetsSaved} />
+          <ManualBudgets viewer={viewer} onSaved={onBudgetsSaved}
+                         onContinue={setManualCont} saveRef={budgetSave} />
         )}
         {step.key === "budgets" && setupMode === "auto" && settings.data
           && ob.data && (
           <Planner key={`wiz-p${plannerGen}`} s0={settings.data}
                    viewer={viewer}
-                   wizard={{ saved: plannerSaved || planSaved(ob.data) }}
+                   wizard={{ saved: plannerSaved || planSaved(ob.data),
+                             dirty: budgetDirty, onKept: onPlanKept }}
                    onDirty={setBudgetDirty}
+                   onPlanState={onPlanState} continueRef={budgetSave}
                    onSaved={onBudgetsSaved} />
         )}
         {step.key === "budgets" && budgetDirty && (
@@ -779,8 +841,12 @@ export default function Welcome() {
  *  accounts · last pull, Disconnect. */
 function LinkedBanks({ conns, onDisconnect, busyId, locked, household,
                        onRelink, relinkBusy }: {
-  conns: { id: string; institution_name: string | null; status: string | null;
+  conns: { id: string; aggregator: string;
+           institution_name: string | null; status: string | null;
+           status_kind?: string; needs_attention?: boolean;
            last_ok: string | null; accounts?: number;
+           replaced?: boolean; removed_text?: string | null;
+           repair_text?: string | null;
            bank_updated_at?: string | null;
            history_months?: HistoryMonths }[];
   // the one row whose disconnect is in flight — never the whole list
@@ -808,8 +874,18 @@ function LinkedBanks({ conns, onDisconnect, busyId, locked, household,
                      borderColor: C.border, borderRadius: 8,
                      overflow: "hidden" }}>
         {conns.map((c, i) => {
-          const bad = (c.status || "").startsWith("error")
-            || c.status === "reaped";
+          // an export brought it back without its bank sign-in: linking
+          // it again with the button above is what it waits for
+          const relink = c.status === "restored" && !!c.needs_attention;
+          // the server's test (a bank's own outage is not one); the status
+          // only for a server too old to send it
+          const bad = !relink && (c.needs_attention
+            ?? ((c.status || "").startsWith("error")
+                || c.status === "reaped"));
+          // a removed link has no window left to widen
+          const gone = c.replaced || c.status_kind === "gone";
+          const wider = !bad && !gone && !!onRelink
+            && windowNarrower(c.history_months, household);
           return (
             <View key={c.id}
                   style={{ flexDirection: "row", alignItems: "center", gap: 10,
@@ -817,7 +893,7 @@ function LinkedBanks({ conns, onDisconnect, busyId, locked, household,
                            borderTopWidth: i ? StyleSheet.hairlineWidth : 0,
                            borderTopColor: C.border }}>
               <View style={{ width: 9, height: 9, borderRadius: 5,
-                             backgroundColor: bad ? C.bad : C.good }} />
+                             backgroundColor: bad || relink ? C.bad : C.good }} />
               <View style={{ flex: 1 }}>
                 <Text style={{ color: C.text, fontSize: 14, fontWeight: "600" }}
                       numberOfLines={1}>{c.institution_name || c.id}</Text>
@@ -825,9 +901,10 @@ function LinkedBanks({ conns, onDisconnect, busyId, locked, household,
                   {typeof c.accounts === "number"
                     ? `${c.accounts} ${c.accounts === 1 ? "account" : "accounts"}`
                     : ""}
-                  {bad ? " · needs attention"
-                    : c.last_ok ? ` · synced ${ago(c.last_ok)}`
-                    : ` · ${FIRST_SYNC_RUNNING}`}
+                  {c.replaced ? ` · ${c.removed_text}`
+                    : bad ? " · needs attention"
+                    : relink ? ` · ${connectionStateWords(c)}`
+                    : ` · ${lastPullWords(c, ago)}`}
                   {/* the bank's clock, not ours: sync reads Plaid's copy,
                       and the bank refreshes that copy on its own
                       schedule */}
@@ -835,18 +912,19 @@ function LinkedBanks({ conns, onDisconnect, busyId, locked, household,
                     ? ` · bank sent data ${ago(c.bank_updated_at)}` : ""}
                   {/* the window this bank was linked with, when it is
                       less than everything */}
-                  {c.history_months != null
+                  {!gone && c.history_months != null
                     ? ` · ${historyRowNote(c.history_months)}` : ""}
                 </Text>
+                {c.repair_text ? (
+                  <Text style={{ color: C.mut, fontSize: 12 }}>
+                    {c.repair_text}</Text>) : null}
               </View>
-              {!bad && onRelink && windowNarrower(c.history_months, household)
-                && relinking.has(c.id) && (
+              {wider && relinking.has(c.id) && (
                 <Text style={{ color: C.mut, fontSize: 12 }}>relinking…</Text>
               )}
-              {!bad && onRelink && windowNarrower(c.history_months, household)
-                && !relinking.has(c.id) && (
+              {wider && !relinking.has(c.id) && (
                 <Pressable accessibilityRole="button" disabled={relinkBusy || locked}
-                           onPress={() => onRelink(c.id)}
+                           onPress={() => onRelink!(c.id)}
                            style={{ borderWidth: StyleSheet.hairlineWidth,
                                     borderColor: C.border, borderRadius: 8,
                                     paddingHorizontal: 10, paddingVertical: 4,
@@ -1035,10 +1113,6 @@ function FinishSummary({ d, sv, theme, history }: {
     </View>
   );
 }
-
-// why Continue waits on the budgets step while the planner holds edits
-// (the web's words)
-const BUDGET_UNSAVED = "save or discard the changes first";
 
 const s = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: C.bg },

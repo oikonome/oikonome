@@ -71,12 +71,15 @@ def _unused_relay(cfg: dict) -> str:
         return RELAY_REFUSED
     return NO_RELAY
 
-_NAMES = {"daily": "daily", "monthly": "monthly report", "yearly": "yearly review"}
+# the mails by the names Settings gives them on both clients
+_NAMES = {"daily": "daily email", "monthly": "monthly report",
+          "yearly": "yearly report"}
 
 
 def hour_label(h: int) -> str:
-    """9 → "9am", 0 → "12am", 13 → "1pm"."""
-    return f"{h % 12 or 12}{'am' if h < 12 else 'pm'}"
+    """9 → "9:00 am", 0 → "12:00 am", 13 → "1:00 pm" — the hour as the
+    schedule's own pickers print it."""
+    return f"{h % 12 or 12}:00 {'am' if h < 12 else 'pm'}"
 
 
 def _push_targets(tenant_id) -> int:
@@ -115,8 +118,8 @@ def cadence_reach(conn, tenant_id, cfg: dict, *,
     worker would mail), `push` (targets, counted only when the cadence's
     push is on), `sms` (a text would go), `receiving` (any of those),
     `warn` (on, and nobody receiving it), and `text` — the Settings list
-    line ("daily 9am", "daily 9am · +1 recipient", "daily 9am · nobody
-    receiving it", "daily email off").
+    line ("daily email 9:00 am", "daily email 9:00 am · +1 recipient",
+    "daily email 9:00 am · nobody receiving it", "daily email off").
 
     `conn` is the household's tenant connection; it is read, never
     written. `admin` is an admin connection the caller already holds (the
@@ -191,7 +194,7 @@ def _reach_rows(sched, phone, demo, mailed, conn, tenant_id, worker, ext,
         receiving = bool(emails) or push_count > 0 or texts
         name = _NAMES[cad]
         if not on:
-            text = f"{name} email off" if cad == "daily" else f"{name} off"
+            text = f"{name} off"
         else:
             text = name + (f" {hour_label(hour)}" if hour is not None else "")
             if not receiving and not demo:

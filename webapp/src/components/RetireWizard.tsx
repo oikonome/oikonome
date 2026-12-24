@@ -9,7 +9,10 @@ import { type MutableRefObject, useEffect, useRef, useState } from "react";
 import { errText, api } from "../api/client";
 import { saveSettings } from "../api/cache";
 import { parseMoneyDraft, SAVE_WAITS_FAILED } from "../moneymath";
-import { RET_WIZARD_BOUNDS } from "../retWizard";
+import { numberDraft } from "../bizmath";
+import { RET_WIZARD_BOUNDS, retWizardProblem, retWizardStepBody,
+         type RetWizardKey as AnswerKey, type RetWizardStep as StepKey }
+  from "../retWizard";
 
 const STEPS = [
   { key: "age", title: "How old are you?",
@@ -23,22 +26,10 @@ const STEPS = [
   { key: "done", title: "You're set",
     blurb: "We'll open the full retirement model with these numbers. Tweak anytime." },
 ] as const;
-type StepKey = typeof STEPS[number]["key"];
-type AnswerKey = "age" | "spend" | "employer_mo" | "roth_mo" | "taxable_mo"
-  | "ret" | "infl" | "end" | "ssage";
 type Marks = Record<string, string | null> | null | undefined;
 
 // ---- saved progress. Mobile carries a twin of each helper in
 // mobile/src/lib/pure.ts, pinned by the same pure-logic tests' shape check.
-
-/** the answers each question owns */
-const STEP_ANSWERS: Record<StepKey, readonly AnswerKey[]> = {
-  age: ["age"], spend: ["spend"],
-  saving: ["employer_mo", "roth_mo", "taxable_mo"],
-  assumptions: ["ret", "infl", "end", "ssage"], done: [],
-};
-const MONEY = new Set<AnswerKey>(["spend", "employer_mo", "roth_mo",
-                                   "taxable_mo"]);
 
 /** The step to open on: the first question with no saved mark, or the
  *  summary once all are answered. A finished or skipped walkthrough opened
@@ -55,43 +46,6 @@ export function retWizardResumeAt(marks: Marks): number {
 export function retWizardMidway(marks: Marks): boolean {
   return !!marks && !marks.done
     && STEPS.some((s) => s.key !== "done" && !!marks[s.key]);
-}
-
-/** One step's save: its mark and EVERY box on it, as the person's answers
- *  (walking the wizard is answering it; each box shows what the projection
- *  would use, so leaving it as it is confirms it). A cleared box is the
- *  server's default, so it clears the saved answer (null); text that is not
- *  a number does the same instead of being stored as $0. `ret_answers_v: 2`
- *  marks the answers as typed into this walkthrough, so the projection may
- *  read them; it, the claim age and the Roth saving ride BESIDE
- *  `ret_wizard_answers`, as top-level fields an older server ignores (it
- *  refuses a whole save over an answer key it does not know). */
-function retWizardStepBody(
-  step: StepKey, draft: Record<AnswerKey, string>,
-): Record<string, unknown> {
-  const answers: Record<string, number | null> = {};
-  let ssage: number | null | undefined;
-  let roth: number | null | undefined;
-  for (const k of STEP_ANSWERS[step]) {
-    const t = (draft[k] ?? "").trim();
-    const n = t === "" ? null : MONEY.has(k) ? parseMoneyDraft(t) : Number(t);
-    const v = n !== null && Number.isFinite(n) ? n : null;
-    if (k === "ssage") ssage = v;
-    // a draft with no Roth box (a phone on an older server) leaves the
-    // stored Roth answer alone; a blank Roth box is an answered $0, so
-    // "answered nothing" and "never asked" stay apart
-    else if (k === "roth_mo") { if (draft[k] !== undefined) roth = v ?? 0; }
-    else answers[k] = v;
-  }
-  const out: Record<string, unknown> = { ret_wizard_steps: { [step]: "done" } };
-  if (Object.keys(answers).length || ssage !== undefined
-      || roth !== undefined) {
-    out.ret_answers_v = 2;
-    if (Object.keys(answers).length) out.ret_wizard_answers = answers;
-    if (ssage !== undefined) out.ret_wizard_ssage = ssage;
-    if (roth !== undefined) out.ret_wizard_roth_mo = roth;
-  }
-  return out;
 }
 
 const ANSWER_KEYS: readonly AnswerKey[] =
@@ -238,28 +192,17 @@ function WizardBody({
   const next = async () => {
     setErr(null);
     const at = i;
+    // a box that cannot be used is said here: unreadable text would drop
+    // while the page went on showing it
+    const problem = retWizardProblem(step.key, {
+      age, spend, employer_mo: employer, roth_mo: roth, taxable_mo: taxable,
+      ret, infl, end, ssage });
+    if (problem) { setErr(problem); return; }
     if (i === 0) {
-      const a = Number(age);
+      const a = numberDraft(age) ?? NaN;
       const [lo, hi] = RET_WIZARD_BOUNDS.age;
       if (!Number.isFinite(a) || a < lo || a > hi) {
         setErr(`Enter an age between ${lo} and ${hi}.`);
-        return;
-      }
-    }
-    if (i === 1) {
-      const s = Number(spend);
-      if (!Number.isFinite(s) || s < 0) {
-        setErr("Enter a non-negative annual spend.");
-        return;
-      }
-    }
-    // the claim age is a whole year in the server's range: say so here,
-    // as the other boxes do, rather than show the server's refusal
-    if (step.key === "assumptions" && ssage.trim() !== "") {
-      const c = Number(ssage);
-      const [lo, hi] = RET_WIZARD_BOUNDS.ssage;
-      if (!Number.isInteger(c) || c < lo || c > hi) {
-        setErr(`Enter a claim age from ${lo} to ${hi}, in whole years.`);
         return;
       }
     }
@@ -303,18 +246,21 @@ function WizardBody({
     if (busy) return;             // the step's save is still in flight
     setErr(null); setI(Math.max(0, i - 1));
   };
-  const lim = (k: string, at: 0 | 1) => String(RET_WIZARD_BOUNDS[k][at]);
+  // every step before the summary read its boxes, so a null here is a blank
+  const typed = (v: string) => parseMoneyDraft(v) ?? 0;
 
-  // min/max/step are the bounds the server holds each answer to; the
-  // browser only hints with them (nothing here is clamped), and the
-  // server's refusal still names the range when it is crossed
+  // every amount, rate and age is a text box: a number box hands over text
+  // it cannot read ("6,5", "60,000") as "", which would be saved as a
+  // cleared answer. `kind` picks the keys a phone's browser offers.
   const field = (label: string, value: string, set: (v: string) => void,
-                 hint?: string, type = "number", max?: string,
-                 min?: string, step?: string) => (
+                 hint?: string, kind: "decimal" | "numeric" | "date" = "decimal",
+                 max?: string) => (
     <label style={{ display: "flex", flexDirection: "column", gap: ".25rem",
                     fontSize: 13, color: "var(--mut)", minWidth: "10rem" }}>
       {label}
-      <input type={type} value={value} max={max} min={min} step={step}
+      <input type={kind === "date" ? "date" : "text"}
+             inputMode={kind === "date" ? undefined : kind}
+             value={value} max={max}
              onChange={(e) => set(e.target.value)}
              style={{ padding: ".5rem", background: "var(--hover)",
                       border: "1px solid var(--line)", borderRadius: "var(--rs)",
@@ -332,8 +278,7 @@ function WizardBody({
 
       {step.key === "age" && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: "1rem" }}>
-          {field("Current age", age, setAge, undefined, "number",
-                 lim("age", 1), lim("age", 0))}
+          {field("Current age", age, setAge, undefined, "numeric")}
           {field("Birthdate (optional)", birth,
                  (v) => { setBirth(v); onBirthChange?.(v); },
                  undefined, "date",
@@ -342,36 +287,29 @@ function WizardBody({
         </div>
       )}
       {step.key === "spend" &&
-        field("Target spend $/year", spend, setSpend, "Today's dollars",
-              "number", lim("spend", 1), lim("spend", 0))}
+        field("Target spend $/year", spend, setSpend, "Today's dollars")}
       {step.key === "saving" && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: "1rem" }}>
           {field("Employer retirement $/mo", employer, setEmployer,
-                 "401(k), 403(b), pension…", "number",
-                 lim("employer_mo", 1), lim("employer_mo", 0))}
+                 "401(k), 403(b), pension…")}
           {field("Roth retirement $/mo", roth, setRoth,
-                 "Roth IRA, Roth 401(k)…", "number",
-                 lim("roth_mo", 1), lim("roth_mo", 0))}
+                 "Roth IRA, Roth 401(k)…")}
           {field("Taxable saving $/mo", taxable, setTaxable,
-                 "Brokerage, excess cash…", "number",
-                 lim("taxable_mo", 1), lim("taxable_mo", 0))}
+                 "Brokerage, excess cash…")}
         </div>
       )}
       {step.key === "assumptions" && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: "1rem" }}>
-          {field("Expected return %", ret, setRet, undefined, "number",
-                 lim("ret", 1), lim("ret", 0), "0.1")}
-          {field("Inflation %", infl, setInfl, undefined, "number",
-                 lim("infl", 1), lim("infl", 0), "0.1")}
-          {field("Plan to age", end, setEnd, undefined, "number",
-                 lim("end", 1), lim("end", 0))}
+          {field("Expected return %", ret, setRet)}
+          {field("Inflation %", infl, setInfl)}
+          {field("Plan to age", end, setEnd, undefined, "numeric")}
           {field("Social Security claim age", ssage, setSsage, undefined,
-                 "number", lim("ssage", 1), lim("ssage", 0))}
+                 "numeric")}
         </div>
       )}
       {step.key === "done" && (
-        <p>Age <b>{age}</b> · spend <b>${Number(spend).toLocaleString()}/yr</b>
-          {" "}· saving <b>${(Number(employer) + Number(roth) + Number(taxable)).toLocaleString()}/mo</b>
+        <p>Age <b>{age}</b> · spend <b>${typed(spend).toLocaleString()}/yr</b>
+          {" "}· saving <b>${(typed(employer) + typed(roth) + typed(taxable)).toLocaleString()}/mo</b>
           {" "}· return {ret}% / inflation {infl}% · to age {end}.</p>
       )}
 

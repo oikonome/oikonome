@@ -92,7 +92,8 @@ def hand_back_open_links(tenant_id) -> dict:
     a link finished at the bank moments ago has no items row yet, so the
     release cannot see it, and once the session goes nothing can exchange
     or remove it. Never raises; {link_token: word}, and a session that was
-    not handed back is warned about by link token."""
+    not handed back is warned about by the start of its link token's hash,
+    the name the worker's log uses: the token itself still opens it."""
     from ..jobs import plaid_links
     try:
         out = plaid_links.hand_back_open_sessions(tenant_id)
@@ -103,7 +104,8 @@ def hand_back_open_links(tenant_id) -> dict:
     for lt, word in out.items():
         if word in ("busy", "error"):
             print(f"warning: an open bank link of {tenant_id} was not "
-                  f"handed back ({word}): {lt}", file=sys.stderr)
+                  f"handed back ({word}): session "
+                  f"{plaid_links.token_key(lt)[:12]}", file=sys.stderr)
     return out
 
 

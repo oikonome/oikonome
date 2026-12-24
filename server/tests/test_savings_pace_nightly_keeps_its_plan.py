@@ -567,7 +567,7 @@ class TheGoalLineSaysTheSameWordsEverywhereTests(NightlyCase):
 
     TODAY = D(2026, 7, 15)
     PHRASES = ("no net saving in the last 3 months",
-               "no contributions in 3 months", "off pace for ", "on pace for ",
+               "no contributions in 3 months", "behind schedule for ", "on track for ",
                " at the current rate", " in the last 3 months")
 
     def _mail(self, goal, state=None):
@@ -618,18 +618,18 @@ class TheGoalLineSaysTheSameWordsEverywhereTests(NightlyCase):
 
     def test_a_goal_on_its_schedule_reads_on_pace_for_its_date(self):
         plain, html = self._dated(1500.0)
-        self.assertIn("— on pace", plain)
-        self.assertIn("on pace for 05/11/27", html)
+        self.assertIn("— on track", plain)
+        self.assertIn("on track for 05/11/27", html)
 
     def test_a_goal_behind_its_schedule_reads_off_pace_for_its_date(self):
         plain, html = self._dated(100.0)
-        self.assertIn("— off pace", plain)
-        self.assertIn("off pace for 05/11/27", html)
+        self.assertIn("— behind schedule", plain)
+        self.assertIn("behind schedule for 05/11/27", html)
 
     def test_both_clients_and_the_email_carry_the_same_phrases(self):
         app = pathlib.Path(__file__).resolve().parents[2]
-        sources = [app / "webapp/src/pages/Today.tsx",
-                   app / "mobile/src/app/(tabs)/index.tsx",
+        sources = [app / "webapp/src/components/TodayCards.tsx",
+                   app / "mobile/src/components/today-cards.tsx",
                    app / "server/oikonome/web/templates/today_body.html"]
         for path in sources:
             text = path.read_text(encoding="utf-8")
@@ -637,7 +637,7 @@ class TheGoalLineSaysTheSameWordsEverywhereTests(NightlyCase):
                 self.assertIn(phrase, text, f"{path.name}: {phrase!r}")
         plain = (app / "server/oikonome/web/report.py").read_text(
             encoding="utf-8")
-        for phrase in self.PHRASES[:2] + ("off pace", "on pace",
+        for phrase in self.PHRASES[:2] + ("behind schedule", "on track",
                                           " at the current rate"):
             self.assertIn(phrase, plain)
 

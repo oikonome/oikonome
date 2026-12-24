@@ -13,14 +13,14 @@ server and added up nowhere on the page — in the plan line's order:
   refunds — plus the paychecks still due, named with their amount when
   there are any: "incl. $1,200 of paychecks still due"), "your income
   scenario", or "the monthly income set on Budget".
-- **Bills** — "a month, evened out": the schedule as an average month (a
+- **Bills** — "monthly average": the schedule as an average month (a
   weekly or every-2-weeks bill at its exact rate over an average year, so
   a year with a 27th payday or a 53rd week does not inflate it). The bill
   load uses the same math as the Budget page's flow line, so the pages
   can't disagree about the same schedule.
 - **Left after bills** (**Left after bills and savings** when the plan
-  saves) — the plan's to-spend plus its excess, and the note says so
-  ("to spend $2,000 + excess $1,500").
+  saves) — the plan's to-spend plus what is spare, and the note says so
+  ("to spend $2,000 + spare $1,500").
 - **Still due** — the bills not yet paid this month, the one figure
   Today counts, under the name the Bills row on Today gives it. With a
   bill still unpaid from an earlier month, its note gives the two parts
@@ -57,6 +57,11 @@ check, so the month adds up to what lands. Deposits of unrelated sizes on a
 second day of the month, such as bonuses, are not offered as a second
 payday.
 
+**The 29th, 30th and 31st.** In a month without that day the bill is due on
+the month's last day, and it goes back to its own day the month after. That
+stays so when you accept the ledger's values on a bill's history page, or
+change a twice-a-month bill to plain monthly.
+
 Everything detection wants to change arrives as a **proposal** — new
 bill, cadence change, a price change on the due date, "this bill seems
 gone" — and sits pending until you approve or dismiss it. The one exception is **amount drift**.
@@ -91,6 +96,11 @@ after you rename its bill.
 
 **Approve all N** approves exactly the N offers on your screen — an offer
 that a detection run filed after the page loaded waits for you to see it.
+An envelope offered for a general store you shop at is marked
+**Everyday shopping — usually not a bill**: approving it would move that
+shopping out of your budgets and into your bills. Approve all does not
+count it and leaves it pending ("Approved 6. 1 everyday-shopping offer
+was left for you to decide."); approve or dismiss it on its own row.
 An offer withdrawn because a bill already tracks it is reported as
 withdrawn, not as one that stayed pending.
 
@@ -110,13 +120,13 @@ Bank connections that know their own recurring streams (Plaid does) are
 cross-checked nightly: a stream Plaid sees that no bill covers arrives
 as a proposal too, marked "Plaid sees this recurring". It goes through
 the same approve/dismiss door. Switch the cross-check off in
-Settings → Connections if you would rather rely on the ledger alone.
+Settings → Banks & data if you would rather rely on the ledger alone.
 
 ## Entering bills yourself (detection off)
 
-The setup wizard asks how you want bills and budgets set up. **Find them
-for me, I'll adjust** is the path above. **I'll enter them myself**
-starts with an empty list and a short form — name, amount, cadence and
+The setup wizard asks how you want bills and paychecks set up. **Find
+them for me, I'll adjust** is the path above. **I'll enter them myself —
+bills and budget start blank** starts with an empty list and a short form — name, amount, cadence and
 due day, added as a bill or a paycheck; each one matches its charges by
 merchant from then on, so renames and price drift keep working.
 
@@ -210,16 +220,20 @@ Envelope bills have no due dates — the amount is a spending **cap**
 Budget guide). On Today, Budget and the lenses they are the
 **Envelopes** row under Bills, not part of the Bills row, and the
 "Still due" figure here notes what is set aside in them to month end. Detection can propose monthly envelopes for
-grocery-style refill spending; **annual envelopes are always created
+grocery-style refill spending; **yearly envelopes are always created
 manually** (pick "envelope (annual pool)" as the cadence).
 
-An envelope can also pool a whole **category**: give it a category and
+An envelope can also pool a whole **category**: pick one from the
+envelope's category list (a category typed in an earlier version stays
+in the list as "Custom: …") and
 check "count all … spending", and every transaction of that category
 draws the pool even when the merchants share nothing — a pet-care pool,
 say, where the money goes to a vet, a groomer and a pet store that no
 merchant matcher can unify. Merchant matches (this
 envelope's or any other bill's) still win first, so a scheduled bill's
-charge never leaks into a category pool.
+charge never leaks into a category pool. Picking **Food and Drink**
+warns first: all food spending would then count as this bill instead of
+your Food budget.
 
 ## A bill that categorizes its own charges
 
@@ -361,7 +375,9 @@ Transactions page) over the usual This month · 1m · 3m · 6m · 1y · 3y ·
 All by default, so the list agrees with the lifetime total — monthly
 totals, the lifetime total, and
 **avg / mo (active)** — the average over months that actually had
-activity, so sparse merchants aren't understated by empty months. That
+activity, so sparse merchants aren't understated by empty months. The
+monthly and lifetime figures count each settled charge and leave out
+transfers and card payments, which stay in the list. That
 lookup reads the whole ledger, so it is budgeted like the reports are —
 60 payees a minute, far above reading and well under a loop. If a panel
 ever says it's been asked too often, pause a moment and click again.
@@ -397,9 +413,9 @@ schedule it was judged under — so a bill archived, repriced or disabled
 since still reads the way it did that month (an archived one keeps its
 row). A month with no snapshot is read under the live schedule. The
 headline shows that month's own figures too: Bills is the load frozen
-with the month ("a month, evened out, as frozen when the month closed"),
+with the month ("monthly average, as frozen when the month closed"),
 Income is what landed, and Left after bills is that month's to-spend plus
-excess. A past month lists no offers and no week ahead — those are
+what was spare. A past month lists no offers and no week ahead — those are
 today's — and its calendar is that month's own: each bill on the day it
 was paid, each paycheck on the day it landed (one due on the 1st that
 landed on the 30th before sits on the 1st, "— landed 04/30", because it is
@@ -476,7 +492,7 @@ shows each payment's people.
 ## Gotchas
 
 - Deleting a bill doesn't touch transactions — they just go back to
-  counting as variable spending.
+  counting as everyday spending.
 - A bill's schedule projects forward from its cadence and next-due
   date; if occurrences look off, the cadence or anchor date is the
   usual culprit.

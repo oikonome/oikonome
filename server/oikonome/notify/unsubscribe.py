@@ -38,7 +38,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import html as _html
 import logging
 import os
 import secrets
@@ -105,57 +104,50 @@ def url(tenant_id, email: str) -> str:
     return f"{base}{PATH}?token={token(tenant_id, email)}" if base else ""
 
 
-def footer(tenant_id, email: str) -> tuple[str, str, str]:
-    """`(plain, html, url)` — the sentence that closes each mail."""
+def footer(tenant_id, email: str) -> tuple[str, list, str]:
+    """`(plain, parts, url)` — the sentence that closes each mail. `parts`
+    is the same sentence as the mail kit's inline markup, which the kit
+    escapes and colours for the face of the body it closes."""
+    from . import mailkit
     u = url(tenant_id, email)
     who = _norm(email)
     if u:
         plain = (f"\n\n--\nSent to {who}. To stop every Oikonome email to this "
                  f"address — daily, monthly and yearly — open:\n{u}\n"
                  "The household owner can turn it back on under "
-                 "Settings → Email.")
-        html = (
-            '<p style="margin:18px 0 0;font-size:12px;line-height:1.5;'
-            'color:#8b98a3">'
-            f'Sent to {_html.escape(who)}. '
-            f'<a href="{_html.escape(u, quote=True)}" style="color:#8b98a3;'
-            'text-decoration:underline">Unsubscribe</a> — stops every '
-            'Oikonome email to this address (daily, monthly and '
-            'yearly). The household owner can turn it back on under '
-            'Settings → Email.</p>')
+                 "Settings → Notifications.")
+        parts = [f"Sent to {who}. ", mailkit.link("Unsubscribe", u),
+                 " — stops every Oikonome email to this address (daily, "
+                 "monthly and yearly). The household owner can turn it back "
+                 "on under Settings → Notifications."]
     else:
         plain = (f"\n\n--\nSent to {who}. To stop these emails, ask the "
                  "household owner to mute this address under Settings → "
-                 "Email.")
-        html = (
-            '<p style="margin:18px 0 0;font-size:12px;line-height:1.5;'
-            'color:#8b98a3">'
-            f'Sent to {_html.escape(who)}. To stop these emails, ask the '
-            'household owner to mute this address under Settings → '
-            'Email.</p>')
-    return plain, html, u
+                 "Notifications.")
+        parts = [f"Sent to {who}. To stop these emails, ask the household "
+                 "owner to mute this address under Settings → Notifications."]
+    return plain, parts, u
 
 
-def decorate(plain: str, html: str, tenant_id, email: str
-             ) -> tuple[str, str, str]:
-    """`(plain, html, url)` with the footer attached. Both email bodies end
-    in a two-level wrapper (`…</div></div>`), so the footer goes INSIDE the
-    inner container where it inherits the mail's background; anything of
-    another shape just gets it appended."""
-    fp, fh, u = footer(tenant_id, email)
-    tail = "</div></div>"
-    if html.rstrip().endswith(tail):
-        cut = html.rstrip()
-        html = cut[:-len(tail)] + fh + tail
-    else:
-        html = html + fh
-    return plain.rstrip("\n") + fp + "\n", html, u
+def decorate(plain: str, html: str | None, tenant_id, email: str
+             ) -> tuple[str, str | None, str]:
+    """`(plain, html, url)` with the footer attached. The mail kit places
+    it inside the body's wrapper, where it inherits the mail's background
+    and takes that face's colours. A text-only copy (`html` None) gets the
+    plain footer and stays text-only."""
+    from . import mailkit
+    fp, parts, u = footer(tenant_id, email)
+    return (plain.rstrip("\n") + fp + "\n",
+            mailkit.add_footer(html, parts), u)
 
 
 def apply(tenant_id: str, email: str) -> bool:
     """Mute this address in the tenant's `email_muted`. Idempotent. False
-    only when the tenant could not be written (unknown id, DB down) — the
-    page then says so instead of claiming success."""
+    only when the tenant could not be written (DB down) — the page then says
+    so instead of claiming success. A household that is erased, or is being
+    erased, sends no more mail: that is success too, and nothing is stored,
+    because no later erasure would ever remove it."""
+    from .. import erasure
     from ..db import tenancy
     from ..engine import budget
     who = _norm(email)
@@ -167,15 +159,20 @@ def apply(tenant_id: str, email: str) -> bool:
         log.exception("unsubscribe: could not open tenant %s", tenant_id)
         return False
     try:
-        with budget.config_txn(tc) as cfg:
-            muted = cfg.get("email_muted") or []
-            if isinstance(muted, str):
-                muted = [x.strip() for x in muted.split(",") if x.strip()]
-            if not isinstance(muted, list):
-                muted = []
-            muted = [m for m in muted if str(m).strip().lower() != who]
-            muted.append(who)
-            cfg["email_muted"] = muted
+        with tc.transaction():
+            if erasure.gone_or_going(tc, tenant_id):
+                log.info("unsubscribe: tenant %s is gone; nothing to mute",
+                         tenant_id)
+                return True
+            with budget.config_txn(tc) as cfg:
+                muted = cfg.get("email_muted") or []
+                if isinstance(muted, str):
+                    muted = [x.strip() for x in muted.split(",") if x.strip()]
+                if not isinstance(muted, list):
+                    muted = []
+                muted = [m for m in muted if str(m).strip().lower() != who]
+                muted.append(who)
+                cfg["email_muted"] = muted
         log.info("unsubscribe: muted %s for tenant %s", who, tenant_id)
         return True
     except Exception:                                      # noqa: BLE001

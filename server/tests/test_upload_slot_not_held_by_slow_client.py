@@ -126,11 +126,17 @@ class AnUploadSlotIsReclaimedFromAStalledClient(unittest.TestCase):
         security._reset_ingest_slots()
         security._limiter._hits.clear()
         self._clocks = (security.UPLOAD_STALL_TIMEOUT,
-                        security.UPLOAD_INGEST_DEADLINE)
+                        security.UPLOAD_INGEST_DEADLINE,
+                        security.RESTORE_INGEST_DEADLINE,
+                        security.RESTORE_MIN_RATE,
+                        security.RESTORE_RATE_WINDOW)
 
     def tearDown(self):
         (security.UPLOAD_STALL_TIMEOUT,
-         security.UPLOAD_INGEST_DEADLINE) = self._clocks
+         security.UPLOAD_INGEST_DEADLINE,
+         security.RESTORE_INGEST_DEADLINE,
+         security.RESTORE_MIN_RATE,
+         security.RESTORE_RATE_WINDOW) = self._clocks
         security._reset_ingest_slots()
         security._limiter._hits.clear()
 
@@ -162,6 +168,74 @@ class AnUploadSlotIsReclaimedFromAStalledClient(unittest.TestCase):
         self.assertEqual(_status(sent), 408)
         self.assertEqual(security._ingest_inflight, 0)
 
+    def _steady(self, path, chunks, body=b"a" * 1_000, gap=0.02):
+        """`chunks` pieces, one every `gap` seconds, through `path`."""
+        state = {"n": 0}
+
+        async def receive():
+            await asyncio.sleep(gap)
+            state["n"] += 1
+            return {"type": "http.request", "body": body,
+                    "more_body": state["n"] < chunks}
+        return _drive(_scope(path, self.app), receive, _Reader())
+
+    def test_a_restore_that_keeps_arriving_outlasts_the_ordinary_deadline(
+            self):
+        """An export ZIP may be eight times the size of any other upload, so
+        the clock sized for the others would end every restore of a large
+        one at the same point, on every retry."""
+        security.UPLOAD_INGEST_DEADLINE = 0.2
+        security.RESTORE_INGEST_DEADLINE = 30.0
+        security.RESTORE_MIN_RATE = 1_000
+        security.RESTORE_RATE_WINDOW = 0.2
+        for path in sorted(security.RESTORE_PATHS):
+            self.assertEqual(_status(self._steady(path, 30)), 200, path)
+        # any other upload keeps the ordinary clock, and is told it ran out
+        sent = self._steady("/api/import/bulk/analyze", 30)
+        self.assertEqual(_status(sent), 408)
+        self.assertIn(b"still arriving", sent[-1]["body"])
+
+    def test_a_restore_that_dribbles_is_cut_at_the_ordinary_deadline(self):
+        security.UPLOAD_INGEST_DEADLINE = 0.2
+        security.RESTORE_INGEST_DEADLINE = 30.0
+        security.RESTORE_MIN_RATE = 1_000_000
+        security.RESTORE_RATE_WINDOW = 0.1
+        sent = self._steady("/api/import", 200)
+        self.assertEqual(_status(sent), 408)
+        self.assertEqual(security._ingest_inflight, 0)
+
+    def test_a_fast_start_does_not_pay_for_a_dribble(self):
+        """Most of an archive at once and then a byte now and then: the
+        first bytes say nothing about whether the rest is coming."""
+        security.UPLOAD_INGEST_DEADLINE = 0.2
+        security.RESTORE_INGEST_DEADLINE = 30.0
+        security.RESTORE_MIN_RATE = 1_000
+        security.RESTORE_RATE_WINDOW = 0.2
+        state = {"n": 0}
+
+        async def receive():
+            await asyncio.sleep(0.02)
+            state["n"] += 1
+            return {"type": "http.request", "more_body": state["n"] < 100,
+                    "body": b"a" * (1_000_000 if state["n"] == 1 else 1)}
+        sent = _drive(_scope("/api/import", self.app), receive, _Reader())
+        self.assertEqual(_status(sent), 408)
+        self.assertLess(state["n"], 40)
+
+    def test_no_restore_outlasts_its_own_ceiling(self):
+        security.UPLOAD_INGEST_DEADLINE = 0.1
+        security.RESTORE_INGEST_DEADLINE = 0.3
+        security.RESTORE_MIN_RATE = 1
+        security.RESTORE_RATE_WINDOW = 1.0
+        self.assertEqual(_status(self._steady("/api/import", 200)), 408)
+
+    def test_a_full_restore_fits_an_ordinary_uplink(self):
+        """At 5 Mbit/s the largest archive the door takes arrives before
+        its time runs out."""
+        seconds = security.RESTORE_BODY_LIMIT / (5_000_000 / 8)
+        self.assertLess(seconds, security.RESTORE_INGEST_DEADLINE)
+        self.assertGreater(5_000_000 / 8, security.RESTORE_MIN_RATE)
+
     def test_a_reclaimed_slot_is_usable_by_the_next_client(self):
         """A slot that is 'released' but never handed back would still lock
         the instance out, one stalled connection at a time."""
@@ -172,6 +246,129 @@ class AnUploadSlotIsReclaimedFromAStalledClient(unittest.TestCase):
         reader = _Reader()
         sent = _drive(_scope("/api/import", self.app), _two_chunks(), reader)
         self.assertEqual(_status(sent), 200)
+
+
+class ASignedOutUploadIsRefusedBeforeItsBody(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import os
+        os.environ["OIKONOME_DEV"] = "1"
+        from .util import _ensure_db
+        _ensure_db()
+        import oikonome.web.app as appmod
+        cls.app = appmod.app
+
+    def setUp(self):
+        security._reset_ingest_slots()
+        security._limiter._hits.clear()
+
+    tearDown = setUp
+
+    def _post(self, path, *headers):
+        """(status, chunks of the body the server asked for)"""
+        read = []
+
+        async def receive():
+            read.append(security._ingest_inflight)
+            return {"type": "http.request", "body": b"x" * 1_000,
+                    "more_body": len(read) < 50}
+        scope = dict(_scope(path, self.app), scheme="http",
+                     query_string=b"", root_path="", http_version="1.1",
+                     raw_path=path.encode(), server=("testserver", 80))
+        scope["headers"] += [(b"host", b"testserver"), *headers]
+        sent = []
+
+        async def send(msg):
+            sent.append(msg)
+        asyncio.run(asyncio.wait_for(self.app(scope, receive, send), 20))
+        return _status(sent), len(read)
+
+    def test_no_upload_door_reads_a_strangers_file(self):
+        for template in security.upload_route_paths(self.app):
+            path = template.replace("{txn_id:path}", "abc")
+            self.assertEqual(self._post(path), (401, 0), path)
+
+    def test_a_made_up_session_reads_no_more(self):
+        from oikonome.auth import sessions
+        self.assertEqual(self._post(
+            "/api/import",
+            (b"cookie", f"{sessions.COOKIE_NAME}=made-up".encode())),
+            (401, 0))
+
+    def test_an_authorization_header_that_is_no_credential_reads_no_more(self):
+        """Any value there would otherwise hold a slot for a stranger."""
+        for value in ("x", "Basic eDp4", "Bearer junk", "Bearer oikd_junk",
+                      "Bearer oik_junk", "Bearer oikw_junk"):
+            self.assertEqual(self._post(
+                "/api/import", (b"authorization", value.encode())),
+                (401, 0), value)
+
+    def test_a_live_token_is_read_and_a_revoked_one_is_not(self):
+        """The phone's and a script's own credentials pass the edge without
+        a cookie, and a proxy's Basic header does not hide the cookie."""
+        import uuid
+
+        from oikonome.auth import api_tokens, device_tokens, sessions
+        from oikonome.db import tenancy
+        name = f"upl-{uuid.uuid4().hex[:8]}"
+        admin = tenancy.admin_connect()
+        try:
+            tid = tenancy.create_tenant(admin, name)
+            uid = admin.execute(
+                "INSERT INTO users (tenant_id, email, password_hash) "
+                "VALUES (%s, %s, 'x') RETURNING id",
+                (tid, f"{name}@example.dev")).fetchone()["id"]
+            cookie = sessions.create_session(admin, uid, tid)
+            phone, _ = device_tokens.mint(admin, uid, tid)
+            script, _ = api_tokens.mint(admin, tid, uid, "collector")
+
+            def read(*headers):
+                return self._post("/api/import", *headers)[1]
+            for token in (phone, script):
+                self.assertGreater(
+                    read((b"authorization", f"Bearer {token}".encode())), 0)
+            self.assertGreater(read(
+                (b"authorization", b"Basic eDp4"),
+                (b"cookie", f"{sessions.COOKIE_NAME}={cookie}".encode())), 0)
+            admin.execute("UPDATE device_tokens SET revoked_at = now()"
+                          " WHERE user_id = %s", (uid,))
+            admin.execute("UPDATE api_tokens SET revoked_at = now()"
+                          " WHERE tenant_id = %s", (tid,))
+        finally:
+            admin.close()
+        for token in (phone, script):
+            # and never read as the cookie beside it
+            self.assertEqual(self._post(
+                "/api/import",
+                (b"authorization", f"Bearer {token}".encode()),
+                (b"cookie", f"{sessions.COOKIE_NAME}={cookie}".encode())),
+                (401, 0))
+
+    def test_a_signed_in_upload_is_read(self):
+        import io
+        import uuid
+
+        from fastapi.testclient import TestClient
+
+        from oikonome.auth import sessions
+        from oikonome.db import tenancy
+        # signed in by hand: whether signup is open is another test's setting
+        name = f"upl-{uuid.uuid4().hex[:8]}"
+        admin = tenancy.admin_connect()
+        try:
+            tid = tenancy.create_tenant(admin, name)
+            uid = admin.execute(
+                "INSERT INTO users (tenant_id, email, password_hash) "
+                "VALUES (%s, %s, 'x') RETURNING id",
+                (tid, f"{name}@example.dev")).fetchone()["id"]
+            token = sessions.create_session(admin, uid, tid)
+        finally:
+            admin.close()
+        c = TestClient(self.app)
+        r = c.post("/api/import", files={
+            "file": ("a.txt", io.BytesIO(b"nothing"))},
+            headers={"cookie": f"{sessions.COOKIE_NAME}={token}"})
+        self.assertNotEqual(r.status_code, 401, r.text)
 
 
 class OnlyRoutesThatAcceptAFileSpendUploadCapacity(unittest.TestCase):

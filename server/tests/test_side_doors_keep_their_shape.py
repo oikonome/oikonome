@@ -151,7 +151,8 @@ class SpotPriceTests(unittest.TestCase):
         from oikonome.sync import coinbase
         c = coinbase.CoinbaseClient.__new__(coinbase.CoinbaseClient)
         answers = iter(["NaN", "Infinity", "-3", "0", "12.5"])
-        c.get = lambda path: {"data": {"amount": next(answers)}}
+        c.get = lambda path, tries: {"data": {"amount": next(answers)}}
+        c.no_price = set()
         self.assertIsNone(c.spot("A", {}))
         self.assertIsNone(c.spot("B", {}))
         self.assertIsNone(c.spot("C", {}))

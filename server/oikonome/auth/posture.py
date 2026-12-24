@@ -18,15 +18,16 @@ The footholds, and which level closes which:
     T  device-mint tickets        O  the household's outbound settings
     P  browser push               M  the household's SMS number
     R  pending recoveries         I  pending invites + recent members
-                                  G  support-access grants
+    E  a login-address change     G  support-access grants
+       waiting for its new mailbox
     PK passkeys    TF the authenticator secret    C the recovery sheet
 
-    SHEET       S D T P R                       a routine new sheet
+    SHEET       S D T P R E                     a routine new sheet
     FACTOR      SHEET + K W O M I G             a factor on or off
     CREDENTIAL  FACTOR + PK (the proving key kept)   password, address
     RECOVERY    CREDENTIAL + TF, the caller too, M dropped, C dropped
-    REVERT      S D T K W G R P, the caller too  an address change undone
-    MOVE_OUT    S D T K W G P R PK C + unused invites + the sign-in links
+    REVERT      S D T K W G R E P I, the caller too  an address change undone
+    MOVE_OUT    S D T K W G P R E PK C + unused invites + the sign-in links
                 a person moved out of a household by a reclaim
 
 The in-session levels (SHEET, FACTOR, CREDENTIAL) keep the caller's own
@@ -35,7 +36,10 @@ the sheet: the old inbox may be why the owner moved away from it, so the
 reset it mails still asks for a recovery code. It also records when it ran
 (`users.reverted_at`), and for `REVERT_HOLD` afterwards the account
 refuses a factor-clearing reset request, the one road on which that inbox
-alone could clear the factors the undo kept. MOVE_OUT leaves the
+alone could clear the factors the undo kept. Of the members it removes
+only those who joined since the change it undoes: whoever moved the
+address may have planted them, and the old inbox has no say over anyone
+who was there before. MOVE_OUT leaves the
 household's settings alone: the person is leaving it, not losing it.
 
 The sheet. SHEET always mints a new one. FACTOR and CREDENTIAL mint one
@@ -91,6 +95,7 @@ DEVICES = "device_tokens"
 MINT_TICKETS = "mint_tickets"
 PUSH = "push_subscriptions"
 RECOVERIES = "pending_recoveries"
+EMAIL_REQUESTS = "email_change_requests"
 SCRIPT_TOKENS = "script_tokens"
 WEBHOOKS = "webhooks"
 OUTBOUND = "outbound_settings"
@@ -109,7 +114,8 @@ RECOVERY = "recovery"
 REVERT = "revert"
 MOVE_OUT = "move_out"
 
-_SIGN_IN = frozenset({SESSIONS, DEVICES, MINT_TICKETS, PUSH, RECOVERIES})
+_SIGN_IN = frozenset({SESSIONS, DEVICES, MINT_TICKETS, PUSH, RECOVERIES,
+                      EMAIL_REQUESTS})
 _HIJACK = _SIGN_IN | {SCRIPT_TOKENS, WEBHOOKS, OUTBOUND, SMS, INVITES,
                       SUPPORT}
 
@@ -119,9 +125,10 @@ LEVELS: dict[str, frozenset] = {
     CREDENTIAL: _HIJACK | {PASSKEYS},
     RECOVERY: _HIJACK | {PASSKEYS, TOTP, SHEET_CODES},
     REVERT: frozenset({SESSIONS, DEVICES, MINT_TICKETS, PUSH, RECOVERIES,
-                       SCRIPT_TOKENS, WEBHOOKS, SUPPORT}),
+                       EMAIL_REQUESTS, SCRIPT_TOKENS, WEBHOOKS, SUPPORT,
+                       INVITES}),
     MOVE_OUT: frozenset({SESSIONS, DEVICES, MINT_TICKETS, PUSH, RECOVERIES,
-                         SCRIPT_TOKENS, WEBHOOKS, SUPPORT, INVITES, PASSKEYS,
+                         EMAIL_REQUESTS, SCRIPT_TOKENS, WEBHOOKS, SUPPORT, INVITES, PASSKEYS,
                          SHEET_CODES}),
 }
 
@@ -189,7 +196,7 @@ def blank_report() -> dict:
             "invites_removed": 0, "members_removed": [],
             "support_access_revoked": 0, "sms_number_needs_verify": False,
             "passkeys_removed": 0, "passkeys_kept": 0,
-            "recovery_codes": None}
+            "email_change_withdrawn": None, "recovery_codes": None}
 
 
 def members_public(members) -> list[dict]:
@@ -216,7 +223,8 @@ class Report(dict):
 
 def rotate(conn, batch, user, level: str, *, mint: bool = False,
            keep_passkey=None, keep_push_endpoint: str = "",
-           expect_members=None, reason: str = "rotation") -> Report:
+           expect_members=None, since=None,
+           reason: str = "rotation") -> Report:
     """Close every foothold `LEVELS[level]` names for `user`, inside the
     caller's transaction on `conn` (opened here for an autocommit caller,
     so the locks hold to the end of the work).
@@ -229,7 +237,8 @@ def rotate(conn, batch, user, level: str, *, mint: bool = False,
     level may mint or void the sheet; `mint` asks for a new one where the
     level allows it. `keep_passkey`: the one key a CREDENTIAL rotation
     spares (see `_evict_passkeys`). `expect_members`: RECOVERY only, see
-    `reset.revoke_everything`. `reason`: what a cancelled cooling-off
+    `reset.revoke_everything`. `since`: REVERT only, and required there,
+    when the change being undone was made. `reason`: what a cancelled cooling-off
     recovery records as having ended it.
 
     Writes no `users` row of this user except RECOVERY's authenticator
@@ -246,6 +255,10 @@ def rotate(conn, batch, user, level: str, *, mint: bool = False,
         keep_push_endpoint = ""
     if mint and level not in (SHEET, FACTOR, CREDENTIAL):
         raise ValueError(f"level {level!r} never mints a sheet")
+    if (level == REVERT) != (since is not None):
+        # an undo that could not say since when would remove nobody
+        raise ValueError(f"level {level!r} and `since` go together or not "
+                         f"at all")
     if batch is None and (mint or level in (SHEET, CREDENTIAL)):
         # without one a CREDENTIAL rotation could not void the sheet it
         # leaves with no factor, and would succeed with the old codes live
@@ -258,6 +271,10 @@ def rotate(conn, batch, user, level: str, *, mint: bool = False,
         lock_user_factors(conn, uid)
         if keeps:
             caller_still_signed_in(conn, user)
+        if EMAIL_REQUESTS in closes and keeps:
+            # read before anything goes: a request answers only while the
+            # session that made it is there
+            rep["email_change_withdrawn"] = _pending_address(conn, uid)
         if level == SHEET:
             mint = True
         # Whether this rotation touches the sheet is known here: a mint,
@@ -285,8 +302,18 @@ def rotate(conn, batch, user, level: str, *, mint: bool = False,
                 # read now, under the member lock; removed last, after the
                 # settings row and before nothing else of this user's
                 _, invitees = reset_mod._cancel_invites_and_read_invitees(
-                    conn, uid, expect_members)
+                    conn, uid, expect_members,
+                    read=reset_mod._recovery_invitees)
                 outbound_pause.note_removed_members(conn, uid, invitees)
+            elif level == REVERT:
+                # the same order: read under the member lock, removed last
+                rep["invites_removed"], invitees = \
+                    reset_mod._cancel_invites_and_read_invitees(
+                        conn, uid, read=lambda c, owner:
+                        reset_mod._invitees_since(c, owner, since),
+                        keep_evidence=True)
+                outbound_pause.note_removed_members(
+                    conn, uid, invitees, reason=outbound_pause.ROTATION)
             elif level == MOVE_OUT:
                 # a person leaving the household removes nobody from it
                 rep["invites_removed"] = conn.execute(
@@ -346,6 +373,10 @@ def rotate(conn, batch, user, level: str, *, mint: bool = False,
                            keep_session_id=keep_session)
         if RECOVERIES in closes:
             end_pending_recoveries(conn, uid, reason=reason)
+        if EMAIL_REQUESTS in closes and keeps:
+            # the other levels sign out the credential that asked, and a
+            # request ends with it (auth/email_change)
+            end_email_requests(conn, batch, uid)
         if level == MOVE_OUT:
             _move_out_extras(conn, uid)
         if level == RECOVERY:
@@ -361,6 +392,7 @@ def rotate(conn, batch, user, level: str, *, mint: bool = False,
             # REVERT_HOLD (refuse_during_revert_hold)
             conn.execute("UPDATE users SET reverted_at=now() WHERE id=%s",
                          (uid,))
+            rep.members = reset_mod._remove_members(conn, invitees)
         if level == CREDENTIAL and held and not _has_a_factor(conn, uid):
             # no factor left: a code would work again the moment a passkey
             # is re-enrolled, and there is no factor to show a new sheet for
@@ -451,6 +483,34 @@ def end_pending_recoveries(conn, user_id, reason: str = "rotation") -> None:
     from . import factor_reset
     if factor_reset.cancel_for_user(conn, user_id, reason=reason):
         log.info("pending factor reset cancelled by a credential rotation")
+
+
+def end_email_requests(conn, batch, user_id) -> None:
+    """End a login-address change still waiting for its new mailbox. A
+    request stands while the session or device that made it is signed in,
+    and the doors that keep the caller's own session would keep one made
+    with a copy of that session's cookie: its link would then move the
+    account after the owner had changed the password. The app role may
+    read that one is pending but write nothing there, so it ends on
+    `batch`'s admin connection, opened only when there is one to end.
+    Under the factor lock, which the door that records a request holds."""
+    if conn.execute("SELECT 1 FROM email_change_requests WHERE user_id=%s "
+                    "AND used_at IS NULL AND expires_at > now() LIMIT 1",
+                    (user_id,)).fetchone():
+        batch.end_email_requests(user_id)
+
+
+def _pending_address(conn, user_id) -> str | None:
+    """The address a waiting change would move the account to, for the
+    door that is about to end it. The rotation cannot tell the owner's own
+    request from one made with a copy of the same session's cookie, so it
+    ends both, and says so: on a hosted account an address change can
+    itself leave no second factor, the app then demands an enrolment, and
+    that enrolment ends the change the person asked for a minute earlier.
+    Unsaid, the mailed link is simply dead."""
+    from . import email_change
+    row = email_change.pending(conn, user_id)
+    return row["new_email"] if row and row["mailed"] else None
 
 
 def revoke_passkey(conn, user_id, passkey_id) -> int:

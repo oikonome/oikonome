@@ -338,7 +338,7 @@ class HeavierMonth(unittest.TestCase):
         self.assertTrue(band["text"].startswith(
             "Your usual pattern stays above $0 (low "), band["text"])
         self.assertEqual(band["kind"], "heavier")
-        self.assertIn("(25% above your usual pace)", band["text"])
+        self.assertIn("(25% above what you usually spend)", band["text"])
         self.assertIsNone(ctx["cash_notice"]["state"])
         _s, plain, html = report.build(st)
         self.assertIn(band["text"], plain)
@@ -393,13 +393,13 @@ class SurprisesAreInsideTheHeavierLine(unittest.TestCase):
         words = ctx["scenarios"][0]["heavy_label"]
         pct = round(b["factor"] * 100) - 100
         self.assertEqual(words, f"heavier month — spending {pct}% above the "
-                                "forecast's pace, as one 30-day stretch in "
-                                "five ran in the last year")
+                                "forecast's daily spending, as one 30-day "
+                                "stretch in five ran in the last year")
         money = todayview.charts._money
         self.assertTrue(todayview.pace_sentence(fc).endswith(
             " A heavier month spends "
             f"{money(fc['pace_basis']['daily'] * b['factor'])} a day on "
-            "everyday purchases."))
+            "everyday spending."))
 
 
 class PayingEveryCardNow(unittest.TestCase):

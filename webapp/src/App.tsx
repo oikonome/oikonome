@@ -1,14 +1,23 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { RESTART_EXPECTED_S, RESTART_TEASER, RESTART_WARN_S, backInLabel, mePollMs, restartFailing, restartPhase, splitBroadcast,
+         warnPopupText, warnProgress } from "./restartPage";
+import type { RestartFact } from "./restartFacts";
+import { reloadHeld } from "./reloadHold";
+import { useReloadHeld } from "./useReloadHold";
 import { helpHref } from "./helptopic";
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef,
   useState, type ReactElement } from "react";
 import { Link, Navigate, NavLink, Route, Routes, useLocation,
   useNavigate, useNavigationType } from "react-router";
+import { askerOf, forgetAsks, keepAsksOf } from "./assistantask";
 import { WEB_HOMES, abortRequestEpoch, api, assistant as assistantApi, AuthError, errText, mmdd, type Me } from "./api/client";
 import { useQueuedSettingsSave } from "./api/cache";
 import { rebindBrowserPush, signOut } from "./push";
 import { HOME_KEY, forgetLaunchHome } from "./launchhome";
-import { THEME_EVENT, type Theme } from "./components/themeChoice";
+import { forgetThemeChoice, THEME_APPLIED, THEME_EVENT, THEME_FOLLOW,
+         THEME_OWN_KEY, type Theme }
+  from "./components/themeChoice";
+import { themeRule } from "./settingsIndex";
 
 // "auto" follows the OS (no data-theme attribute); light/dark pin
 function applyTheme(t: Theme) {
@@ -16,12 +25,15 @@ function applyTheme(t: Theme) {
     document.documentElement.dataset.theme = t;
   else delete document.documentElement.dataset.theme;
   writeStore("local", "oiko-theme", t);
+  // a page showing the choice (Settings → App & display) follows the nav's
+  window.dispatchEvent(new CustomEvent<Theme>(THEME_APPLIED, { detail: t }));
   // browser chrome color follows the effective theme
   const light = t === "light" || (t === "auto" &&
     matchMedia("(prefers-color-scheme: light)").matches);
   document.querySelector('meta[name="theme-color"]')
     ?.setAttribute("content", light ? "#f2f5f7" : "#0f141a");
 }
+import { SupportAccessExit } from "./components/AccountExits";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { useDialog } from "./components/useDialog";
 import TwoFactorGate from "./components/TwoFactorGate";
@@ -37,7 +49,6 @@ import { hasLeftWizard } from "./wizardexit";
 import { checklistOpen } from "./checklist";
 import { isOwner, isViewer } from "./role";
 import { PAGE, warmEveryRoute } from "./pageChunks";
-import { reducedMotion } from "./motion";
 
 // Logged-out users are redirected to the server-rendered /login; there is
 // no second in-SPA login screen.
@@ -58,6 +69,10 @@ const CashFlow = lazy(PAGE["/cashflow"]);
 const Retirement = lazy(PAGE["/retirement"]);
 const NetWorth = lazy(PAGE["/networth"]);
 const Alerts = lazy(PAGE["/alerts"]);
+const NeedsYou = lazy(PAGE["/needs-you"]);
+const GoalsProgress = lazy(PAGE["/goals-progress"]);
+const MonthBudget = lazy(PAGE["/month-budget"]);
+const CashTimeline = lazy(PAGE["/cash-timeline"]);
 const Debt = lazy(PAGE["/debt"]);
 const Bills = lazy(PAGE["/bills"]);
 const BillsHistory = lazy(PAGE["/bills/history"]);
@@ -95,6 +110,9 @@ const PAGE_TITLES: Record<string, string> = {
   "/rules": "Rules", "/merchants": "Merchants", "/assistant": "Assistant", "/cashflow": "Cash Flow",
   "/retirement": "Retirement", "/networth": "Net Worth", "/debt": "Debt",
   "/alerts": "Alerts", "/bills": "Bills & Income",
+  // the pages Today opens, named as the phone's screens are
+  "/needs-you": "What needs you", "/goals-progress": "Savings goals",
+  "/month-budget": "Monthly budget", "/cash-timeline": "Cash timeline",
   "/bills/history": "Bill history", "/accounts": "Accounts",
   "/reimburse": "Reimbursements", "/business": "Business",
   "/import": "Import", "/settings": "Settings",
@@ -259,12 +277,59 @@ export default function App() {
   const saveQueued = useQueuedSettingsSave(qc);
   const loc = useLocation();
   const nav = useNavigate();
-  const me = useQuery({ queryKey: ["me"], queryFn: api.me, retry: false });
+  // asked on a timer while the tab is visible (mePollMs): a restart notice
+  // is set 30 seconds before the server goes down, and a tab left open
+  // would otherwise see it only on its next navigation or focus; while
+  // one stands, often, to see the server return. Not while a second factor
+  // is being enrolled: the answer changes the moment the factor is saved,
+  // and the gate still has recovery codes to show then
+  const me = useQuery({ queryKey: ["me"], queryFn: api.me, retry: false,
+                        refetchInterval: (q) => q.state.data?.needs_2fa ? false
+                          : mePollMs(q.state.data?.broadcast?.deadline) });
+  // the enrolment gate holds itself open over anything shown only once
+  const [gateHeld, setGateHeld] = useState(false);
+  // The restart is over when /me answers again after failing past the
+  // deadline, or answers without the notice while the page was up: reload
+  // into the restarted server (a new release brings a new bundle). Which
+  // restart this tab is back from outlives the reload, because the notice
+  // can stand for minutes after the server's return. A reader the page no
+  // longer covers is never reloaded under their typing.
+  const [backFrom] = useState(() => readStore("session", "oiko-restart-back"));
+  const [outage, setOutage] = useState<string | null>(null);
+  const covered = useRef(false);
+  const bcDeadline = me.data?.broadcast?.deadline ?? null;
+  const restartSeen = !bcDeadline ? null : outage === bcDeadline ? "out"
+    : backFrom === bcDeadline ? "back" : null;
+  // failed asks in a row: the errors counted since /me last answered
+  const [errsAtAnswer, setErrsAtAnswer] = useState(0);
+  useEffect(() => { setErrsAtAnswer(me.errorUpdateCount); },
+            // eslint-disable-next-line react-hooks/exhaustive-deps
+            [me.dataUpdatedAt]);
+  const meFailing = restartFailing(
+    Math.max(me.failureCount, me.isError ? 1 : 0,
+             me.isError ? me.errorUpdateCount - errsAtAnswer : 0), restartSeen);
+  // a secret shown only once is on screen somewhere (recovery codes, a new
+  // token); the effect asks reloadHeld itself, and this runs it again when
+  // the panel is gone
+  const secretShown = useReloadHeld();
+  useEffect(() => {
+    if (bcDeadline) {
+      const page = restartPhase(bcDeadline, Date.now(), meFailing, restartSeen) === "page";
+      if (page && meFailing) setOutage(bcDeadline);
+      covered.current = page;
+      if (meFailing || restartSeen !== "out") return;
+    } else if (!(covered.current || outage) || meFailing) return;
+    // a reload would take the recovery codes with it: it waits for them
+    if (gateHeld || reloadHeld()) return;
+    if (bcDeadline) writeStore("session", "oiko-restart-back", bcDeadline);
+    setOutage(null); covered.current = false;
+    window.location.reload();
+  }, [gateHeld, secretShown, bcDeadline, restartSeen, outage, meFailing, me.dataUpdatedAt, me.errorUpdatedAt]);
   // A household with no zone of its own keeps its hours on the instance's
   // clock — fine for a self-hosted box, 2am mail for a hosted household
   // west of the operator. So the first time a hosted OWNER's browser loads
   // with the household still on the instance default and the browser
-  // somewhere else, that zone is adopted, once; Settings → Email & Push
+  // somewhere else, that zone is adopted, once; Settings → Household
   // names it and can change it. adoptsDeviceZone holds the rest of the
   // rule (self-hosted instances keep following their configured zone),
   // including waiting out the second-factor enrolment: a brand-new hosted
@@ -448,11 +513,19 @@ export default function App() {
     // financial data must not sit in memory behind the login screen
     // (nor replay if a different account signs in without a full reload)
     // the launch home goes too: it is this household's setting, and the
-    // next person to sign in on this browser must not open on it
-    const onLost = () => { abortRequestEpoch(); qc.clear(); forgetLaunchHome(); };
+    // next person to sign in on this browser must not open on it. So does
+    // a theme picked for this browser: it was that person's, and whoever
+    // signs in next follows their household until they pick (the phone
+    // drops both the same way when its sign-in is lost)
+    const onLost = () => { abortRequestEpoch(); qc.clear(); forgetLaunchHome();
+                           forgetThemeChoice(); forgetAsks(); };
     window.addEventListener("oiko-auth-lost", onLost);
     return () => window.removeEventListener("oiko-auth-lost", onLost);
   }, [qc]);
+  // someone else of this household signs in from a second tab: the
+  // questions the last person left out go (the Assistant shows each only to who asked it)
+  const who = askerOf(me.data);
+  useEffect(() => { keepAsksOf(who); }, [who]);
   // A sign-in as another household in a second tab never reaches this tab
   // as a 401: the cookie is valid, just someone else's. So pin the
   // household this tab's cache was filled for, and when /api/me answers
@@ -464,6 +537,7 @@ export default function App() {
   useEffect(() => {
     const reset = () => {
       abortRequestEpoch(); qc.clear(); forgetLaunchHome();
+      forgetThemeChoice();
       window.location.replace("/app/");
     };
     if (tenantNow) {
@@ -493,17 +567,14 @@ export default function App() {
   }, [drawerOpen]);
   // theme: localStorage wins instantly (index.html pre-paint script);
   // the server-stored preference reconciles across devices once loaded.
-  // The config key is the OWNER's: a viewer's cycle would POST
-  // /api/settings (silent 403) and then be reverted by this reconcile.
-  // Viewers keep their theme purely client-side (localStorage), so the
-  // control works for them and never writes.
-  const viewerNow = isViewer(me);
-  // A demo is per-device for the same reason a viewer is: its settings
-  // writes are refused wholesale (shared printed login), so a server-backed
-  // cycle would swallow a 403 and then be quietly reverted by the reconcile
-  // below the next time /api/settings is refetched — the control would work
-  // for a few minutes and then undo itself.
-  const perDeviceTheme = viewerNow || !!me.data?.demo;
+  // The household's theme is the OWNER's to set (settingsIndex themeRule):
+  // their pick is stored, and every device and the emails follow it. A
+  // member or a view-only person picks for this browser only — nothing is
+  // written, and from then on this browser keeps its own choice instead of
+  // following the household's. The demonstration login writes nothing and
+  // follows nothing: its settings writes are refused wholesale, so a stored
+  // pick would be swallowed and then quietly undone by the reconcile below.
+  const ownChoice = () => readStore("local", THEME_OWN_KEY) === "1";
   // default AUTO — a household that never chose follows the OS; only an
   // explicit light/dark pins
   const [theme, setTheme] = useState<Theme>(
@@ -537,8 +608,8 @@ export default function App() {
   useEffect(() => {
     if (!me.data) return;
     const stored = readStore("local", "oiko-theme");
-    if (perDeviceTheme) {                     // per-device choice stands
-      if (stored === null) applyTheme(theme);
+    if (!themeRule(me.data, ownChoice()).followsHousehold) {
+      if (stored === null) applyTheme(theme);  // this browser's choice stands
       return;
     }
     // no server-pinned theme → follow the OS
@@ -547,11 +618,15 @@ export default function App() {
       setTheme(server); applyTheme(server);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settingsQ.data?.theme, me.data, perDeviceTheme]);
+  }, [settingsQ.data?.theme, me.data]);
   const pickTheme = (next: Theme) => {
     setTheme(next);
     applyTheme(next);
-    if (perDeviceTheme) return;         // localStorage IS the persistence
+    if (!themeRule(me.data, true).writesHousehold) {
+      // this browser's own choice: localStorage is the persistence
+      if (me.data && !me.data.demo) writeStore("local", THEME_OWN_KEY, "1");
+      return;
+    }
     // the save returns the full settings view — seed it, instead of
     // refetching to learn the value just written
     saveQueued({ theme: next }).catch(() => {});
@@ -565,10 +640,19 @@ export default function App() {
       const t = (e as CustomEvent<Theme>).detail;
       if (t === "auto" || t === "light" || t === "dark") pickTheme(t);
     };
+    // "Follow the household": this browser's own choice is dropped and
+    // the household's theme applied, now and on every later visit
+    const follow = () => {
+      forgetThemeChoice();
+      const server: Theme = settingsQ.data?.theme ?? "auto";
+      setTheme(server); applyTheme(server);
+    };
     window.addEventListener(THEME_EVENT, on);
-    return () => window.removeEventListener(THEME_EVENT, on);
+    window.addEventListener(THEME_FOLLOW, follow);
+    return () => { window.removeEventListener(THEME_EVENT, on);
+                   window.removeEventListener(THEME_FOLLOW, follow); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [perDeviceTheme]);
+  }, [me.data?.role, me.data?.demo, settingsQ.data?.theme]);
 
   if (me.isPending)
     return <div className="centered"><span className="mut">loading…</span></div>;
@@ -632,8 +716,10 @@ export default function App() {
   // hosted accounts must enroll a second factor before the app is
   // usable — the gate renders instead of the routes until it's satisfied
   // (server also exposes the same needs_2fa; this is the client enforcement)
-  if (me.data.needs_2fa)
-    return <TwoFactorGate onDone={() => qc.invalidateQueries({ queryKey: ["me"] })} />;
+  if (me.data.needs_2fa || gateHeld)
+    return <TwoFactorGate onHold={() => setGateHeld(true)}
+                          onDone={() => { setGateHeld(false);
+                                          qc.invalidateQueries({ queryKey: ["me"] }); }} />;
 
   const viewer = isViewer(me);
   // demo: feedback is off and cannot be switched on — the
@@ -842,7 +928,7 @@ export default function App() {
           <NavLink to="/debt" className={tab}><span className="nav-i">{ICON["/debt"]}</span><span className="nav-t">Debt</span></NavLink>
           {/* Merchants is deliberately NOT in the main nav: it is a
               correction tool you visit occasionally, not a daily surface,
-              and lives under Settings → Merchants (its
+              and is reached from Settings → App & display (its
               own page at /merchants, same as Rules). */}
           <span className="navsep" />
           <NavLink to="/retirement" className={tab}><span className="nav-i">{ICON["/retirement"]}</span><span className="nav-t">Retire</span></NavLink>
@@ -857,7 +943,7 @@ export default function App() {
           {/* the Business tab appears only once a business EXISTS.
               Most households never run one, and a
               permanently empty top-level tab makes the app look like it is
-              built for someone else. Set one up in Settings → Guided setup →
+              built for someone else. Set one up in Settings → App & display →
               Business wizard and the tab appears. The /business route stays
               reachable either way, so a bookmark or a stale link still lands
               on the page (which has its own empty state pointing at the
@@ -922,7 +1008,8 @@ export default function App() {
           countdown — not dismissible; ticks down, then overlays and
           reconnects. Plain broadcasts stay session-dismissible. */}
       {me.data?.broadcast && (me.data.broadcast.deadline
-        ? <RebootCountdown deadline={me.data.broadcast.deadline}
+        ? <RebootCountdown deadline={me.data.broadcast.deadline} failing={meFailing}
+                           seen={restartSeen}
                            message={me.data.broadcast.message} />
         : readStore("session", "bc-" + me.data.broadcast.message) === null && (
         <div className={`note topnote ${me.data.broadcast.severity === "warn" ? "bad" : "info"}`}>
@@ -1185,8 +1272,12 @@ function AlertsBell() {
       </svg>
       {alertN > 0 && (
         <span aria-hidden="true" style={{
-          position: "absolute", top: -3, right: -3, minWidth: 15,
-          height: 15, lineHeight: "15px", padding: "0 3px",
+          position: "absolute", top: -4, right: -4, minWidth: 16,
+          height: 16, padding: "0 3px", boxSizing: "border-box",
+          // flex centres the digit both ways; a line height equal to the
+          // box sat it low once the border took its pixel
+          display: "flex", alignItems: "center", justifyContent: "center",
+          lineHeight: 1, fontVariantNumeric: "tabular-nums",
           borderRadius: 999, fontSize: 10, fontWeight: 700,
           color: "#fff", background: alertColor,
           border: "1px solid var(--card)" }}>
@@ -1380,6 +1471,12 @@ const AppRoutes = memo(function AppRoutes({ me, homeWeb, homeKnown, homeOk }: {
       <Route path="/networth" element={lazyRoute(<NetWorth />)} />
       <Route path="/debt" element={lazyRoute(<Debt />)} />
       <Route path="/alerts" element={lazyRoute(<Alerts />)} />
+      {/* the pages Today opens (specs/today-layout.md); ?date= is the
+          day on view */}
+      <Route path="/needs-you" element={lazyRoute(<NeedsYou />)} />
+      <Route path="/goals-progress" element={lazyRoute(<GoalsProgress />)} />
+      <Route path="/month-budget" element={lazyRoute(<MonthBudget />)} />
+      <Route path="/cash-timeline" element={lazyRoute(<CashTimeline />)} />
       <Route path="/bills" element={lazyRoute(<Bills />)} />
       <Route path="/bills/history" element={lazyRoute(<BillsHistory />)} />
       <Route path="/accounts" element={lazyRoute(<Accounts />)} />
@@ -1462,8 +1559,9 @@ function NotFoundPage() {
 }
 
 // One lockout shell for every frozen-account state: title, paragraphs,
-// the sign-out that stays open server-side on purpose. Every API call 403s in these states, so
-// the app can't render anything else.
+// the sign-out that stays open server-side on purpose, and the support
+// access the household granted, which is still running. Every other API call
+// 403s in these states, so the app can't render anything else.
 function LockoutPage({ title, paras, action }: {
   title: string; paras: string[];
   // the one way out that isn't signing out — a lockout the person can
@@ -1482,6 +1580,7 @@ function LockoutPage({ title, paras, action }: {
             Sign out
           </button>
         </div>
+        <SupportAccessExit />
       </div>
     </div>
   );
@@ -1563,6 +1662,18 @@ function InviteWhileSignedIn({ email }: { email: string }) {
 }
 
 function AccountDeletedPage() {
+  // recorded, not carried out yet: saying "deleted" would be untrue
+  const pending = new URLSearchParams(location.search).has("pending");
+  if (pending) return (
+    <div className="centered">
+      <div className="card" style={{ maxWidth: "28rem" }}>
+        <h2 style={{ margin: 0 }}>Your account will be deleted</h2>
+        <p className="mut">Your request is recorded and the account is
+          locked. The deletion finishes by itself, usually within a day;
+          you don't need to do anything. We'll email you when it's done.</p>
+      </div>
+    </div>
+  );
   return (
     <div className="centered">
       <div className="card" style={{ maxWidth: "28rem" }}>
@@ -1592,65 +1703,128 @@ function DemoResetCountdown() {
   );
 }
 
-// reboot choreography for a signed-in tab. Countdown until the
-// broadcast deadline, then a full-screen "restarting" overlay that polls
-// /readyz and reloads the app the moment the server answers again — the
-// user always sees SOMETHING, and gets back in without lifting a finger.
-function RebootCountdown({ deadline, message }: {
-  deadline: string; message: string;
+// reboot choreography for a signed-in tab: the pop-up while the
+// countdown runs, then a full-screen "restarting" page while the server is
+// away (restartPhase; the App reloads when it answers) — the reader always
+// sees SOMETHING, and gets back in without lifting a finger.
+function RebootCountdown({ deadline, message, failing, seen }: {
+  deadline: string; message: string; failing: boolean; seen: "out" | "back" | null;
 }) {
   const [now, setNow] = useState(Date.now());
-  const [serverBack, setServerBack] = useState(false);
   const left = Math.max(0, Math.round((new Date(deadline).getTime() - now) / 1000));
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
+  // the read for the wait, fetched while the server still answers; without
+  // it (the notice was first seen too late) the page goes up without one
+  const [fact, setFact] = useState<RestartFact | null>(null);
   useEffect(() => {
-    if (left > 0 || serverBack) return;
-    // restart window: give the box a moment to actually go down, then
-    // poll until it answers and reload into the fresh session state
-    let stop = false;
-    const started = Date.now();
-    const poll = () => {
-      if (stop) return;
-      fetch("/readyz", { cache: "no-store" })
-        .then((r) => {
-          // only trust an OK that arrives after the box had time to drop
-          if (r.ok && Date.now() - started > 20_000) {
-            setServerBack(true);
-            setTimeout(() => window.location.reload(), 800);
-          } else setTimeout(poll, 4000);
-        })
-        .catch(() => setTimeout(poll, 4000));
+    let on = true;
+    import("./restartFacts").then((m) => { if (on) setFact(m.pickRestartFact()); }, () => {});
+    return () => { on = false; };
+  }, []);
+  const { head, body } = splitBroadcast(message);
+  const phase = restartPhase(deadline, now, failing, seen);
+  if (phase === "none") return null;
+  if (phase === "warn") return <RestartWarning left={left} head={head} body={body} />;
+  return <RestartPage deadline={deadline} head={head} body={body} now={now} fact={fact} />;
+}
+
+// The minute before a restart: a pop-up in the middle of the page (the
+// phone shows the same), because a thin bar at the top went unnoticed.
+// "OK" or Escape folds it into a red pill that keeps counting. It arrives
+// on a timer, so it leaves the focus alone in a field being typed in, and
+// gives it back when it took it.
+function RestartWarning({ left, head, body }: {
+  left: number; head: string; body: string[];
+}) {
+  const [folded, setFolded] = useState(false);
+  const [total] = useState(() => Math.max(RESTART_WARN_S, left));
+  const ok = useRef<HTMLButtonElement>(null);
+  const { title, message } = warnPopupText(head, body);
+  useEffect(() => {
+    if (folded) return;
+    const had = document.activeElement as HTMLElement | null;
+    const typing = !!had?.matches?.("input, textarea, select, [contenteditable]");
+    if (!typing) ok.current?.focus();
+    // first on the window, and alone: a dialog open underneath must not
+    // close on the Escape that folds this
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault(); e.stopImmediatePropagation(); setFolded(true);
     };
-    setTimeout(poll, 8000);
-    return () => { stop = true; };
-  }, [left === 0, serverBack]);
-  if (left > 0)
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      if (!typing && had?.isConnected) had.focus();
+    };
+  }, [folded]);
+  if (folded)
     return (
-      <div className="note bad topnote">
-        <span style={{ flex: 1 }}>⚠ {message}</span>
-        <b style={{ whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>
-          restarting in {left}s</b>
-      </div>
+      <div className="restart-pillbar" role="status" aria-live="polite">
+        <span>⚠ {title} · {left}s</span></div>
     );
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 9999,
-                  background: "var(--bg)", display: "flex",
-                  alignItems: "center", justifyContent: "center",
-                  flexDirection: "column", gap: "1rem", textAlign: "center",
-                  padding: "2rem" }}>
-      <svg width="64" height="64" viewBox="0 0 100 100"
-           style={{ animation: reducedMotion() ? "none" : "spin 2.2s linear infinite" }}>
-        <path d="M39.7 78.2 A30 30 0 1 1 60.3 78.2" fill="none"
-              stroke="var(--blue)" strokeWidth="11" strokeLinecap="round" />
-      </svg>
-      <h2 style={{ margin: 0 }}>
-        {serverBack ? "Back — reloading…" : "Restarting the server"}</h2>
-      <p className="mut" style={{ maxWidth: "24rem" }}>
-        Routine maintenance, about a minute. This page reconnects by
-        itself — no need to refresh.</p>
+    <div className="restart-warn" role="alertdialog" aria-modal="true"
+         aria-labelledby="restart-warn-title" aria-describedby="restart-warn-msg">
+      <div className="restart-warn-card">
+        <div className="restart-brand">
+          <svg width="24" height="24" viewBox="0 0 100 100" aria-hidden="true">
+            <path d="M39.7 78.2 A30 30 0 1 1 60.3 78.2" fill="none"
+                  stroke="var(--blue)" strokeWidth="11" strokeLinecap="round" />
+          </svg>Oikonome</div>
+        <div className="restart-warn-n">{left}</div>
+        <div className="restart-warn-unit">seconds</div>
+        <div className="restart-prog restart-warn-prog" aria-hidden="true">
+          <i style={{ width: `${warnProgress(left, total)}%` }} /></div>
+        <h2 id="restart-warn-title">{title}</h2>
+        <p id="restart-warn-msg" className="restart-msg">{message}</p>
+        <p>The app pauses for about a minute and comes back by itself. You'll stay signed in.
+          Save anything you're typing now: this page reloads when the app is back.</p>
+        <p className="restart-warn-teaser">✨ {RESTART_TEASER}</p>
+        <button ref={ok} className="restart-warn-ok" onClick={() => setFolded(true)}>OK</button>
+      </div>
+    </div>
+  );
+}
+
+// The full-screen page while the server is away: the time it should be
+// back, the operator's words, and a short read for the minute it takes.
+function RestartPage({ deadline, head, body, now, fact }: {
+  deadline: string; head: string; body: string[]; now: number; fact: RestartFact | null;
+}) {
+  const gone = (now - new Date(deadline).getTime()) / 1000;
+  const left = RESTART_EXPECTED_S - gone;
+  const waiting = left <= 0;
+  const paras = body.length ? body : ["Routine maintenance. It should take about a minute."];
+  return (
+    <div className="restart" role="status" aria-live="polite">
+      <div className="restart-top">
+        <div className="restart-brand">
+          <svg width="26" height="26" viewBox="0 0 100 100" aria-hidden="true">
+            <path d="M39.7 78.2 A30 30 0 1 1 60.3 78.2" fill="none"
+                  stroke="var(--blue)" strokeWidth="11" strokeLinecap="round" />
+          </svg>Oikonome</div>
+        <div className="restart-pill">
+          <span className="restart-dot" />
+          <span>{backInLabel(left)}</span></div>
+      </div>
+      <div className={"restart-prog" + (waiting ? " wait" : "")}>
+        <i style={waiting ? undefined
+                  : { width: `${Math.min(100, Math.max(0, 100 * gone / RESTART_EXPECTED_S))}%` }} /></div>
+      <p className="restart-note">This page refreshes by itself. No need to reload.</p>
+      <div className="restart-main">
+        {head && <div className="restart-eyebrow">{head}</div>}
+        <h1>We'll be right back.</h1>
+        {paras.map((t, i) => <p key={i} className="restart-msg">{t}</p>)}
+        {fact && <><hr />
+        <div className="restart-fact">
+          <div className="restart-tag">While you wait · {fact.tag}</div>
+          <h2>{fact.title}</h2>
+          <p>{fact.body}</p>
+        </div></>}
+      </div>
     </div>
   );
 }

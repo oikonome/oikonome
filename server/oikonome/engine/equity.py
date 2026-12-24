@@ -292,6 +292,43 @@ def counted_movements(conn, entity_id: str, *, as_of=None,
          "hands": [hand for _, hand in pairs]}).fetchall()]
 
 
+# The records of owner money whose transfer the bank feed withdrew (alias
+# `m`): a contribution, draw or distribution — not the record of a cost
+# paid personally, which leaves with its charge — linked to a row the
+# feed took back. Not counted (COUNTS_IN_CAPITAL), and linked, so no
+# pairing asks about it: only the person can settle one, by deleting it
+# or recording the money again when it arrives. A re-numbered twin
+# carries the link and settles it by itself.
+WITHDRAWN_RECORD = (
+    "m.kind IN ('contribution', 'draw', 'distribution')"
+    " AND m.note IS DISTINCT FROM '" + FRONTED_NOTES["contribution"] + "'"
+    " AND EXISTS (SELECT 1 FROM transactions wt"
+    " WHERE wt.id = m.txn_id AND wt.removed <> 0"
+    " AND wt.raw ? '" + _FEED_REMOVED_KEY + "')")
+
+
+def withdrawn_records(conn, entity_id: str) -> int:
+    """How many of the business's records wait on a transfer the bank
+    withdrew (WITHDRAWN_RECORD)."""
+    return int(conn.execute(
+        f"""SELECT COUNT(*) AS n FROM equity_movement m
+             WHERE m.entity_id = %s AND {WITHDRAWN_RECORD}""",
+        (entity_id,)).fetchone()["n"])
+
+
+def withdrawn_note(n: int) -> str | None:
+    """The sentence beside the capital figure, on the page and the phone,
+    while records wait on a transfer the bank withdrew; None when none
+    do."""
+    if n <= 0:
+        return None
+    if n == 1:
+        return ("1 record's transfer was withdrawn by the bank — delete "
+                "it, or record the money again when it arrives.")
+    return (f"{n} records' transfers were withdrawn by the bank — delete "
+            "them, or record the money again when it arrives.")
+
+
 def capital_summary(conn, entity_id: str, *, lifetime=None,
                     today=None) -> dict:
     """Totals by kind + the capital-account balance.
@@ -307,7 +344,9 @@ def capital_summary(conn, entity_id: str, *, lifetime=None,
     `today` the household's day (read from its settings when omitted),
     which says how much of the start-up allowance has been deducted.
     `questions` counts the owner transfers waiting for the person to say
-    whether a movement recorded by hand is the same money."""
+    whether a movement recorded by hand is the same money; `withdrawn`
+    the records left out because the bank withdrew their transfer, which
+    no question asks about, and `withdrawn_note` says what to do."""
     from . import books
     try:
         if lifetime is None:
@@ -325,6 +364,7 @@ def capital_summary(conn, entity_id: str, *, lifetime=None,
     draws = by.get("draw", 0.0) + by.get("distribution", 0.0)
     net_income = 0.0
     paid = 0.0
+    principal_note = None
     try:
         if lifetime is not None:
             # a business cost paid on a personal card is money the owner
@@ -346,9 +386,13 @@ def capital_summary(conn, entity_id: str, *, lifetime=None,
             today = localtime.now_local(budget.load_config(conn)).date()
         net_income = books.net_income_through(conn, entity_id, today.year,
                                               lifetime, lifetime)
+        if lifetime is not None:
+            principal_note = books.capital_principal_note(
+                conn, entity_id, today.year, lifetime, lifetime)
     except Exception:                                     # noqa: BLE001
         log.warning("capital summary: net income unavailable", exc_info=True)
     balance = round(contrib + net_income - draws, 2)
+    withdrawn = withdrawn_records(conn, entity_id)
     household_capital, pct = _household_capital(conn, entity_id,
                                                 net_income + paid, counted)
     return {"contributions": round(contrib, 2),
@@ -362,7 +406,11 @@ def capital_summary(conn, entity_id: str, *, lifetime=None,
             "household_share_pct": pct,
             "household_capital": household_capital,
             "questions": (books.pairing_questions(lifetime)
-                          if lifetime is not None else 0)}
+                          if lifetime is not None else 0),
+            "withdrawn": withdrawn,
+            "withdrawn_note": withdrawn_note(withdrawn),
+            # the net income above counts loan payments whole
+            "principal_note": principal_note}
 
 
 def _household_capital(conn, entity_id: str, net_income: float,

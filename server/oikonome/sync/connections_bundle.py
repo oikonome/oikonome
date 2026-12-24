@@ -32,6 +32,7 @@ import copy
 import datetime as dt
 import json
 import os
+import threading
 from ..envnum import env_flag
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -86,9 +87,23 @@ _MAX_BACKENDS = 12
 # ---- passphrase envelope ---------------------------------------------------
 
 
+# One derivation at a time in the process every household shares: each holds
+# its whole memory cost while it runs, and an import's cost is the file's to
+# name. The rest wait a bounded time and are then answered as a busy
+# password hasher is (503, try again).
+_KDF_GATE = threading.BoundedSemaphore(1)
+_KDF_WAIT = 5.0
+
+
 def _derive(passphrase: str, salt: bytes, n: int, r: int, p: int) -> bytes:
-    key = Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(
-        passphrase.encode("utf-8"))
+    from ..auth.passwords import HasherBusy
+    if not _KDF_GATE.acquire(timeout=_KDF_WAIT):
+        raise HasherBusy("connections file key derivation is at capacity")
+    try:
+        key = Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(
+            passphrase.encode("utf-8"))
+    finally:
+        _KDF_GATE.release()
     return base64.urlsafe_b64encode(key)          # Fernet wants urlsafe-b64
 
 
@@ -105,34 +120,40 @@ def _seal(plaintext: bytes, passphrase: str) -> bytes:
 def _open(data: bytes, passphrase: str) -> bytes:
     try:
         env = json.loads(data)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
+        # RecursionError: nested past what the reader can follow
         raise ValueError("not an Oikonome config file")
     if not isinstance(env, dict) or env.get("oikx") != 1:
         raise ValueError("not an Oikonome config file")
     try:
         # the envelope's work factors are ATTACKER-CONTROLLED input —
         # a crafted file with n=2**30 would burn gigabytes of RAM before the
-        # passphrase is even checked. Clamp to a generous ceiling (well
-        # above anything _seal ever wrote) and refuse the rest as corrupt.
+        # passphrase is even checked. Clamp to a ceiling above anything
+        # _seal ever wrote and refuse the rest as corrupt.
         n, r, p = (int(env.get("n", _N)), int(env.get("r", _R)),
                    int(env.get("p", _P)))
         # The per-dimension bounds are not enough on their own: scrypt's
         # memory cost is ~128*n*r bytes, so n and r each in range still
         # multiply to ~4 GiB at the corners (n=2**20, r=32) — allocated
         # inside derive() BEFORE the passphrase is ever checked. Bound the
-        # PRODUCTS against what _seal actually writes (n*r = 2**18, p = 1)
-        # with generous tuning headroom, and refuse the rest as corrupt.
+        # PRODUCTS at twice what _seal writes (n*r = 2**18, p = 1): the
+        # shared process has a few hundred MB, not room for a file that
+        # asks for 256 MiB.
         if not (2 ** 10 <= n <= 2 ** 20 and (n & (n - 1)) == 0
                 and 1 <= r <= 32 and 1 <= p <= 16
-                and n * r <= 2 ** 21          # ≤ ~256 MiB scrypt memory
-                and n * r * p <= 2 ** 22):    # bounds CPU time too
+                # scrypt itself takes no n this large for its r, and the
+                # library reports that as running out of memory
+                and n < 2 ** (16 * r)
+                and n * r <= 2 ** 19          # ≤ ~64 MiB scrypt memory
+                and n * r * p <= 2 ** 20):    # bounds CPU time too
             raise ValueError("bad kdf params")
         salt = base64.b64decode(env["salt"])
         key = _derive(passphrase, salt, n, r, p)
         return Fernet(key).decrypt(env["blob"].encode())
-    except (KeyError, ValueError, TypeError, AttributeError):
-        # AttributeError: a non-string blob/salt (.encode/.b64decode) — a
-        # malformed file must be a 400, not a 500
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        # AttributeError: a non-string blob/salt (.encode/.b64decode);
+        # OverflowError: a work factor of 1e999, which reads as infinity —
+        # a malformed file must be a 400, not a 500
         raise ValueError("corrupted or unrecognized connections file")
     except InvalidToken:
         raise ValueError("wrong passphrase (or the file was tampered with)")
@@ -384,6 +405,12 @@ def _checked_shapes(payload: dict) -> tuple[dict, dict, list]:
         if it.get("raw") is not None and not isinstance(it["raw"], dict):
             raise ValueError("a connection's details in this file are "
                              "malformed")
+        try:
+            # an infinite number reads as valid here and cannot be stored
+            json.dumps(it.get("raw"), allow_nan=False)
+        except (ValueError, RecursionError):
+            raise ValueError("a connection's details in this file are "
+                             "malformed")
     return dict(config), dict(secrets), items
 
 
@@ -562,8 +589,8 @@ def apply_payload(conn, payload: dict) -> dict:
                        if k in _CONFIG_KEYS and v not in (None, "")}
             brought.update({k: v for k, v in secrets.items()
                             if k in _SECRET_KEYS and v is not None})
-            left_behind = dropped_kinds(
-                _drop_moved_credentials(before, brought, cfg))
+            dropped = _drop_moved_credentials(before, brought, cfg)
+            left_behind = dropped_kinds(dropped)
             # keys the bundle brought in were saved now, as far as the
             # bank-link hold's banner is concerned (server-written only)
             for prov, fields in (
@@ -598,6 +625,12 @@ def apply_payload(conn, payload: dict) -> dict:
                 cfg["llm_backends"] = list(prior.values())
             if roles:
                 cfg["llm_roles"] = {**(cfg.get("llm_roles") or {}), **roles}
+            # the yes to sending tax documents and checks to the endpoint
+            # set before is not one to the endpoint this file names
+            from .restore import drop_moved_consent
+            if drop_moved_consent(before, cfg):
+                left_behind = dropped_kinds(
+                    [*dropped, "taxdocs_allow_remote_llm"])
             # a relay or AI endpoint imported while a rotation's pause is armed
             # stands down with the rest until the owner presses Resume, rather
             # than sending at once
@@ -619,11 +652,15 @@ def apply_payload(conn, payload: dict) -> dict:
                 it.get("access_token"), it.get("raw"))
             n_items += 1
         # the stored credentials not carried onto a moved address, by the
-        # fixed names the clients word ("ai_key", "mail_password")
+        # fixed names the clients word (restore._DROPPED_ORDER)
         return {"config": _summary_groups(config, secrets, backends),
                 "items": n_items, "credentials_dropped": left_behind}
 
 
 def import_bytes(conn, data: bytes, passphrase: str) -> dict:
-    payload = json.loads(_open(data, passphrase))
+    plain = _open(data, passphrase)
+    try:
+        payload = json.loads(plain)
+    except (ValueError, RecursionError):
+        raise ValueError("corrupted or unrecognized connections file")
     return apply_payload(conn, payload)

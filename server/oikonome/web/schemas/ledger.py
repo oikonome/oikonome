@@ -25,6 +25,24 @@ class SplitPart(Shape):
     amount: float
 
 
+class PayeeCheck(Shape):
+    """A charge the bank files under one payee while something says
+    another, and what a person said about it (specs/payee-answers.md)."""
+    state: Literal["ask", "other", "bank"]
+    """ask: nobody answered yet; other: a person said it is the offered
+    payee; bank: a person said the bank is right"""
+    rule: Literal["hold", "repeat"]
+    """hold: the charge's own pending hold named the offered payee;
+    repeat: the household said an earlier charge like it was that payee"""
+    bank_payee: str
+    """the merchant the bank's own name files the charge under"""
+    offered_payee: str
+    """the other payee"""
+    fp: str | None
+    """what the answer door takes back; null when the answer shows and
+    cannot be changed here"""
+
+
 class Txn(Shape):
     """One transaction as every ledger surface receives it."""
     id: str
@@ -73,6 +91,9 @@ class Txn(Shape):
     decided it and the words to print (specs/person-attribution.md)"""
     recurring_bill: str | None = None
     """the active bill whose matcher counts this row (⟳)"""
+    payee_check: PayeeCheck | None = None
+    """the question "which payee is this?" about the charge, or the answer
+    a person gave it; null for every other charge (specs/payee-answers.md)"""
     item_summary: str | None = None
     """what a matched store order or receipt contained, by what was bought;
     null for every other merchant"""
@@ -280,6 +301,9 @@ class SplitInput(Shape):
     dry_run: bool | None = None
     """check the parts and say whose lines the split would drop; save
     nothing"""
+    check: str | None = None
+    """the `check` a dry run returned: the save is refused (409) when the
+    charge's split lines changed since; without it the save goes ahead"""
 
 
 class SplitDrop(Shape):
@@ -296,6 +320,9 @@ class SplitSaved(Shape):
     split: list[SplitPart] | None
     drops: list[SplitDrop] | None = None
     """with dry_run: the lines whose people the split would drop"""
+    check: str | None = None
+    """with dry_run: send it back with the save, so a change to the lines
+    in between refuses the save instead of dropping it unseen"""
 
 
 class Owners(Shape):
@@ -329,6 +356,8 @@ class TxnBulkDone(Shape):
     applied: int
     missing: int
     flow: int
+    # payments on a credit card among them, which never count as spending
+    card_payments: int
 
 
 class RetirePending(Shape):
@@ -338,6 +367,24 @@ class RetirePending(Shape):
 class PendingRetired(Shape):
     ok: Literal[True]
     id: str
+
+
+class PayeeAnswer(Shape):
+    """Accept or refuse the payee the server offered for one charge. The
+    client never names a payee."""
+    verdict: Literal["other", "bank"]
+    """other: the charge is the offered payee's; bank: the bank is right"""
+    fp: str
+    """the `fp` of the `payee_check` the answer was read from"""
+
+
+class PayeeAnswered(Shape):
+    ok: Literal[True]
+    changed: bool
+    """false when the charge already carried this answer"""
+    payee: str | None
+    """the merchant the charge is filed under now"""
+    payee_check: PayeeCheck | None
 
 
 class TxnNote(Shape):
@@ -587,6 +634,10 @@ class MerchantUndo(Shape):
 class MerchantUndone(Shape):
     raw_merchant: str
     restored: str | None
+    note: str | None
+    """What the person should look at, in words to show: the bills an older
+    release's record of the rename no longer explains. Null when all of it
+    went back."""
 
 
 class Rule(Shape):

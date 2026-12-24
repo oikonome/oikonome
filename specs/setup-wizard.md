@@ -2,7 +2,8 @@
 
 1. **Full-screen guided wizard** after the /setup account creation, so a
    fresh instance opens on a guided flow rather than a bare Accounts
-   page. The Today "Welcome" checklist card is the fallback.
+   page. The setup checklist behind Today's setup row
+   (specs/today-layout.md) is the fallback.
 2. **Steps** (in order): Connect accounts → Bring in history (Import) →
    Find recurring bills → Budgets + income. Each step embeds the real
    page (Accounts/Import/Recurring) rather than a reimplementation, so

@@ -17,7 +17,10 @@ Failing at the end of the test, not by raising in place: a best-effort step
 wrapped in `except Exception` would swallow an exception raised inside it,
 and the test would pass over the very inversion it ran.
 
-Row locks are out of scope here; the two-connection tests
+One row pair is checked too: an account row locked or rewritten under the
+settings row needs the pairing lock beneath both, because a restore holds
+that lock throughout and takes the two rows the other way round
+(budget.account_config_txn). Other row locks are out of scope here; the two-connection tests
 (tests/lock_order_util.py) catch those through the deadlock count. Try-locks
 never wait and so cannot close a cycle; they are not ranked.
 """
@@ -123,6 +126,12 @@ _ROW_LOCK = re.compile(r"\bfrom\s+([a-z_]+)\b.*\bfor\s+(?:update|no key update|"
                        r"share|key share)\b", re.S)
 
 
+# an account row locked for good: the insert of a new one waits on nobody
+_ACCOUNT_ROW = re.compile(
+    r"^\s*(?:update\s+accounts\b|delete\s+from\s+accounts\b"
+    r"|select\b.*\bfrom\s+accounts\b.*\bfor\s+(?:no key )?update\b)", re.S)
+
+
 def _row_write(low: str) -> str | None:
     m = _ROW_WRITE.match(low) or (_ROW_LOCK.search(low)
                                   if low.lstrip().startswith("select")
@@ -172,6 +181,15 @@ def _observe(cur, query, params) -> None:
                 table = _row_write(sql.lower())
                 if table:
                     txn.wrote = f"{table} at {_site()}"
+            if not idle and 5 in txn.held and 2 not in txn.held:
+                sql = query if isinstance(query, str) else (
+                    query.decode() if isinstance(query, bytes)
+                    else str(query))
+                if _ACCOUNT_ROW.search(sql.lower()):
+                    _violations.append(
+                        f"an account row locked at {_site()} while "
+                        f"{RANKS[5]} was held (taken at {txn.held[5]}) and "
+                        f"{RANKS[2]} was not")
             return
         if rank in txn.held:
             return

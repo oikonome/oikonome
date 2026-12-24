@@ -691,6 +691,75 @@ class ConsoleBroadcastAndDrilldownTests(unittest.TestCase):
         self.client.post("/admin/console/broadcast", data={"message": ""})
         self.assertIsNone(tenant_client.get("/api/me").json()["broadcast"])
 
+    def test_a_plain_banner_after_a_restart_notice_is_no_restart_notice(self):
+        # A restart notice stays in the row for minutes after its deadline.
+        # A banner posted then must be served as a banner, never as a
+        # restart countdown, and the sweep of past restart notices must
+        # leave it standing.
+        import asyncio
+
+        from oikonome.auth import sessions
+        from oikonome.jobs.worker import broadcast_sweep
+        admin = tenancy.admin_connect(_admin_dsn(TEST_DB))
+        tid = str(tenancy.create_tenant(admin, f"bd-{uuid.uuid4().hex[:8]}"))
+        u = admin.execute(
+            "INSERT INTO users (tenant_id, email, password_hash) "
+            "VALUES (%s,%s,'x') RETURNING id",
+            (tid, f"bd-{uuid.uuid4().hex[:6]}@example.dev")).fetchone()
+        tok = sessions.create_session(admin, u["id"], tid, "ua")
+        try:
+            admin.execute(
+                """INSERT INTO broadcast (id, message, deadline)
+                   VALUES (1, 'restart soon', now() - interval '3 minutes')
+                   ON CONFLICT (id) DO UPDATE SET message='restart soon',
+                     deadline = now() - interval '3 minutes'""")
+            admin.commit()
+            r = self.client.post("/admin/console/broadcast",
+                                 data={"message": "Sync is slow today",
+                                       "severity": "info"})
+            self.assertEqual(r.status_code, 200)
+            from fastapi.testclient import TestClient as TC
+
+            import oikonome.web.app as appmod
+            tenant_client = TC(appmod.app)
+            tenant_client.cookies.set(sessions.COOKIE_NAME, tok)
+            bc = tenant_client.get("/api/me").json()["broadcast"]
+            self.assertEqual(bc["message"], "Sync is slow today")
+            self.assertIsNone(bc.get("deadline"))
+            asyncio.run(broadcast_sweep({}))
+            row = admin.execute(
+                "SELECT message FROM broadcast WHERE id=1").fetchone()
+            self.assertEqual((row or {}).get("message"), "Sync is slow today")
+        finally:
+            admin.execute("DELETE FROM broadcast WHERE id=1")
+            admin.commit()
+            admin.close()
+
+    def test_a_banner_posted_before_a_pending_restart_keeps_its_deadline(self):
+        # The host restarts whether or not a banner is posted meanwhile;
+        # clients need the deadline to cover the outage.
+        admin = tenancy.admin_connect(_admin_dsn(TEST_DB))
+        try:
+            admin.execute(
+                """INSERT INTO broadcast (id, message, deadline)
+                   VALUES (1, 'restart soon', now() + interval '40 seconds')
+                   ON CONFLICT (id) DO UPDATE SET message='restart soon',
+                     deadline = now() + interval '40 seconds'""")
+            admin.commit()
+            r = self.client.post("/admin/console/broadcast",
+                                 data={"message": "Sync is slow today",
+                                       "severity": "info"})
+            self.assertEqual(r.status_code, 200)
+            row = admin.execute(
+                "SELECT message, deadline > now() AS ahead "
+                "FROM broadcast WHERE id=1").fetchone()
+            self.assertEqual(row["message"], "Sync is slow today")
+            self.assertTrue(row["ahead"])
+        finally:
+            admin.execute("DELETE FROM broadcast WHERE id=1")
+            admin.commit()
+            admin.close()
+
     def test_run_job_rejects_unknown(self):
         r = self.client.post("/admin/console/run-job",
                              data={"job": "rm_rf_everything"})
@@ -1018,6 +1087,22 @@ class NightlyRebootTests(unittest.TestCase):
             self.assertEqual(self._run(td, True, watchers=("command",)),
                              "no-cmd-dir")
             self.assertFalse((Path(td) / "cmd" / "reboot-requested").exists())
+
+    def test_an_installed_watcher_out_of_reach_is_not_called_missing(self):
+        """Under rootless Podman the watcher can be installed while the
+        container cannot write to its folder. Told to install it, the
+        operator goes in circles while the host never reboots."""
+        import tempfile
+        _ensure_db()
+        for marked, said in ((("reboot",), "is installed, but"),
+                             ((), "is not installed")):
+            with tempfile.TemporaryDirectory() as td, \
+                    mock.patch("oikonome.jobs.host_watchers."
+                               "drop_box_writable", return_value=False), \
+                    self.assertLogs(level="WARNING") as logs:
+                self.assertEqual(self._run(td, True, watchers=marked),
+                                 "no-cmd-dir")
+            self.assertIn(said, " ".join(logs.output))
 
     def test_fires_with_broadcast_and_flag(self):
         import tempfile

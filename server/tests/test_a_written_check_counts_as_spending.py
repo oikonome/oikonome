@@ -134,6 +134,84 @@ class AWrittenCheckCountsAsSpending(unittest.TestCase):
             self.conn, "race", "Cedar Row Lawn"), "GENERAL_SERVICES")
         self.assertEqual(self._row("race")["category"], "GENERAL SERVICES")
 
+    def _fed_check(self, tid, number, *, source="plaid"):
+        """A check whose feed called it a transfer out, in raw as well."""
+        _check(self.conn, tid, 120.0, number, source=source)
+        self.conn.execute(
+            "UPDATE transactions SET category_plaid = 'TRANSFER_OUT', raw ="
+            " '{\"personal_finance_category\": {\"primary\":"
+            " \"TRANSFER_OUT\"}}'::jsonb WHERE id = %s", (tid,))
+        llm_categorize.check_classify(self.conn)
+
+    def _answer(self, tid, payee):
+        return llm_categorize.categorize_check_payee(self.conn, tid, payee)
+
+    def test_the_latest_answer_files_a_check_an_earlier_one_filed(self):
+        self._rule("Cedar Row Lawn", "GENERAL_SERVICES")
+        self._rule("Northwind Dental", "MEDICAL")
+        self._fed_check("twice", "61")
+        self.assertEqual(self._answer("twice", "Cedar Row Lawn"),
+                         "GENERAL_SERVICES")
+        self.assertEqual(self._answer("twice", "Northwind Dental"),
+                         "MEDICAL")
+        row = self._row("twice")
+        self.assertEqual(row["category"], "MEDICAL")
+        self.assertEqual(row["category_source"], "check_payee")
+        # a later pass leaves the answer's category alone
+        llm_categorize.categorize_new(self.conn, limit=0)
+        self.assertEqual(self._row("twice")["category"], "MEDICAL")
+
+    def test_an_answer_corrects_one_that_named_a_transfer_and_back(self):
+        self._rule("Cedar Row Lawn", "GENERAL_SERVICES")
+        self._fed_check("moved", "62")
+        self.assertTrue(self._answer("moved", "Transfer to savings")
+                        .startswith("TRANSFER"))
+        self.assertEqual(self._answer("moved", "Cedar Row Lawn"),
+                         "GENERAL_SERVICES")
+        row = self._row("moved")
+        self.assertTrue(row["counts_as_spend"])
+        self.assertIsNone(row["category_detailed"])
+        self.assertTrue(self._answer("moved", "Transfer to savings")
+                        .startswith("TRANSFER"))
+        self.assertFalse(self._row("moved")["counts_as_spend"])
+
+    def test_a_payee_nothing_can_place_puts_the_check_back_under_checks(self):
+        self._rule("Cedar Row Lawn", "GENERAL_SERVICES")
+        for n, first in enumerate(("Credit card payment", "Cedar Row Lawn")):
+            with self.subTest(first=first):
+                tid = f"unplaced{n}"
+                self._fed_check(tid, str(70 + n))
+                self.assertIsNotNone(self._answer(tid, first))
+                self.assertEqual(self._answer(tid, "Quillfeather Oddments"),
+                                 llm_categorize.CHECKS)
+                row = self._row(tid)
+                self.assertTrue(row["counts_as_spend"])
+                self.assertEqual(row["category_source"], "check")
+                self.assertIsNone(row["category_detailed"])
+                # nothing left to change
+                self.assertIsNone(self._answer(tid, "Quillfeather Oddments"))
+
+    def test_an_answer_stored_before_it_had_its_own_source_is_corrected(self):
+        self._rule("Northwind Dental", "MEDICAL")
+        self._fed_check("older", "63")
+        self.conn.execute(
+            "UPDATE transactions SET category_primary = 'GENERAL_SERVICES',"
+            " category_source = 'rule_llm' WHERE id = 'older'")
+        self.assertEqual(self._answer("older", "Northwind Dental"),
+                         "MEDICAL")
+
+    def test_a_persons_category_stands_over_a_later_answer(self):
+        self._rule("Cedar Row Lawn", "GENERAL_SERVICES")
+        self._rule("Northwind Dental", "MEDICAL")
+        self._fed_check("pinned", "64")
+        self._answer("pinned", "Cedar Row Lawn")
+        self.conn.execute(
+            "UPDATE transactions SET category_override = 'Garden',"
+            " override_source = 'user' WHERE id = 'pinned'")
+        self.assertIsNone(self._answer("pinned", "Northwind Dental"))
+        self.assertIsNone(self._answer("pinned", "Transfer to savings"))
+        self.assertEqual(self._row("pinned")["category"], "Garden")
+
     def _account(self, aid, kind, subtype):
         self.conn.execute(
             "INSERT INTO accounts (id,item_id,name,type,subtype,"

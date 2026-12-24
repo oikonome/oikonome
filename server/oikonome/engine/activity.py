@@ -290,6 +290,12 @@ def sentence(kind: str, action: str, label: str, detail: dict | None) -> str:
             return f"merged the merchant {label} into {_clip(after, 48)}"
         if action == "kept_apart":
             return f"kept the merchants {label} apart"
+        if action == "payee_other":
+            return (f"said {label} is {_clip(after, 48)}, "
+                    f"not {_clip(before, 48)}")
+        if action == "payee_bank":
+            return (f"said the bank is right that {label} is "
+                    f"{_clip(before, 48)}")
         if action == "undone":
             return f"undid a merchant name change ({label})"
         if action == "paycheck":
@@ -319,6 +325,8 @@ def sentence(kind: str, action: str, label: str, detail: dict | None) -> str:
         keys = d.get("keys") or []
         if action == "debt_plan":
             return "saved the debt payoff plan"
+        if action == "starting_budget_accepted":
+            return "kept the starting budget as the household's own"
         if action == "continuity_downloaded":
             return "downloaded the continuity packet"
         if action == "continuity_emailed":
@@ -507,12 +515,14 @@ def _cut_text(v):
 
 
 # The kinds whose target is a NAME — a bill's payee, a merchant's, the
-# merchant a rule is keyed on — and the one act among them that names its
-# subject by id instead (a merge offer kept apart). Every other target is
+# merchant a rule is keyed on — and the acts among them that name their
+# subject by id instead (a merge offer kept apart, one charge's payee). Every other target is
 # an id: a transaction's, an account's, which the keying pass finds a
 # re-id'd row by (sync/base._MENTIONS_SQL), so it is never cut.
 NAMED_TARGET_KINDS = ("bill", "merchant", "rule")
-_ID_TARGET_ACTS = (("merchant", "kept_apart"),)
+_ID_TARGET_ACTS = (("merchant", "kept_apart"),
+                   # an answer about one charge's payee names the charge
+                   ("merchant", "payee_other"), ("merchant", "payee_bank"))
 
 # where a row's detail quotes a name, per kind: the bill snapshot's payee
 # before and after (bill_snapshot), a merchant's or an account's name
@@ -657,7 +667,10 @@ def _relabel(summary: str, detail: dict | None) -> str:
     if not summary or not isinstance(detail, dict):
         return summary
     vals = [detail.get("before"), detail.get("after")]
-    vals += [p.get("category") for p in detail.get("parts") or []
+    # a restored entry's detail can hold any value under the name
+    parts = detail.get("parts")
+    vals += [p.get("category") for p in
+             (parts if isinstance(parts, list) else ())
              if isinstance(p, dict)]
     for v in {str(v) for v in vals if v}:
         old, new = _old_cat(v), _cat(v)

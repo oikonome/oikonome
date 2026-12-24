@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import Counter
 
 from ofxtools.Parser import OFXTree
 
@@ -37,6 +38,7 @@ from .base import (FileRowCount, FileImportIds, Transaction, _descriptor,
                    mask_account_name,
                    drop_before_history, upsert_transactions)
 from . import rowcap
+from .csvimport import left_out_warnings
 from .rowcap import check_len
 from .dedup import WINDOW_DAYS as DEDUP_WINDOW_DAYS  # noqa: F401 (re-export)
 from .dedup import Deduper
@@ -179,6 +181,7 @@ def _parse_tree(data: bytes) -> list[dict]:
         acct = getattr(stmt, "account", None)
         acct_hint = getattr(acct, "acctid", None)
         window = _statement_window(stmt)
+        curdef = getattr(stmt, "curdef", None)
         for t in (stmt.transactions or []):
             fitid = getattr(t, "fitid", None)
             date = _posted_date(t)
@@ -208,6 +211,12 @@ def _parse_tree(data: bytes) -> list[dict]:
                 # a re-import may only restate a stored charge it covers
                 "window": window,
                 "utc_day": utc_day,
+                # what TRNAMT is in: the statement's currency, unless the
+                # line's own CURRENCY says it was not converted into that
+                # (ORIGCURRENCY says it was)
+                "currency": curdef,
+                "line_currency": getattr(getattr(t, "currency", None),
+                                         "cursym", None),
             })
     return out
 
@@ -290,7 +299,8 @@ def _to_wire(r: dict) -> dict:
     out["utc_day"] = r["utc_day"].isoformat() if r["utc_day"] else None
     out["window"] = ([d.isoformat() for d in r["window"]]
                      if r["window"] else None)
-    for k in ("fitid", "name", "memo", "type", "acct", "accttype"):
+    for k in ("fitid", "name", "memo", "type", "acct", "accttype", "currency",
+              "line_currency"):
         if out[k] is not None:
             out[k] = str(out[k])
     return out
@@ -326,6 +336,8 @@ def _from_wire(r) -> dict:
                         dt.date.fromisoformat(w[1])) if w else None),
             "utc_day": (dt.date.fromisoformat(r["utc_day"])
                         if r.get("utc_day") else None),
+            "currency": _text("currency"),
+            "line_currency": _text("line_currency"),
         }
     except (TypeError, ValueError, IndexError, KeyError):
         raise ValueError(_FAILED_MSG) from None
@@ -492,9 +504,36 @@ def import_ofx(conn, account_id: str, data: bytes,
     tid = conn.execute("SELECT current_setting('app.tenant_id', true) AS t"
                        ).fetchone()
     tid = (tid["t"] if tid else None) or None
-    rows = check_len([r for r in parse_ofx(data, tenant=tid)
+    read = parse_ofx(data, tenant=tid)
+    # The ledger keeps one figure per charge and converts nothing. A whole
+    # ledger in one other currency adds up all the same, and a refused file
+    # helps nobody whose bank writes one foreign line into a statement: every
+    # row is stored as printed, and the result says which are in what.
+    used = Counter(str(r.get("line_currency") or r["currency"]).upper()
+                   for r in read if r.get("line_currency") or r.get("currency"))
+    warnings = []
+    if len(used) > 1:
+        main = used.most_common(1)[0][0]
+        others = ", ".join(f"{n} in {c}" for c, n in sorted(used.items())
+                           if c != main)
+        when = sorted({f"{r['date']:%m/%d/%y}" for r in read if r["date"]
+                       and str(r.get("line_currency") or r.get("currency")
+                               or main).upper() != main})
+        days = ", ".join(when[:3]) + (" and more" if len(when) > 3 else "")
+        warnings.append(
+            f"this file mixes currencies: besides {main} it has {others}"
+            + (f" (dated {days})" if when else "")
+            + ". The app converts nothing, so those amounts were kept as "
+              "printed: correct them, or undo this import")
+    elif used and "USD" not in used:
+        warnings.append(
+            f"the amounts in this file are in {next(iter(used))}. The app shows "
+            f"every amount with a dollar sign and converts nothing; if your "
+            f"other accounts are in dollars, undo this import")
+    rows = check_len([r for r in read
                       if r["date"] is not None and r["amount"] is not None],
                      what="transactions")
+    warnings += left_out_warnings(len(read) - len(rows))
     # Before the first ledger row, in the order every writer takes them;
     # re-entrant for a caller that already holds them. Imported lazily:
     # the sync package carries no load-time dependency on the web layer.
@@ -512,10 +551,11 @@ def import_ofx(conn, account_id: str, data: bytes,
     for r in rows:
         by_acct.setdefault(r["acct"], []).append(r)
     if len([k for k in by_acct if k]) <= 1:
-        return _import_into(conn, account_id, rows, batch_id=batch_id)
+        return {**_import_into(conn, account_id, rows, batch_id=batch_id),
+                "warnings": warnings}
     check_split_accounts(k for k in by_acct if k)
     total = {"imported": 0, "matched": 0, "rows": 0, "skipped_duplicates": 0,
-             "split_accounts": {}}
+             "split_accounts": {}, "warnings": warnings}
     for acct in sorted(by_acct, key=str):
         grp = by_acct[acct]
         # rows with no ACCTID at all (rare) stay on the user's pick
@@ -829,10 +869,12 @@ def _import_into(conn, account_id: str, rows: list[dict], *,
     fitids = _FitidIds(conn, account_id, rows)
     skipped_dupes = 0
     kept = []
-    for r in rows:
+    covered = deduper.covered(
+        [(r["date"], -r["amount"], str(r["name"]).strip()) for r in rows])
+    for r, held in zip(rows, covered):
         amount = -r["amount"]                    # bank sign → engine sign
         name = str(r["name"]).strip()
-        if deduper.claim(r["date"], amount, name):
+        if held:
             skipped_dupes += 1
             continue
         kept.append((r, amount, name))
@@ -860,7 +902,8 @@ def _import_into(conn, account_id: str, rows: list[dict], *,
         # that rides /export and the data-portability archive, so only the
         # last 4 may land there (all _stmt_target ever needed anyway).
         raw = {k: (v.isoformat() if isinstance(v, dt.date) else v)
-               for k, v in r.items() if k not in ("window", "utc_day")}
+               for k, v in r.items() if k not in ("window", "utc_day", "currency",
+                                       "line_currency")}
         if raw.get("acct"):
             raw["acct"] = str(raw["acct"])[-4:]
         # every write dates the row by its printed day, a re-dated row

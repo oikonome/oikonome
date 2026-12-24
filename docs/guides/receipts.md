@@ -12,7 +12,7 @@ ledger, thirty named items behind it.
   (receipts, imports waiting for a second step, a folder import's files);
   an upload that would go past it is refused with how much is used —
   delete receipts or finish the imports in flight to make room.
-- If you've configured a **vision-capable LLM** (Settings → AI — the
+- If you've configured a **vision-capable LLM** (Settings → Advanced → AI — the
   backend the "Receipts & documents" task is routed to, each backend
   can carry its own dedicated vision model), a
   background pass reads the receipt and extracts merchant, date,
@@ -24,9 +24,10 @@ ledger, thirty named items behind it.
   When the lines, tax and
   tip don't add up to the charge, the receipt says by how much (usually a
   discount or fee the reading missed).
-- **One slip, counted once.** The same file attached twice — to one
-  charge, to two charges (a slip paid with two cards), or once on a
-  charge and once waiting — is one receipt, and its lines count once. The
+- **One slip, counted once.** Sending a file to a charge that already has
+  it keeps the one that is there. The same file attached to two charges
+  (a slip paid with two cards), or once on a charge and once waiting, is
+  one receipt, and its lines count once. The
   copy that is not counted says *the same receipt as …* and shows its
   lines greyed; on the Receipts page they read *not counted*. If those
   are really two purchases, tap **Two purchases**.
@@ -54,6 +55,13 @@ button asks camera, photo library or PDF. The receipt is read as usual and **wai
 Receipts page under *Waiting receipts*, showing the store, total and date
 read off it, and *waiting for a transaction*.
 
+If an upload from the app does not go through because there is no
+connection, the server is busy or the account is read-only, the app offers
+**Try again** with the same photo. **Discard**, or signing out, deletes the
+app's copy of it. If the app was closed while it was sending, it says **A
+photo wasn't sent** the next time you open it, and offers **Send** or
+**Discard**.
+
 When the charge arrives — the next bank sync, a file import, anything that
 adds transactions — the app pairs the two by itself, and the receipt
 appears on the charge exactly as if you had attached it there. If the
@@ -77,8 +85,21 @@ soon as the receipt has been read. How it decides:
 - **These last two wait out the 7 days.** Only an exact charge from the
   same store pairs at once; a near-amount charge or another name's exact
   one is paired once the 7 days are up — so the store's exact charge
-  arriving a day later is never beaten to your receipt, and yesterday's
-  coffee is never taken for today's.
+  arriving a day later is never beaten to your receipt.
+- **Yesterday's coffee is not today's.** An exact charge from *before* the
+  day printed on the receipt (the day you bought it, where the bank says
+  it) is most likely an earlier purchase at the same price. It pairs only
+  if nothing better has arrived two days after the receipt's day — or the
+  next day, when it is the store's only charge at that price and dated
+  just the day before. A receipt with **no store** on it waits two days
+  too, unless the charge is of its own day. You can match it by hand
+  meanwhile, and once paired a receipt stays put until you move it.
+- **Money moving is not a purchase.** A transfer, a card or loan payment
+  or an investment that happens to cost the same is only offered, never
+  paired by itself. That goes for paying off a store's own card too, even
+  though the payment carries the store's name.
+- **A return slip is yours to match.** Its refund is listed for you to
+  pick.
 - **A tie waits for you.** Two charges that fit equally well — two
   identical coffees at one café — are never guessed between. The receipt
   stays waiting, marked *more than one charge fits*, with both charges
@@ -136,13 +157,14 @@ card this household doesn't track).
 **No AI model on this instance?** Then nothing reads the receipt, and the
 *Waiting receipts* card says so at the top: *This instance has no AI
 endpoint to read receipts*. Each such receipt is marked *needs its total*
-and shows **Enter the total and date** — type the total, pick the date on
-the receipt and, if you like, the store, then **Save**. The app looks for
+and shows **Enter the total and date** — type the total (with a minus
+before it on a return slip), pick the date on the receipt and, if you
+like, the store, then **Save**. The app looks for
 the charge straight away: it pairs by itself under the same rules as a
 receipt it read, or lists the candidates for you to pick. Or add a model
-under Settings → AI and later receipts are read for you. Without one,
+under Settings → Advanced → AI and later receipts are read for you. Without one,
 a receipt on a transaction offers no **parse now** button — just a
-*no AI endpoint to read it* note pointing at Settings → AI.
+*no AI endpoint to read it* note pointing at Settings → Advanced → AI.
 
 **The AI got it wrong, or couldn't read it?** A receipt marked *couldn't
 read* shows the same form; on one it did read, **fix total** opens it with
@@ -169,7 +191,9 @@ and **original** — each one click away; neither hides the other.
 The vision model reads the **optimized copy** when one exists —
 cleaned-up text extracts better than a raw phone photo. If a photo
 can't be cleaned up (or is unusually large), everything falls back to
-the untouched original; an upload never fails because of this. PDFs
+the untouched original; an upload never fails because of this. A photo too
+large to decode is kept but not read, and says so: up to 16 megapixels always
+works, and a JPEG can be as large as a phone's 50 megapixel mode. PDFs
 keep only the original. A PDF whose first page unpacks to more than
 about 1.5 MB of content is refused before it is read — re-export it, or
 attach a photo or screenshot of the receipt instead.
@@ -189,8 +213,8 @@ store and date read off it (*Unknown store* if none was), marked
 *waiting* — and can be tagged like any other; they move to the charge's
 date and name once it matches.
 
-A return slip attached to its refund counts its items as money back:
-an item you bought and returned adds up to nothing on the Receipts page
+A return slip (its total is negative), and any slip attached to a refund,
+counts its items as money back: an item you bought and returned adds up to nothing on the Receipts page
 and on the expense report.
 
 The model **extracts only** — it never guesses categories or tags for
@@ -213,6 +237,10 @@ that payee (your own corrections included) applies immediately;
 otherwise the LLM classifies the payee once and the result is cached,
 so the next check to the same payee is free. A category you set by hand
 on the transaction is **never touched**.
+
+Removing the check image takes back the category its payee gave: your
+*paid to* note or another check image decides again, and with neither the
+check counts under **Checks** as before.
 
 If the amount read off the check disagrees with the transaction's
 amount, the panel shows a quiet note — **the transaction itself never
@@ -243,8 +271,11 @@ matched to a sum. Then:
   household $62 · apparel $40"). Costco's line items are categorized from
   the department number the register stamps on each line, so the
   breakdown is the store's own accounting, not a guess.
+- When two charges of the same price could be one order, the closest in
+  days gets it (a charge on the card the order names comes first).
 - The charge takes the receipt's dominant category, and its detail panel
   says why: *matched to an Amazon order*, *matched to a Costco receipt*.
+  A receipt with no category leaves the charge's own alone.
   When the items fall under more than one category, the charge is
   **split by the receipt** into those parts, so a mixed warehouse run
   counts in each budget bucket (see *Splits from a receipt* in the
@@ -280,7 +311,7 @@ then documents what the parts were.
   attached with its status and error shown; **retry parse** after a
   better photo or model. *"The model answered in prose, not the
   expected fields"* means the vision model ignored the request for
-  structured output — pick a different vision model in Settings → AI.
+  structured output — pick a different vision model in Settings → Advanced → AI.
 - Parsing runs on the server — it's safe to navigate away mid-parse;
   the results are there when you come back.
 - Only a couple of photos are decoded at once (a full-resolution image

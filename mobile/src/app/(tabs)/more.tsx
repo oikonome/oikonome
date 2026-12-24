@@ -1,64 +1,21 @@
-// More — the rest of the product, native. The only web-only surfaces
-// left is passkey sign-in (the footer says so); everything else ships
-// here too.
+// More — the rest of the product, native. The one thing only the web
+// does is adding a passkey, and the footer says so where there are any.
 import { Ionicons } from "@expo/vector-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useRouter, useScrollToTop } from "expo-router";
 import { useRef } from "react";
 import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
+import { moreSections } from "../../lib/pure";
 import { useSession } from "../../lib/session";
 import { ext } from "../../ext";
 import { C } from "../../lib/theme";
-import { useViewer } from "../../lib/viewer";
 
 type IconName = keyof typeof Ionicons.glyphMap;
-const PAGES: [string, string, string, IconName][] = [
-  // the guided first-run walkthrough lives in Settings → Wizards, with the
-  // other wizards; Today's checklist links to it while setup is unfinished
-  ["Budget", "/budget", "the plan: income, categories, savings",
-   "pie-chart-outline"],
-  ["This month", "/month", "verdict, buckets, bills, biggest",
-   "calendar-outline"],
-  ["This year", "/year", "twelve months at a glance", "grid-outline"],
-  ["Spending", "/spending", "years, months, merchants, categories",
-   "bar-chart-outline"],
-  ["Net Worth", "/networth", "total, institutions, asset classes",
-   "trending-up-outline"],
-  ["Cash Flow", "/cashflow", "savings rate, income, net cash",
-   "stats-chart-outline"],
-  ["Debt", "/debt", "payoff order, extra payment, debt-free date",
-   "trending-down-outline"],
-  ["Retire", "/retire", "the projection and stress tests",
-   "hourglass-outline"],
-  ["Reimburse", "/reimburse", "flag + pair paybacks",
-   "swap-horizontal-outline"],
-  ["Rules", "/rules", "auto-categorization", "funnel-outline"],
-  ["Business", "/business", "entities and flagged expenses",
-   "briefcase-outline"],
-  ["Import & sync", "/imports", "pull banks now, recent imports",
-   "cloud-download-outline"],
-  ["Assistant", "/assistant", "ask about your money",
-   "chatbubble-ellipses-outline"],
-  ["Receipts", "/items", "snap receipts, match them, line items",
-   "receipt-outline"],
-  ["Activity", "/activity", "who changed what, and when",
-   "footsteps-outline"],
-  ["Alerts", "/alerts", "what the app has flagged",
-   "notifications-outline"],
-  ["Doctor", "/doctor", "instance health checks", "medkit-outline"],
-  ["Email & Push", "/notifications",
-   "daily, monthly and yearly summaries: email, push + SMS", "mail-outline"],
-  ["Settings", "/settings", "account, devices, sign out",
-   "settings-outline"],
-  ["Security & household", "/security",
-   "password, 2FA, sessions, members, invites",
-   "shield-checkmark-outline"],
-  ["Help", "/help", "docs and FAQ", "help-circle-outline"],
-  ["Feedback & bug reports", "/feedback",
-   "tell the operator what broke or what you'd change",
-   "megaphone-outline"],
-];
+// the rows, their headings and their words are lib/pure.ts MORE_SECTIONS
+// (the guided first-run walkthrough lives in Settings → App & display,
+// with the other wizards; Today's checklist links to it while setup is
+// unfinished)
 
 // The version opens the release notes index on GitHub. Same as the web.
 const RELEASES = "https://github.com/oikonome/oikonome/releases";
@@ -70,7 +27,6 @@ export default function More() {
   const topRef = useRef<ScrollView>(null);
   useScrollToTop(topRef);
   const { client } = useSession();
-  const viewer = useViewer();
   // the web hides destinations that don't apply: Assistant until the
   // backend answers, Business until an entity exists, Doctor on hosted,
   // Feedback when the operator turned it off / on demo
@@ -100,39 +56,45 @@ export default function More() {
   if (me.data?.hosted) hidden.add("/doctor");
   if (me.data?.demo) hidden.add("/feedback");
   if (fb.data?.feedback_enabled === false) hidden.add("/feedback");
-  // the cadence matrix is the OWNER's household schedule — the web gives a
-  // viewer no route to it at all, only their own delivery switch in
-  // Settings, and every write here 403s
-  if (viewer) hidden.add("/notifications");
   return (
     <ScrollView ref={topRef} style={s.wrap}
       contentContainerStyle={{ paddingBottom: 24 }}>
-      <View style={s.group}>
-        {PAGES.filter(([, href]) => !hidden.has(href))
-          .map(([label, href, sub, icon]) => (
-          <Pressable accessibilityRole="button"
-                     key={href} onPress={() => router.push(href as never)}
-                     style={({ pressed }) => [s.item,
-                       pressed && { backgroundColor: C.hover }]}>
-            <Ionicons name={icon} size={20} color={C.accent}
-                      style={{ width: 26 }} />
-            <View style={{ flex: 1 }}>
-              <Text style={s.label}>{label}</Text>
-              <Text style={s.sub}>
-                {href === "/alerts" && unread > 0
-                  ? `${unread} active — the badge on this tab`
-                  : sub}
-              </Text>
-            </View>
-            {href === "/alerts" && unread > 0 && (
-              <View style={s.pill}><Text style={s.pillText}>{unread}</Text></View>
-            )}
-            <Text style={s.chev}>›</Text>
-          </Pressable>
-        ))}
-      </View>
+      {moreSections(hidden).map((sec) => (
+        <View key={sec.title}>
+          <Text style={s.head} accessibilityRole="header">{sec.title}</Text>
+          <View style={s.group}>
+            {sec.rows.map(({ label, href, sub, icon }, n) => (
+              <Pressable accessibilityRole="button"
+                         key={href} onPress={() => router.push(href as never)}
+                         style={({ pressed }) => [s.item,
+                           n === 0 && { borderTopWidth: 0 },
+                           pressed && { backgroundColor: C.hover }]}>
+                <Ionicons name={icon as IconName} size={20} color={C.accent}
+                          style={{ width: 26 }} />
+                <View style={{ flex: 1 }}>
+                  <Text style={s.label}>{label}</Text>
+                  <Text style={s.sub}>
+                    {href === "/alerts" && unread > 0
+                      ? `${unread} active — the badge on this tab`
+                      : sub}
+                  </Text>
+                </View>
+                {href === "/alerts" && unread > 0 && (
+                  <View style={s.pill}><Text style={s.pillText}>{unread}</Text></View>
+                )}
+                <Text style={s.chev}>›</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      ))}
+      {/* passkeys exist on a hosted instance only, and are added on the
+          web: say so here, as Your account does */}
       <Text style={s.foot}>
-        Everything the web app does lives here too.
+        {me.data?.hosted
+          ? "Everything the web app does lives here too, except adding a "
+            + "passkey."
+          : "Everything the web app does lives here too."}
       </Text>
       {/* the web footer's identity line — version, privacy, and the
           support link when the operator publishes one */}
@@ -172,8 +134,10 @@ export default function More() {
 
 const s = StyleSheet.create({
   wrap: { flex: 1, backgroundColor: C.bg },
+  head: { color: C.mut, fontSize: 13, fontWeight: "700",
+          marginHorizontal: 16, marginTop: 16 },
   group: { backgroundColor: C.card, borderColor: C.border, borderWidth: 1,
-           borderRadius: C.r, marginHorizontal: 12, marginTop: 12,
+           borderRadius: C.r, marginHorizontal: 12, marginTop: 6,
            overflow: "hidden" },
   item: { flexDirection: "row", alignItems: "center", gap: 8,
           paddingHorizontal: 14, paddingVertical: 11,

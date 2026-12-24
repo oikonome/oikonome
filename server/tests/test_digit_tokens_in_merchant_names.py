@@ -57,7 +57,7 @@ MUST_DIFFER = [
     ("A1 TOWING", "TOWING"),
     ("H2 FITNESS", "FITNESS"),
     ("Q7 MARKET", "MARKET"),
-    # regressions of the earlier fixes to this rule
+    # different names that must stay apart once their numbers are cut
     ("Q DEPOT #12", "V DEPOT 0042"),
     ("MOTEL 9", "MOTEL 6"),
     ("Q&X BANK", "Q.R. BANK"),
@@ -110,7 +110,7 @@ MUST_STAY_MERGED = [
     ("B2B SUPPLY", "B-2-B SUPPLY"),
     ("76 - SPRINGFIELD", "76 SPRINGFIELD"),
     ("76 - SPRINGFIELD", "76-SPRINGFIELD"),
-    # regressions of the earlier fixes to this rule
+    # one name written with and without its punctuation, accent or number
     ("7-ELEVEN #1", "7ELEVEN"),
     ("7ELEVEN", "SEVEN ELEVEN"),
     ("99 RANCH MARKET", "99-RANCH MARKET"),

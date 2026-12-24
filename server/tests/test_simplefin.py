@@ -123,12 +123,15 @@ class SimpleFinTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(ok["status"], "ok")
         # the bridge item is plumbing; the institution lives on
-        # per-org child items now
+        # per-org child items now: the named bank's, and one for the card,
+        # which the payload sends without a bank
         self.assertEqual(ok["institution_name"], "SimpleFIN bridge")
-        org = self.conn.execute(
-            "SELECT institution_name FROM items "
-            "WHERE aggregator='simplefin-org'").fetchone()
-        self.assertEqual(org["institution_name"], "Demo Bank")
+        self.assertEqual({r["id"]: r["institution_name"]
+                          for r in self.conn.execute(
+            "SELECT id, institution_name FROM items "
+            "WHERE aggregator='simplefin-org'").fetchall()},
+            {"sfin-demo:demo-bank": "Demo Bank",
+             "sfin-demo:simplefin": "SimpleFIN"})
 
     def test_engine_counts_synced_spend(self):
         """End-to-end: a SimpleFIN charge lands in the month's verdict."""

@@ -26,6 +26,7 @@ version plus a copy of the database taken before the migrations ran. So:
 import gzip
 import os
 import subprocess
+import time
 import unittest
 from pathlib import Path
 
@@ -111,6 +112,68 @@ class UpgradeSnapshotTests(_Upgrade):
         self.assertFalse((self.inst / "install-ran").exists())
         self.assertEqual(self._snapshots(), [])
 
+    def _assert_nothing_upgraded(self, r, head):
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(_git(self.inst, "rev-parse", "HEAD"), head)
+        self.assertFalse((self.inst / "install-ran").exists())
+        self.assertEqual(self._snapshots(), [])
+
+    def test_accounts_that_cannot_be_counted_are_never_taken_for_none(self):
+        # whatever stopped the dump stops the count too: no answer is not
+        # an empty database
+        self._publish_next()
+        head = _git(self.inst, "rev-parse", "HEAD")
+        r = self._upgrade(STUB_USERS=3, STUB_DUMP_RC=1, STUB_NO_ANSWER=1)
+        self._assert_nothing_upgraded(r, head)
+
+    def test_a_running_database_that_does_not_answer_stops_the_upgrade(self):
+        self._publish_next()
+        head = _git(self.inst, "rev-parse", "HEAD")
+        ls.quiet_sleep(self.binp)
+        r = self._upgrade(STUB_USERS=3, STUB_PG_READY_RC=1,
+                          STUB_PG_CONTAINER="acme-postgres-1")
+        self._assert_nothing_upgraded(r, head)
+        self.assertIn("./install.sh", r.stdout)
+
+    def test_an_external_database_that_does_not_answer_stops_the_upgrade(self):
+        self._publish_next()
+        head = _git(self.inst, "rev-parse", "HEAD")
+        envf = self.inst / "docker" / ".env"
+        envf.write_text(envf.read_text() +
+                        "COMPOSE_FILE=compose.yaml:compose.external-db.yaml\n")
+        ls.quiet_sleep(self.binp)
+        r = self._upgrade(STUB_USERS=3, STUB_PG_READY_RC=1)
+        self._assert_nothing_upgraded(r, head)
+
+    def _external(self):
+        envf = self.inst / "docker" / ".env"
+        envf.write_text(envf.read_text() +
+                        "COMPOSE_FILE=compose.yaml:compose.external-db.yaml\n")
+
+    def test_a_first_install_on_an_external_database_goes_ahead(self):
+        # the secrets install.sh mints are still blank, so compose refuses
+        # every command: that says nothing about the database
+        self._external()
+        r = self._upgrade(STUB_BAD_CONFIG=1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.inst / "install-ran").exists())
+        self.assertIn("no pre-upgrade snapshot", r.stdout)
+
+    def test_a_running_instance_compose_cannot_read_is_not_upgraded(self):
+        self._external()
+        self._publish_next()
+        head = _git(self.inst, "rev-parse", "HEAD")
+        r = self._upgrade(STUB_BAD_CONFIG=1, STUB_RUNNING="acme-app-1")
+        self._assert_nothing_upgraded(r, head)
+        self.assertIn("required variable is missing a value", r.stdout)
+
+    def test_a_stopped_database_is_upgraded_with_a_warning(self):
+        self._publish_next()
+        r = self._upgrade(STUB_USERS=3, STUB_PG_READY_RC=1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("isn't running", r.stdout)
+        self.assertTrue((self.inst / "install-ran").exists())
+
     def test_code_already_installed_takes_no_snapshot(self):
         self._record_installed(_git(self.inst, "rev-parse", "HEAD"))
         r = self._upgrade(STUB_USERS=3, STUB_DUMP_FILE=self._dump("LIVE\n"))
@@ -154,6 +217,48 @@ class UpgradeSnapshotTests(_Upgrade):
         r = self._upgrade(STUB_USERS=3, STUB_DUMP_RC=1)
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertFalse((self.inst / "install-ran").exists())
+
+
+class SnapshotsAreThinnedTests(_Upgrade):
+    """A snapshot is a whole copy of the database, so they cannot pile up
+    for ever; one goes only when it is both old and far down the list."""
+
+    def _seed(self, kind, days, age_days=60):
+        then = time.time() - age_days * 86400
+        out = []
+        for d in days:
+            p = (self.inst / "backups"
+                 / f"oikonome-{kind}-202601{d:02d}-010101.sql.gz")
+            p.write_bytes(b"x")
+            os.utime(p, (then, then))
+            out.append(p)
+        return out
+
+    def _run_upgrade(self, rc=0):
+        self._record_installed(_git(self.inst, "rev-parse", "HEAD"))
+        if rc:
+            (self.inst / "install.sh").write_text(f"#!/bin/sh\nexit {rc}\n")
+        return self._upgrade()
+
+    def test_only_old_ones_beyond_the_newest_five_of_a_kind_go(self):
+        ups = self._seed("pre-upgrade", range(1, 9))
+        res = self._seed("pre-restore", range(1, 6))
+        other = self._seed("set-aside", range(1, 9))
+        r = self._run_upgrade()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([p.exists() for p in ups], [False] * 3 + [True] * 5)
+        self.assertTrue(all(p.exists() for p in res + other))
+
+    def test_recent_ones_stay_however_many(self):
+        ups = self._seed("pre-upgrade", range(1, 9), age_days=20)
+        self._run_upgrade()
+        self.assertTrue(all(p.exists() for p in ups))
+
+    def test_a_failed_install_deletes_none(self):
+        ups = self._seed("pre-upgrade", range(1, 9))
+        r = self._run_upgrade(rc=1)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(all(p.exists() for p in ups))
 
 
 class InstallRecordsWhatItInstalledTests(unittest.TestCase):

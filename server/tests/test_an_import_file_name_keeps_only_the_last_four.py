@@ -26,6 +26,27 @@ NAMES = {
     "Statement 2021-01-01_2021-12-31.csv":
         "Statement 2021-01-01_2021-12-31.csv",
     "spring-statement.csv": "spring-statement.csv",
+    "statement 2026-12-22.csv": "statement 2026-12-22.csv",
+    "12-22-2026 checking.csv": "12-22-2026 checking.csv",
+    # nor an account's last digits beside the statement's month and year, a
+    # month before a statement number, a ZIP+4 or an amount
+    "acct_123_01_2024.csv": "acct_123_01_2024.csv",
+    "Checking 456 12-2024.pdf": "Checking 456 12-2024.pdf",
+    "Bank_987-06-2024.ofx": "Bank_987-06-2024.ofx",
+    "12-2024001 statement.pdf": "12-2024001 statement.pdf",
+    "06_3456789_statement.pdf": "06_3456789_statement.pdf",
+    "90210-1234 mortgage.csv": "90210-1234 mortgage.csv",
+    "fee 1,234.56.csv": "fee 1,234.56.csv",
+}
+
+# a tax id, as an owner names a business's or a person's own file: cut as the
+# name is stored, by an import or a restore
+TAX_IDS = {
+    "statement 123-45-6789.csv": "statement …6789.csv",
+    "123_45_6789_2025.csv": "…6789_2025.csv",
+    "123 45 6789.csv": "…6789.csv",
+    "12-3456789 checking.csv": "…6789 checking.csv",
+    "98_7654321_checking.csv": "…4321_checking.csv",
 }
 
 
@@ -41,7 +62,7 @@ class TheRecordIsCut(unittest.TestCase):
         self.addCleanup(self.conn.close)
 
     def test_create_keeps_the_last_four_whatever_the_separator(self):
-        for name, want in NAMES.items():
+        for name, want in (NAMES | TAX_IDS).items():
             bid = batches.create(self.conn, "csv", "chk", name)
             self.assertEqual(_stored(self.conn, bid), want, name)
             self.assertFalse(card_number.holds_number(
@@ -49,7 +70,7 @@ class TheRecordIsCut(unittest.TestCase):
 
     def test_a_restore_keeps_the_last_four(self):
         ids = {}
-        for i, name in enumerate(NAMES):
+        for i, name in enumerate(NAMES | TAX_IDS):
             ids[name] = f"b{i:011d}"
             # stored whole, as an earlier build wrote it
             self.conn.execute(
@@ -59,7 +80,7 @@ class TheRecordIsCut(unittest.TestCase):
         dest = make_db()
         self.addCleanup(dest.close)
         restore.restore_zip(dest, data)
-        for name, want in NAMES.items():
+        for name, want in (NAMES | TAX_IDS).items():
             self.assertEqual(_stored(dest, ids[name]), want, name)
 
     def test_the_migration_cuts_what_an_earlier_build_stored(self):
@@ -76,6 +97,17 @@ class TheRecordIsCut(unittest.TestCase):
         migrate.PYTHON_STEPS[STEP](self.conn)
         for name, want in NAMES.items():
             self.assertEqual(_stored(self.conn, ids[name]), want, name)
+
+    def test_the_pass_over_stored_names_cuts_no_tax_id(self):
+        """It keeps no copy of what it cuts, and a tax id is told from a
+        bank's own numbering by its shape alone."""
+        for i, name in enumerate(TAX_IDS):
+            self.conn.execute(
+                "INSERT INTO import_batches (id, source, account_id, filename)"
+                " VALUES (%s, 'csv', 'chk', %s)", (f"t{i:011d}", name))
+        migrate.PYTHON_STEPS[STEP](self.conn)
+        for i, name in enumerate(TAX_IDS):
+            self.assertEqual(_stored(self.conn, f"t{i:011d}"), name)
 
     def test_the_migration_file_ships(self):
         self.assertTrue((migrate.HERE / "migrations" / STEP).exists())

@@ -57,6 +57,21 @@ class PaidStatementTests(unittest.TestCase):
         self.assertEqual([d for d, _a, _n in f["card_autopay"]],
                          [NEXT_DUE.isoformat()])
 
+    def test_a_figure_too_long_to_be_one_reads_as_none(self):
+        """A restored archive can hold any text here; hundreds of digits
+        would fail the cast, and with it the forecast and the page."""
+        from oikonome.web import data
+        long = "9" * 400
+        self._liab(last_statement_balance=long, last_payment_amount=long,
+                   minimum_payment_amount=long)
+        card = next(c for c in forecast.card_balances(self.conn, [])
+                    if c["id"] == "card")
+        self.assertIsNone(card["stmt"])
+        self.assertIsNone(card["paid"])
+        row = next(r for r in data.accounts_detail(self.conn)
+                   if r["id"] == "card")
+        self.assertIsNone(row["card_statement"])
+
     def test_a_partial_payment_leaves_the_rest_at_the_due_date(self):
         self.conn.execute("UPDATE accounts SET balance_current=320 "
                           "WHERE id='card'")

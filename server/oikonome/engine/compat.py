@@ -35,6 +35,14 @@ from psycopg.types.json import Jsonb
 _YEAR_MIN, _YEAR_MAX = 1800, 2200
 
 
+# Postgres regex, quoted for SQL: a JSON text that is a plain decimal and
+# short enough to cast. A cast guarded by "digits only" still fails the
+# whole query on a few hundred of them (out of range for a double), or
+# sums to an infinity the reply encoder refuses. The fraction leaves room
+# for a float's full spelling.
+PLAIN_NUMBER_RE_SQL = r"'^-?[0-9]{1,13}(\.[0-9]{1,30})?$'"
+
+
 # The largest amount any money field may hold: far past any charge a
 # household ledger sees, and far inside what a double rounds to exact
 # cents. Finite alone is not a bound — 1e308 is finite, and the first
@@ -79,6 +87,17 @@ def as_dict(v) -> dict:
     if isinstance(v, dict):
         return v
     return json.loads(v)
+
+
+# An id is part of a primary key, and an index entry has a size limit: one
+# past it fails the INSERT and, with it, the whole push it came in. No real
+# id comes near this many bytes.
+MAX_KEY_BYTES = 2000
+
+
+def key_fits(v) -> bool:
+    """Whether `v`, as text, is short enough to be stored as an id."""
+    return len(str(v or "").encode("utf-8", "replace")) <= MAX_KEY_BYTES
 
 
 def strip_nul(v):

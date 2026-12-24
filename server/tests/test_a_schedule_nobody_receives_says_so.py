@@ -1,6 +1,6 @@
 """A cadence that is switched on is not a cadence that arrives. When the only
 address is muted and push is ticked with no browser or phone registered,
-nothing goes anywhere, and no surface may say "daily 9am". The settings
+nothing goes anywhere, and no surface may say "daily email 9:00 am". The settings
 read must carry the senders' own answer — who receives each cadence — with
 the list line the clients print, and System health must warn in the same
 words."""
@@ -67,7 +67,7 @@ class NobodyReceivingTests(unittest.TestCase):
         self.assertTrue(d["warn"])
         self.assertEqual(d["email"], 0)
         self.assertEqual(d["push"], 0)
-        self.assertEqual(d["text"], "daily 9am · nobody receiving it")
+        self.assertEqual(d["text"], "daily email 9:00 am · nobody receiving it")
 
     def test_an_unmuted_owner_receives_it(self):
         self._cfg(email_schedule={"daily": {"on": True, "hour": 21}})
@@ -75,7 +75,7 @@ class NobodyReceivingTests(unittest.TestCase):
         self.assertTrue(d["receiving"])
         self.assertFalse(d["warn"])
         self.assertEqual(d["email"], 1)
-        self.assertEqual(d["text"], "daily 9pm")
+        self.assertEqual(d["text"], "daily email 9:00 pm")
 
     def test_an_accepted_recipient_is_counted_beside_a_muted_owner(self):
         partner = f"partner-{uuid.uuid4().hex[:6]}@example.dev"
@@ -84,7 +84,7 @@ class NobodyReceivingTests(unittest.TestCase):
                   email_schedule={"daily": {"on": True, "hour": 7}})
         d = self._reach()["daily"]
         self.assertTrue(d["receiving"])
-        self.assertEqual(d["text"], "daily 7am · +1 recipient")
+        self.assertEqual(d["text"], "daily email 7:00 am · +1 recipient")
 
     def test_nobody_receiving_it_says_why_in_words(self):
         # a muted owner and a partner who has not answered the invite:
@@ -97,7 +97,7 @@ class NobodyReceivingTests(unittest.TestCase):
         self.assertEqual(d["why"], "your address is muted, "
                                    "an address is not invited yet")
         # the reason travels beside the line, never inside it
-        self.assertEqual(d["text"], "daily 7am · nobody receiving it")
+        self.assertEqual(d["text"], "daily email 7:00 am · nobody receiving it")
         # a cadence that reaches someone has no reason to give
         self._cfg(email_schedule={"daily": {"on": True, "hour": 7}})
         self.assertIsNone(self._reach()["daily"].get("why"))
@@ -157,7 +157,7 @@ class NobodyReceivingTests(unittest.TestCase):
             "email_schedule": {"daily": {"on": True, "hour": 9}}})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["email_reach"]["daily"]["text"],
-                         "daily 9am · nobody receiving it")
+                         "daily email 9:00 am · nobody receiving it")
 
     def test_system_health_warns_when_nobody_receives_the_daily(self):
         from oikonome.web import doctor

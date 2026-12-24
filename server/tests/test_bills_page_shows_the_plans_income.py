@@ -54,7 +54,7 @@ class HeroIsThePlanTests(unittest.TestCase):
         self.assertEqual(hero["left"]["amount"], 3500)
         self.assertEqual(hero["left"]["label"], "Left after bills")
         self.assertEqual(hero["left"]["note"],
-                         "to spend $1,000 + excess $2,500")
+                         "to spend $1,000 + spare $2,500")
         # never the page's old arithmetic on the other income basis
         self.assertNotEqual(hero["left"]["amount"],
                             round(totals["income_monthly"]
@@ -77,7 +77,7 @@ class HeroWordsTests(unittest.TestCase):
         self.assertEqual(rows["left"]["label"], "Left after bills and savings")
         self.assertEqual((rows["left"]["amount"], rows["left"]["tone"]),
                          (1000, ""))
-        self.assertEqual(rows["left"]["note"], "to spend $1,200 + excess -$200")
+        self.assertEqual(rows["left"]["note"], "to spend $1,200, short $200")
         # no paycheck portion sent: the note names the figure as what it
         # is, every counted deposit — never paychecks alone
         self.assertEqual(rows["income"]["note"], "this month's money in")

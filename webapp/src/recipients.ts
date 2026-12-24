@@ -49,6 +49,8 @@ export function myDailyLine(x: {
              mailed?: boolean | null; not_mailed?: string | null }[]
            | null;
   needBaseUrl?: boolean;
+  /** the account owner is asking about their own inbox */
+  owner?: boolean;
 }): { receiving: boolean; text: string } {
   const no = (text: string) => ({ receiving: false, text });
   if (x.muted) return no("You've muted all household mail for yourself.");
@@ -58,6 +60,15 @@ export function myDailyLine(x: {
   const row = x.status?.find((r) => r.email.toLowerCase() === low);
   if (row?.delivery === "bouncing" || row?.delivery === "complained")
     return no("Held — mail to your address isn't being delivered.");
+  // The owner is mailed by construction: no list leaves them off it and
+  // no invitation stands between them and their own household's mail, so
+  // none of the sentences about either is theirs to read. What can hold
+  // their copy is their own mute (above), a bounce (above) or, where mail
+  // goes to confirmed addresses only, an address not yet confirmed.
+  if (x.owner)
+    return x.verified === false && x.hosted
+      ? no("Confirm your email address to receive it.")
+      : { receiving: true, text: "You receive it." };
   const listed = x.listConfigured != null ? x.listConfigured
     : !!x.recipients?.length;
   if (x.status && listed) {
@@ -123,7 +134,8 @@ export function resendHeld(
 export const EMAIL_KINDS = ["daily", "monthly", "yearly", "alerts"] as const;
 export type EmailKind = (typeof EMAIL_KINDS)[number];
 export const EMAIL_KIND_LABEL: Record<EmailKind, string> = {
-  daily: "Daily", monthly: "Monthly", yearly: "Yearly", alerts: "Alerts",
+  daily: "Daily email", monthly: "Monthly report", yearly: "Yearly report",
+  alerts: "Alerts",
 };
 
 /** Whether this address receives this kind; a row from a server that
@@ -134,6 +146,17 @@ export function prefOn(
   return prefs?.[kind] !== false;
 }
 
+/** The format switch beside the kinds: this address gets its mail as
+ *  plain text. Not a kind (it never decides whether a message is sent),
+ *  so it reads the other way round: off unless the server says on. */
+export const PLAIN_KIND = "plain";
+export const PLAIN_LABEL = "Plain-text email";
+export function plainOn(
+  prefs: Partial<Record<string, boolean>> | null | undefined,
+): boolean {
+  return prefs?.[PLAIN_KIND] === true;
+}
+
 /** Why a column is dimmed: the household does not send that kind at all
  *  right now, so the boxes under it decide nothing until it is on.
  *  Alerts have no schedule and are never dimmed. */
@@ -142,7 +165,7 @@ export function kindOffNote(
 ): string | null {
   if (kind === "alerts" || sending?.[kind]) return null;
   return kind === "daily" ? "daily email is off"
-    : kind === "yearly" ? "year in review is off"
+    : kind === "yearly" ? "yearly report is off"
     : `${kind} report is off`;
 }
 
@@ -165,6 +188,7 @@ export function withPref<T extends { email: string;
  *  server sends no daily_email). */
 export function myDailyFrom(
   me: { email?: string | null; verified?: boolean | null; hosted?: boolean;
+        role?: string | null;
         daily_email?: { on: boolean; hour: number; muted: boolean;
                         prefs?: Partial<Record<string, boolean>> } | null }
       | null | undefined,
@@ -185,7 +209,7 @@ export function myDailyFrom(
     listConfigured: settings?.email_list_configured,
     onList: settings?.email_on_list,
     status: settings?.email_recipient_status,
-    needBaseUrl });
+    needBaseUrl, owner: me.role === "owner" });
 }
 
 /** The Settings list's email subtitle for someone who is not the owner:

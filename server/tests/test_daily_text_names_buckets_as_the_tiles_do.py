@@ -28,7 +28,7 @@ class DailyTextBucketLabelTests(unittest.TestCase):
         self.assertEqual(d["verdict"], "OVER BUDGET")
         self.assertEqual([r["bucket"] for r in d["reasons"]], ["other"])
         for text in (render.short_daily(d), render.push_daily(d)):
-            self.assertIn("Everything else +$", text)
+            self.assertRegex(text, r"Everything else: \$[\d,]+ over plan so far")
             self.assertNotRegex(text, r"(^|\n|· )other ")
 
 

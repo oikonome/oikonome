@@ -47,6 +47,17 @@ class WebSheet(unittest.TestCase):
         self.assertRegex(self.src, r"\}, \[info, tries\]\);")
         self.assertIn("setTries((n) => n + 1)", self._loading_branch())
 
+    def test_every_sheet_asks_how_the_account_confirms_now(self):
+        """Adding an authenticator or a passkey changes what the account
+        confirms with. A sheet drawn from an earlier answer would show a
+        lone password field to an account that now owes a code, and no
+        press of it could ever succeed."""
+        sheet = self.src[self.src.index("function ElevateSheet("):]
+        self.assertIn("const [info, setInfo] = useState<Elevation | null>"
+                      "(null);", sheet)
+        provider = self.src[:self.src.index("function ElevateSheet(")]
+        self.assertNotRegex(provider, r"useRef<Elevation|cached")
+
     def test_escape_cancels(self):
         # the dialog primitive turns Escape into its onClose
         self.assertRegex(self.src, r'useDialog\(sheet, \{[^}]*onClose: \(\) => '

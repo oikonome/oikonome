@@ -11,6 +11,7 @@ imports as before.
 """
 
 import unittest
+from unittest import mock
 
 from oikonome.sync import csvimport
 
@@ -76,6 +77,20 @@ class DataRowBoundTests(unittest.TestCase):
                 + "07/03/2026,LAST,-1.00")                  # no final \n
         r = self._import(text)
         self.assertEqual(r["imported"], 3, r)
+
+
+class LongHeaderTests(unittest.TestCase):
+    def test_a_header_is_read_once_and_not_once_a_row(self):
+        """A header may be tens of thousands of characters long over tens
+        of thousands of rows of a few each."""
+        header = ["Memo " + "a," * 500, "Account No " + "b," * 500]
+        with mock.patch.object(csvimport, "_norm_header",
+                               wraps=csvimport._norm_header) as read:
+            for n in range(200):
+                got = csvimport.scrub_identifiers(
+                    dict(zip(header, ("rent", f"99887{n:05d}"))))
+                self.assertEqual(list(got.values()), ["rent", f"{n:05d}"[-4:]])
+        self.assertLessEqual(read.call_count, len(header))
 
 
 if __name__ == "__main__":

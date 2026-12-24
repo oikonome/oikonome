@@ -7,6 +7,8 @@ were refused. The activity log records what was linked, not what was
 asked: nothing when every pair was refused.
 """
 import os
+import threading
+import time
 import unittest
 import uuid
 
@@ -15,6 +17,7 @@ from fastapi.testclient import TestClient
 from oikonome.db import tenancy
 from oikonome.web import security
 
+from .lock_order_util import backend_pid
 from .util import TODAY, _ensure_db, add_txn, seed_accounts, write_config
 
 
@@ -70,6 +73,73 @@ class ReimburseLinkRouteTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["detail"]["count"], 1)
         self.assertTrue(rows[0]["detail"]["partial"])
+
+    def test_a_link_that_crosses_another_writer_is_shed_and_logged(self):
+        """A background writer re-filing rows takes them in its own order.
+        When it holds the deposit and then reaches for the charge a link
+        holds, Postgres rolls one side back. If that is the link, nothing
+        was written and the same press works a moment later. A 503, as any
+        other shed request: installed phones keep a photo and go on
+        retrying after one, and give up for good after a 409. The log
+        names the route, never the row."""
+        charge = self._add(60.0, "CLINIC COPAY", primary="MEDICAL")
+        dep = self._add(-60.0, "INSURANCE CO", account="chk",
+                        primary="INCOME")
+        # an admin connection: only it may put off its own deadlock check,
+        # so the link is always the side Postgres rolls back
+        other = tenancy.admin_connect()
+        got = {}
+
+        def press():
+            got["r"] = client.post("/api/reimburse/link", json={
+                "txn_id": charge, "other_ids": [dep]})
+
+        import oikonome.web.app as appmod
+        client = TestClient(appmod.app, raise_server_exceptions=False,
+                            cookies=self.client.cookies)
+        try:
+            touch = "UPDATE transactions SET name = name WHERE id = %s"
+            with other.transaction():
+                other.execute("SET LOCAL deadlock_timeout = '30s'")
+                other.execute(touch, (dep,))
+                t = threading.Thread(target=press)
+                with self.assertLogs("oikonome.auth", "WARNING") as logs:
+                    t.start()
+                    self.assertTrue(self._link_waits(other))
+                    other.execute(touch, (charge,))
+                    t.join(30)
+        finally:
+            other.close()
+        self.assertEqual(got["r"].status_code, 503, got["r"].text)
+        self.assertEqual(got["r"].headers["Retry-After"], "15")
+        self.assertEqual(got["r"].json(),
+                         {"detail": "server busy — try again shortly"})
+        said = [m for m in logs.output if "deadlock" in m]
+        self.assertEqual(len(said), 1, logs.output)
+        self.assertIn("POST /api/reimburse/link", said[0])
+        self.assertNotIn(charge, said[0])
+        self.assertNotIn(dep, said[0])
+        self.assertEqual(self._linked_rows(charge), [])
+        r = self.client.post("/api/reimburse/link", json={
+            "txn_id": charge, "other_ids": [dep]})
+        self.assertEqual(r.json()["linked"], 1, r.text)
+
+    def _link_waits(self, holder):
+        """True once another backend is queued behind `holder`."""
+        pid = backend_pid(holder)
+        admin = tenancy.admin_connect()
+        try:
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                if admin.execute(
+                        "SELECT 1 FROM pg_locks WHERE NOT granted "
+                        "AND %s = ANY(pg_blocking_pids(pid))",
+                        (pid,)).fetchone():
+                    return True
+                time.sleep(0.02)
+            return False
+        finally:
+            admin.close()
 
     def test_a_request_that_links_nothing_is_not_logged(self):
         a = self._add(-20.0, "DEPOSIT A", account="chk", primary="INCOME")

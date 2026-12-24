@@ -2,7 +2,7 @@
 
 What the instance can say to other programs, and how to listen. The
 product doors — webhooks, the read endpoints, `/metrics` — are in
-**Settings → Integrations**; the guide is
+**Settings → Advanced**; the guide is
 [docs/integrations.md](../docs/integrations.md). This folder holds the
 pieces that run OUTSIDE the instance:
 
@@ -13,5 +13,5 @@ pieces that run OUTSIDE the instance:
 | [prometheus/](prometheus/) | A scrape job for `/metrics`. |
 
 All of them authenticate with an **integration token** (a read-scoped
-script token from Settings → Integrations), which can read these doors and
-nothing else.
+script token from Settings → Advanced → Integration tokens), which can
+read these doors and nothing else.

@@ -51,7 +51,7 @@ already see on the pages.
 ## Where your data goes
 
 The assistant runs on whichever AI backend the **Assistant** task is
-routed to (Settings → AI, under **What uses what**; on the phone, the
+routed to (Settings → Advanced → AI, under **What uses what**; on the phone, the
 **AI (optional)** section). Several backends
 can be configured at once — a local model doing the bulk categorization
 while a cloud model answers here, or any other split:
@@ -59,7 +59,7 @@ while a cloud model answers here, or any other split:
 - **Bundled model** (the standard install's default, or
   `./oikonome.sh llm on`): the model runs in a container on your own
   host. Your questions and the summaries never leave the instance.
-- **Your own backends** (Settings → AI, or the `OIKONOME_LLM_*` env
+- **Your own backends** (Settings → Advanced → AI, or the `OIKONOME_LLM_*` env
   vars): questions and the fetched summaries go to whatever
   OpenAI-compatible server the Assistant task points at. Local
   endpoint, local data; remote endpoint, your call. Anthropic's
@@ -100,7 +100,14 @@ Under each answer a small **from net_worth · spending_summary** line
 names the summaries that fed it, and **copy** puts the text on the
 clipboard (without the bold markers). The conversation's header has
 **save as report** and **remove**. A question that fails stays in the
-conversation with **try again** until you dismiss it. Each conversation
+conversation with **try again** until you dismiss it. When the answer
+takes longer than a proxy in front of the server allows, or the connection
+drops, the page says the server may still be working on it, and shows the
+answer as soon as the server has kept it; if none comes within about
+fourteen minutes the question is shown as failed. You can leave the
+Assistant meanwhile and come back to it. Reloading the page or closing the
+app forgets the question it was waiting on, but an answer the server kept
+is still in the list of conversations. Each conversation
 is a link (`?c=` in the address bar), so the browser's back button
 leaves it; on the phone the device's back button does.
 
@@ -221,8 +228,10 @@ as free software should.
   takes. An ask that arrives when they're all busy is refused right away
   (better than queueing behind a slow answer); retry in a moment.
   Operators can raise `OIKONOME_ASSISTANT_CONCURRENCY` on a big machine.
-- Questions longer than 1,000 characters are truncated.
-- The backends and task routing in Settings → AI are each saved as a
+- A question can be up to 1,000 characters. The box says when yours is
+  longer and does not send it until it is shortened, so nothing you wrote
+  is left out of what the model reads.
+- The backends and task routing in Settings → Advanced → AI are each saved as a
   whole list. An edit is merged onto what another device saved in the
   meantime; only if the list moves again during that save does it stop
   with *"Changed on another device. Reloaded the latest; make your change

@@ -15,22 +15,52 @@ from __future__ import annotations
 import io
 import math
 
+from typing import NamedTuple
+
 from PIL import Image, ImageDraw, ImageFont
+
+from ..notify import mailkit
 
 W, H = 720, 220                       # the chart's CSS box, as the app's viewBox
 PAD_L, PAD_R, PAD_T, PAD_B = 64, 12, 12, 26
 SS, OUT = 4, 2                        # drawing density → delivered density
 
-# the email's dark palette (the card the chart sits on is #1a212b)
-BG = (26, 33, 43)
-BLUE, AMBER, RED = (79, 155, 214), (240, 180, 41), (224, 105, 93)
-MUT, GRID = (139, 152, 163), (42, 50, 61)
 
 
-def _mix(c, a):
+class Inks(NamedTuple):
+    """A chart's colours for one face of mail, as RGB: the card it sits
+    on, the series, the text and the gridlines."""
+    bg: tuple
+    blue: tuple
+    amber: tuple
+    red: tuple
+    mut: tuple
+    grid: tuple
+    ink: tuple
+
+
+def _rgb(hexv: str) -> tuple:
+    return tuple(int(hexv[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def inks(face: str = "dark") -> Inks:
+    """The chart colours of a designed face, from the mail kit's palette
+    for it, so the picture matches the card around it. Any other face
+    reads as dark."""
+    p = mailkit.palette(face)
+    return Inks(bg=_rgb(p.card), blue=_rgb(p.blue), amber=_rgb(p.amber),
+                red=_rgb(p.red), mut=_rgb(p.mut), grid=_rgb(p.line),
+                ink=_rgb(p.ink))
+
+
+# the dark face's colours by name
+BG, BLUE, AMBER, RED, MUT, GRID, INK = inks("dark")
+
+
+def _mix(c, a, bg):
     """`c` at opacity `a` over the card — solid colours survive every
     renderer, alpha does not."""
-    return tuple(round(ci * a + bi * (1 - a)) for ci, bi in zip(c, BG))
+    return tuple(round(ci * a + bi * (1 - a)) for ci, bi in zip(c, bg))
 
 
 def _short_money(v: float) -> str:
@@ -89,11 +119,13 @@ def render(points: list[tuple[str, float]],
            events: list[tuple[int, str]] | None = None,
            mark_x: int | None = None, mark_label: str = "",
            labels: tuple = ("autopay statement balance", "pay all cards now"),
-           ) -> bytes:
-    """PNG bytes of the cash chart; b"" when there is nothing to draw."""
+           face: str = "dark") -> bytes:
+    """PNG bytes of the cash chart in the colours of `face` (dark or
+    light); b"" when there is nothing to draw."""
     n = len(points)
     if not n:
         return b""
+    BG, BLUE, AMBER, RED, MUT, GRID, _INK = inks(face)
     s = SS
     sec = list(second or [])[:n]
     ys = [float(v) for _, v in points] + [float(v) for _, v in sec]
@@ -111,7 +143,7 @@ def render(points: list[tuple[str, float]],
     img = Image.new("RGB", (W * s, H * s), BG)
     d = ImageDraw.Draw(img)
     # zero-anchored area, 12% blue
-    d.polygon([(X(0), Y(0))] + pts + [(X(n - 1), Y(0))], fill=_mix(BLUE, 0.12))
+    d.polygon([(X(0), Y(0))] + pts + [(X(n - 1), Y(0))], fill=_mix(BLUE, 0.12, BG))
     f9, f10, f11 = _font(9), _font(10), _font(11)
     # min / mid / max / 0 gridlines, labelled on the left — $0 first, and a
     # tick that would print on top of one already drawn is skipped (a
@@ -131,7 +163,7 @@ def render(points: list[tuple[str, float]],
             continue
         x = X(i)
         _dashed(d, [(x, PAD_T * s), (x, (PAD_T + ih) * s)], 3 * s, 3 * s,
-                _mix(MUT, 0.75), s)
+                _mix(MUT, 0.75, BG), s)
         _vtext(img, x - 3 * s, (PAD_T + ih - 4) * s, lab, f9, MUT)
     d.line(pts, fill=BLUE, width=round(2.5 * s), joint="curve")
     if sec:
@@ -152,7 +184,7 @@ def render(points: list[tuple[str, float]],
     # $0 — out of money
     y0 = Y(0)
     _dashed(d, [(PAD_L * s, y0), ((W - PAD_R) * s, y0)], 5 * s, 3 * s,
-            _mix(RED, 0.85), round(1.5 * s))
+            _mix(RED, 0.85, BG), round(1.5 * s))
     d.text(((W - PAD_R) * s, y0 - 4 * s), "$0 · out of money", font=f10,
            fill=RED, anchor="rs")
     # the critical date
@@ -184,7 +216,6 @@ PIE_W, PIE_H_MIN, PIE_R = 720, 220, 80
 PIE_COLOURS = [(79, 155, 214), (232, 131, 58), (58, 145, 136), (138, 95, 176),
                (79, 157, 91), (217, 164, 65), (198, 92, 78), (122, 138, 153),
                (106, 176, 214), (176, 137, 74)]
-INK = (219, 227, 234)
 
 
 def _title(label: str) -> str:
@@ -195,15 +226,19 @@ def _title(label: str) -> str:
     return display_label(str(label))
 
 
-def pie(slices: list[tuple[str, float, float]]) -> bytes:
+def pie(slices: list[tuple[str, float, float]], face: str = "dark") -> bytes:
     """`slices` = [(label, amount, share 0..1)], largest first, already
     reduced to what should be drawn (the caller folds the tail into one
     "Other"). A ring on the left with the total in its middle; a legend on
     the right, one line per slice — swatch, name, then "36% · $812" on
     the right edge — in the slice order. Same density and output path as
-    the cash chart. The image grows with the legend so nothing is cut."""
+    the cash chart. The image grows with the legend so nothing is cut.
+    The card, the text and the rules take the colours of `face`; the
+    slices keep the app's categorical palette, which it draws the same in
+    both themes."""
     if not slices:
         return b""
+    BG, _B, _A, _R, MUT, GRID, INK = inks(face)
     s = SS
     row_h = 24
     legend_h = row_h * len(slices) + 24

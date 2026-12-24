@@ -12,7 +12,10 @@
 # minutes (a compromised container could otherwise loop-reboot the host).
 # OIKONOME_REBOOT_UID overrides the container uid (default 10001, the
 # Dockerfile's app user; correct for rootful docker, where container uid ==
-# host uid).
+# host uid). The checker runs as root and asks the app's worker, through
+# root's container engine, whether it is busy: on a rootless install that
+# engine cannot see the stack, and every reboot is refused (said in the
+# journal) — the watcher is for rootful engines.
 set -eu
 ROOT=${1:?usage: install-host-reboot-watcher.sh <install-root>}
 ROOT=$(cd "$ROOT" && pwd)
@@ -80,13 +83,55 @@ busy() {
     fi
     return 1
 }
+# What the app itself is doing: a restore, a folder import, a bank link
+# being finished, a household's email half sent, the nightly run or a host
+# command. Its worker says so in Redis under ops:busy, refreshed while the
+# work lasts, and is the only one that knows. Asked from inside the worker
+# container through the app's own Redis address, so no password is read or
+# handled here. Anything but a clear "nothing" — no compose, a worker or
+# Redis that does not answer, an error — counts as busy.
+app_busy() {
+    if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+        set -- docker compose
+    elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
+        set -- podman compose
+    elif command -v podman-compose >/dev/null 2>&1; then
+        set -- podman-compose
+    else
+        echo "reboot refused: no compose to ask the app whether it is busy"
+        return 0
+    fi
+    # an image from before the app's Redis helper keeps the password in
+    # REDIS_URL itself
+    ask='import os, redis
+try:
+    from oikonome.envurls import redis_url
+    url = redis_url()
+except ImportError:
+    url = os.environ["REDIS_URL"]
+v = redis.from_url(url, socket_timeout=10).get("ops:busy")
+print(v.decode() if v else "")'
+    # bounded: the unit is a oneshot with no start limit, so a wedged
+    # engine must not hold it (and every later reboot request) for ever
+    if ! val=\$(cd "\$ROOT/docker" && timeout 60 "\$@" exec -T worker python -c "\$ask" \\
+            2>/dev/null); then
+        echo "reboot refused: the app cannot say whether it is busy"
+        return 0
+    fi
+    val=\$(printf '%s' "\$val" | tr -d '\\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*\$//')
+    [ -z "\$val" ] && return 1
+    echo "reboot refused: the app is busy (\$(printf '%s' "\$val" | head -n 1 | tr -c 'A-Za-z0-9 _.-' '?' | cut -c1-40))"
+    return 0
+}
 busy && exit 0
 mkdir -p "\$ROOT/ops-state"; : > "\$stamp"
 wall "Oikonome operator requested a reboot (60s grace)"
 # grace period: signed-in users are watching a countdown the console set
 sleep 60
-# an operation that started during the grace is asked about once more
-if busy; then
+# an operation that started during the grace is asked about once more —
+# the app's own work included: the worker checked it when it asked for
+# this reboot, and a restore, import or bank link may have started since
+if busy || app_busy; then
     rm -f "\$stamp"
     wall "Oikonome reboot cancelled: an operation started on this instance"
     exit 0
@@ -129,3 +174,4 @@ systemctl enable --now "$SVC.path"
 . "$(dirname "$0")/watcher-marker.sh"
 watcher_mark "$ROOT" reboot "$TAG"
 echo "reboot watcher installed for $ROOT (unit $SVC, drop-box uid $UID_C, 0700)"
+echo "note: it needs a rootful engine. Under rootless Podman it never reboots this host."

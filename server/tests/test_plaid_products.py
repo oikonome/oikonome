@@ -167,6 +167,31 @@ class PlaidProductTests(unittest.TestCase):
         self.assertEqual(row["product_issues"]["liabilities"]["cause"],
                          "consent")
 
+    def test_a_product_nobody_asks_for_is_never_called_missing(self):
+        """With the extra products off, the grant session asks for nothing
+        and no sync pulls, so a reason stored before the switch would sit
+        beside a button that can never clear it."""
+        import os
+        from unittest import mock
+
+        from oikonome.web.pages import _connections
+        consent = {"error_code": "ADDITIONAL_CONSENT_REQUIRED",
+                   "error_type": "INVALID_INPUT",
+                   "error_message": "consent required"}
+        plaid.sync_liabilities(self.conn, "it-p", transport=_transport(
+            fail={"/liabilities/get": consent}))
+
+        def served():
+            return next(r for r in _connections(self.conn)
+                        if r["id"] == "it-p")["product_issues"]
+        key = "OIKONOME_PLAID_PRODUCTS_EXTRA"
+        with mock.patch.dict(os.environ, {key: "none"}):
+            self.assertIsNone(served())
+        with mock.patch.dict(os.environ, {key: "investments"}):
+            self.assertIsNone(served())
+        with mock.patch.dict(os.environ, {key: "liabilities"}):
+            self.assertEqual(served()["liabilities"]["cause"], "consent")
+
     def test_a_granted_consent_heals_the_notice(self):
         consent = {"error_code": "ADDITIONAL_CONSENT_REQUIRED",
                    "error_type": "INVALID_INPUT",

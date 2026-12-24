@@ -123,6 +123,45 @@ class SlashedTransactionIdTests(unittest.TestCase):
             with self.subTest(door=f"{method} {prefix}…/{tail}"):
                 self._reached(getattr(c, method)(_url(prefix, SLASHED, tail), **kw))
 
+    def test_every_account_and_connection_door_takes_a_slashed_id(self):
+        """A bridge's account id and a pushed source's label can carry a
+        slash too, and so does the connection filed under them."""
+        from oikonome.web import permissions
+        sid = "coinbase-Joint/Kids"
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            conn.execute("INSERT INTO items (id, aggregator, "
+                         "institution_name, status) VALUES "
+                         "(%s, 'coinbase', 'Coinbase', 'ok')", (sid,))
+            conn.execute("INSERT INTO accounts (id, item_id, name, type) "
+                         "VALUES (%s, %s, 'Kids', 'investment')", (sid, sid))
+        finally:
+            conn.close()
+        for prefix, tail, body in (
+                ("/api/accounts/", "hidden", {"hidden": True}),
+                ("/api/accounts/", "hidden", {"hidden": False}),
+                ("/api/accounts/", "owner", {"owner": None}),
+                ("/api/accounts/", "person", {"person_id": None}),
+                ("/api/accounts/", "entity", {"entity_id": None}),
+                ("/api/connections/", "reconnect", {}),
+                ("/api/connections/", "disconnect", {}),
+                ("/api/accounts/", "remove", {"mode": "purge"})):
+            with self.subTest(door=f"{prefix}…/{tail}"):
+                self._reached(self.client.post(_url(prefix, sid, tail),
+                                               json=body))
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM accounts WHERE id=%s", (sid,)).fetchone())
+        finally:
+            conn.close()
+        # the gates that name these doors by pattern see the same ids
+        self.assertTrue(permissions.owner_only(f"/api/accounts/{sid}/remove"))
+        self.assertTrue(permissions.credential_door(
+            f"/api/connections/{sid}/reconnect"))
+        self.assertTrue(permissions.read_only_exit(
+            "POST", f"/api/connections/{sid}/disconnect"))
+
     def test_the_receipts_door_lists_the_slashed_rows_receipts(self):
         r = self.client.get(_url("/api/transactions/", SLASHED, "receipts"))
         self.assertEqual(r.status_code, 200, r.text)

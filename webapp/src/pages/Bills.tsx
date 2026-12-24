@@ -6,16 +6,18 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, Fragment, useContext, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { api, errText, mmdd, money as money$, toast, type Bill, type BillsData, type CalendarData, type Settings, catLabel, proposalSuperseded } from "../api/client";
+import { api, billHintShown, errText, mmdd, money as money$, toast, type Bill, type BillsData, type CalendarData, type Settings, catLabel, proposalSuperseded } from "../api/client";
 import { patchList, patchQuery, removeFromList, SETTINGS_SAVES, saveSettings } from "../api/cache";
 import { canEdit, isOwner } from "../role";
 import { FailedLine, StaleLine } from "../components/Loaded";
-import { approveAllWords, EMPTY_LINES, householdDay, parseMoneyDraft,
+import { approveAllLeftWords, bulkApprovable, envelopeCategoryBody,
+         envelopeCategoryChoices, envelopeCategoryIsFood,
+         ENVELOPE_FOOD_WARNING, EMPTY_LINES, householdDay, parseMoneyDraft,
          scanAlreadyRunning, SCAN_RUNNING_RETRY_MS } from "../moneymath";
 import EmptyState from "../components/EmptyState";
 import { ADD_CADENCES, CUSTOM_UNITS, cadenceChoices, customCadence, customMax }
   from "../cadence";
-import { TWICE_A_MONTH, cadenceFields, cadencePick, onSeveralDays, withSeveralDays }
+import { TWICE_A_MONTH, cadencePick, changedTerms, fitDaysFor, onSeveralDays, withSeveralDays }
   from "../monthdays";
 import Note from "../components/Note";
 import BillPerson, { saveBillRules, useBillPerson } from "../components/BillPerson";
@@ -48,7 +50,7 @@ const GROUPS: [string, string][] = [
   ["WEEKLY:1", "Weekly"], ["DAILY:14", "Every 14 days"],
   ["WEEKLY:2", "Every 2 weeks"], [TWICE_A_MONTH, "Twice a month"],
   ["MONTHLY:1", "Monthly"],
-  ["ENVELOPE:1", "Monthly envelope"], ["ENVELOPE:12", "Annual envelope"],
+  ["ENVELOPE:1", "Monthly envelope"], ["ENVELOPE:12", "Yearly envelope"],
   ["WEEKLY:8", "Every 8 weeks"],
   ["MONTHLY:2", "Every 2 months"], ["MONTHLY:3", "Every 3 months"],
   ["MONTHLY:6", "Every 6 months"], ["YEARLY:1", "Yearly"],
@@ -282,7 +284,7 @@ export default function Bills({ autoDetect = false }:
   const approveAll = useMutation({
     mutationFn: api.billsApproveAll,
     onSuccess: (r) => {
-      toast(approveAllWords(r)
+      toast(approveAllLeftWords(r)
         // an approve that cleared a pin says so, per bill
         + (r.notes?.length
           ? ` — ${r.notes.map((n) => `${n.payee}: ${n.note}`).join("; ")}` : ""));
@@ -420,9 +422,13 @@ export default function Bills({ autoDetect = false }:
   // goes (or returns) from the cached list in the same frame, and only the
   // list — which also carries the "need attention" count — is refetched
   const hint = useMutation({
+    // a dismissal sends the finding the row on screen shows, so the one
+    // kept is the one the person dismissed
     mutationFn: ({ payee, action, target }: {
       payee: string; action: "dismiss" | "restore"; target: "fit" | "health" }) =>
-      api.billsHint(payee, action, target),
+      api.billsHint(payee, action, target, action === "dismiss"
+        ? billHintShown(bills.find((b) => b.payee === payee), target)
+        : undefined),
     onSuccess: (r, v) => {
       // the server reports dismissed:true even when the bill's health is
       // one it keeps no dismissal for (it stores nothing, and the refetch
@@ -500,7 +506,7 @@ export default function Bills({ autoDetect = false }:
     if (r.income) continue;
     const g = r.cadence_value
       ? groupOf(cadencePick(r.cadence_value, r.by_month_day))
-      : r.cadenceLabel === "annual envelope" ? "Annual envelope"
+      : r.cadenceLabel === "annual envelope" ? "Yearly envelope"
       : r.cadenceLabel === "envelope" ? "Monthly envelope"
       : GROUPS.find(([, name]) => name.toLowerCase() === r.cadenceLabel)?.[1]
         ?? r.cadenceLabel.charAt(0).toUpperCase() + r.cadenceLabel.slice(1);
@@ -682,13 +688,17 @@ export default function Bills({ autoDetect = false }:
             {/* one click for the common case — the finder's first pass over
                 a fresh history is usually right; the per-row buttons stay
                 for the exceptions */}
-            {mayEdit && proposals.length > 1 && (
+            {/* the count leaves out everyday-shopping offers: the server
+                leaves them out of the approve too, to be decided one by
+                one (bulkApprovable) */}
+            {mayEdit && proposals.length > 1
+              && bulkApprovable(proposals).length > 0 && (
               <button className="pri" style={{ alignSelf: "center" }}
                       disabled={approveAll.isPending || act.isPending}
                       onClick={() => approveAll.mutate(
                         proposals.map((p) => p.id))}>
                 {approveAll.isPending ? "approving…"
-                  : `Approve all ${proposals.length}`}
+                  : `Approve all ${bulkApprovable(proposals).length}`}
               </button>
             )}
           </div>
@@ -723,6 +733,11 @@ export default function Bills({ autoDetect = false }:
                         merchant too (a rename, a merge): join it to the bill */}
                     {p.kind === "merchant" && p.bill_payee ? (
                       <span className="mut"> — add to bill “{p.bill_payee}”</span>) : null}
+                    {/* the server's words for a store the household
+                        shops at; "Approve all" leaves it for the person */}
+                    {p.everyday_text && (
+                      <div className="sub" style={{ color: "var(--amber)" }}>
+                        {p.everyday_text}</div>)}
                   </td>
                   <td className="num c-amt">{money(p.amount)}</td>
                   <td className="mut c-cad">
@@ -769,7 +784,7 @@ export default function Bills({ autoDetect = false }:
       {groupsOf(ordered, true).length > 0 && (
         <div className="card">
           <h2>Envelopes <span className="sub" style={{ fontWeight: 400 }}>
-            — pooled caps; overflow counts as variable spending</span></h2>
+            — A cap for costs that vary. Spending inside it counts with bills; past it counts as everyday spending.</span></h2>
           <BillTable groups={groupsOf(ordered, true)} isEnv
                      edit={edit} mayEdit={mayEdit} {...rowHandlers} />
         </div>
@@ -840,7 +855,7 @@ export default function Bills({ autoDetect = false }:
 // Envelope cadences render with a different column set, so they are split
 // out to their own card rather than sharing the bills table.
 const isEnvGroup = (name: string) =>
-  name === "Monthly envelope" || name === "Annual envelope";
+  name === "Monthly envelope" || name === "Yearly envelope";
 const groupsOf = (ordered: [string, Row[]][], env: boolean) =>
   ordered.filter(([name]) => isEnvGroup(name) === env);
 
@@ -1201,6 +1216,16 @@ function BillRows({ b, isEnv, cols, editing, mayEdit, onEdit,
 // schedules + budgets any interval (budget._occurrences_in_month honors it).
 /** The payee an add was refused over because an archived bill holds the
  *  name, or null for any other failure. */
+/** The categories an envelope's pool may count: the household's own and
+ *  the standard spending ones. Money moved (transfers, income, loan
+ *  payments) is never a pool's spending. */
+function envelopeCats(c: { categories?: string[]; plaid_spend?: string[];
+                           plaid_flow?: string[] } | undefined): string[] {
+  const flow = new Set(c?.plaid_flow ?? []);
+  return [...new Set([...(c?.categories ?? []), ...(c?.plaid_spend ?? [])])]
+    .filter((x) => !flow.has(x));
+}
+
 function archivedClash(e: unknown): string | null {
   const m = /^409:\s*([\s\S]*)$/.exec(e instanceof Error ? e.message : "");
   try {
@@ -1294,16 +1319,20 @@ function AddBillForm({ onCancel, onSaved }:
         {isEnv && (
           <label className="mut"
                  title="spend in this category counts toward the pool even when the merchant doesn't match — for pools fed by many merchants (a vet, a groomer, a pet store)">
-            category <input type="text" list="add-bill-categories"
-                   value={category} placeholder="none" style={{ width: "9rem" }}
-                   onChange={(e) => setCategory(e.target.value)} />
-            <datalist id="add-bill-categories">
-              {(cats.data?.categories ?? []).map((c) => (
-                <option key={c} value={c} label={catLabel(c)} />
-              ))}
-            </datalist>
+            category{" "}
+            {/* a list, storing the category's own key: the value the
+                pool matches spending by */}
+            <select value={category} style={{ maxWidth: "12rem" }}
+                    onChange={(e) => setCategory(e.target.value)}>
+              {envelopeCategoryChoices(envelopeCats(cats.data), "", catLabel)
+                .map((c) => (
+                  <option key={c.value} value={c.value}>{c.label}</option>))}
+            </select>
           </label>
         )}
+        {isEnv && envelopeCategoryIsFood(category) && (
+          <span className="sub" style={{ color: "var(--amber)" }}>
+            {ENVELOPE_FOOD_WARNING}</span>)}
         <label className="mut"><input type="checkbox" checked={income}
                onChange={(e) => setIncome(e.target.checked)} /> income</label>
         {!income && (
@@ -1337,12 +1366,17 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
   onToggle: () => void;
   onArchive: () => void; onPurge: () => void;
 }) {
+  // the bill as it was when the form opened. The row behind the form
+  // refetches while it is open, so what the person changed is told by
+  // comparing with this, never with `d`: a value another edit moved
+  // meanwhile is not one they typed
+  const [was] = useState(d);
   const [payee, setPayee] = useState(d.payee);
   const [amount, setAmount] = useState(prefill.pamt || d.amount.toFixed(2));
   // the days the picker's several-days option stands for: a ledger-fit
   // prefill speaks for itself, else the bill's own rule
   const days = prefill.pcad
-    ? prefill.pdays.split(",").map(Number).filter(Number.isInteger)
+    ? prefill.pdays.split(",").map(Number).filter((n) => Number.isInteger(n) && n !== 0)
     : d.by_month_day;
   const [cadence, setCadence] = useState(
     cadencePick(prefill.pcad || d.cadence_value, days));
@@ -1360,7 +1394,7 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
   const [txnCat, setTxnCat] = useState(d.txn_category ?? "");
   // the fees that ride with this payment — edited as rows of
   // (words on the charge, amount, days either side of the main charge)
-  const feeRows = (d.companions ?? []).map((c) => ({ tokens: c.tokens,
+  const feeRows = (was.companions ?? []).map((c) => ({ tokens: c.tokens,
     amount: String(c.amount), window_days: String(c.window_days) }));
   const [fees, setFees] = useState(feeRows);
   const feesDirty = JSON.stringify(fees) !== JSON.stringify(feeRows);
@@ -1370,7 +1404,7 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
   const [merchants, setMerchants] = useState<string[]>(d.merchants ?? []);
   const [newMerchant, setNewMerchant] = useState("");
   const merchantsDirty =
-    JSON.stringify(merchants) !== JSON.stringify(d.merchants ?? []);
+    JSON.stringify(merchants) !== JSON.stringify(was.merchants ?? []);
   const known = useQuery({ queryKey: ["merchants"], queryFn: api.merchants });
   const addMerchant = () => {
     const v = newMerchant.trim();
@@ -1421,13 +1455,22 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
   const plan = billSavePlan(billChanged, bp.counted);
   const [err, setErr] = useState<string | null>(null);
   const saveBill = () => api.billsSave({
-      payee, amount, income: d.income,
+      payee, income: d.income,
       ...(loanDirty ? { loan_account_id: loanNow,
                         ...(loanNow ? { loan_part: partNow } : {}) } : {}),
-      ...cadenceFields(cadence, d.by_month_day, days, nextDue),
+      ...changedTerms(
+        { amount: was.amount.toFixed(2),
+          cadence: cadencePick(was.cadence_value, was.by_month_day),
+          days: was.by_month_day,
+          cap: was.cap === null ? "" : String(was.cap),
+          pinned: was.show_today },
+        { amount, cadence, cap, pinned,
+          days: prefill.pcad ? fitDaysFor(days, prefill.pdue, nextDue,
+              { cadence: was.cadence_value, due: seededDue })
+            : days },
+        nextDue),
       ...(nextDue && nextDue !== seededDue ? { next_due: nextDue } : {}),
-      orig_payee: d.payee, ...(cadence !== "ENVELOPE:1" ? { cap } : {}),
-      ...(d.income ? {} : { show_today: pinned }),
+      orig_payee: d.payee,
       // only sent when edited, so a save from elsewhere keeps the fees
       ...(feesDirty ? { companions: fees
           .filter((f) => f.tokens.trim() && f.amount.trim())
@@ -1436,10 +1479,11 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
           .map((f) => ({ tokens: f.tokens.trim(), amount: parseMoneyDraft(f.amount) ?? NaN,
                          window_days: Number(f.window_days || 3) })) } : {}),
       // category + its pool flag only travel on envelope saves, so an
-      // occurrence edit can never strip detection's category from the row
-      ...(isEnv ? { match_category: matchCat && !!category.trim(),
-                    category: category.trim() || null } : {}),
-      ...(txnCat !== (d.txn_category ?? "") ? { txn_category: txnCat } : {}),
+      // occurrence edit can never strip detection's category from the
+      // row — and only when one of them was changed, so saving something
+      // else never re-sends the stored value (envelopeCategoryBody)
+      ...(isEnv ? envelopeCategoryBody(was, { category, matchCat }) : {}),
+      ...(txnCat !== (was.txn_category ?? "") ? { txn_category: txnCat } : {}),
       // only sent when edited, so a save from elsewhere keeps the identity
       ...(merchantsDirty ? { merchants } : {}),
     });
@@ -1506,8 +1550,10 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
           {isEnv && (
             <>
               <label className="mut">category{" "}
-                <input type="text" list="bill-categories" value={category}
-                       placeholder="none" style={{ width: "9rem" }}
+                {/* a list, storing the category's own key; a value typed
+                    in an earlier version stays as its own choice
+                    ("Custom: …") so opening the bill never loses it */}
+                <select value={category} style={{ maxWidth: "12rem" }}
                        onChange={(e) => {
                          const v = e.target.value;
                          setCategory(v);
@@ -1517,13 +1563,17 @@ function EditRow({ d, cadences, cols, prefill, togglePending, pendingDelete,
                          // retyping the original restores its saved state
                          setMatchCat(v.trim() === (d.category ?? "").trim()
                            ? d.match_category : false);
-                       }} />
+                       }}>
+                  {envelopeCategoryChoices(envelopeCats(cats.data),
+                                           d.category, catLabel)
+                    .map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}</option>))}
+                </select>
               </label>
-              <datalist id="bill-categories">
-                {(cats.data?.categories ?? []).map((c) => (
-                  <option key={c} value={c} label={catLabel(c)} />
-                ))}
-              </datalist>
+              {envelopeCategoryIsFood(category) && (
+                <span className="sub" style={{ color: "var(--amber)" }}>
+                  {ENVELOPE_FOOD_WARNING}</span>)}
               <label className="mut"
                      title="spend in this category counts toward the pool even when the merchant doesn't match — for pools fed by many merchants (a vet, a groomer, a pet store)">
                 <input type="checkbox" checked={matchCat && !!category.trim()}

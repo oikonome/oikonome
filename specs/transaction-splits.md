@@ -37,8 +37,9 @@ Decisions:
    settling, a reconnect twin retired, a re-numbered charge re-anchored —
    the parts move with it (`splits.move_split`). All or nothing, never
    onto a row that has parts of its own; a copy of the destination's
-   split is dropped, a differing one stays on the retired row and is
-   counted by the re-anchor sweep. A move onto a different amount is
+   split is dropped (the people named on its parts first go onto the
+   destination's own, where nobody is named there), a differing one stays
+   on the retired row and is counted by the re-anchor sweep. A move onto a different amount is
    then dropped by the stale sweep, judged against the row that counts.
 3. **Readers by category join; readers by row do not.** There is no
    per-row flag every reader must remember; a per-row flag is one reader

@@ -65,7 +65,8 @@ notifications end with its sign-in. Every owner rotation and recovery
 also cancels the owner's unspent reset links and pending invitations, and
 removes every member who joined through the owner's invitations in the
 last seven days (`OIKONOME_RECOVERY_MEMBER_WINDOW_DAYS`, `0` turns it
-off), since a stolen session could have invited a login of its own; the
+off; counted back from the first request when a recovery waited out its
+cooling-off), since a stolen session could have invited a login of its own; the
 owner is shown who was removed. Where the household saved its own Plaid
 or MX keys, the same changes hold new bank links on them — a new link, a
 bank re-auth and the MX widget are refused until the owner confirms the
@@ -134,7 +135,8 @@ What each credential change takes away is fixed per change, in one place,
 and does not vary by which screen made it. **Regenerating recovery codes**
 is the routine top-up: it signs out the person's other sessions and
 devices, ends their browser notifications elsewhere and cancels their
-unspent reset links and pending recoveries — nothing else, so script
+unspent reset links, pending recoveries and any sign-in email change still
+waiting to be confirmed — nothing else, so script
 tokens, webhooks, invitations, members and the household's settings are
 untouched. **A second factor turned on or off**, a first passkey, and
 removing a passkey while another factor stays (which issues a new sheet)
@@ -159,8 +161,10 @@ and the account moves only when the button on the page it opens is
 pressed. The address the account left is then told, with the new one
 partly masked, and — when that old address was confirmed — given a
 single-use link, good for 72 hours, that puts the account back on it,
-signs out every device, revokes script tokens, pauses webhooks and mails
-a password reset there; it is that reset, not the link, that strips
+signs out every device, revokes script tokens, pauses webhooks, cancels
+the owner's pending invitations, removes the members who joined through
+them since the change was asked for, and mails a password reset there; it
+is that reset, not the link, that strips
 whatever a stranger enrolled. Pending resets for the old address die
 with the move, and for seven days after the account is put back a
 factor-clearing reset cannot be requested, since whoever moved it may
@@ -222,7 +226,10 @@ file-imported transaction, and in a file row's free-text cells (memo,
 note, payee, description, details and the like, and any cells past the
 header row). A card number counts however its groups are joined — a
 space, dash, dot or slash, and also a tab, a line break or a no-break
-space, as spreadsheets and statements write them. Upgrading applies the same cuts to rows
+space, as spreadsheets and statements write them. A bank's own name for an
+account is cut the same way, what MX sends is kept only in the fields the
+app uses, and a stored W-2 keeps no Social Security number or EIN among its
+boxes. Upgrading applies the same cuts to rows
 stored earlier, and a restore applies them to older archives. An AI
 endpoint URL keeps its host and path in the export, with any password or
 key inside it masked.
@@ -231,19 +238,25 @@ Request bodies are bounded before they are read, not after. Anything that
 is not an upload is capped at **1 MB**; the routes that genuinely take a
 file get the upload budget, and those additionally carry a per-address
 rate window, a per-address and process-wide cap on how many bodies may be
-arriving at once, and a stall timeout — a client that stops sending loses
-its slot and gets a `408` rather than holding a door shut. That last one
-matters on a public instance: without it a handful of deliberately slow
-connections from one host could refuse every upload on the box. These are
+arriving at once, and two time limits: a client that sends nothing for 20
+seconds, or is still sending after five minutes (thirty for an export being
+restored, while it keeps moving), loses its slot and gets a `408` rather
+than holding a door shut. Without them a handful of deliberately slow
+connections from one host could refuse every upload on the box. An upload
+from a caller who is not signed in, or whose token is unknown or revoked, is
+refused before its body is read. These are
 fixed limits, not `.env` settings. What an accepted upload may *expand*
 to is bounded too: a PDF is measured before it is read or rendered — at
 most about 1.5 MB of drawing content and 40 megapixels of embedded images
 per page, 500 pages, about 2 MB of extracted text — with every decoder
 capped, so a small compressed file cannot inflate into a large one inside
 the server; a plain-text tax upload carries the same text ceiling, and
-an image is refused for decoding past 40 megapixels. File imports bound
+an image is decoded in a process of its own with a memory limit, and
+refused past 40 megapixels (100 for a JPEG a model reads, which is decoded at a
+reduced scale). File imports bound
 their own shape before reading it: an OFX/QFX file is capped at 10 MB, a
-CSV at 200 columns (40 for the budgeting-app registers), and every data
+CSV at 200 columns and 2 million cells (40 columns for the budgeting-app
+registers), and every data
 row is read through a bounded reader (128 KB per line), so one enormous
 row cannot balloon the shared process.
 

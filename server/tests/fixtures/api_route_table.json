@@ -980,7 +980,7 @@
    ],
    "name": "set_account_owner_api",
    "operation_id": null,
-   "path": "/api/accounts/{account_id}/owner",
+   "path": "/api/accounts/{account_id:path}/owner",
    "response_class": "JSONResponse",
    "response_model": "None",
    "responses": "{}",
@@ -1766,6 +1766,104 @@
    "summary": null,
    "tags": [],
    "unique_id": "set_txn_note_api_transactions__txn_id__note_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "set_payee_answer"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "<class 'dict'>",
+        "default": "PydanticUndefined",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": true
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "txn_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "txn_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "set_payee_answer"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "set_payee_answer",
+   "operation_id": null,
+   "path": "/api/transactions/{txn_id:path}/payee-answer",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "set_payee_answer_api_transactions__txn_id__payee_answer_post"
   },
   {
    "dependant": {
@@ -3060,7 +3158,7 @@
       "body": [],
       "call": {
        "closure": [
-        5,
+        20,
         "connections_bundle",
         3600
        ],
@@ -3154,7 +3252,7 @@
     {
      "call": {
       "closure": [
-       5,
+       20,
        "connections_bundle",
        3600
       ],
@@ -3230,7 +3328,7 @@
       "body": [],
       "call": {
        "closure": [
-        5,
+        20,
         "connections_bundle",
         3600
        ],
@@ -3296,7 +3394,7 @@
     {
      "call": {
       "closure": [
-       5,
+       20,
        "connections_bundle",
        3600
       ],
@@ -4643,7 +4741,7 @@
    ],
    "name": "connection_disconnect",
    "operation_id": null,
-   "path": "/api/connections/{item_id}/disconnect",
+   "path": "/api/connections/{item_id:path}/disconnect",
    "response_class": "JSONResponse",
    "response_model": "None",
    "responses": "{}",
@@ -4713,7 +4811,7 @@
    ],
    "name": "connection_reconnect",
    "operation_id": null,
-   "path": "/api/connections/{item_id}/reconnect",
+   "path": "/api/connections/{item_id:path}/reconnect",
    "response_class": "JSONResponse",
    "response_model": "None",
    "responses": "{}",
@@ -4722,6 +4820,104 @@
    "summary": null,
    "tags": [],
    "unique_id": "connection_reconnect_api_connections__item_id__reconnect_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "connection_add_back"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [
+       {
+        "alias": "body",
+        "annotation": "dict | None",
+        "default": "None",
+        "kind": "Body",
+        "metadata": [],
+        "name": "body",
+        "required": false
+       }
+      ],
+      "call": {
+       "module": "oikonome.web.fields",
+       "qualname": "json_fields_or_empty"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "body",
+      "path": [],
+      "query": [],
+      "request": null,
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [
+     {
+      "alias": "item_id",
+      "annotation": "<class 'str'>",
+      "default": "PydanticUndefined",
+      "kind": "Path",
+      "metadata": [],
+      "name": "item_id",
+      "required": true
+     }
+    ],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "connection_add_back"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "connection_add_back",
+   "operation_id": null,
+   "path": "/api/connections/{item_id:path}/add-back",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "connection_add_back_api_connections__item_id__add_back_post"
   },
   {
    "dependant": {
@@ -4811,7 +5007,7 @@
    ],
    "name": "account_set_hidden",
    "operation_id": null,
-   "path": "/api/accounts/{account_id}/hidden",
+   "path": "/api/accounts/{account_id:path}/hidden",
    "response_class": "JSONResponse",
    "response_model": "None",
    "responses": "{}",
@@ -4909,7 +5105,7 @@
    ],
    "name": "accounts_remove_api",
    "operation_id": null,
-   "path": "/api/accounts/{account_id}/remove",
+   "path": "/api/accounts/{account_id:path}/remove",
    "response_class": "JSONResponse",
    "response_model": "None",
    "responses": "{}",
@@ -5842,6 +6038,102 @@
    "summary": null,
    "tags": [],
    "unique_id": "budget_snapshots_backfill_api_budget_snapshots_backfill_post"
+  },
+  {
+   "dependant": {
+    "background": null,
+    "body": [],
+    "call": {
+     "module": "oikonome.web.api",
+     "qualname": "budget_starting_accept"
+    },
+    "cookie": [],
+    "dependencies": [
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "closure": [
+        30,
+        "budget_accept",
+        60
+       ],
+       "module": "oikonome.web.security",
+       "qualname": "limit.<locals>.dep"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": null,
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     },
+     {
+      "background": null,
+      "body": [],
+      "call": {
+       "module": "oikonome.web.session_user",
+       "qualname": "current_user"
+      },
+      "cookie": [],
+      "dependencies": [],
+      "header": [],
+      "name": "user",
+      "path": [],
+      "query": [],
+      "request": "request",
+      "response": null,
+      "scope": "None",
+      "use_cache": true
+     }
+    ],
+    "header": [],
+    "name": null,
+    "path": [],
+    "query": [],
+    "request": null,
+    "response": null,
+    "scope": "'function'",
+    "use_cache": true
+   },
+   "deprecated": null,
+   "endpoint": {
+    "module": "oikonome.web.api",
+    "qualname": "budget_starting_accept"
+   },
+   "include_in_schema": true,
+   "is_async": false,
+   "methods": [
+    "POST"
+   ],
+   "name": "budget_starting_accept",
+   "operation_id": null,
+   "path": "/api/budget/starting/accept",
+   "response_class": "JSONResponse",
+   "response_model": "None",
+   "responses": "{}",
+   "route_dependencies": [
+    {
+     "call": {
+      "closure": [
+       30,
+       "budget_accept",
+       60
+      ],
+      "module": "oikonome.web.security",
+      "qualname": "limit.<locals>.dep"
+     },
+     "use_cache": true
+    }
+   ],
+   "status_code": null,
+   "summary": null,
+   "tags": [],
+   "unique_id": "budget_starting_accept_api_budget_starting_accept_post"
   },
   {
    "dependant": {
@@ -10460,6 +10752,15 @@
       "metadata": [],
       "name": "kind",
       "required": false
+     },
+     {
+      "alias": "send_id",
+      "annotation": "str | None",
+      "default": "None",
+      "kind": "Form",
+      "metadata": [],
+      "name": "send_id",
+      "required": false
      }
     ],
     "call": {
@@ -10576,6 +10877,15 @@
       "metadata": [],
       "name": "file",
       "required": true
+     },
+     {
+      "alias": "send_id",
+      "annotation": "str | None",
+      "default": "None",
+      "kind": "Form",
+      "metadata": [],
+      "name": "send_id",
+      "required": false
      }
     ],
     "call": {
@@ -19041,7 +19351,7 @@
    ],
    "name": "account_assign_entity",
    "operation_id": null,
-   "path": "/api/accounts/{account_id}/entity",
+   "path": "/api/accounts/{account_id:path}/entity",
    "response_class": "JSONResponse",
    "response_model": "None",
    "responses": "{}",
@@ -21344,7 +21654,7 @@
    ],
    "name": "account_person_set",
    "operation_id": null,
-   "path": "/api/accounts/{account_id}/person",
+   "path": "/api/accounts/{account_id:path}/person",
    "response_class": "JSONResponse",
    "response_model": "None",
    "responses": "{}",
@@ -22283,7 +22593,9 @@
  ],
  "middleware": [
   "AutoBanMiddleware",
+  "TrailingNewlineMiddleware",
   "BodySizeLimitMiddleware",
+  "SignedOutUploadMiddleware",
   "RequestTimingMiddleware",
   "SecurityHeadersMiddleware",
   "OriginCheckMiddleware",

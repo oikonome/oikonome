@@ -7,14 +7,16 @@ mixed into your personal ledger.
 Find it on the **Business** page. The **Business** tab in the main
 navigation, just above Accounts, appears only once a business exists — most households never
 run one. The first entity is created through the **Business wizard**
-(Settings → wizards, or the **Set up a business** card that the
+(Settings → App & display → Setup wizards, or the **Set up a business** card that the
 `/business` page shows while it is empty); it walks you through naming
 the entity, assigning its accounts and the start-up costs step — costs
 dated before the start date count as start-up costs, and any
 transactions you flagged as business can be imported there — and
 the tab appears as soon as it saves. Until accounts are assigned the
 page keeps a **Continue guided setup** link to finish; it picks up the
-same business rather than starting a second one.
+same business rather than starting a second one. An account that already
+belongs to another business is not offered there: unassign it on that
+business's **Settings** tab first.
 
 The page has its own row of tabs: **Overview** (the handful of numbers
 an owner actually checks), **Review** (the Schedule C queue), **Books**
@@ -130,8 +132,9 @@ entry and record it again. If a transfer you answered **Same** about
 later leaves your books while your entry stays — its account's data
 deleted, an import undone — what happens depends on the transfer. One
 that was on the ledger when it left was money that moved: your entry is
-an ordinary entry again and goes on counting, and when a matching
-transfer comes back you are asked again. One the bank had already
+an ordinary entry again and goes on counting, and it waits for that
+transfer: when a matching transfer comes back you are asked again, but
+it is never taken for a repeat of another transfer you already recorded. One the bank had already
 withdrawn was money that, as far as the books can tell, never moved:
 your entry is kept on the list, greyed, with a line that begins *Not
 counted: its transfer is no longer on the ledger.* It stays out of every
@@ -142,7 +145,12 @@ matches it.* It counts once you answer **Yes, same money**; **No, other
 money** records the transfer and leaves the entry greyed. If the money
 did move some other way, delete the entry and record it again. After an
 upgrade, entries an earlier version removed along with their transfer
-may reappear the same way, greyed and not counted. A transfer between two of the
+may reappear the same way, greyed and not counted. When the bank
+withdraws a transfer that an entry was already recorded on (with the
+button, or by answering **Yes, same money**), that entry stops counting
+too, and the capital figure says so: *1 record's transfer was withdrawn
+by the bank — delete it, or record the money again when it arrives.* No
+question is asked about it; only you can settle it. A transfer between two of the
 business's own accounts, and paying the business card, are neither
 income nor expense either. A
 business cost you paid personally can be **capitalized** (recorded as a
@@ -202,6 +210,24 @@ on its row in the Books list, and a row that already has a line keeps
 the picker there: choose another line to change it, or **clear line**
 to take it off (an operating row returns to the review queue).
 
+**Loan payments.** Only the interest of a loan payment is a business cost;
+the rest pays the debt down. Your bank does not say how a payment splits,
+so a loan payment in the Books list has a small **Interest** box: type the
+interest from the lender's statement (0 when the payment was all
+principal) and save. The row then reads, for example, "$210.00 interest,
+$1,040.00 principal", and the P&L, the tax estimate and your capital account
+count the interest alone, on the line **Interest** unless you chose
+another. Clear the box to take it back. Until you enter it the whole
+payment counts, the row says **includes principal**, and every figure it
+is in says how much of it is loan payments. A payment that comes back
+reverses what was counted for it. Banks sometimes file a returned payment
+as something else, such as a bank fee: it then comes off your costs in
+full, principal included, and the P&L says so. If it is the loan payment
+coming back, change its category to **Loan Payments** on the
+Transactions page. For a mortgage, enter the part you can
+deduct. A lease your bank calls a loan is a cost in full: give it the line
+**Rent or lease** and nothing is flagged.
+
 The **P&L** shows revenue versus categorized expenses, the equity
 summary, and a CSV export your CPA can consume. Its operating lines are
 Schedule C lines only: an operating cost with no line yet is summed under
@@ -211,7 +237,8 @@ ledger CSV every row's Schedule C column says what the row is — its line,
 cost (never its line as well, so it cannot be deducted twice), or words
 such as *Owner contribution* or *Transfer between business accounts*. A refund from a vendor
 reduces that vendor's expense rather than counting as revenue, and the
-CSVs carry the net amounts. A charge a client or the household paid back
+CSVs carry the net amounts; their last column, **Counted as cost**, is
+what the P&L adds up (for a loan payment, its interest). A charge a client or the household paid back
 through a reimbursement link counts only for what was not repaid.
 Income and self-employment tax paid out of a business account (and a
 refund of it) is the **owner's**, not a business expense, so it stays
@@ -312,7 +339,8 @@ is known for — kept lean:
   next to your capital account (not double-entry books). Under it, a few
   sentences say why the two differ: the part of capital that is costs
   paid personally, owner money moved in or out not yet recorded as a
-  contribution or draw, and what the books cannot see (balances from
+  contribution or draw, loan principal paid when the loan itself is not
+  linked to the business, and what the books cannot see (balances from
   before the ledger begins, money moved outside the linked accounts).
   `balance-sheet.csv` carries the same sentences.
 - **1099 contractors** — mark who's a contractor; anyone you paid at least

@@ -4,7 +4,7 @@
 `/metrics` — the month verdict, dollars left today, balances per account,
 bills due, alerts and connection freshness as gauges. Replace
 `money.example.lan` and `oik_…` (an integration token from Settings →
-Integrations). The metric catalogue is in
+Advanced → Integration tokens). The metric catalogue is in
 [docs/integrations.md](../../docs/integrations.md).
 
 A few queries worth a Grafana panel:

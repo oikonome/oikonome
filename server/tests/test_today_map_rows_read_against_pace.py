@@ -21,9 +21,9 @@ PETS = [{"name": "Pets", "parent": "other", "monthly": 100,
 
 
 def _signed(text: str) -> int:
-    if text == "on pace":
+    if text == "on plan":
         return 0
-    m = re.fullmatch(r"\$([\d,]+) (over|under) pace", text)
+    m = re.fullmatch(r"\$([\d,]+) (over|under) plan so far", text)
     assert m, text
     n = int(m.group(1).replace(",", ""))
     return n if m.group(2) == "over" else -n
@@ -58,7 +58,7 @@ class PaceRowsTests(unittest.TestCase):
     def test_a_row_past_its_budget_reads_against_the_pace(self):
         other = next(r for r in self.rows if r["label"] == "Everything else")
         self.assertGreater(other["actual"], other["budget"])
-        self.assertTrue(other["status"]["text"].endswith(" over pace"),
+        self.assertTrue(other["status"]["text"].endswith(" over plan so far"),
                         other["status"])
         self.assertNotIn("over by", other["status"]["text"])
         for r in self.judged():
@@ -80,8 +80,9 @@ class PaceRowsTests(unittest.TestCase):
         self.assertEqual(self.st["verdict"], "OVER BUDGET")
         day = todayview.build_context(self.st)["day"]
         n = _signed(self.total["status"]["text"])
-        self.assertEqual(day["pace_line"],
-                         f"${n:,} more than planned by today")
+        # the same words as the total's own status
+        self.assertEqual(day["pace_line"], f"${n:,} over plan so far")
+        self.assertEqual(day["pace_line"], self.total["status"]["text"])
 
     def test_bills_keep_their_own_words_and_every_surface_prints_these(self):
         sent = todayview.sent_plan_rows(self.rows)

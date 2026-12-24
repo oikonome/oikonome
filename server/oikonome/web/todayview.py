@@ -4,7 +4,8 @@ import os
 `templates/today_body.html` IS both the Today page and the daily email's
 HTML body — edit the template once, both surfaces change.
 `render_email()` renders the template standalone and
-`_inline()` bakes the identical dark-theme styles into style= attributes,
+`_inline()` bakes the web stylesheet, in the colours of the mail's face (dark
+or light, one palette each: notify/mailkit.py), into style= attributes,
 because mail clients honor no <style> block, no <script>, and no CSS vars.
 The interactive SVG chart is the one deliberate divergence.
 
@@ -16,7 +17,6 @@ import calendar
 import datetime as dt
 import html as _htmlmod
 import math
-import pathlib
 import re
 from html.parser import HTMLParser
 from pathlib import Path
@@ -131,12 +131,12 @@ NO_PAYCHECK_NOTE = {
 # spending to $0/day" is a verdict on the setup, not on the household's
 # money; the useful sentence is the step that is missing.
 PAYCHECK_ASK = {
-    "none": "Add your paycheck under Bills & Income to see what's safe "
+    "none": "Add your paycheck under Bills & Income to see what's left "
             "to spend.",
-    "budgeted": "Add your paycheck under Bills & Income to see what's safe "
+    "budgeted": "Add your paycheck under Bills & Income to see what's left "
                 "to spend.",
     "off": "Your income is switched off under Bills & Income — switch it "
-           "on to see what's safe to spend.",
+           "on to see what's left to spend.",
 }
 
 
@@ -184,14 +184,15 @@ def _asset_ver() -> str:
 
 _env.globals.update(asset_ver=_asset_ver)
 
-# money-map palette: the dim shades are the SPA's opacity blends
-# (green .22 / amber .45 over the card #1a212b) baked to solid hex —
-# email clients can't do opacity on table cells. The SPA's striped
-# past-the-budget segment flattens to its darker stripe color here (no
-# CSS gradients in mail clients).
-_MAP_GREEN_DIM = "#294239"
-_MAP_AMBER_DIM = "#77632a"
-_MAP_RED_DEEP = "#8f382f"
+# money-map palette: the dim shades are the SPA's opacity blends (green
+# .22 / amber .45 over the card) as solid colours — email clients can't do
+# opacity on table cells. The SPA's striped past-the-budget segment
+# flattens to its darker stripe color here (no CSS gradients in mail
+# clients). Named as variables: the mail's face decides the colour when
+# the styles are inlined (`_vars`).
+_MAP_GREEN_DIM = "var(--map-left)"
+_MAP_AMBER_DIM = "var(--map-unbudgeted)"
+_MAP_RED_DEEP = "var(--map-over)"
 
 
 def _pace(st: dict) -> dict:
@@ -248,20 +249,47 @@ def _savings_row(st: dict) -> list[dict]:
              "caption": caption}]
 
 
+def _to_the_cent(figure: float) -> float:
+    """A row figure as a reply sends it. sent_plan_rows and plan_total
+    both read this one rounding, so the total is added up from the very
+    figures printed on the rows."""
+    return round(figure, 2)
+
+
+def _judged_rows(rows: list[dict]) -> list[dict]:
+    """The rows the "Variable spending" bar adds up."""
+    return [r for r in rows if r["judged"]
+            and r.get("actual_label") != "—"]
+
+
+def _judged_sums(rows: list[dict]) -> dict:
+    """The judged rows' figures added up before any rounding: what the
+    Variable spending row is JUDGED on, so its words and its distance
+    from the pace are the verdict's own (specs/today-figures.md, "The
+    money map reads against the pace"), not a sum of rounded parts."""
+    judged = _judged_rows(rows)
+    return {k: round(sum(r[k] for r in judged), 2)
+            for k in ("actual", "expected", "budget")}
+
+
 def plan_total(rows: list[dict], basis: str = "budget") -> dict:
     """The "Variable spending" bar over the plan's judged rows: each
-    figure is the sum of its rows, so the bar and the rows under it can
-    never disagree. `basis` is row_status's."""
-    judged = [r for r in rows if r["judged"]
-              and r.get("actual_label") != "—"]
-    out = {"label": "Variable spending", "judged": True,
-           "actual": round(sum(r["actual"] for r in judged), 2),
-           "expected": round(sum(r["expected"] for r in judged), 2),
-           "budget": round(sum(r["budget"] for r in judged), 2)}
+    figure is the sum of its rows AS SENT (to the cent, sent_plan_rows),
+    so the bar and the rows under it can never disagree. Rounding the sum
+    of the unrounded rows instead printed a total a cent away from its
+    rows whenever their fractions of a cent added up past a half — a
+    month paced from mid-month, a year's paced months. The status is
+    judged on the unrounded sums (_judged_sums), as the verdict is.
+    `basis` is row_status's."""
+    judged = _judged_rows(rows)
+    out = {"label": "Variable spending", "judged": True}
+    for k in ("actual", "expected", "budget"):
+        out[k] = round(sum(_to_the_cent(r[k]) for r in judged), 2)
     # a one-number plan's rows are judged absolutely, and so is their sum
     # (the mark is the judging's alone: the row is sent as it always was)
     absolute = bool(judged) and all(r.get("absolute") for r in judged)
-    out["status"] = row_status(dict(out, absolute=absolute), basis)
+    out["status"] = row_status(
+        dict(out, **_judged_sums(rows), absolute=absolute), basis)
     return out
 
 
@@ -278,10 +306,12 @@ def today_map(st: dict) -> tuple[list[dict], dict]:
     from . import bills_breakdown
     rows = _plan_rows(st)
     total = plan_total(rows, "pace")
-    judged = [r for r in rows if r["judged"]
-              and r.get("actual_label") != "—"]
+    judged = _judged_rows(rows)
+    # the whole dollars are the verdict's variance in whole dollars: the
+    # unrounded sums, never the total's printed cents
+    exact = _judged_sums(rows)
     shown = shown_dollars([r["actual"] - r["expected"] for r in judged],
-                          total["actual"] - total["expected"])
+                          exact["actual"] - exact["expected"])
     by_id = {id(r): d for r, d in zip(judged, shown)}
     bd = st.get("bills_breakdown")
     for r in rows:
@@ -345,7 +375,7 @@ def bills_weight(st: dict) -> str | None:
     """Beside the plan line's bills, which are the EVENED monthly average,
     not this month's: when THIS month's schedule sits well away from that
     average, the words say the figure is evened out and give this month's
-    own bills — "evened out; this month lighter: $940" — in the words the
+    own bills — "monthly average; this month lighter: $940" — in the words the
     page, the app and both emails print. Read without them, the average
     beside "bills" was taken for this month's bills. No difference is
     printed: it would be a third figure to reconcile with the two. None
@@ -358,9 +388,9 @@ def bills_weight(st: dict) -> str | None:
     weight = st["scheduled_month"] - st["avg_bills"]
     this_month = charts._money(st["scheduled_month"])
     if weight > BILLS_WEIGHT_MIN:
-        return f"evened out; this month heavier: {this_month}"
+        return f"monthly average; this month heavier: {this_month}"
     if weight < -BILLS_WEIGHT_MIN:
-        return f"evened out; this month lighter: {this_month}"
+        return f"monthly average; this month lighter: {this_month}"
     return None
 
 
@@ -369,7 +399,8 @@ def map_rows(food: dict, other: dict, fixed: dict, *, ledger,
              savings: list[dict] = (), excess: float | None = None,
              excess_gone: bool = False,
              variable: dict | None = None,
-             beside_categories: bool = False) -> list[dict]:
+             beside_categories: bool = False,
+             sweep_goal: dict | None = None) -> list[dict]:
     """A money map's rows in the wizard's order — categories (Food first,
     then carve-outs), Everything else, Bills, Savings, Excess — from one
     bucket set: Today's month, a Month lens's month or a Year lens's
@@ -423,14 +454,14 @@ def map_rows(food: dict, other: dict, fixed: dict, *, ledger,
                      "expected": c["expected"],
                      "budget": budget(c["month_budget"]),
                      "judged": True, "to": ledger(c["name"]),
-                     "bucket": c["name"]})
+                     "bucket": c["name"], "custom": True})
     okids = other.get("children") or []
     for c in okids:
         rows.append({"label": c["name"], "actual": c["actual"],
                      "expected": c["expected"],
                      "budget": budget(c["month_budget"]),
                      "judged": True, "to": ledger(c["name"]),
-                     "bucket": c["name"]})
+                     "bucket": c["name"], "custom": True})
     row = {"label": "Everything else", "judged": True, "to": ledger("other"),
            "bucket": "other",
            "actual": other["display_actual"] if okids else other["actual"],
@@ -454,12 +485,13 @@ def map_rows(food: dict, other: dict, fixed: dict, *, ledger,
                      "absolute": True,
                      "caption": "the months budgeted by one number"})
     return rows + _unjudged_rows(fixed, ledger, pending, savings, excess,
-                                 excess_gone)
+                                 excess_gone, sweep_goal)
 
 
 def _unjudged_rows(fixed: dict, ledger, pending: float,
                    savings: list[dict], excess: float | None,
-                   excess_gone: bool) -> list[dict]:
+                   excess_gone: bool,
+                   sweep_goal: dict | None = None) -> list[dict]:
     """A money map's rows that are planned but never judged: Bills,
     Savings and the plan's Excess, under either plan's judged rows."""
     rows = []
@@ -488,36 +520,137 @@ def _unjudged_rows(fixed: dict, ledger, pending: float,
         rows.append({"label": "Excess cash", "judged": False, "actual": 0,
                      "actual_label": "—", "expected": excess,
                      "budget": excess,
-                     "caption": excess_words(excess, excess_gone)})
+                     "caption": excess_words(excess, excess_gone,
+                                             sweep_goal)})
     return rows
 
 
-def excess_words(excess: float, used_up: bool) -> str:
-    """The plan's excess in words, for the Excess cash row and the Budget
-    summary: a plan figure, said as one, and — once the month's overrun
-    of its variable budget is at least the whole excess — that none of
-    it is left this month. A smaller overrun leaves the words as they
+# What a person reads on a row, beside the `label` a reader may switch on
+# (specs/plain-words.md, "Rows keep their labels"): the plan's unassigned
+# money is "Spare"; the one number's row is "Everyday spending".
+SPARE_TITLE = "Spare"
+ONE_NUMBER_TITLE = "Everyday spending"
+_ROW_KEYS = {"Bills": "row:bills", "Envelopes": "row:envelopes",
+             "Excess cash": "row:spare"}
+bucket_key = budget.bucket_key
+
+
+def row_key(row: dict) -> str | None:
+    """The stable key of a plan row: its bucket's (bucket_key), or for a
+    row with no bucket `row:bills`, `row:envelopes`, `row:savings`,
+    `row:spare`. None for a row that is none of these (a total)."""
+    bucket = row.get("bucket")
+    if bucket == "envelopes":
+        return "row:envelopes"
+    if bucket:
+        return bucket_key(bucket, custom=bool(row.get("custom")))
+    label = row.get("label") or ""
+    if label in _ROW_KEYS:
+        return _ROW_KEYS[label]
+    if label.startswith("Savings"):
+        return "row:savings"
+    return None
+
+
+def row_title(row: dict) -> str:
+    """What a person reads for a plan row. The `label` stays what it is:
+    installed clients and the integrations summary switch on it."""
+    label = row.get("label") or ""
+    if label == "Excess cash":
+        return SPARE_TITLE
+    if label == ONE_NUMBER_LABEL and row.get("bucket") == "variable":
+        return ONE_NUMBER_TITLE
+    return label
+
+
+def tile_words(label: str, *, custom: bool = False,
+               one_number: bool = False) -> dict:
+    """`key` and `title` for a Today tile or a why entry, which are named
+    by their label: Food, Everything else (the one number's pool under
+    that name in a one-number month), or a budget of the household's."""
+    if one_number and label == ONE_NUMBER_LABEL:
+        return {"key": bucket_key("variable"), "title": ONE_NUMBER_TITLE}
+    if not custom and label in BUCKET_LABEL_KEYS:
+        return {"key": bucket_key(BUCKET_LABEL_KEYS[label]), "title": label}
+    return {"key": bucket_key(label, custom=True), "title": label}
+
+
+BUCKET_LABEL_KEYS = {v: k for k, v in budget.BUCKET_LABELS.items()}
+
+
+def excess_words(excess: float, used_up: bool,
+                 sweep_goal: dict | None = None) -> str:
+    """The plan's spare money in words, for the Spare row: a plan figure,
+    said as one — what the plan leaves unassigned each month, and where
+    it goes: it stays in checking, or the goals that take what is spare
+    at month end take it (`sweep_goal`, sweep_target's: the goal's name,
+    None for several, and `cap`, the most they take a month). A sweep
+    takes no more than its plan, so a cap under the figure says only
+    that much goes and the rest stays in checking. Once the month's
+    overrun of its everyday budget is at least the whole figure, that it
+    is used up this month. A smaller overrun leaves the words as they
     are: the plan's figure, which they never claimed was this month's.
     `used_up` is excess_used_up's."""
-    return (f"{charts._money(excess)} planned excess"
-            " (the plan's, with bills evened out)"
-            + (" · none this month: spending past the month's budget has"
-               " used it up" if used_up else ""))
+    money = charts._money(excess)
+    if used_up:
+        return f"{money} spare · used up this month by overspending"
+    lead = f"{money} a month your plan doesn't assign — "
+    if sweep_goal:
+        where = sweep_goal.get("name") or "your sweep goals"
+        cap = float(sweep_goal.get("cap") or 0)
+        if cap >= excess - 0.5:
+            return f"{lead}it goes to {where} at month end"
+        return (f"{lead}up to {charts._money(cap)} goes to {where} at "
+                "month end, the rest stays in checking")
+    return f"{lead}it stays in checking"
+
+
+# Under "Left to spend today": what the number covers, in one sentence —
+# the page's and the phone's own (LEFT_TODAY_COVERS in each client).
+LEFT_TODAY_COVERS = ("What you can still spend today on everyday things "
+                     "like food, gas and shopping. Bills and savings are "
+                     "already set aside.")
+
+
+def tight_month_text(scale: dict | None) -> str | None:
+    """The sentence for a month whose budgets were shrunk because its
+    income, after the bills scheduled in it, cannot cover them: what the
+    income covers, of the budgets as set. None when nothing was shrunk.
+    One sentence for the page, the phone and both mails."""
+    if not scale:
+        return None
+    money = charts._money
+    return (f"Tight month: after bills, income covers "
+            f"{money(scale['available'])} of your "
+            f"{money(scale['static_total'])} budgets.")
 
 
 def plan_excess_words(st: dict) -> dict | None:
-    """The words and tone after the Budget summary line's excess figure:
-    "planned excess", and "none this month" (muted, not green) once the
-    month's overrun has used the whole excess up (excess_used_up). None
-    when the line prints no excess."""
+    """The figure, the word and the tone that close the Budget summary
+    line: "$900 spare"; "$900 spare · used up this month" (muted, not
+    green) once the month's overrun has used all of it up
+    (excess_used_up); and for a plan that assigns more than comes in,
+    "$200 short" — never a negative amount of spare. `figure` is the
+    amount as printed, without a sign, and `word` what follows it.
+
+    `text` is for a reader from before `word`, which prints the plan
+    line's own SIGNED figure in front of it: so it never says "short"
+    after a minus sign ("-$200 short" reads as not short at all) and
+    keeps the words such a reader printed for a plan past its income.
+    None when the line prints no such figure."""
     legs = st.get("plan_legs") or {}
     ex = legs.get("excess")
     if ex is None:
         return None
+    shown = (st.get("plan_line") or {}).get("excess")
+    figure = charts._money(abs(shown if shown is not None else ex))
+    if ex < 0:
+        return {"text": "planned excess", "tone": "neg", "figure": figure,
+                "word": "short"}
     gone = excess_used_up(st)
-    return {"text": ("planned excess · none this month" if gone
-                     else "planned excess"),
-            "tone": "neg" if ex < 0 else "mut" if gone else "pos"}
+    word = "spare · used up this month" if gone else "spare"
+    return {"text": word, "tone": "mut" if gone else "pos",
+            "figure": figure, "word": word}
 
 
 def excess_used_up(st: dict) -> bool:
@@ -546,27 +679,59 @@ def _plan_rows(st: dict) -> list[dict]:
                     savings=_savings_row(st),
                     excess=st.get("plan_surplus"),
                     excess_gone=excess_used_up(st),
-                    variable=b.get("variable"))
+                    variable=b.get("variable"),
+                    sweep_goal=sweep_target(st.get("savings_goals"),
+                                            st.get("sweep_plan")))
 
 
-def sent_plan_rows(rows: list[dict]) -> list[dict]:
+def sweep_target(goals: list[dict] | None,
+                 sweep_plan: float | None) -> dict | None:
+    """Where the plan's spare money goes at month end, for the Spare
+    row's caption (excess_words): `name`, the sweep goal's — None when
+    several take it, so no one goal is credited with the whole — and
+    `cap`, the plan's sweep total, the most they take in a month. A
+    sweep goal with no monthly plan takes nothing and is not counted.
+    None when nothing is swept."""
+    if (sweep_plan or 0) <= 0.005:
+        return None
+    from ..engine import savings as _savings
+    names = [g["name"] for g in goals or []
+             if _savings.goal_mode(g) == "sweep" and g.get("name")
+             and float(g.get("monthly_plan") or 0) > 0.005]
+    if not names:
+        return None
+    return {"name": names[0] if len(names) == 1 else None,
+            "cap": round(float(sweep_plan), 2)}
+
+
+def sent_plan_rows(rows: list[dict],
+                   counts: dict | None = None) -> list[dict]:
     """The rows as a reply sends them: every figure to the cent, and the
     words beside it — the status a row already carries (today_map), else
     row_status over the figures as sent — the page, the phone and the
-    mail print these and compute nothing."""
+    mail print these and compute nothing.
+
+    `counts` (budget.budget_counts_words) adds `counts_words` to each
+    budget's row: which purchases it counts. Without it, and on every row
+    that is not a budget, the field is None."""
     out = []
     for r in rows:
         row = {"label": r["label"], "judged": bool(r["judged"]),
+               # what a person reads, and the row's stable key; `label`
+               # keeps its value for readers that switch on it
+               "title": row_title(r), "key": row_key(r),
                "to": r.get("to"),
-               "actual": round(r["actual"], 2),
-               "expected": round(r["expected"], 2),
-               "budget": round(r["budget"], 2),
+               "actual": _to_the_cent(r["actual"]),
+               "expected": _to_the_cent(r["expected"]),
+               "budget": _to_the_cent(r["budget"]),
                "pending": round(r.get("pending") or 0, 2),
                "caption": r.get("caption"),
                "actual_label": r.get("actual_label"),
                # the Bills row's parts (bills_breakdown) and the
                # Envelopes row's (envelope_breakdown), None elsewhere
-               "breakdown": r.get("breakdown")}
+               "breakdown": r.get("breakdown"),
+               "counts_words": ((counts or {}).get(r.get("bucket"))
+                                if r["judged"] else None)}
         row["status"] = (r["status"] if "status" in r
                          else row_status(row))
         out.append(row)
@@ -719,11 +884,11 @@ def _pace_status(row: dict, dollars: int | None = None) -> dict | None:
     d = whole_dollars(diff) if dollars is None else dollars
     money = charts._money
     if d > 0:
-        out["text"], out["tone"] = f"{money(d)} over pace", "neg"
+        out["text"], out["tone"] = f"{money(d)} over plan so far", "neg"
     elif d < 0:
-        out["text"], out["tone"] = f"{money(-d)} under pace", "pos"
+        out["text"], out["tone"] = f"{money(-d)} under plan so far", "pos"
     else:
-        out["text"], out["tone"] = "on pace", "pos"
+        out["text"], out["tone"] = "on plan", "pos"
     return out
 
 
@@ -733,7 +898,7 @@ def status_words(st: dict) -> tuple[str, str]:
     if st["kind"] == "over":
         return f"over by {money(st['amount'])}", "neg"
     if st["kind"] == "ahead":
-        return f"{money(st['amount'])} over pace so far", "neg"
+        return f"{money(st['amount'])} over plan so far", "neg"
     if st["kind"] == "left":
         return f"{money(st['amount'])} left", "pos"
     return ((f"{money(st['pending'])} awaiting · " if st["pending"] else "")
@@ -796,6 +961,7 @@ def _prep_row(r: dict, indent: bool) -> dict:
     if pace is not None:
         cells = _insert_pace(cells, pace)
     return dict(r, cells=cells, indent=indent, pace_pct=pace,
+                title=row_title(r), key=row_key(r),
                 delta=_row_delta(r),
                 unbudgeted=r["budget"] <= 0.005 and r["actual"] > 0.005)
 
@@ -1020,8 +1186,11 @@ def allowances(st: dict) -> tuple[dict, list, list]:
         tiles = [("Food", allow["food"]),
                  (ONE_NUMBER_LABEL, allow["other"])]
         allow["food"]["to"] = allow["other"]["to"] = _ledger(st, "variable")
+        allow["food"].update(tile_words("Food"))
+        allow["other"].update(tile_words(ONE_NUMBER_LABEL, one_number=True))
         for e in (st.get("why") or {}).get("entries") or []:
             e["to"] = _ledger(st, "variable")
+            e["title"] = ONE_NUMBER_TITLE
         return allow, allow_kids, tiles
     for k in ("food", "other"):
         b = st["buckets"][k]
@@ -1055,12 +1224,17 @@ def allowances(st: dict) -> tuple[dict, list, list]:
         entry["to"] = _ledger(st, "food" if label == "Food"
                               else "other" if label == "Everything else"
                               else label)
+        # the tile's stable key and what a person reads on it
+        entry.update(tile_words(label, custom=entry is not allow["food"]
+                                and entry is not allow["other"]))
     # the Why's per-bucket lines name the same buckets, so they open the
     # same doors (the web and the app link them from their own tile map)
     for e in (st.get("why") or {}).get("entries") or []:
         e["to"] = _ledger(st, "food" if e["name"] == "Food"
                           else "other" if e["name"] == "Everything else"
                           else e["name"])
+        # (its key is the engine's; what a person reads is its name)
+        e["title"] = e["name"]
     return allow, allow_kids, tiles
 
 
@@ -1174,7 +1348,7 @@ def _bill_cards(st: dict) -> list[dict]:
 
 MONTH_END_LABEL = "checking at month end"
 MONTH_END_NOTE = ("after this month's bills, paychecks, card payments "
-                  "and spending at your usual pace")
+                  "and spending as you usually do")
 
 
 def month_end_left(st: dict, fc: dict) -> dict | None:
@@ -1238,7 +1412,7 @@ def pace_sentence(fc: dict) -> str | None:
     factor = (fc.get("heavy_factor") or {}).get("factor")
     if out and factor:
         out += (f" A heavier month spends {money(basis['daily'] * factor)} a "
-                "day on everyday purchases.")
+                "day on everyday spending.")
     return out
 
 
@@ -1251,12 +1425,12 @@ def _pace_words(fc: dict, basis: dict) -> str:
             if env >= 0.5 else "")
     if basis.get("basis") == "plan":
         return (f"The forecast spends {money(basis['daily'])} a day on "
-                "everyday purchases — your plan's daily spending, until the "
+                "everyday spending — your plan's daily spending, until the "
                 f"ledger holds a week{plus}.")
     days = basis.get("days") or 0
     one_offs = fc.get("one_offs") or []
     words = (f"The forecast spends {money(basis['daily'])} a day on everyday "
-             f"purchases — your last {days} days")
+             f"spending — your last {days} days")
     if not one_offs:
         return words + plus + "."
     named = ", ".join(f"{o['payee']} {money(o['amount'])} "
@@ -1465,11 +1639,12 @@ def heavy_label(fc: dict) -> str:
     if heavy.get("basis") == "household":
         return ("heavier month — spending "
                 f"{round((heavy.get('factor') or 1.0) * 100) - 100}% above "
-                "the forecast's pace, as one 30-day stretch in five ran in "
+                "the forecast's daily spending, as one 30-day stretch in "
+                "five ran in "
                 "the last year")
     return (f"heavier month — "
             f"{round((heavy.get('factor') or 1.25) * 100) - 100}% above "
-            "your usual pace")
+            "what you usually spend")
 
 
 def cards_note(after: float, last_day: str, stays: float = 0.0) -> str | None:
@@ -1943,13 +2118,11 @@ def hero_face(st: dict) -> dict:
         # one number: the sentence is the block's own, on every surface
         pace_line = one["headline"]
     elif over_:
-        pace_line = (f"${whole_dollars(st['variance']):,} more than "
-                     "planned by today")
+        pace_line = f"${whole_dollars(st['variance']):,} over plan so far"
     elif under_:
-        pace_line = (f"${whole_dollars(-st['variance']):,} less than "
-                     "planned by today")
+        pace_line = f"${whole_dollars(-st['variance']):,} under plan so far"
     else:
-        pace_line = f"on pace · day {d_} of {st['days_in_month']}"
+        pace_line = f"on plan · day {d_} of {st['days_in_month']}"
     # the SIMPLE hero face (today_view setting): ONE number — what is
     # still spendable today across every variable bucket — and a chip per
     # bucket. Composed here, whole-dollar like every aggregate, so the
@@ -1984,12 +2157,17 @@ def hero_face(st: dict) -> dict:
     if one is not None:
         # no bucket is named and no chip is drawn: one pool, one figure
         simple_chips = []
+        # a month read as it closed (the block has no days left) has none
+        # to count: its figures are the month's end, whatever day is on
+        # view. These words are an older phone's; a newer reader prints
+        # the block's own sentences
+        tail = f" · {days_}" if one.get("days_left") is not None else ""
         if one["allowed"] is None:
-            month_words = f"spent this month · {days_}"
+            month_words = f"spent this month{tail}"
         elif rem_ < 0:
-            month_words = f"over this month's ${one['allowed']:,} · {days_}"
+            month_words = f"over this month's ${one['allowed']:,}{tail}"
         else:
-            month_words = f"of ${one['allowed']:,} left this month · {days_}"
+            month_words = f"of ${one['allowed']:,} left this month{tail}"
     # under a spent month the amount still to hand out today is a bucket
     # not yet over; the label says so rather than read as the month's
     left_label = ("Left to spend today, in budgets not yet over"
@@ -2010,10 +2188,234 @@ def hero_face(st: dict) -> dict:
             "one_number": one}
 
 
-def build_context(st: dict, *, email: bool = False) -> dict:
+# The verdict's words, by where they are shown (specs/plain-words.md).
+# `label` is what a person reads; `tone` is one of VERDICT_TONES.
+VERDICT_TONES = ("over", "under", "on", "neutral")
+_VERDICT_LABELS = {
+    "live": {"OVER BUDGET": "Over plan so far",
+             "UNDER BUDGET": "Under plan so far", "ON BUDGET": "On plan"},
+    "projected": {"OVER BUDGET": "Heading over budget",
+                  "UNDER BUDGET": "Heading under budget",
+                  "ON BUDGET": "On course"},
+    "finished": {"OVER BUDGET": "Over budget",
+                 "UNDER BUDGET": "Under budget", "ON BUDGET": "On budget"},
+}
+_ENUM_TONE = {"OVER BUDGET": "over", "UNDER BUDGET": "under",
+              "ON BUDGET": "on"}
+STARTING_BUDGET_LABEL = "Starting budget"
+MONTH_SPENT_LABEL = "Over budget"
+ONE_NUMBER_WITHIN_LABEL = "Within budget"
+
+
+def verdict_scope(view: dict) -> str:
+    """Which set of words a view takes, derived from the view itself in a
+    fixed order — one_number, finished, projected, live — so no caller
+    chooses: a month run on one number; a month whose status is final;
+    the Year page's current-month cell (the one real projection);
+    everything else, which is a month still under way."""
+    block = view.get("one_number")
+    if block is not None or view.get("budget_mode") == "one_number":
+        return "one_number"
+    if view.get("status") == "final":
+        return "finished"
+    if view.get("status") == "projected":
+        return "projected"
+    return "live"
+
+
+def _month_left(view: dict) -> float | None:
+    """What is left of the month's everyday budget, from whichever
+    figure the view already carries: a month status's paced remainder,
+    a Month reply's `remaining`, a Year cell's budget less its spend."""
+    for key in ("month_remaining_paced", "remaining"):
+        if view.get(key) is not None:
+            return float(view[key])
+    spent, of = view.get("variable_actual"), view.get("variable_budget")
+    if spent is not None and of is not None:
+        return float(of) - float(spent)
+    return None
+
+
+def verdict_words(view: dict, *, past_day: bool = False) -> dict | None:
+    """The words and the tone of a verdict: {"label", "tone"}, or None
+    where there is no verdict to word (no stored verdict; a one-number
+    month with no income to judge against). Decided here and nowhere
+    else: the page, the phone, the three emails and their subjects, the
+    push and the text message, the widget and the integrations summary
+    all print `label` and colour by `tone` (specs/plain-words.md).
+
+    `view` is a month status (report.gather / budget.month_status), a
+    Month reply (lenses.month_summary) or a Year cell. The scope is read
+    from it (verdict_scope). Built only from figures the view already
+    carries, so the words never disagree with the money printed beside
+    them:
+
+    - a month whose money is gone says "Over budget", tone over, in
+      every scope, whatever the stored verdict reads — its tolerance can
+      call a spent month on budget. Under way that is a remainder below
+      zero; a finished or projected month must be a whole dollar past;
+    - under way, a budget the app guessed and nobody has kept is named
+      for that ("Starting budget", tone neutral) and not judged — unless
+      the month's money is gone, which outranks it: "this month's $900
+      is spent" is never said in a calm colour;
+    - `past_day` is a day before today on view: it is told in the past,
+      so its plan words are not "so far"."""
+    enum = view.get("verdict")
+    if enum not in _ENUM_TONE:
+        return None
+    scope = verdict_scope(view)
+    left = _month_left(view)
+    if scope == "one_number":
+        block = view.get("one_number") or {}
+        state = block.get("state")
+        if state == "no_income":
+            return None
+        over = (state in ("over", "no_room") if state
+                else enum == "OVER BUDGET"
+                or (left is not None and round(left) <= -1))
+        return ({"label": MONTH_SPENT_LABEL, "tone": "over"} if over
+                else {"label": ONE_NUMBER_WITHIN_LABEL, "tone": "on"})
+    if scope == "live":
+        if left is not None and left < 0:
+            return {"label": MONTH_SPENT_LABEL, "tone": "over"}
+        if view.get("budget_origin") == "starting":
+            return {"label": STARTING_BUDGET_LABEL, "tone": "neutral"}
+    elif left is not None and round(left) <= -1:
+        return {"label": MONTH_SPENT_LABEL, "tone": "over"}
+    label = _VERDICT_LABELS[scope][enum]
+    if past_day:
+        label = label.removesuffix(" so far")
+    return {"label": label, "tone": _ENUM_TONE[enum]}
+
+
+def verdict_fields(view: dict, *, past_day: bool = False) -> dict:
+    """`verdict_label` and `verdict_tone` for a reply, both None where
+    there is no verdict to word. Sent beside the stored `verdict`, which
+    keeps its values. `past_day` as verdict_words takes it."""
+    words = verdict_words(view, past_day=past_day)
+    return {"verdict_label": words["label"] if words else None,
+            "verdict_tone": words["tone"] if words else None}
+
+
+def keeps_budget(view: dict) -> bool:
+    """Does a judged month count as on or under budget? The Year count
+    reads this, so it counts exactly the cells as they are worded."""
+    words = verdict_words(view)
+    return words is not None and words["tone"] != "over"
+
+
+def headline(st: dict, *, is_today: bool = True) -> dict | None:
+    """How the month is going, in ONE sentence: {"text", "tone"}, or None
+    when there is nothing to say. Decided here and nowhere else — the
+    page, the phone and the HTML mail print `text` and colour it by
+    `tone` (over | under | on); specs/today-layout.md.
+
+    The sentence leads with the verdict's words (verdict_words), and its
+    tone is theirs — except that `tone` here keeps to its three values:
+    a starting budget, whose words are neutral, sends `on` (the neutral
+    tone travels in `verdict_tone` alone, for readers that know it).
+
+    Built only from figures the reply already carries (the verdict, the
+    plan line's dollars, the month's remainder and its budget, the days
+    left), so the sentence can never disagree with the lines it replaces,
+    which are still sent for clients from before it.
+
+    `is_today` False is a past day: told in the past tense, dated once
+    (with its year: the day on view may be in any year), with no
+    days-to-go count, and about "the month" — the day on view need not be
+    in this one."""
+    from ..engine.reporting import whole_dollars
+    verdict = st.get("verdict")
+    enum_tone = _ENUM_TONE.get(verdict)
+    if enum_tone is None:
+        return None
+    words = verdict_words(st, past_day=not is_today)
+    one = st.get("one_number")
+    if one is not None:
+        # one number: the block's own sentence is the month's, in every
+        # state that has one; with no income its ask stays where it is
+        if words is None or not one.get("headline"):
+            return None
+        # the block's state outranks the day's verdict: "Over by $75" in
+        # the calm colour would contradict its own words
+        return {"text": one["headline"],
+                "tone": "over" if words["tone"] == "over" else enum_tone}
+    bud = st["variable_budget_paced"]
+    if bud <= 0 or words is None:
+        # no budget figures: "$0 of $0 left" is arithmetic, not news
+        return None
+    label = words["label"]
+    tone = "on" if words["tone"] == "neutral" else words["tone"]
+    rem = st["month_remaining_paced"]
+    budget_ = f"${whole_dollars(bud):,}"
+    day = st["today"]
+    on_ = fmt_date(day)
+    # the days left count the viewed day itself (as hero_face counts them)
+    n = max(1, st["days_in_month"] - day.day + 1)
+    tail = f", {n} days to go" if n >= 2 else ", last day of the month"
+    # branch on the RAW sign, as month_words and left_label do, then
+    # round for print: a remainder a few cents under zero is a spent month
+    if rem < 0:
+        more = whole_dollars(-rem)
+        # "$0 more" would be a figure that says nothing
+        if is_today:
+            text = (f"{label} — this month's {budget_} is spent"
+                    + (f" and ${more:,} more" if more else "") + f"{tail}.")
+        else:
+            text = (f"{label} — by {on_} the month's {budget_} was "
+                    "spent" + (f", and ${more:,} more" if more else "")
+                    + ".")
+        return {"text": text, "tone": tone}
+    if is_today:
+        left = (f"${whole_dollars(rem):,} of this month's {budget_} "
+                f"left{tail}.")
+    else:
+        left = f"${whole_dollars(rem):,} of the month's {budget_} was left."
+    by = "today" if is_today else on_
+    if enum_tone == "over":
+        lead = (f"{label} — ${whole_dollars(st['variance']):,} more "
+                f"than planned by {by}; ")
+    elif enum_tone == "under":
+        lead = (f"{label} — ${whole_dollars(-st['variance']):,} less "
+                f"than planned by {by}; ")
+    else:
+        # the on-plan band is wide, so never "right on plan"; a past
+        # day's sentence is still dated
+        lead = f"{label} — " if is_today else f"{label} by {on_}; "
+    return {"text": lead + left, "tone": tone}
+
+
+def recent_variable(st: dict) -> list[dict]:
+    """The recent window's rows (`yesterday_rows`) as the verdict counts
+    them as everyday spending: the food and other buckets' own rows. A
+    charge split between an envelope or a bill and everyday spending is
+    here with its everyday part only, and a purchase past an envelope's cap
+    with the part past it. The one list the page, both mail renders and the
+    mail's subject read. Newest first, then the larger amount, then the id:
+    the order the page's ledger query lists them in
+    (data.transactions_by_ids)."""
+    shown = {(r["txn_id"], r.get("split_line")): r
+             for r in st["yesterday_rows"]}
+    out = []
+    for bucket in ("food", "other"):
+        for r in st["buckets"][bucket]["rows"]:
+            row = shown.get((r["txn_id"] or r.get("overflow_of"),
+                             r.get("split_line")))
+            if row is not None:
+                out.append({**row, "amount": r["amount"]})
+    return sorted(out, key=lambda r: (-as_date(r["date"]).toordinal(),
+                                      -abs(r["amount"]), str(r["txn_id"])))
+
+
+def build_context(st: dict, *, email: bool = False,
+                  mail_face: str = "dark") -> dict:
     """Everything today_body.html needs beyond the gathered status dict —
     shared verbatim by the /today route and the email renderer so the two
-    surfaces cannot diverge."""
+    surfaces cannot diverge.
+
+    `mail_face` matters to a mail only: the chart image is drawn in that
+    face's colours (dark or light), and not at all for "plain", whose
+    reader gets the text mirror alone."""
     face = hero_face(st)
     days_left, pace_line = face["days_left"], face["pace_line"]
     allow, allow_kids = face["allow"], face["allow_kids"]
@@ -2042,14 +2444,6 @@ def build_context(st: dict, *, email: bool = False) -> dict:
     entries.sort(key=lambda x: -x[1])
     amazon_subs = sorted(([k.replace("Amazon - ", ""), v] for k, v in amazon.items()),
                          key=lambda x: -x[1])
-    # recent transactions split variable vs fixed
-    fixed_ids = {r["txn_id"] for r in st["buckets"]["fixed"]["rows"]}
-    # newest first, then the larger amount, then the id: the order the
-    # page's ledger query lists the same rows in (data.transactions_by_ids),
-    # so the email and the page list a day's rows alike
-    recent = sorted(st["yesterday_rows"],
-                    key=lambda r: (-as_date(r["date"]).toordinal(),
-                                   -abs(r["amount"]), str(r["txn_id"])))
     over_ = st["verdict"] == "OVER BUDGET"
     # the Why's chips: the top offenders ACROSS the over buckets, one
     # scannable row (the per-bucket sentences live behind an expander)
@@ -2085,7 +2479,7 @@ def build_context(st: dict, *, email: bool = False) -> dict:
             sweep_line = (f"sweep up to ${plan_:,.0f} — "
                           f"${avail_:,.0f} available so far this month")
 
-    recent_var = [r for r in recent if r["txn_id"] not in fixed_ids]
+    recent_var = recent_variable(st)
 
     day = {
         "days_left": days_left, "allow": allow, "allow_kids": allow_kids,
@@ -2095,6 +2489,13 @@ def build_context(st: dict, *, email: bool = False) -> dict:
         "simple": {"left_today": simple_left, "chips": simple_chips},
         "pace_line": pace_line, "sweep_line": sweep_line,
         "month_words": face["month_words"], "left_label": face["left_label"],
+        # the month in one sentence (a mail is always the live day's)
+        "headline": headline(st),
+        # the verdict's words and tone (verdict_words), None without one
+        **verdict_fields(st),
+        # a starting budget named for what it is (budget.starting_budget),
+        # or None: the line under the mail's headline
+        "starting_budget": st.get("starting_budget"),
         # the one-number block, or None by category: the mail's hero and
         # plan card print its sentences
         "one_number": face["one_number"],
@@ -2105,6 +2506,9 @@ def build_context(st: dict, *, email: bool = False) -> dict:
         # the plan line's last words, the Budget summary's: "planned
         # excess", "· none this month" once the overrun has used it up
         "plan_excess_words": plan_excess_words(st),
+        # a month whose budgets were shrunk says so in one sentence
+        "tight_month": tight_month_text(st.get("variable_scale")),
+        "left_covers": LEFT_TODAY_COVERS,
         "why_chips": why_chips if over_ else [],
         "headroom": headroom,
         "mtd": entries, "amazon_subs": amazon_subs, "amazon_total": sum(amazon.values()),
@@ -2112,7 +2516,6 @@ def build_context(st: dict, *, email: bool = False) -> dict:
         # the recent window's variable spending: the verdict's netted rows
         # summed once, the figure the page and both email renders print
         "recent_var_total": round(sum(r["amount"] for r in recent_var), 2),
-        "recent_fix": [r for r in recent if r["txn_id"] in fixed_ids],
         "summaries": st.get("amazon_summaries") or {},
     }
     fc = st.get("forecast")
@@ -2253,11 +2656,12 @@ def build_context(st: dict, *, email: bool = False) -> dict:
             # together, and the API's callers (the SPA, the widget, the
             # integrations summary) never show it.
             fc_email_chart = None
-            if email:
+            if email and mail_face != "plain":
                 from . import emailchart
                 png = emailchart.render(
                     series, second=second, events=ev, mark_x=mx,
-                    mark_label=mlab, labels=(usual["label"], second_label))
+                    mark_label=mlab, labels=(usual["label"], second_label),
+                    face=mail_face)
                 fc_email_chart = _data_uri(png) if png else None
             # the usual walk's rows (the email's timeline), and the rows an
             # installed client reads (forecast_rows): the due-date walk's,
@@ -2435,13 +2839,25 @@ def build_context(st: dict, *, email: bool = False) -> dict:
 
 
 # ---- email rendering ------------------------------------------------------
-# The dark palette, baked into inline styles for the mail render.
-_VARS = {
-    "--ink": "#dbe3ea", "--mut": "#8b98a3", "--line": "#2a323d",
-    "--bg": "#0f141a", "--card": "#1a212b", "--hover": "#232c38",
-    "--green": "#5cb56b", "--amber": "#f0b429", "--red": "#e0695d",
-    "--blue": "#4f9bd6",
-}
+def _vars(face: str) -> dict:
+    """The stylesheet's variables for one face of mail, from the mail
+    kit's palette for it — the one table every colour in mail comes from.
+    A face with no palette (plain text has no colours) reads as dark."""
+    from ..notify import mailkit
+    p = mailkit.palette(face)
+    return {
+        "--ink": p.ink, "--mut": p.mut, "--line": p.line,
+        "--bg": p.bg, "--card": p.card, "--hover": p.hover,
+        "--green": p.green, "--amber": p.amber, "--red": p.red,
+        "--blue": p.blue, "--note-ink": p.note_ink,
+        "--map-left": p.map_left, "--map-unbudgeted": p.map_unbudgeted,
+        "--map-over": p.map_over,
+    }
+
+
+# the dark face's variables, which the reports wore before there was a
+# second face
+_VARS = _vars("dark")
 # Element/class styles mirroring the web stylesheet (email clients get no
 # <style> block). Element style first, then classes in listed order, then
 # the tag's own style= LAST so explicit inline styles keep winning.
@@ -2461,48 +2877,60 @@ _ELEMENT_STYLES = {
     # row carrying the 1% widths.
     "table": ("width:100%;max-width:100%;border-collapse:collapse;"
               "font-size:14px;"),
-    "th": ("text-align:left;padding:5px 7px;border-bottom:1px solid #2a323d;"
-           "color:#8b98a3;font-weight:600;font-size:12px;text-transform:uppercase;"
+    "th": ("text-align:left;padding:5px 7px;"
+           "border-bottom:1px solid var(--line);"
+           "color:var(--mut);font-weight:600;font-size:12px;text-transform:uppercase;"
            "letter-spacing:.03em;"),
-    "td": ("text-align:left;padding:5px 7px;border-bottom:1px solid #2a323d;"
+    "td": ("text-align:left;padding:5px 7px;"
+           "border-bottom:1px solid var(--line);"
            "font-size:14px;word-break:break-word;"),
     "h2": "font-size:17px;margin:14px 0 8px;font-weight:700;",
     "p": "margin:6px 0;",
     "code": "font-family:ui-monospace,Menlo,monospace;font-size:12px;",
 }
+# Colours are the stylesheet's variables, resolved for the mail's face when
+# the styles are inlined. The pills' and the notice's tints are the web's:
+# the same wash in both themes, under that theme's ink.
 _CLASS_STYLES = {
     "grid": "",            # email is single-column: cards just stack
     "cols2": "", "cols3": "", "cols4": "",
-    "card": ("background:#1a212b;border:1px solid #2a323d;border-radius:10px;"
+    "card": ("background:var(--card);border:1px solid var(--line);"
+             "border-radius:10px;"
              "padding:16px;margin:0 0 14px;"),
     "kpi": "font-size:32px;font-weight:700;letter-spacing:-.02em;",
     "sm": "font-size:22px;",
-    "sub": "color:#8b98a3;font-size:13px;",
-    "mut": "color:#8b98a3;",
-    "ax": "color:#8b98a3;font-size:11px;",
+    "sub": "color:var(--mut);font-size:13px;",
+    "mut": "color:var(--mut);",
+    "ax": "color:var(--mut);font-size:11px;",
     "num": "text-align:right;",
-    "pos": "color:#5cb56b;", "neg": "color:#e0695d;",
+    "pos": "color:var(--green);", "neg": "color:var(--red);",
     # only ever on a .sub status line (the web scopes it .sub.warn)
-    "warn": "color:#f0b429;",
+    "warn": "color:var(--amber);",
     "pill": ("display:inline-block;padding:2px 9px;border-radius:999px;"
              "font-size:12px;font-weight:700;"),
-    "g": "background:rgba(92,181,107,.16);color:#5cb56b;",
-    "a": "background:rgba(240,180,41,.16);color:#f0b429;",
-    "r": "background:rgba(224,105,93,.16);color:#e0695d;",
-    "m": "background:rgba(139,152,163,.16);color:#8b98a3;",
+    "g": "background:rgba(92,181,107,.16);color:var(--green);",
+    "a": "background:rgba(240,180,41,.16);color:var(--amber);",
+    "r": "background:rgba(224,105,93,.16);color:var(--red);",
+    "m": "background:rgba(139,152,163,.16);color:var(--mut);",
     "note": ("background:rgba(240,180,41,.10);border:1px solid rgba(240,180,41,.28);"
-             "color:#e6c874;border-radius:8px;padding:8px 11px;font-size:13px;"),
+             "color:var(--note-ink);border-radius:8px;padding:8px 11px;"
+             "font-size:13px;"),
     "hide-m": "",          # .hide-m subtrees are dropped by the inliner
 }
 _VOID = {"br", "hr", "img", "input", "meta", "link", "col"}
 
 
-def _style(css: str) -> str:
-    """CSS-var → hex and rem → px (mail clients handle neither reliably)."""
-    for var, hexv in _VARS.items():
+def _resolve(css: str, variables: dict) -> str:
+    for var, hexv in variables.items():
         css = css.replace(f"var({var})", hexv)
     return re.sub(r"([\d.]+)rem",
                   lambda m: f"{round(float(m.group(1)) * 16)}px", css)
+
+
+def _style(css: str, face: str = "dark") -> str:
+    """CSS-var → the face's hex, and rem → px (mail clients handle
+    neither reliably)."""
+    return _resolve(css, _vars(face))
 
 
 class _Inliner(HTMLParser):
@@ -2523,8 +2951,9 @@ class _Inliner(HTMLParser):
       children, which every client understands.
     """
 
-    def __init__(self):
+    def __init__(self, face: str = "dark"):
         super().__init__(convert_charrefs=False)
+        self._vars = _vars(face)           # the face's colours, read once
         self.out: list[str] = []
         self._skip = 0                     # inside <script>/<style>/<svg>
         self._stack: list[str] = []        # open tags
@@ -2537,7 +2966,7 @@ class _Inliner(HTMLParser):
         style = _ELEMENT_STYLES.get(tag, "")
         for c in (ad.get("class") or "").split():
             style += _CLASS_STYLES.get(c, "")
-        style = _style(style + (ad.get("style") or "")) + extra
+        style = _resolve(style + (ad.get("style") or ""), self._vars) + extra
         # Gmail ignores flex `gap` — lift it off the container here; the
         # caller re-applies it as margins on the direct children
         self._last_gap = None
@@ -2637,8 +3066,10 @@ class _Inliner(HTMLParser):
         pass
 
 
-def _inline(body: str) -> str:
-    p = _Inliner()
+def _inline(body: str, face: str = "dark") -> str:
+    """`body` with the stylesheet baked into style attributes, in the
+    colours of `face`."""
+    p = _Inliner(face)
     p.feed(body)
     p.close()
     return "".join(p.out)
@@ -2649,54 +3080,14 @@ def _data_uri(png: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(png).decode()
 
 
-_MARK: bytes | None = None
-
-
-def _mark_png() -> bytes:
-    global _MARK
-    if _MARK is None:
-        _MARK = (pathlib.Path(__file__).parent / "static"
-                 / "logo-mark3.png").read_bytes()
-    return _MARK
-
-
-def _brand_header() -> str:
-    """Clickable brand header for the mail shell: the wordmark, linking to
-    this instance's app (login → Today when signed out).
-
-    The mark is static/logo-mark3.png — a straight 2x render of the
-    canonical webapp/public/icon.svg (re-render only from it, never by hand) —
-    carried inside the message; see the comment on `mark` below.
-
-    Base URL (the <a href> only) follows the same rule as the reset email:
-    OIKONOME_BASE_URL only, never a request-derived origin; without one the
-    link falls back to relative /app/, same as jobs/link_alert.py's CTA."""
-    # mailable_base(), not the raw env (see its docstring). Without a
-    # mailable base the header is simply not a link — the
-    # email mirrors the Today page, so it loses nothing by being terminal.
-    from .report import mailable_base
-    base = mailable_base()
-    # The mark travels INSIDE the message as an inline image part (data:
-    # URI here, turned into a cid: part by report.send). Proton and Gmail
-    # also list such a part among the attachments — every non-text part is
-    # listed whatever its disposition — and that is accepted in exchange
-    # for the mark and the cash chart. A remote src is never the
-    # alternative: a fetch on open is an open-tracking pixel, and it breaks
-    # for a LAN self-host behind the recipient's image proxy.
-    word = ('<span style="color:#4f9bd6;font-size:17px;font-weight:700;'
-            'letter-spacing:.3px;vertical-align:middle;">Oikonome</span>')
-    # alt="" — the wordmark beside it already says the name
-    mark = (f'<img src="{_data_uri(_mark_png())}" alt="" width="28" height="28" '
-            'style="vertical-align:middle;margin-right:9px;border:0;">')
-    if not base:
-        return (f'<div style="margin:0 0 14px;">{mark}{word}</div>')
-    return (f'<a href="{base}/app/" '
-            'style="text-decoration:none;display:inline-block;margin:0 0 14px;">'
-            f'{mark}{word}</a>')
+def _brand_header(face: str = "dark") -> str:
+    """The mail shell's brand header (see `mailkit.brand_header`)."""
+    from ..notify import mailkit
+    return mailkit.brand_header(face)
 
 
 def render_email(st: dict, *, summary: bool = False,
-                 ctx: dict | None = None) -> str:
+                 ctx: dict | None = None, face: str = "dark") -> str:
     """The daily email's full HTML: today_body.html (email mode) inlined and
     wrapped in the mail shell. summary=True renders only the verdict pane —
     the hero card with the tiles and pinned bills — for households that
@@ -2705,33 +3096,34 @@ def render_email(st: dict, *, summary: bool = False,
     `ctx` is a prebuilt build_context(st) — the plain-text mirror needs
     the same context, so the email sender builds it once and hands it to
     both renders instead of paying for the whole hero computation twice
-    per send."""
-    # the email face is the email_schedule.daily.summary choice, NOT the
-    # page's today_view toggle — a summary email is the
-    # verdict pane, a detail email the full report, whatever the page shows
+    per send. It carries the chart image, so it must have been built for
+    the same `face` (dark or light) this render is asked for."""
+    # which panes the mail shows is the email_schedule.daily.summary
+    # choice, NOT the page's today_view toggle — a summary email is the
+    # verdict pane, a detail email the full report, whatever the page
+    # shows. (The template calls that choice `face`; it is not the
+    # colours.)
     body = _env.get_template("today_body.html").render(
         email=True, summary=summary,
         face="summary" if summary else "detail",
-        **(ctx if ctx is not None else build_context(st, email=True)))
-    return mail_shell(f'Daily budget — {fmt_date(st["today"])}', body)
+        **(ctx if ctx is not None
+           else build_context(st, email=True, mail_face=face)))
+    return mail_shell(f'Daily budget — {fmt_date(st["today"])}', body, face)
 
 
-def mail_shell(heading: str, body: str) -> str:
+def mail_shell(heading: str, body: str, face: str = "dark") -> str:
     """The one mail shell: brand header, the heading, the body with the
-    dark stylesheet baked in. Every cadence email goes through here, so
-    the monthly reads as the daily's sibling, not a second design."""
-    return (
-        '<div style="background:#0f141a;padding:8px;">'
-        '<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;'
-        'max-width:680px;margin:0 auto;padding:16px;color:#dbe3ea;background:#0f141a;'
-        'border-radius:12px;font-size:15px;line-height:1.5;">'
-        f'{_brand_header()}'
-        f'<h2 style="font-size:18px;margin:0 0 12px;">{heading}</h2>'
-        f'{_inline(body)}</div></div>')
+    stylesheet baked in, all in the colours of `face` (dark or light).
+    Every cadence email goes through here, so the monthly reads as the
+    daily's sibling, not a second design. The wrapper itself is
+    `mailkit.shell`, the same one every other mail wears."""
+    from ..notify import mailkit
+    return mailkit.shell(heading, _inline(body, face), face)
 
 
-def render_mail(heading: str, template: str, **ctx) -> str:
+def render_mail(heading: str, template: str, face: str = "dark",
+                **ctx) -> str:
     """A cadence email from its own template, email mode, in the shared
     shell — the monthly and yearly bodies render this way."""
     body = _env.get_template(template).render(email=True, **ctx)
-    return mail_shell(heading, body)
+    return mail_shell(heading, body, face)

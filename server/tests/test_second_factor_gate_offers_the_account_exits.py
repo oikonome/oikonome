@@ -53,7 +53,8 @@ class WebAccountExitTests(unittest.TestCase):
 
     def test_the_cards_keep_the_settings_confirmations(self):
         self.assertIn('confirm !== "delete everything"', self.exits)
-        self.assertIn('confirm !== "delete my login"', self.exits)
+        self.assertIn('confirm.trim().toLowerCase() !== "leave household"',
+                      self.exits)
         self.assertIn("api.accountDelete()", self.exits)
         self.assertIn("api.accountLeave()", self.exits)
 

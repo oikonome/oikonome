@@ -114,6 +114,30 @@ class AiAndAssetSavesCompareAndSwap(unittest.TestCase):
         self.assertTrue(out["aa11"]["api_key_set"])
         self.assertEqual(self._stored()["llm_roles"].get("assistant"), "cc33")
 
+    def test_a_stale_card_never_deletes_an_endpoint_it_never_showed(self):
+        """A card open since before the custom endpoint was added sends a
+        list without its row. It is refused as stale, and the clients then
+        send the same list under the fresh versions: that says nothing
+        about the endpoint either, so it and its key stay."""
+        mine = {"id": "n1", "name": "New", "url": URL, "model": "m"}
+        for rows in ([], [mine]):
+            with self.subTest(rows=rows):
+                self.setUp()
+                stale = self._view()
+                r = self.client.post("/api/settings", json={
+                    "llm_url": "https://1.1.1.1/v1", "llm_model": "m",
+                    "llm_api_key": "sk-typed-elsewhere"})
+                self.assertEqual(r.status_code, 200, r.text)
+                body = {"llm_backends": rows, "llm_roles": {}}
+                r = self._save(body, stale)
+                self.assertEqual(r.status_code, 409, r.text)
+                self.assertEqual(r.json()["keys"], ["llm_backends"])
+                r = self._save(body, self._view())
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["llm_url"], "https://1.1.1.1/v1")
+                self.assertTrue(r.json()["llm_api_key_set"])
+                self.client.post("/api/settings", json={"llm_url": ""})
+
     def test_an_asset_save_on_a_stale_read_is_refused_and_writes_nothing(self):
         a = self._view()
         r = self._save({"manual_assets": [

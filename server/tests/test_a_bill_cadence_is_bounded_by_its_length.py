@@ -237,7 +237,8 @@ class AnAmountOnlyEditOfALegacyLongCycle(unittest.TestCase):
         try:
             seed_accounts(conn)
             write_config(conn)
-            for payee, iv in (("Legacy Long Co", 25), ("Legacy Ok Co", 3)):
+            for payee, iv in (("Legacy Long Co", 25), ("Legacy Form Co", 25),
+                              ("Legacy Ok Co", 3)):
                 add_bill(conn, payee, 100.0, frequency="YEARLY",
                          next_due=TODAY)
                 conn.execute(
@@ -260,12 +261,27 @@ class AnAmountOnlyEditOfALegacyLongCycle(unittest.TestCase):
         raw = raw if isinstance(raw, dict) else json.loads(raw)
         return raw.get("recurrence") or {}
 
-    def test_an_over_long_stored_cadence_falls_back_to_the_default(self):
+    def test_an_over_long_stored_cadence_becomes_the_longest_allowed(self):
+        # never the form's default: a monthly bill would charge the plan
+        # every month for what comes once in decades
         r = self._accept("Legacy Long Co")
         self.assertEqual(r.status_code, 200, r.text)
         rec = self._rec("Legacy Long Co")
-        self.assertFalse(bills.cadence_too_long(rec.get("frequency"),
-                                                rec.get("interval")))
+        self.assertEqual((rec.get("frequency"), rec.get("interval")),
+                         ("YEARLY", 20))
+
+    def test_the_form_is_given_a_cadence_its_save_accepts(self):
+        # both forms send a long cadence back as they read it
+        one = self.client.get("/api/bills/bill",
+                              params={"payee": "Legacy Form Co"}).json()
+        listed = {b["payee"]: b["cadence_value"]
+                  for b in self.client.get("/api/bills").json()["bills"]}
+        self.assertEqual((one["cadence"], listed["Legacy Form Co"]),
+                         ("YEARLY:20", "YEARLY:20"))
+        r = self.client.post("/api/bills/save", json={
+            "payee": "Legacy Form Co", "orig_payee": "Legacy Form Co",
+            "amount": "75", "cadence": one["cadence"]})
+        self.assertEqual(r.status_code, 200, r.text)
 
     def test_a_stored_cadence_inside_the_bound_is_kept(self):
         r = self._accept("Legacy Ok Co")

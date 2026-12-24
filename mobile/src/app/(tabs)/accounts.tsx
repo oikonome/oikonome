@@ -7,7 +7,7 @@ import { ext } from "../../ext";
 import { useRouter, useScrollToTop } from "expo-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Image as ExpoImage } from "expo-image";
-import { Alert, Image, KeyboardAvoidingView, Modal, Platform, Pressable,
+import { Alert, KeyboardAvoidingView, Modal, Platform, Pressable,
          ScrollView, StyleSheet, Switch, Text, TextInput, View }
   from "react-native";
 import PullRefresh from "../../components/pull-refresh";
@@ -18,13 +18,13 @@ import { Account, AccountRemoveMode, type Connection, errText,
          linkCardVisible, releasedHoldDays,
          removedConnectionNote } from "../../lib/api";
 import { patchList, patchQuery, removeFromList } from "../../lib/cache";
-import { plaidHostedLink, type PlaidLinkOutcome, startPlaidLink,
+import { DISCONNECTED_MEANWHILE, plaidHostedLink, type PlaidLinkOutcome, startPlaidLink,
          useFirstSyncLanding, useRelinkingItems } from "../../lib/plaid";
 import { PendingLinkRows } from "../../components/pending-links";
 import { ago } from "../../lib/dates";
 import { CONFIRM_TO_CONNECT, VerifyEmailCard }
   from "../../components/verify-email-card";
-import { firstSyncPending, groupByLogin, holdingSymbol, addedLine, accountRemoveMoved, accountRemoveNote, bankAwaitsConfirm, hueOf, keptRowsQuestion, institutionAllowance, lastSyncPhrase,
+import { bankFix, SCRIPT_FED, firstSyncPending, groupByLogin, holdingSymbol, addedLine, accountRemoveMoved, accountRemoveNote, bankAwaitsConfirm, hueOf, keptRowsQuestion, secondCopyQuestion, institutionAllowance, lastSyncPhrase,
          listPhase, monogram, parseMoneyDraft, purgeKeptRows,
          classifyChange, accountSwitches, kindWords }
   from "../../lib/pure";
@@ -284,22 +284,27 @@ export default function Accounts() {
   // what a session's answer changes on this screen; the answer of an add
   // or a relink lands whenever it does (the session is a pending row
   // under the button until then), a fix is waited for in place
-  const afterLink = (s0: PlaidLinkOutcome) => {
+  const afterLink = (s0: PlaidLinkOutcome, manage = false) => {
     let changed = true;
     let added = false;
     if (s0.kind === "exited" || s0.kind === "cancelled") {
       // backing out is normal, never red — and nothing changed
       setNotice("No change — the sign-in window was closed.");
       changed = false;
-    } else if (s0.kind === "add_failed" && s0.summary)
+    } else if (s0.kind === "update_failed" && s0.error === "archived")
+      setNotice(DISCONNECTED_MEANWHILE, true);
+    else if (s0.kind === "add_failed" && s0.summary)
       setNotice(s0.summary, true);
     else if (s0.kind === "add_failed" || s0.kind === "update_failed")
       setNotice(`Link failed: ${s0.error ?? "unknown"}`, true);
-    else if (s0.kind === "update") setNotice("Reconnected.");
+    else if (s0.kind === "update")
+      setNotice(manage ? "Connected accounts updated." : "Reconnected.");
     else { setNotice(addedLine(s0)); added = true; }
     return { changed, added };
   };
-  const plaid = async (itemId = "", manage = false, relinkItemId = "") => {
+  // againFor: the removed connection a reconnect replaces
+  const plaid = async (itemId = "", manage = false, relinkItemId = "",
+                       againFor = "") => {
     setPlaidBusy(true);
     let changed = true;
     let added = false;
@@ -309,7 +314,7 @@ export default function Accounts() {
         // the wait, and the button is free for the next bank
         setNotice(null);
         await startPlaidLink(client!, qc,
-          { kind: relinkItemId ? "relink" : "add", relinkItemId },
+          { kind: relinkItemId ? "relink" : "add", relinkItemId, againFor },
           (r) => {
             if (r.kind === "cancelled") return;
             const out = afterLink(r);
@@ -328,7 +333,7 @@ export default function Accounts() {
       }
       setNotice("Finish signing in at your bank…");
       const s0 = await plaidHostedLink(client!, itemId, manage);
-      ({ changed, added } = afterLink(s0));
+      ({ changed, added } = afterLink(s0, manage));
     } catch (e) { setNotice(errText(e), true); }
     setPlaidBusy(false);
     if (!changed) return;
@@ -437,14 +442,19 @@ export default function Accounts() {
   const anchor = query.data?.primary_checking_id ?? null;
   const excludedSet = new Set(settings.data?.excluded_accounts ?? []);
   const [editing, setEditing] = useState<Account | null>(null);
-  const openEditor = (a: Account) => setEditing(a);
+  const [removing, setRemoving] = useState<Account | null>(null);
+  // A sheet can be closed, and another account's opened, while a request
+  // is out. So every write below carries the account it was pressed on,
+  // and its reply is applied to that account alone; a refusal is said in
+  // the sheet it came from while that is still open, else on the page.
+  const sheetNow = useRef<string | null>(null);
+  sheetNow.current = (removing ?? editing)?.id ?? null;
   // the editor's five writes are independent: fire them together, skip
   // the ones whose value did not change, and patch the cached account
   // from the form so the sheet closes onto the NEW name/kind/owner
   // instead of the old ones until two refetches land
   const save = useMutation({
-    mutationFn: async (f: EditorForm) => {
-      const a = editing!;
+    mutationFn: async ({ a, form: f }: { a: Account; form: EditorForm }) => {
       const writes: Promise<unknown>[] = [];
       // an empty name — or retyping the bank's own — CLEARS the rename:
       // the server serves the bank's name again and follows its changes
@@ -476,9 +486,8 @@ export default function Accounts() {
       await Promise.all(writes);
       return renamed ? (await renamed).name ?? null : null;
     },
-    onSuccess: (stored, f) => {
-      const a = editing!;
-      setEditing(null);
+    onSuccess: (stored, { a, form: f }) => {
+      setEditing((cur) => (cur?.id === a.id ? null : cur));
       const balChanged = isManual(a) && f.bal.trim() !== ""
         && (parseMoneyDraft(f.bal) ?? NaN) !== a.balance_current;
       patchList<{ accounts: Account[] }, Account>(qc, ["accounts"],
@@ -517,28 +526,32 @@ export default function Accounts() {
     },
     // the writes are separate doors: a refused pin can follow an exclusion
     // that already landed, so the cache is re-read, not left stale
-    onError: () => {
+    onError: (e, { a }) => {
+      if (sheetNow.current !== a.id) setNotice(`${a.name}: ${errText(e)}`, true);
       qc.invalidateQueries({ queryKey: ["accounts"] });
       qc.invalidateQueries({ queryKey: ["settings"] });
       qc.invalidateQueries({ queryKey: ["today"], refetchType: "none" });
     },
   });
   const setHidden = useMutation({
-    mutationFn: (hidden: boolean) =>
-      client!.accountSetHidden(editing!.id, hidden),
-    onSuccess: (r, hidden) => {
+    mutationFn: ({ a, hidden }: { a: Account; hidden: boolean }) =>
+      client!.accountSetHidden(a.id, hidden),
+    onSuccess: (r, { a, hidden }) => {
       // the row changes pile in the same frame the sheet closes; the
       // aggregates behind it (totals, ledger, verdict) really change
       patchList<{ accounts: Account[] }, Account>(qc, ["accounts"],
-        "accounts", (x) => x.id === editing!.id,
+        "accounts", (x) => x.id === a.id,
         { user_removed_at: hidden ? new Date().toISOString() : null });
-      setEditing(null);
+      setEditing((cur) => (cur?.id === a.id ? null : cur));
       setNotice(r.note || "Done.");
       qc.invalidateQueries({ queryKey: ["accounts"] });
       qc.invalidateQueries({ queryKey: ["today"], refetchType: "none" });
       qc.invalidateQueries({ queryKey: ["transactions"], refetchType: "none" });
       // top holdings leaves a hidden account's positions out
       qc.invalidateQueries({ queryKey: ["holdings"] });
+    },
+    onError: (e, { a }) => {
+      if (sheetNow.current !== a.id) setNotice(`${a.name}: ${errText(e)}`, true);
     },
   });
   // A disconnected MX bank is still alive at MX, so it comes back on the
@@ -549,7 +562,7 @@ export default function Accounts() {
     onSuccess: (_r, a) => {
       patchList<{ accounts: Account[] }, Account>(qc, ["accounts"],
         "accounts", (x) => x.item_id === a.item_id, { status: "ok" });
-      setEditing(null);
+      setEditing((cur) => (cur?.id === a.id ? null : cur));
       setNotice(`${a.institution_name || "The bank"} is reconnected — the `
                 + "next sync also brings in what arrived while it was "
                 + "disconnected.");
@@ -557,8 +570,17 @@ export default function Accounts() {
       qc.invalidateQueries({ queryKey: ["connections"] });
       qc.invalidateQueries({ queryKey: ["me"] });
     },
-    onError: (e) => setNotice(errText(e), true),
+    onError: (e, a) => {
+      if (sheetNow.current !== a.id) setNotice(`${a.name}: ${errText(e)}`, true);
+    },
   });
+  const openEditor = (a: Account) => {
+    // a refusal belongs to the sheet it was said in; a request still out
+    // keeps its handlers
+    for (const m of [save, setHidden, reconnect, linkAct])
+      if (!m.isPending) m.reset();
+    setEditing(a);
+  };
   // a link the bank feed removed that the household has since linked
   // again: history, not work — forgetting it is the disconnect door,
   // which on a removed link only stops listing it (the web's
@@ -574,20 +596,42 @@ export default function Accounts() {
     onError: (e) => setNotice(errText(e), true),
   });
   const replaced = (conns.data?.connections ?? []).filter((c) => c.replaced);
+  // banks the owner deleted here that SimpleFIN still sends (the web's
+  // KeptOutBanks)
+  const keptOut = conns.data?.kept_out ?? [];
+  const addBack = useMutation({
+    mutationFn: ({ b, secondCopy }: {
+      b: (typeof keptOut)[number]; secondCopy: boolean }) =>
+      client!.connectionAddBack(b.id, secondCopy),
+    onSuccess: (_r, { b }) => {
+      setNotice(`${b.institution_name || "The bank"} comes back as a new `
+                + "connection with the next sync.");
+      qc.invalidateQueries({ queryKey: ["connections"] });
+    },
+    onError: (e, { b }) => {
+      // also connected another way: the server asks before a second copy
+      const q = secondCopyQuestion(e);
+      if (q)
+        Alert.alert("Add it back anyway?", q,
+          [{ text: "Add it back",
+             onPress: () => addBack.mutate({ b, secondCopy: true }) },
+           { text: "Cancel", style: "cancel" }]);
+      else setNotice(errText(e), true);
+    },
+  });
   const confirmHide = () => {
     const a = editing!;
-    if (a.user_removed_at) { setHidden.mutate(false); return; }
+    if (a.user_removed_at) { setHidden.mutate({ a, hidden: false }); return; }
     Alert.alert(`Hide ${a.name}?`,
       "It stops pulling new data and will not appear in or count toward "
       + `anything. The ${a.institution_name || "bank"} connection and the `
       + "existing history stay.",
       [{ text: "Cancel", style: "cancel" },
        { text: "Hide", style: "destructive",
-         onPress: () => setHidden.mutate(true) }]);
+         onPress: () => setHidden.mutate({ a, hidden: true }) }]);
   };
   // the remove ladder — bank connections are per institution, so
   // disconnect releases the whole login, never a single sub-account
-  const [removing, setRemoving] = useState<Account | null>(null);
   const [rmMode, setRmMode] = useState<AccountRemoveMode>("disconnect");
   // iOS presents a modal from the root view controller, which cannot
   // present a second one while the editor is up (or still sliding away):
@@ -595,47 +639,54 @@ export default function Accounts() {
   // the remove sheet opens once it has gone.
   const removeAfterEdit = useRef<Account | null>(null);
   const remove = useMutation({
-    mutationFn: (forceKept: boolean = false) =>
-      client!.accountRemove(removing!.id, rmMode, forceKept),
-    onSuccess: (r) => {
+    mutationFn: ({ a, mode, forceKept }: Removal) =>
+      client!.accountRemove(a.id, mode, forceKept),
+    onSuccess: (r, { a, mode }) => {
       // the server names every account the mode touched: purged rows
       // leave the list now, a hidden one moves pile now; a plain
       // disconnect keeps its rows (only their status changes)
-      const hit = new Set(r.affected_accounts ?? [removing!.id]);
+      const hit = new Set(r.affected_accounts ?? [a.id]);
       // a purge that kept rows keeps their account too; the refetch
       // below says which
-      if ((rmMode === "purge" || rmMode === "disconnect_purge")
+      if ((mode === "purge" || mode === "disconnect_purge")
           && !purgeKeptRows(r))
         removeFromList<{ accounts: Account[] }, Account>(qc, ["accounts"],
           "accounts", (x) => hit.has(x.id));
-      else if (rmMode === "hide")
+      else if (mode === "hide")
         patchList<{ accounts: Account[] }, Account>(qc, ["accounts"],
           "accounts", (x) => hit.has(x.id),
           { user_removed_at: new Date().toISOString() });
-      setRemoving(null); setEditing(null);
+      setRemoving((cur) => (cur?.id === a.id ? null : cur));
+      setEditing((cur) => (cur?.id === a.id ? null : cur));
       setNotice(accountRemoveNote(r));
       // One list, so the mode decides the keys in one place and the web
       // decides them the same way (pure.ts `accountRemoveMoved`). The
       // allowance on /api/me is exactly the thing a disconnect frees.
-      for (const k of accountRemoveMoved(rmMode))
+      for (const k of accountRemoveMoved(mode))
         qc.invalidateQueries({ queryKey: [k] });
     },
-    onError: (e) => {
+    onError: (e, v) => {
       // rows only a note naming no feed account keeps: the server asks
       // before deleting them, and the answer re-sends the same removal
       const q = keptRowsQuestion(e);
       if (q) {
-        Alert.alert("Delete anyway?", q,
+        Alert.alert("Delete anyway?", `${v.a.name}: ${q}`,
           [{ text: "Delete anyway", style: "destructive",
-             onPress: () => remove.mutate(true) },
+             onPress: () => remove.mutate({ ...v, forceKept: true }) },
            { text: "Cancel", style: "cancel" }]);
         return;
       }
-      setNotice(errText(e), true);
+      // "disconnect and delete" commits its disconnect first, so a refusal
+      // can follow a bank that is already gone
+      if (v.mode.startsWith("disconnect"))
+        for (const k of accountRemoveMoved(v.mode))
+          qc.invalidateQueries({ queryKey: [k] });
+      if (sheetNow.current !== v.a.id)
+        setNotice(`${v.a.name}: ${errText(e)}`, true);
     },
   });
   const isPullAgg = (a: Account) =>
-    ["plaid", "mx", "simplefin", "simplefin-org"]
+    !a.script && ["plaid", "mx", "simplefin", "simplefin-org", "coinbase"]
       .includes(a.aggregator ?? "");
   const confirmRemove = () => {
     const a = removing!;
@@ -645,12 +696,13 @@ export default function Accounts() {
         + "be undone."
       : rmMode === "purge"
         ? `Permanently delete ${a.name} and its transactions?`
+          + (a.script ? ` ${SCRIPT_FED}` : "")
         : rmMode === "disconnect"
           ? `Disconnect ${inst}? Syncing stops; history is kept.`
           : `Hide ${a.name} from active accounts?`;
     Alert.alert("Remove account", text,
       [{ text: "Confirm remove", style: "destructive",
-         onPress: () => remove.mutate(false) },
+         onPress: () => remove.mutate({ a, mode: rmMode, forceKept: false }) },
        { text: "Cancel", style: "cancel" }]);
   };
   const add = useMutation({
@@ -766,6 +818,7 @@ export default function Accounts() {
     return conn.aggregator === "plaid" ? "Plaid"
       : conn.aggregator === "mx" ? "MX"
       : conn.aggregator.startsWith("simplefin") ? "SimpleFIN"
+      : conn.aggregator === "coinbase" ? "Coinbase"
       : conn.aggregator;
   };
   // the hero is the Net Worth screen's Financial accounts figure, under
@@ -777,12 +830,8 @@ export default function Accounts() {
   // one broken Plaid connection per item gets its fix affordance
   // only the ones a PERSON can act on: a bank that is down retries by
   // itself, and offering re-auth for it is a button that appears to work
-  const brokenPlaid = (conns.data?.connections ?? []).filter(
-    (c) => c.aggregator === "plaid"
-      // older-server path: stands in for `status_kind`
-      && ((c.status_kind ?? (c.status && c.status !== "ok" ? "attention"
-                             : "ok")) === "reauth"
-          || (c.status_kind ?? "ok") === "attention"));
+  // — and a removed one, which a fresh link brings back
+  const brokenPlaid = (conns.data?.connections ?? []).filter(bankFix);
   const acctName = (id: string) =>
     accounts.find((a) => a.id === id)?.name ?? id;
   // per-row pending for the linked-sources card: only the tapped
@@ -939,43 +988,42 @@ export default function Accounts() {
         // demonstration login like every other credential door
         <SharedLock note={credentialLock}>
         <View style={{ marginHorizontal: 12 }}>
-          {brokenPlaid.map((c) => (
+          {brokenPlaid.map((c) => {
+            const fix = bankFix(c);
+            return (
             <View key={c.id} style={{ flexDirection: "row",
                      alignItems: "center", gap: 8, marginTop: 8 }}>
               <Text style={{ color: C.bad, fontSize: 12, flex: 1 }}>
                 {c.institution_name || c.id}:{" "}
-                {(c.status ?? "").toUpperCase().includes("LOGIN_REQUIRED")
-                  ? "sign-in expired — re-authenticate at the bank"
-                  : c.status === "reaped"
-                    ? removedConnectionNote(c)
-                    : c.status === "new_accounts"
-                      ? "new accounts to share"
+                {fix === "reconnect" ? removedConnectionNote(c)
+                  : (c.status ?? "").toUpperCase().includes("LOGIN_REQUIRED")
+                    ? "sign-in expired — re-authenticate at the bank"
+                    : fix === "share" ? "new accounts to share"
                       : "sync failing"}
               </Text>
               <Pressable accessibilityRole="button"
-                         style={[s.btn, (plaidBusy || (c.status === "reaped"
+                         style={[s.btn, (plaidBusy || (fix === "reconnect"
                                                       && confirmFirst))
                                         && { opacity: 0.5 }]}
                          // a fresh link is a new connection, closed to a
                          // trial still waiting on confirmation (the card
                          // above says why); fixing a live one stays open
                          disabled={plaidBusy
-                                   || (c.status === "reaped" && confirmFirst)}
-                         accessibilityHint={c.status === "reaped"
+                                   || (fix === "reconnect" && confirmFirst)}
+                         accessibilityHint={fix === "reconnect"
                                             && confirmFirst
                            ? CONFIRM_TO_CONNECT : undefined}
                          onPress={() =>
-                           // a reaped Item's token is gone — reconnect
+                           // a removed Item's token is gone — reconnect
                            // must be a FRESH link, not update mode
-                           plaid(c.status === "reaped" ? "" : c.id,
-                                 c.status === "new_accounts")}>
-                <Text style={s.btnText}>
-                  {c.status === "reaped" ? "reconnect ↗"
-                    : c.status === "new_accounts" ? "share ↗" : "fix ↗"}
-                </Text>
+                           plaid(fix === "reconnect" ? "" : c.id,
+                                 fix === "share", "",
+                                 fix === "reconnect" ? c.id : "")}>
+                <Text style={s.btnText}>{fix} ↗</Text>
               </Pressable>
             </View>
-          ))}
+            );
+          })}
         </View>
         </SharedLock>
       )}
@@ -1078,6 +1126,28 @@ export default function Accounts() {
         </Card>
       )}
 
+      {owner && keptOut.length > 0 && (
+        <Card>
+          {keptOut.map((b) => (
+            <View key={b.id} style={{ flexDirection: "row", gap: 8,
+                                      alignItems: "center", flexWrap: "wrap" }}>
+              <Text style={{ color: C.text, fontSize: 13, fontWeight: "600" }}>
+                {b.institution_name || b.id}</Text>
+              <Text style={[s.mut, { flex: 1 }]}>
+                still sent by SimpleFIN — you deleted it here
+                {b.already_connected ? `\n${b.already_connected}` : ""}</Text>
+              <Pressable accessibilityRole="button"
+                         disabled={addBack.isPending || !!credentialLock}
+                         onPress={() => addBack.mutate({ b, secondCopy: false })}>
+                <Text style={{ color: C.accent, fontSize: 13,
+                               opacity: credentialLock ? 0.55 : 1 }}>
+                  Add it back</Text>
+              </Pressable>
+            </View>
+          ))}
+        </Card>
+      )}
+
       {categories.map(({ cat, insts, total, counted }) => (
         <View key={cat}>
           {/* the web's category tier — a header row with its own total */}
@@ -1117,8 +1187,10 @@ export default function Accounts() {
             const retrying = !!conn && kind === "retrying"
               && st0 !== "restored" && st0 !== "stale";
             const newAccounts = st0 === "new_accounts";
-            const loginExpired =
-              st0.toUpperCase().includes("LOGIN_REQUIRED");
+            // the server's word for it, whichever feed was refused; the
+            // status string only for a server that sends no kind
+            const loginExpired = kind === "reauth"
+              || st0.toUpperCase().includes("LOGIN_REQUIRED");
             return (
             <Card key={`${cat}-${key}`}>
               <View style={{ flexDirection: "row", alignItems: "center",
@@ -1169,8 +1241,10 @@ export default function Accounts() {
                 {/* a reaped Item is GONE upstream — say so where the
                     accounts live, not only in the connect card */}
                 {reaped && (
-                  <Pill text={removedConnectionNote(conn ?? {})}
-                        tone="warn" />
+                  <Pill text={conn?.replaced && conn.removed_text
+                                ? conn.removed_text
+                                : removedConnectionNote(conn ?? {})}
+                        tone={conn?.replaced ? undefined : "warn"} />
                 )}
                 {/* a billed product this connection cannot answer for —
                     the reason a card has no autopay line on the cash
@@ -1249,12 +1323,15 @@ export default function Accounts() {
                     <Text style={s.btnText}>more history ↗</Text>
                   </Pressable>
                 )}
-                {owner && reaped && (
+                {/* linked again since: the old link is only forgotten (the
+                    card above), and another fresh link would be refused
+                    as a bank already connected */}
+                {owner && reaped && !conn?.replaced && (
                   <Pressable accessibilityRole="button" style={[s.btn, { paddingVertical: 5 },
                                (plaidBusy || !!credentialLock)
                                  && { opacity: 0.5 }]}
                              disabled={plaidBusy || !!credentialLock}
-                             onPress={() => plaid()}>
+                             onPress={() => plaid("", false, "", itemId!)}>
                     <Text style={s.btnText}>reconnect ↗</Text>
                   </Pressable>
                 )}
@@ -1282,6 +1359,10 @@ export default function Accounts() {
                   </Text>
                 )}
               </View>
+              {/* a feed with no fix button: what brings it back */}
+              {conn?.repair_text ? (
+                <Text style={[s.mut, { marginTop: 2 }]}>
+                  {conn.repair_text}</Text>) : null}
               {totals?.backups?.[key] ? (
                 <Text style={[s.mut, { marginTop: 2 }]}>
                   {totals.backups[key]}</Text>) : null}
@@ -1460,8 +1541,11 @@ export default function Accounts() {
                             excluded={excludedSet.has(editing.id)}
                             manual={isManual(editing)}
                             saving={save.isPending}
-                            error={save.isError ? errText(save.error) : null}
-                            onSave={(f) => save.mutate(f)} />
+                            error={save.isError
+                                   && save.variables.a.id === editing.id
+                                     ? errText(save.error) : null}
+                            onSave={(form) =>
+                              save.mutate({ a: editing, form })} />
             )}
             {/* the account's place in a multi-source link — who it is
                 linked with, whether it serves or backs up, and the two
@@ -1515,13 +1599,23 @@ export default function Accounts() {
                       <Text style={[s.btnText, { color: C.warn }]}>Unlink</Text>
                     </Pressable>
                   </View>
+                  {linkAct.isError && linkAct.variables.id === g.group_id ? (
+                    <Note bad style={{ color: C.bad, fontSize: 12 }}>
+                      {errText(linkAct.error)}
+                    </Note>
+                  ) : null}
                 </View>
               );
             })()}
-            {setHidden.isError ? (
+            {setHidden.isError && setHidden.variables.a.id === editing?.id ? (
               <Text style={{ color: C.bad, fontSize: 12 }}>
                 {errText(setHidden.error)}
               </Text>
+            ) : null}
+            {reconnect.isError && reconnect.variables.id === editing?.id ? (
+              <Note bad style={{ color: C.bad, fontSize: 12 }}>
+                {errText(reconnect.error)}
+              </Note>
             ) : null}
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8,
                            justifyContent: "center" }}>
@@ -1544,6 +1638,7 @@ export default function Accounts() {
                            // both disconnect modes are refused the
                            // shared demonstration login, so its ladder
                            // starts on the one rung it may take
+                           if (!remove.isPending) remove.reset();
                            setRmMode(!liveConn ? "purge"
                              : credentialLock ? "hide" : "disconnect");
                            setEditing(null);
@@ -1570,33 +1665,18 @@ export default function Accounts() {
                     }}>
                 view transactions ›
               </Text>
-              {editing?.aggregator === "plaid" && editing.item_id
+              {owner && editing?.aggregator === "plaid" && editing.item_id
                 && (editing.status || "ok") !== "archived"
-                && (editing.status || "ok") !== "reaped" && (
+                && (editing.status || "ok") !== "reaped"
+                && editing.status !== "restored" && (
                 <SharedLock note={credentialLock}>
                 <Text style={{ color: C.accent, fontSize: 12 }}
-                      onPress={async () => {
+                      onPress={() => {
                         // Link's account-selection checklist — the ONLY
                         // way to stop Plaid billing a sub-account
                         const itemId = editing!.item_id!;
                         setEditing(null);
-                        setPlaidBusy(true);
-                        try {
-                          const s0 = await plaidHostedLink(
-                            client!, itemId, true);
-                          setNotice(s0.kind === "update_failed"
-                            ? `that didn't complete — the connection `
-                              + `still reports an error${
-                                s0.error ? ` (${s0.error})` : ""}`
-                            : s0.kind === "exited"
-                              ? "no change — the window was closed"
-                              : "shared accounts updated");
-                        } catch (e) { setNotice(errText(e)); }
-                        setPlaidBusy(false);
-                        qc.invalidateQueries({ queryKey: ["accounts"] });
-                        qc.invalidateQueries({ queryKey: ["connections"] });
-                        // the institutions-used figure rides /api/me
-                        qc.invalidateQueries({ queryKey: ["me"] });
+                        void plaid(itemId, true);
                       }}>
                   edit connected accounts ↗
                 </Text>
@@ -1612,7 +1692,9 @@ export default function Accounts() {
                       onPress={() => {
                         if (!reconnect.isPending) reconnect.mutate(editing!);
                       }}>
-                  {reconnect.isPending ? "reconnecting…" : "reconnect"}
+                  {reconnect.isPending
+                   && reconnect.variables.id === editing.id
+                    ? "reconnecting…" : "reconnect"}
                 </Text>
                 </SharedLock>
               )}
@@ -1658,7 +1740,11 @@ export default function Accounts() {
                     + "slot."]]
                 : [["purge", "Delete account and its transactions",
                     "Permanently deletes this account and its "
-                    + "transaction history. Cannot be undone."],
+                    + "transaction history. "
+                    + (a.script
+                       ? "Unless the script is stopped first, its next run "
+                         + "brings both back without your changes."
+                       : "Cannot be undone.")],
                    ...(!a.user_removed_at
                      ? [["hide", "Hide this account",
                          "Move it to archived without deleting "
@@ -1672,6 +1758,7 @@ export default function Accounts() {
                       ? "Bank connections are per institution — "
                         + "disconnect releases the whole login, not a "
                         + "single sub-account."
+                      : a.script ? SCRIPT_FED
                       : "This account is not actively syncing."}
                   </Text>
                   {/* at the allowance, the likely reason to disconnect
@@ -1715,6 +1802,13 @@ export default function Accounts() {
                 </>
               );
             })()}
+            {/* the kept-rows question is asked in its own dialog */}
+            {remove.isError && remove.variables.a.id === removing?.id
+              && !keptRowsQuestion(remove.error) ? (
+              <Note bad style={{ color: C.bad, fontSize: 12 }}>
+                {errText(remove.error)}
+              </Note>
+            ) : null}
             <View style={{ flexDirection: "row", gap: 8,
                            justifyContent: "center" }}>
               <Pressable accessibilityRole="button" style={[s.btn, { backgroundColor: C.danger },
@@ -1722,7 +1816,8 @@ export default function Accounts() {
                          disabled={remove.isPending}
                          onPress={confirmRemove}>
                 <Text style={[s.btnText, { color: C.onDanger }]}>
-                  {remove.isPending ? "removing…" : "Confirm remove"}
+                  {remove.isPending && remove.variables.a.id === removing?.id
+                    ? "removing…" : "Confirm remove"}
                 </Text>
               </Pressable>
               <Pressable accessibilityRole="button" style={[s.btn, s.btnQuiet]}
@@ -1759,6 +1854,9 @@ const isManual = (a: Account) =>
 // Draft TextInput state lives in these three small components rather than
 // in the tab, so a keystroke does not re-render the whole Accounts screen
 // (groups, categories, hero math recomputed) for one character.
+
+/** One confirmed removal: the account and the rung its dialog named. */
+interface Removal { a: Account; mode: AccountRemoveMode; forceKept: boolean }
 
 // primary / excl are null when the switch was left as the editor opened
 // it, so a save never re-sends a household setting read from the cache

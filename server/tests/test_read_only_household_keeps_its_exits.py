@@ -115,6 +115,66 @@ class ReadOnlyHouseholdExitsTests(unittest.TestCase):
         self.assertNotEqual(r.status_code, 402, r.text)
         self.assertLess(r.status_code, 300, r.text)
 
+    def test_a_bank_is_disconnected_from_its_account_while_read_only(self):
+        """The account panel's own disconnect is the same way out as the
+        connection's; the door's other modes are ordinary writes."""
+        from oikonome.db import tenancy
+
+        from .util import seed_accounts
+        tid = self.owner.get("/api/me").json()["tenant_id"]
+        conn = tenancy.tenant_connect(tid)
+        try:
+            seed_accounts(conn)
+            aid, item = conn.execute(
+                "SELECT id, item_id FROM accounts WHERE id='chk'"
+            ).fetchone().values()
+            conn.execute("UPDATE items SET aggregator='mx', status='ok' "
+                         "WHERE id=%s", (item,))
+            for mode in ("hide", "purge", "disconnect_purge"):
+                r = self.owner.post(f"/api/accounts/{aid}/remove",
+                                    json={"mode": mode})
+                self.assertEqual(r.status_code, 402, (mode, r.text))
+            r = self.owner.post(f"/api/accounts/{aid}/remove",
+                                json={"mode": "disconnect"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(conn.execute(
+                "SELECT status FROM items WHERE id=%s",
+                (item,)).fetchone()["status"], "archived")
+        finally:
+            conn.close()
+
+    def test_a_bank_whose_id_holds_a_slash_is_disconnected_while_read_only(
+            self):
+        """An id can be the feed's own path; both unlinking doors reach it."""
+        from urllib.parse import quote
+
+        from oikonome.db import tenancy
+        tid = self.owner.get("/api/me").json()["tenant_id"]
+        conn = tenancy.tenant_connect(tid)
+        try:
+            for item in ("feed/org-1", "feed/org-2"):
+                conn.execute(
+                    "INSERT INTO items (id, aggregator, institution_name,"
+                    " status) VALUES (%s, 'mx', 'Sample Bank', 'ok')", (item,))
+                conn.execute(
+                    "INSERT INTO accounts (id, item_id, name, type) VALUES"
+                    " (%s, %s, 'Everyday', 'depository')",
+                    (f"{item}/acct", item))
+            r = self.owner.post(
+                f"/api/connections/{quote('feed/org-1', safe='')}/disconnect")
+            self.assertEqual(r.status_code, 200, r.text)
+            door = f"/api/accounts/{quote('feed/org-2/acct', safe='')}/remove"
+            for mode in ("hide", "purge", "disconnect_purge"):
+                r = self.owner.post(door, json={"mode": mode})
+                self.assertEqual(r.status_code, 402, (mode, r.text))
+            r = self.owner.post(door, json={"mode": "disconnect"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual([r["status"] for r in conn.execute(
+                "SELECT status FROM items WHERE id LIKE 'feed/%'"
+                " ORDER BY id").fetchall()], ["archived", "archived"])
+        finally:
+            conn.close()
+
     def test_an_ordinary_write_is_still_refused(self):
         r = self.owner.post("/api/accounts/classify", json={})
         self.assertEqual(r.status_code, 402, r.text)
@@ -160,6 +220,24 @@ class ReadOnlyExitInventoryTests(unittest.TestCase):
                             f"{method} {path} is under a family that "
                             "holds read-only exits; list it in "
                             "permissions.READ_ONLY_EXITS or gate it here")
+
+    def test_no_other_door_is_let_out_by_the_shape_of_its_path(self):
+        """An exit whose id may span slashes matches at any depth, so a
+        door beside it can read as one. Every other door is asked with ids
+        that hold a slash and the exits' own last words."""
+        import re
+        slot = re.compile(r"\{[^{}/]+\}")
+        words = {p.rsplit("/", 1)[1] for _, p in permissions.READ_ONLY_EXITS
+                 if ":path}" in p}
+        self.assertEqual(words, {"disconnect", "remove"})
+        for (method, path) in self.routes:
+            if (method, path) in permissions.READ_ONLY_EXITS:
+                continue
+            for word in ("x", *words):
+                asked = slot.sub(lambda m: f"a/{word}" if ":path" in m[0]
+                                 else word, path)
+                self.assertFalse(permissions.read_only_exit(method, asked),
+                                 f"{method} {path} asked as {asked}")
 
     def test_matching_is_exact(self):
         ok = self.appmod.billing_write_ok

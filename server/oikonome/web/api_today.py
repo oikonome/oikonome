@@ -15,7 +15,7 @@ from ..db import tenancy
 from ..engine import activity as _activity
 from ..engine import people as _people
 from .api_common import (_budgets_set, _category_why, _ck_year, _ck_ym,
-                         _conn, _ser, _stamp_people, _stamp_recurring, _today, _user,
+                         _conn, _may_edit, _ser, _stamp_payee, _stamp_people, _stamp_recurring, _today, _user,
                          router)
 from .fields import Fields, iso_date as _iso_date, json_fields
 from .schemas import documented
@@ -23,7 +23,8 @@ from .schemas.today import (ActivityPage, AlertHistory, AlertKey,
                             AlertsDismissed, AlertsRestored, BudgetSnapshots,
                             BudgetSuggestions, CalendarData, MonthLensData,
                             ForecastMiss, ForecastScorePanel,
-                            SnapshotsBackfilled, TodayFull, TodayGlance,
+                            SnapshotsBackfilled, StartingBudgetAccepted,
+                            TodayFull, TodayGlance,
                             YearLensData)
 from .security import limit
 
@@ -109,6 +110,7 @@ def today_full(user: dict = Depends(_user()), date: str = "", by: str = ""):
             o["category_why"] = _category_why(o)
         _stamp_recurring(conn, recent)
         _stamp_people(conn, recent)
+        _stamp_payee(conn, recent)
         # "After paying cards and remaining bills" tile:
         # unpaid bill occurrences from now through month end plus the
         # envelope drip the walk would charge — computed in gather()
@@ -253,7 +255,8 @@ def today_full(user: dict = Depends(_user()), date: str = "", by: str = ""):
         # Everything else, Bills, Savings, Excess) and the variable bar
         # over them, built once: the web map, the phone map and the email
         # draw these
-        "plan_rows": todayview.sent_plan_rows(rows),
+        "plan_rows": todayview.sent_plan_rows(
+            rows, st.get("budget_counts")),
         "plan_total": total,
         # sweep goals: the plan cap, month-to-date availability, and the
         # server-composed sentence (identical in the email HTML and plain)
@@ -264,7 +267,9 @@ def today_full(user: dict = Depends(_user()), date: str = "", by: str = ""):
         "sweep_line": day.get("sweep_line"),
         "variable_scale": ({"factor": round(scale["factor"], 4),
                             "static_total": round(scale["static_total"], 2),
-                            "available": round(scale["available"], 2)}
+                            "available": round(scale["available"], 2),
+                            # the sentence every face prints for it
+                            "text": todayview.tight_month_text(scale)}
                            if scale else None),
         "irregular_bills": [dict(i, amount=round(i["amount"], 2))
                             for i in st.get("irregular_bills") or []],
@@ -287,6 +292,9 @@ def today_full(user: dict = Depends(_user()), date: str = "", by: str = ""):
                       # carved out to nothing: the clients leave its
                       # tile off
                       "empty": bool(v.get("empty")),
+                      # the tile's stable key and what a person reads
+                      # on it (todayview.tile_words)
+                      "key": v.get("key"), "title": v.get("title"),
                       # nothing to hand out, nothing spent: one line
                       "zero_day": bool(v.get("zero_day")),
                       "daily_note": v["daily_note"],
@@ -310,6 +318,19 @@ def today_full(user: dict = Depends(_user()), date: str = "", by: str = ""):
         # left-to-spend number (todayview.hero_face)
         "month_words": day["month_words"],
         "left_label": day["left_label"],
+        # how the month is going in one sentence, with its tone; null
+        # where there is none to say (todayview.headline). The lines above
+        # are still sent: a client from before the sentence prints them.
+        "headline": todayview.headline(st, is_today=live),
+        # the verdict in words, and the tone to colour them by
+        # (todayview.verdict_words): beside `verdict`, which keeps its
+        # values; both null where there is no verdict to word. A past
+        # day's words are its sentence's: not "so far"
+        **todayview.verdict_fields(st, past_day=not live),
+        # whose the stored budget is, and the words for a starting one
+        # (budget.budget_origin, read once in report.gather)
+        "budget_origin": st.get("budget_origin"),
+        "starting_budget": st.get("starting_budget") if live else None,
         "why_chips": day["why_chips"],
         "headroom": day["headroom"],
         "buckets": {k: bucket(k) for k in ("fixed", "food", "other",
@@ -518,6 +539,8 @@ def today_glance(request: Request, user: dict = Depends(_user())):
             # the widget shows (todayview.hero_face is the page's own)
             st = budget.month_status(conn, today)
             st["today"] = today
+            # whose the budget is: a starting one is named, not judged
+            st["budget_origin"] = budget.budget_origin(conn)
             day = todayview.hero_face(st)
         else:
             st = day = None
@@ -533,6 +556,8 @@ def today_glance(request: Request, user: dict = Depends(_user())):
             "date": st["today"].isoformat(),
             "budgets_set": True,
             "verdict": st["verdict"],
+            # the verdict's words and tone, as Today prints them
+            **todayview.verdict_fields(st),
             "left_today": round(day["simple"]["left_today"]),
             "day_spent": round(day["day_spent"]),
             "day_allow": round(day["day_allow"]),
@@ -677,6 +702,33 @@ def budget_snapshots_backfill(user: dict = Depends(_user())):
     finally:
         conn.close()
     return {"backfilled": n}
+
+
+@router.post("/budget/starting/accept",
+             dependencies=[Depends(limit("budget_accept", 30, 60))])
+@documented(response=StartingBudgetAccepted)
+def budget_starting_accept(user: dict = Depends(_user())):
+    """"Looks right": the household keeps the starting budget the app
+    guessed, as its own. Stamps the same mark a planner save leaves and
+    changes no figure. The owner and members (viewers are stopped by the
+    session write gate; the shared demonstration household is read-only).
+    A repeat, a stale tab, or a budget that is not a starting one changes
+    nothing and still answers ok."""
+    demoguard.deny(user)
+    _may_edit(user)
+    from ..engine import budget
+    conn = _conn(user)
+    try:
+        changed = budget.accept_starting_budget(conn)
+        if changed:
+            # said in the activity log here: the settings log leaves the
+            # saved-a-plan mark out of the keys a save changed
+            _activity.record(conn, user, "settings",
+                             "starting_budget_accepted")
+        origin = budget.budget_origin(conn)
+    finally:
+        conn.close()
+    return {"ok": True, "budget_origin": origin}
 
 
 @router.get("/budgets/suggest")

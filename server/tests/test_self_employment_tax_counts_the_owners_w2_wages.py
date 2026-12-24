@@ -63,6 +63,15 @@ class PureSocialSecurityRoomTests(unittest.TestCase):
         self.assertEqual(selfemploy._se_tax(SE_BASE, 2026), UNCAPPED)
 
 
+class ReadingABoxTests(unittest.TestCase):
+    def test_a_box_no_document_could_print_was_not_read(self):
+        for v in (10 ** 400, -(10 ** 400), "9" * 400, "x", None, True,
+                  float("nan"), float("inf"), -1, 9e14, [1], {}):
+            self.assertIsNone(selfemploy._amount(v), repr(v)[:40])
+        self.assertEqual(selfemploy._amount(0), 0.0)
+        self.assertEqual(selfemploy._amount("51000.00"), 51000.0)
+
+
 class OwnerWagesInTheEstimateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

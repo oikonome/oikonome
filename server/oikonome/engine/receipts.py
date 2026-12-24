@@ -65,6 +65,8 @@ except Exception:                                 # noqa: BLE001
 # anyway, so nothing is lost.
 MAX_OPTIMIZE_PX = env_int("OIKONOME_RECEIPT_MAX_OPTIMIZE_PX", 12000000, lo=1)
 _OPTIMIZE_WORK_PX = env_int("OIKONOME_RECEIPT_OPTIMIZE_WORK_PX", 2400, lo=1)
+# how long an upload waits for a decoding child before keeping only the original
+_OPTIMIZE_WAIT_S = 5.0
 _OPTIMIZE_GATE = threading.BoundedSemaphore(
     env_int("OIKONOME_RECEIPT_OPTIMIZE_CONCURRENCY", 3, lo=1))
 
@@ -76,6 +78,8 @@ _OPTIMIZE_GATE = threading.BoundedSemaphore(
 # turn, and only gives up (status 'failed', retryable) after
 # _DECODE_WAIT_S so a stuck decoder can't pin the queue forever. The gate
 # covers the decode only, not the (long) vision call, so it turns over fast.
+# The decode itself runs in a child process, one of pdf_sandbox.CHILD_SLOTS,
+# which is never fewer than this gate or the one above lets through.
 _DECODE_GATE = threading.BoundedSemaphore(
     env_int("OIKONOME_RECEIPT_PARSE_CONCURRENCY", 2, lo=1))
 _DECODE_WAIT_S = env_float("OIKONOME_RECEIPT_PARSE_WAIT_S", 120.0, lo=0.0)
@@ -173,7 +177,7 @@ class ProseAnswer(ValueError):
 
 
 PROSE_ERROR = ("the model answered in prose, not the expected fields — try "
-               "a different vision model in Settings → AI")
+               "a different vision model in Settings → Advanced → AI")
 
 # what marks the object in a reply as the receipt (or check) rather than
 # an example, a restated question or JSON-looking text printed on the
@@ -233,6 +237,100 @@ def add(conn, txn_id: str | None, image: bytes, mime: str,
     engine/receipt_match pairs it once the charge reaches the ledger. Only
     a purchase receipt can wait — a check image is read against the
     transaction it is attached to (its payee categorizes that row)."""
+    return _store(conn, txn_id, image, mime, kind, reuse=False)[0]
+
+
+def add_once(conn, txn_id: str | None, image: bytes, mime: str,
+             kind: str = "receipt",
+             send_id: str | None = None) -> tuple[str, bool]:
+    """`add` for an upload that may be a second try: a client whose answer
+    was lost sends the same file again, and gets the receipt the first try
+    stored. Returns its id and whether this call stored it. Call it outside
+    a transaction: the first look below takes the pairing lock and must let
+    go of it before the store asks for the storage lock.
+
+    A phone may delete the only copy of a photo when the answer is an error,
+    so every lock here is waited for with no limit, and a store Postgres
+    rolled back to end a deadlock is made again, a few times."""
+    from psycopg.errors import DeadlockDetected
+    for left in (2, 1, 0):
+        try:
+            return _add_once(conn, txn_id, image, mime, kind, send_id)
+        except DeadlockDetected:
+            if not left:
+                raise
+            log.warning("deadlock: a receipt's store is made again")
+    raise AssertionError("unreachable")
+
+
+def _add_once(conn, txn_id: str | None, image: bytes, mime: str,
+              kind: str, send_id: str | None) -> tuple[str, bool]:
+    # a file already stored needs no decoding and no room, so it is looked
+    # for first; _store looks again, under its locks, for one that is being
+    # stored right now
+    from .entities import live_txn_id
+    with conn.transaction():
+        on = live_txn_id(conn, txn_id) if txn_id is not None else None
+        there = _sent_before(conn, send_id)
+        if there is None and (txn_id is None or on is not None):
+            there = _already_there(conn, on, image, kind, send_id)
+    if there:
+        return there, False
+    return _store(conn, txn_id, image, mime, kind, reuse=True,
+                  send_id=send_id)
+
+
+# how long after a snap was stored the same file is still a second try of it
+SAME_SEND = "1 hour"
+
+
+class NoSuchTransaction(ValueError):
+    """The charge a file was sent to is not on the ledger any more."""
+
+
+def _sent_before(conn, send_id: str | None) -> str | None:
+    """The receipt an earlier try of this very photo stored, wherever it has
+    gone since and however long ago: the phone's id for the photo says so
+    exactly. None when the phone sent no id, or that receipt was deleted."""
+    if send_id is None:
+        return None
+    row = conn.execute(
+        "SELECT id FROM receipts WHERE send_id = %s::uuid"
+        " ORDER BY created_at, id LIMIT 1", (send_id,)).fetchone()
+    return str(row["id"]) if row else None
+
+
+def _already_there(conn, txn_id: str | None, image: bytes,
+                   kind: str, send_id: str | None) -> str | None:
+    """The receipt this file already is in the place it is sent to: on that
+    charge, or, sent with no charge, still waiting or since paired off the
+    waiting list with a live one. A snap names no place, so only a receipt
+    stored within SAME_SEND of it is taken for the same send: an older one
+    may be another purchase's, and this one must be stored to be offered.
+    One attached straight to a charge never waited, so a snap of the same
+    file is a new receipt."""
+    if txn_id is None and send_id is not None:
+        # the id has already said this photo was never stored: equal bytes
+        # are the same picture picked twice on purpose
+        return None
+    if txn_id is not None:
+        where, args = "r.txn_id = %s", [txn_id]
+    else:
+        where, args = f"""r.created_at > now() - interval '{SAME_SEND}'
+            AND (r.txn_id IS NULL OR (r.match_method IS NOT NULL
+            AND EXISTS (SELECT 1 FROM transactions t
+                         WHERE t.id = r.txn_id AND t.removed = 0)))""", []
+    row = conn.execute(
+        f"""SELECT r.id FROM receipts r
+             WHERE r.image_sha256 = sha256(%s::bytea) AND r.kind = %s
+               AND {where}
+             ORDER BY r.txn_id IS NOT NULL, r.created_at, r.id LIMIT 1""",
+        [image, kind, *args]).fetchone()
+    return str(row["id"]) if row else None
+
+
+def _store(conn, txn_id: str | None, image: bytes, mime: str, kind: str,
+           *, reuse: bool, send_id: str | None = None) -> tuple[str, bool]:
     if not image:
         raise ValueError("empty file")
     if len(image) > MAX_IMAGE:
@@ -264,20 +362,34 @@ def add(conn, txn_id: str | None, image: bytes, mime: str,
             from .entities import live_txn_id
             txn_id = live_txn_id(conn, txn_id)
             if txn_id is None:
-                raise ValueError("no such transaction")
+                raise NoSuchTransaction("no such transaction")
+        if reuse:
+            from ..sync.reanchor import hold_pairing_lock
+            hold_pairing_lock(conn)
+            there = (_sent_before(conn, send_id)
+                     or _already_there(conn, txn_id, image, kind, send_id))
+            if there:
+                return there, False
         row = conn.execute(
             """INSERT INTO receipts (txn_id, image, mime, kind,
-                                     image_optimized, optimized_mime)
-               VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",
+                                     image_optimized, optimized_mime, send_id)
+               VALUES (%s,%s,%s,%s,%s,%s,%s::uuid) RETURNING id""",
             (txn_id, image, mime, kind, opt[0] if opt else None,
-             opt[1] if opt else None)).fetchone()
+             opt[1] if opt else None, send_id)).fetchone()
         # the same file stored before is the same slip: decided under the
         # pairing lock the insert holds, so two copies uploaded at once
         # still see each other (receipt_identity, specs/receipts.md); the
         # storage lock above comes first, the order a restore takes them in
         from . import receipt_identity
         receipt_identity.decide_quietly(conn, row["id"])
-    return str(row["id"])
+    return str(row["id"]), True
+
+
+def to_read(conn, receipt_id: str) -> bool:
+    """Does this receipt still need a read: none begun, or the last failed?"""
+    return conn.execute(
+        "SELECT 1 FROM receipts WHERE id = %s::uuid AND status IN ('uploaded', 'failed')",
+        (receipt_id,)).fetchone() is not None
 
 
 def for_txn(conn, txn_id: str) -> list[dict]:
@@ -347,10 +459,25 @@ def image(conn, receipt_id: str, variant: str = "original") -> dict | None:
 
 
 def delete(conn, receipt_id: str) -> int:
-    conn.execute("DELETE FROM receipt_items WHERE receipt_id = %s::uuid",
-                 (receipt_id,))
-    return conn.execute("DELETE FROM receipts WHERE id = %s::uuid",
-                        (receipt_id,)).rowcount
+    """Remove a receipt; what a check image said of its charge goes with it
+    (llm_categorize.refile_without_image). The pairing lock comes before
+    the receipt's row, as in every writer of a charge and what hangs on it:
+    a settlement locks the charge first and its receipts after."""
+    from ..sync.reanchor import hold_pairing_lock_for_request
+    with conn.transaction():
+        hold_pairing_lock_for_request(conn)
+        conn.execute("DELETE FROM receipt_items WHERE receipt_id = %s::uuid",
+                     (receipt_id,))
+        gone = conn.execute(
+            "DELETE FROM receipts WHERE id = %s::uuid RETURNING txn_id,"
+            " kind = 'check' AND parsed->>'payee' <> '' AS said_payee",
+            (receipt_id,)).fetchone()
+        if gone is None:
+            return 0
+        if gone["said_payee"] and gone["txn_id"]:
+            from . import llm_categorize
+            llm_categorize.refile_without_image(conn, gone["txn_id"])
+    return 1
 
 
 def set_tag(conn, receipt_id: str, line: int, tag: str) -> int:
@@ -471,31 +598,24 @@ MAX_VISION_PX = 1568
 
 def _shrink_image(img: bytes, mime: str) -> tuple[bytes, str]:
     """Downscale anything larger than MAX_VISION_PX on its longest side
-    and re-encode as JPEG. Anything unreadable passes through untouched —
-    the model call will surface its own error."""
-    import io
-
-    from PIL import Image
+    and re-encode as JPEG, decoded in a child process with its own memory
+    limit. One too large to decode there is refused in words: sent on at
+    full size it would overflow the model's context, or cost many times a
+    receipt's tokens. Anything unreadable passes through untouched — the
+    model call will surface its own error."""
+    from ..sync import pdf_sandbox
     try:
-        im = Image.open(io.BytesIO(img))
-        if (im.width or 0) * (im.height or 0) > MAX_DECODE_PX:
-            return img, mime          # too large to decode safely — pass through
-        if max(im.size) <= MAX_VISION_PX:
-            return img, mime
-        # JPEG can decode at a reduced scale (DCT draft mode) — a phone
-        # photo then never materializes at full resolution at all.
-        try:
-            im.draft("RGB", (MAX_VISION_PX, MAX_VISION_PX))
-        except Exception:                         # noqa: BLE001
-            pass
-        im.thumbnail((MAX_VISION_PX, MAX_VISION_PX))
-        if im.mode not in ("RGB", "L"):
-            im = im.convert("RGB")
-        buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=88)
-        return buf.getvalue(), "image/jpeg"
-    except Exception:                             # noqa: BLE001
+        out = pdf_sandbox.scaled_image(img, max_px=MAX_VISION_PX,
+                                       max_pixels=MAX_DECODE_PX,
+                                       wait=_DECODE_WAIT_S)
+    except pdf_sandbox.PdfBusy:
+        raise ReceiptRefusal(BUSY_ERROR)
+    except pdf_sandbox.ImageTooLarge:
+        raise ReceiptRefusal("this photo is too large to read — "
+                             + pdf_sandbox.IMAGE_TOO_LARGE_ADVICE)
+    except pdf_sandbox.ImageUnreadable:
         return img, mime
+    return (img, mime) if out is None else (out, "image/jpeg")
 
 
 # Longest side of the stored optimized copy. Matches MAX_VISION_PX so the
@@ -602,6 +722,8 @@ def _optimize(img: bytes, mime: str) -> tuple[bytes, str] | None:
     import io
 
     from PIL import Image, ImageFilter, ImageOps
+
+    from ..sync import pdf_sandbox
     # Cap concurrent full-res decodes. A burst can't stack enough
     # heavy buffers to OOM the shared container — the overflow upload simply
     # keeps its untouched original (the gate never blocks or fails it).
@@ -609,20 +731,18 @@ def _optimize(img: bytes, mime: str) -> tuple[bytes, str] | None:
         log.info("receipt optimize skipped: concurrency gate full")
         return None
     try:
-        im0 = Image.open(io.BytesIO(img))
-        # refuse a decompression bomb BEFORE decoding: .size reads the header
-        # only. Above the realistic receipt ceiling (or the hard decode
-        # backstop) → skip optimization; the original is kept.
-        if (im0.width or 0) * (im0.height or 0) > min(MAX_OPTIMIZE_PX,
-                                                      MAX_DECODE_PX):
-            return None
-        im = ImageOps.exif_transpose(im0)
-        # bound the working resolution BEFORE the full-res np.asarray/warp
-        # (the OOM source): the stored copy thumbnails to OPTIMIZED_MAX_PX
-        # anyway, so deskewing at a few thousand px on the long side is lossless
-        # for the enhanced-render purpose.
-        if max(im.size) > _OPTIMIZE_WORK_PX:
-            im.thumbnail((_OPTIMIZE_WORK_PX, _OPTIMIZE_WORK_PX))
+        # The upload is decoded in a child process with its own memory limit
+        # and comes back as plain pixels at the working resolution: the
+        # stored copy thumbnails to OPTIMIZED_MAX_PX anyway, so deskewing at
+        # a few thousand px on the long side is lossless for the
+        # enhanced-render purpose. Above the realistic receipt ceiling (or
+        # the hard decode backstop), or with no child free soon → skip
+        # optimization; the original is kept.
+        w, h, rows = pdf_sandbox.scaled_image(
+            img, max_px=_OPTIMIZE_WORK_PX, bitmap=True,
+            max_pixels=min(MAX_OPTIMIZE_PX, MAX_DECODE_PX),
+            wait=_OPTIMIZE_WAIT_S)
+        im = Image.frombytes("RGB", (w, h), rows)
         warped = _cv_document_warp(im)
         gray = ImageOps.grayscale(warped if warped is not None else im)
         if warped is None:
@@ -651,37 +771,17 @@ def _pdf_first_page_png(pdf_bytes: bytes) -> bytes:
     Callers turn that into "we could not read this file"; the library's own
     exception would make a bad scan a 500 on the tax-document upload door,
     which catches ValueError and nothing else."""
-    import io
-
-    import pypdfium2 as pdfium
-
-    from ..sync import pdfimport
-    # measured with pypdf's capped decoders first: pdfium inflates a page's
-    # content with no cap of its own, so a tiny flate bomb attached as a
-    # receipt would otherwise be decompressed in full inside the renderer
+    from ..sync import pdf_sandbox
+    # Measured and drawn in a child process with its own memory and CPU
+    # limits: whatever the file makes the PDF libraries do is spent there.
     try:
-        pdfimport.first_page_within_budget(pdf_bytes)
+        return pdf_sandbox.first_page_png(pdf_bytes, MAX_VISION_PX,
+                                          wait=_DECODE_WAIT_S)
+    except pdf_sandbox.PdfBusy:
+        # nothing is wrong with the file: the sweep takes it up again
+        raise ReceiptRefusal(BUSY_ERROR)
     except ValueError as e:
         raise ReceiptRefusal(f"{e} — try re-exporting it, or upload an image")
-    try:
-        doc = pdfium.PdfDocument(pdf_bytes)
-    except Exception as e:                        # noqa: BLE001 — see above
-        raise ReceiptRefusal(f"couldn't read this PDF ({type(e).__name__}) — "
-                             f"try re-exporting it, or upload an image")
-    try:
-        page = doc[0]
-        w, h = page.get_size()
-        scale = min(2.0, MAX_VISION_PX / max(w, h))
-        pil = page.render(scale=scale).to_pil()
-        buf = io.BytesIO()
-        pil.save(buf, format="PNG")
-        return buf.getvalue()
-    except Exception as e:                        # noqa: BLE001 — see above
-        raise ReceiptRefusal(f"couldn't render page 1 of this PDF "
-                             f"({type(e).__name__}) — try re-exporting it, "
-                             f"or upload an image")
-    finally:
-        doc.close()
 
 
 def _is_busy(e: Exception) -> bool:
@@ -737,7 +837,7 @@ def _friendly_error(e: Exception, vision_set: bool) -> str:
     if any(s in lower for s in ("does not support images", "image input",
                                 "vision", "multimodal", "invalid content")):
         return ("this model can't read images — set a vision-capable model "
-                "(e.g. qwen2.5vl) under Settings → AI → "
+                "(e.g. qwen2.5vl) under Settings → Advanced → AI → "
                 "Vision model")
     if "context" in lower and ("exceed" in lower or "size" in lower):
         return ("the receipt didn't fit the model's context window — raise "
@@ -745,22 +845,22 @@ def _friendly_error(e: Exception, vision_set: bool) -> str:
                 "then restart) and retry")
     hint = ("" if vision_set else
             " — if your chat model is text-only, set a vision model in "
-            "Settings → AI")
+            "Settings → Advanced → AI")
     if "timeout" in lower or "timed out" in lower:
         return ("the AI backend didn't answer in time — a large model can "
                 "take a while to load; retry, or check the endpoint under "
-                "Settings → AI" + hint)
+                "Settings → Advanced → AI" + hint)
     if status in (401, 403) or any(s in lower for s in (
             "unauthorized", "forbidden", "invalid api key",
             "incorrect api key", "authentication")):
         return ("the AI backend refused our credentials — check the API key "
-                "under Settings → AI")
+                "under Settings → Advanced → AI")
     if (status in (404, 502, 503, 504) or isinstance(e, OSError)
             or any(s in lower for s in ("connect", "unreachable", "refused",
                                         "unavailable", "name or service",
                                         "temporary failure"))):
         return ("the AI backend is unreachable — check that it is running "
-                "and that the endpoint under Settings → AI is right" + hint)
+                "and that the endpoint under Settings → Advanced → AI is right" + hint)
     return ("the AI backend's answer couldn't be read — the server log has "
             "the detail" + hint)
 
@@ -776,22 +876,28 @@ def _require_check_offbox_consent(conn) -> None:
     numbers) for categorization."""
     from . import budget
     from . import llm_categorize as llm
-    from .taxdocs import _endpoint_is_local
+    from .taxdocs import (PAUSED_REFUSAL, _endpoint_is_local, ai_paused,
+                          offbox_consent)
     urls = [(llm._backend(conn, role="vision") or {}).get("url") or "",
             (llm._backend(conn) or {}).get("url") or ""]
     if all(_endpoint_is_local(u) for u in urls if u):
         return
     cfg = budget.load_config(conn)
-    if str(cfg.get("taxdocs_allow_remote_llm") or "").strip().lower() in (
-            "1", "true", "yes", "on"):
+    if offbox_consent(cfg):
         return
+    if ai_paused(cfg):
+        raise ValueError(PAUSED_REFUSAL.format(
+            what="a check",
+            sent="its image, including the full bank routing and account "
+                 "number printed on its face,",
+            figures="details"))
     raise ValueError(
         "reading a check would send its image — including the full bank "
         "routing and account number printed on its face — to the LLM "
         "endpoint you configured, which is not on this machine or network. "
-        "Enter the details by hand, point Settings → AI at a "
+        "Enter the details by hand, point Settings → Advanced → AI at a "
         "local model, or turn on 'allow sensitive documents to be sent to "
-        "my remote model' in Settings → AI if you intend to "
+        "my remote model' in Settings → Advanced → AI if you intend to "
         "send it.")
 
 
@@ -818,7 +924,7 @@ def parse_one(conn, receipt_id: str, transport=None,
         raise ValueError("no such receipt")
     backend = llm._backend(conn, role="vision")
     if not backend.get("url"):
-        raise ValueError("no LLM configured — Settings → AI")
+        raise ValueError("no LLM configured — Settings → Advanced → AI")
     # receipts read with a dedicated vision model when configured —
     # the chat model that categorizes merchants is often text-only
     vision = str(backend.get("vision_model") or "").strip()
@@ -982,9 +1088,33 @@ def parse_one(conn, receipt_id: str, transport=None,
         # Best-effort like the parse itself: a categorize failure never
         # un-parses the check.
         try:
+            # asked again: the image took the model a while to read, and a
+            # pause or a moved endpoint in that time changes who would be
+            # sent the payee and the memo. Refused, the stored rules still
+            # file the check.
+            try:
+                _require_check_offbox_consent(conn)
+                may_ask = True
+            except ValueError:
+                may_ask = False
             llm.categorize_check_payee(conn, r["txn_id"], meta["payee"],
                                        memo=meta.get("memo") or "",
-                                       transport=transport)
+                                       transport=transport,
+                                       classify=may_ask)
+            # the person may have said whom the check paid while the model
+            # was reading: their answer decides, as it does on every pass
+            # (from the rule cache, which their own save filled)
+            note = conn.execute(
+                "SELECT note FROM transaction_notes WHERE txn_id=%s",
+                (r["txn_id"],)).fetchone()
+            answer = llm.answered_payee(note["note"] if note else None)
+            if answer and answer != meta["payee"]:
+                llm.categorize_check_payee(conn, r["txn_id"], answer,
+                                           classify=False)
+            # the image removed while its payee was being classified says
+            # nothing any more
+            if image(conn, str(r["id"])) is None:
+                llm.refile_without_image(conn, r["txn_id"])
         except Exception as e:                    # noqa: BLE001
             log.warning("check payee categorize failed: %s", e)
     return {"status": "parsed", "items": len(clean_items), **meta}
@@ -1148,13 +1278,14 @@ def set_details(conn, receipt_id: str, *, total: float, date: dt.date,
                 merchant: str | None = None,
                 keep_merchant: bool = True) -> dict | None:
     """A person types in what the AI could not read — or read wrong: the
-    total, the date and, optionally, the store. Stored as the receipt's
-    parsed fields under the same keys a parse writes (so the matcher reads
-    them like any other), marked `source: manual`, status 'parsed'. With
-    `keep_merchant` a store the AI already read survives a save that names
-    none; tax and tip it read survive too. From here on no parse writes
-    over the row (see MANUAL). Returns the row's txn_id and parsed fields,
-    or None when there is no such purchase receipt."""
+    total (negative on a return slip), the date and, optionally, the
+    store. Stored as the receipt's parsed fields under the same keys a parse
+    writes (so the matcher reads them like any other), marked `source:
+    manual`, status 'parsed'. With `keep_merchant` a store the AI already
+    read survives a save that names none; tax and tip it read survive too.
+    From here on no parse writes over the row (see MANUAL). Returns the
+    row's txn_id and parsed fields, or None when there is no such purchase
+    receipt."""
     with conn.transaction():
         row = conn.execute(
             "SELECT txn_id, kind, parsed FROM receipts"
@@ -1244,6 +1375,44 @@ _TENDER_HEAD_RE = re.compile(
     r"|^\W*(visa|master\W?card|amex|american express|discover|debit|"
     r"credit)( card)?\b",
     re.I)
+# Things sold whose name opens like a payment line: "Credit card reader",
+# "Cash box", "Balance bike". Only a word that names a thing and that no
+# till prints beside a payment belongs here; whatever is not listed stays a
+# payment, because a payment counted as a purchase doubles the receipt.
+_GOODS = frozenset("""
+    ball beam bike bikes board boards book books box boxes case cases course
+    envelope envelopes holder holders hosting magazine magazines mat mats
+    organizer pad pads paper photo photos pouch purse purses reader readers
+    roll rolls sleeve sleeves tin tray trays wallet wallets wrap wrapping
+    """.split())
+# After a tax or a total the next word is usually what was taxed or added
+# up ("TAX PAPER BAG", "TOTAL BOOKS"), so these have their own short lists
+_GOODS_AFTER = {
+    "tax": frozenset("preparation preparer return returns software".split()),
+    "total": frozenset("cereal yogurt yoghurt".split()),
+}
+# what only a card terminal or a cash drawer prints: with one of these the
+# line is a payment whatever else it says
+_PAID_SIGNS = frozenset("""
+    acct aid amount approval approved auth authorization change copy
+    declined due entry ending paid ref signature tend tender tendered
+    """.split())
+_CARD_NUMBER_RE = re.compile(
+    r"[*\u2022#]{2}|\bx{2,}(?![a-z])"
+    r"|\b(visa|master\W?card|amex|discover|debit|credit|card)\W{0,3}\d{4}\b",
+    re.I)
+
+
+def _names_goods(text: str, words: list[str]) -> bool:
+    if len(words) < 2 or _CARD_NUMBER_RE.search(text):
+        return False
+    rest = words[1:]
+    head = "tax" if words[:2] == ["sales", "tax"] else words[0]
+    if head not in _GOODS_AFTER and not _PAID_SIGNS.isdisjoint(rest):
+        return False
+    return not _GOODS_AFTER.get(head, _GOODS).isdisjoint(rest)
+
+
 # "payment" beside a tender word: a word AFTER it from the first set, or
 # one BEFORE it from the second. Tested on the line's words rather than
 # with `payment.*card` alternations, which backtrack in time quadratic in
@@ -1258,9 +1427,11 @@ _TENDER_BEFORE_PAYMENT = frozenset((
 
 
 def _is_tender_unclipped(text: str) -> bool:
+    words = [w.casefold() for w in _WORD_RE.findall(text)]
+    if _names_goods(text, words):
+        return False
     if _TENDER_HEAD_RE.search(text):
         return True
-    words = [w.casefold() for w in _WORD_RE.findall(text)]
     seen_before = False
     paid = False
     for w in words:
@@ -1281,6 +1452,31 @@ def is_tender_line(description: str | None) -> bool:
     return _is_tender_unclipped((description or "")[:ITEM_DESC_MAX])
 
 
+# a line that speaks of paying, for `_uncount_the_payment`; not the words
+# of ordinary goods ("oil change", "first aid", a shoe named Balance)
+_PAYING = _TENDER_AFTER_PAYMENT | {
+    "payment", "paid", "discover", "tax", "approved", "tend", "tender",
+    "tendered"}
+
+
+def _uncount_the_payment(lines: list[dict], paid: list[float]) -> None:
+    """A line that speaks of paying and is for exactly what the slip came
+    to is how it was paid, whatever thing it also names, once other lines
+    are there to be what was bought. Alone on its slip ("Tax return
+    preparation", and nothing else) it is the purchase."""
+    kept = [ln for ln in lines if ln["counted"]]
+    whole = sum(float(ln.get("amount") or 0.0) for ln in kept)
+    for ln in kept:
+        amount = float(ln.get("amount") or 0.0)
+        words = _WORD_RE.findall(
+            (ln.get("description") or "")[:ITEM_DESC_MAX].casefold())
+        if (abs(whole - amount) > 0.05 and not _PAYING.isdisjoint(words)
+                and any(p > 0 and abs(abs(amount) - p) < 0.005
+                        for p in paid)):
+            ln["counted"] = False
+            whole -= amount
+
+
 def _tolerance(ref: float) -> float:
     return max(0.05, 0.005 * abs(ref))
 
@@ -1294,12 +1490,14 @@ def reconcile(items: list[dict], parsed: dict | None,
     `items` are the stored lines ({line, description, qty, amount, ...}),
     `parsed` the receipt's printed total/tax/tip, `charge` the ledger
     amount as signed (positive = money out, negative = a refund) or None
-    while it waits. Returns {"lines": [{**item, "amount": the line's
+    while it waits; waiting, a slip whose printed total is negative is a
+    return and counts as one. Returns {"lines": [{**item, "amount": the line's
     total, "counted": bool}], "gap": the size of the charge less the size
     of lines + tax + tip when that is more than a few cents, else None —
     positive means the lines come to less, on a refund as on a charge}.
 
-    - A payment/tender line is not counted.
+    - A payment/tender line is not counted, nor is one that speaks of
+      paying and equals the total or the amount paid beside other lines.
     - The counted lines are read so they net positive (a slip netting
       negative is the model's sign and is flipped whole; a coupon beside
       its item stays negative). On a refund they are then negated: the
@@ -1310,9 +1508,13 @@ def reconcile(items: list[dict], parsed: dict | None,
     parsed = parsed if isinstance(parsed, dict) else {}
     lines = [{**it, "counted": not is_tender_line(it.get("description"))}
              for it in items]
+    total = _finite(parsed.get("total"))
+    _uncount_the_payment(
+        lines, [abs(v) for v in (total, charge) if v is not None])
     kept = [ln for ln in lines if ln["counted"]]
     amounts = [float(ln.get("amount") or 0.0) for ln in kept]
-    refund = charge is not None and charge < 0
+    refund = (charge < 0 if charge is not None
+              else total is not None and total < 0)
     # the rest is worked in the size of the money: the slip's NET sign
     # decides (a coupon beside its item is not a return), and a refund's
     # lines are put back to negative at the end
@@ -1325,7 +1527,6 @@ def reconcile(items: list[dict], parsed: dict | None,
                  for v in (_finite(parsed.get("tax")),
                            _finite(parsed.get("tip")))
                  if v is not None and (v != 0 if refund else v > 0))
-    total = _finite(parsed.get("total"))
     if refund and total is not None:
         total = abs(total)
     ref = total if total is not None and total > 0 else charge

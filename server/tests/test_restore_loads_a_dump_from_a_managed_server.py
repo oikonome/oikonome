@@ -58,7 +58,7 @@ class RestoreFromManagedServerTests(unittest.TestCase):
     def test_both_loads_of_a_restore_read_the_dump_through_it(self):
         self.assertEqual(self.src.count("gunzip -c \"$file\" | pg_app_sql"), 0)
         self.assertEqual(self.src.count("gunzip -c \"$1\" | pg_app_sql"), 0)
-        self.assertIn('dump_statements "$file" | pg_app_sql -q -v ON_ERROR_STOP=1', self.src)
+        self.assertIn('dump_statements "$file" && restore_sign_out_sql', self.src)
         self.assertIn('dump_statements "$1" | pg_app_sql -q -v ON_ERROR_STOP=1', self.src)
 
 

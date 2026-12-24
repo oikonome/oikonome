@@ -151,6 +151,7 @@ from .api_accounts import (  # noqa: E402,F401
     accounts_remove_api,
     accounts_rename_api,
     accounts_simplefin_api,
+    connection_add_back,
     connection_disconnect,
     connection_reconnect,
     connections_export,

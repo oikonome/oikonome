@@ -6,7 +6,11 @@
 #
 # Activate by listing this file after the base one in docker/.env:
 #   COMPOSE_FILE=compose.yaml:compose.external-db.yaml
-# and setting (also in docker/.env):
+# This works with Docker's compose. podman-compose reads COMPOSE_FILE from the
+# environment only, never from docker/.env: there the line does nothing, and
+# the app runs on the bundled database (docs/quickstart.md, "External
+# database").
+# Activating also means setting (also in docker/.env):
 #   OIKONOME_DB_HOST=…            # e.g. db.example.internal
 #   OIKONOME_DB_PORT=5432         # provider port (default 5432)
 #   OIKONOME_DB_NAME=oikonome     # the app database (create it first)
@@ -21,26 +25,24 @@
 #                                       # providers name it differently
 #
 # The bundled postgres service is disabled via an impossible profile, and
-# every dependency on it is reset. Backups/restores route through the
+# the one dependency on it (migrate's) is reset; app and worker keep waiting
+# for migrate to succeed. `!reset` removes a key and ignores any value after
+# it, so it can never shorten a list. Backups/restores route through the
 # migrate service's client tools automatically (oikonome.sh detects
 # COMPOSE_FILE). Note: BYPASSRLS falls back to table ownership on managed
 # providers without superuser — migrate.py handles it.
 services:
   app:
     environment:
-      OIKONOME_DSN: postgresql://oikonome_app:${OIKONOME_APP_PASSWORD:?}@${OIKONOME_DB_HOST:?set OIKONOME_DB_HOST for external-db mode}:${OIKONOME_DB_PORT:-5432}/${OIKONOME_DB_NAME:-oikonome}?sslmode=${OIKONOME_DB_SSLMODE:-require}
-      OIKONOME_ADMIN_DSN: postgresql://oikonome_admin:${OIKONOME_ADMIN_PASSWORD:?}@${OIKONOME_DB_HOST:?}:${OIKONOME_DB_PORT:-5432}/${OIKONOME_DB_NAME:-oikonome}?sslmode=${OIKONOME_DB_SSLMODE:-require}
-    depends_on: !reset
-      redis: { condition: service_started }
-      migrate: { condition: service_completed_successfully }
+      # no passwords in these URLs: compose.yaml passes them beside them
+      # and the app encodes each into its URL (oikonome/envurls.py)
+      OIKONOME_DSN: postgresql://oikonome_app@${OIKONOME_DB_HOST:?set OIKONOME_DB_HOST for external-db mode}:${OIKONOME_DB_PORT:-5432}/${OIKONOME_DB_NAME:-oikonome}?sslmode=${OIKONOME_DB_SSLMODE:-require}
+      OIKONOME_ADMIN_DSN: postgresql://oikonome_admin@${OIKONOME_DB_HOST:?}:${OIKONOME_DB_PORT:-5432}/${OIKONOME_DB_NAME:-oikonome}?sslmode=${OIKONOME_DB_SSLMODE:-require}
 
   worker:
     environment:
-      OIKONOME_DSN: postgresql://oikonome_app:${OIKONOME_APP_PASSWORD:?}@${OIKONOME_DB_HOST:?}:${OIKONOME_DB_PORT:-5432}/${OIKONOME_DB_NAME:-oikonome}?sslmode=${OIKONOME_DB_SSLMODE:-require}
-      OIKONOME_ADMIN_DSN: postgresql://oikonome_admin:${OIKONOME_ADMIN_PASSWORD:?}@${OIKONOME_DB_HOST:?}:${OIKONOME_DB_PORT:-5432}/${OIKONOME_DB_NAME:-oikonome}?sslmode=${OIKONOME_DB_SSLMODE:-require}
-    depends_on: !reset
-      redis: { condition: service_started }
-      migrate: { condition: service_completed_successfully }
+      OIKONOME_DSN: postgresql://oikonome_app@${OIKONOME_DB_HOST:?}:${OIKONOME_DB_PORT:-5432}/${OIKONOME_DB_NAME:-oikonome}?sslmode=${OIKONOME_DB_SSLMODE:-require}
+      OIKONOME_ADMIN_DSN: postgresql://oikonome_admin@${OIKONOME_DB_HOST:?}:${OIKONOME_DB_PORT:-5432}/${OIKONOME_DB_NAME:-oikonome}?sslmode=${OIKONOME_DB_SSLMODE:-require}
 
   migrate:
     environment:

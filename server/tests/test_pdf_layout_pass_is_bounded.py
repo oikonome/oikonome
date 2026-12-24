@@ -10,7 +10,7 @@ from unittest import mock
 from oikonome.sync import pdf_sandbox, pdfimport
 
 from .test_pdfimport import (HEADER, PERIOD, _layout_statement,
-                             assemble_pdf, make_layout_pdf)
+                             assemble_pdf, flate_stream, make_layout_pdf)
 
 
 def far_spaced_runs_pdf(runs: int) -> bytes:
@@ -99,6 +99,100 @@ class LayoutPassIsBoundedTests(unittest.TestCase):
         with mock.patch.object(pdfimport, "_trailing_amounts",
                                side_effect=AssertionError("read")):
             pdfimport._column_hints([header, long_line])
+
+    WIDE = ("debits  credits  " + "a  " * 320)[:975]
+
+    def test_a_line_of_many_headings_is_no_header(self):
+        """What a line costs grows with the columns it is held against, so
+        a line naming more than a statement prints names none, and the
+        columns above it are not carried past it."""
+        ordinary = "Date   Description   Charges   Payments"
+        under = " " * ordinary.index("Charges") + "5.00"
+        read = lambda *lines: pdfimport._column_hints(  # noqa: E731
+            list(lines), pdfimport._card_columns)
+        self.assertEqual(read(ordinary, under), [None, "out"])
+        table = "Date   Description"        # what makes the next line a header
+        self.assertEqual(read(table, self.WIDE, "1.00"), [None] * 3)
+        self.assertEqual(read(ordinary, self.WIDE, under), [None] * 3)
+        most = "  ".join(["debits", "credits"]
+                         + ["a"] * (pdfimport._MAX_HEADINGS - 2))
+        self.assertEqual(read(table, most, "1.00"),
+                         [None, None, "out"])
+        self.assertEqual(read(table, most + "  a", "1.00"), [None] * 3)
+
+    def test_a_card_header_costs_no_more_than_its_statement_does(self):
+        """Processor time, against the same lines under a header a real
+        statement prints: a slow or busy host slows both alike."""
+        amounts = ["1.00"] * 30_000
+
+        def cost(header):
+            took = []
+            for _ in range(3):
+                at = time.thread_time()
+                pdfimport._column_hints(["Date  Description", header, *amounts],
+                                        pdfimport._card_columns)
+                took.append(time.thread_time() - at)
+            return min(took)
+        fair = cost("Date  Description  Charges  Payments  Balance")
+        for header in (self.WIDE, "debits  credits  " + "a  " * 9):
+            self.assertLess(cost(header), 4 * fair)
+
+    def test_headings_that_touch_cost_what_their_length_does(self):
+        """Hundreds of headings drawn against each other fit on one line,
+        and the columns are read outside the extraction's own time limit.
+        Processor time, against the reading of the same lines that does not
+        work out where two touching headings meet."""
+        lines = [("aA" * 500)[:990]] * 100
+
+        def cost(columns):
+            took = []
+            for _ in range(3):
+                at = time.thread_time()
+                pdfimport._column_hints(lines, columns)
+                took.append(time.thread_time() - at)
+            return min(took)
+        self.assertLess(cost(pdfimport._card_columns),
+                        5 * cost(pdfimport._card_columns_was))
+
+    def test_a_line_of_many_touching_headings_is_no_header(self):
+        ordinary = "Date   Description   Charges   Payments"
+        under = " " * ordinary.index("Charges") + "5.00"
+        touching = "Date  " + "Charges" * 20 + "Payments"
+        self.assertEqual(
+            pdfimport._column_hints([ordinary, touching, under],
+                                    pdfimport._card_columns), [None] * 3)
+
+    def test_a_small_file_of_many_amounts_is_read_in_bounded_time(self):
+        """Compressed, this file is a few kilobytes: pages of one wide
+        header over thousands of identical amounts."""
+        def pdf(header):
+            body = (b"BT /F1 1 Tf 36 700 Td (Date  Description\n"
+                    + header.encode() + b"\n"
+                    + b"1.00\n" * 20_000 + b") Tj ET")
+            pages = 10
+            return assemble_pdf([
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids ["
+                + b" ".join(b"%d 0 R" % (5 + n) for n in range(pages))
+                + b"] /Count %d >>" % pages,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                flate_stream(body),
+                *[b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                  b"/Resources << /Font << /F1 3 0 R >> >> "
+                  b"/Contents 4 0 R >>"] * pages])
+
+        def cost(header):
+            # this process's own work: the extraction runs in a child
+            data = pdf(header)
+            self.assertLess(len(data), 20_000)
+            at = time.thread_time()
+            text, hints = pdfimport.extract_statement(data)
+            took = time.thread_time() - at
+            self.assertGreater(text.count("1.00"), 100_000)
+            return took, hints
+        fair, hints = cost("debits  credits  balance")
+        self.assertIn("out", hints)
+        self.assertLess(cost(self.WIDE)[0], 4 * fair)
 
     def test_a_real_statement_keeps_its_column_hints(self):
         text, hints = pdfimport.extract_statement(_layout_statement())

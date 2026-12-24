@@ -178,7 +178,7 @@ export default function Login() {
         // words, because a bare "didn't work" gives the person nothing to act on
         setErr("Passkey sign-in couldn't start (" + e.why + "). "
                + "Use your password, or add a passkey for this phone "
-               + "in the web app (Settings → Security), then try again.");
+               + "in the web app (Settings → Your account), then try again.");
       } else {
         setErr("Passkey sign-in didn't work. Use your password, or try "
                + "again from a device that has your passkey.");

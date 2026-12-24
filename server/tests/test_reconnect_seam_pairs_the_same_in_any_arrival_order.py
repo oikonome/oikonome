@@ -161,6 +161,30 @@ class PairHelperTests(unittest.TestCase):
         self.assertEqual(seen, {(("a", "x"), ("b", "y"))})
 
 
+class ManyOfOnePriceTests(unittest.TestCase):
+    """A pass bought hundreds of times at one price: what a row costs does
+    not grow with how many restored rows share its price and day."""
+
+    def test_the_restored_rows_are_put_in_order_once(self):
+        looks = 0
+
+        class Row(dict):
+            def get(self, key, default=None):
+                nonlocal looks
+                looks += 1
+                return super().get(key, default)
+
+        day, toks = dt.date(2026, 4, 6), {"sample", "tram"}
+        pool = [Row(id=f"r-{i:04d}", used=False, tokens=toks)
+                for i in range(1000)]
+        matcher = type("Pool", (), {"_by_cell": {(300, day): pool}})()
+        claims, _ = adopt._seam_decisions(
+            matcher, [], [(i, day, 3.0, toks) for i in range(100)], day,
+            in_key=lambda i: (i,), pending=lambda i: False)
+        self.assertEqual(claims, {i: f"r-{i:04d}" for i in range(100)})
+        self.assertLess(looks, 10 * len(pool))
+
+
 if __name__ == "__main__":
     unittest.main()
 

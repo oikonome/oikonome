@@ -8,6 +8,7 @@ actually mailed, and none another household still mails. A spam complaint
 on someone else's address stands: only the person who made it can take it
 back, and a household that names the address must not be able to.
 """
+import smtplib
 import io
 import unittest
 import uuid
@@ -79,7 +80,8 @@ class ErasureSparesOthersTests(unittest.TestCase):
         recipient_invites.invite(other, victim)
         recipient_invites.invite(self.tid, victim)
         self.seen.append(victim)
-        delivery.record_send_failure(victim, "550 5.1.1 unknown user")
+        delivery.record_send_failure(victim, smtplib.SMTPRecipientsRefused(
+                        {"x@y.com": (550, b"5.1.1 unknown user")}))
         self._erase()
         self.assertIsNotNone(delivery.state_for(victim))
 
@@ -96,7 +98,8 @@ class ErasureSparesOthersTests(unittest.TestCase):
             " VALUES (%s, %s, now())", (other, victim))
         recipient_invites.invite(self.tid, victim)
         self.seen.append(victim)
-        delivery.record_send_failure(victim, "550 5.1.1 unknown user")
+        delivery.record_send_failure(victim, smtplib.SMTPRecipientsRefused(
+                        {"x@y.com": (550, b"5.1.1 unknown user")}))
         self._erase()
         self.assertIsNone(delivery.state_for(victim))
 

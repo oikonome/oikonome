@@ -209,6 +209,26 @@ class ContainerEnvironmentTests(EnvMixin, unittest.TestCase):
             os.environ["OIKONOME_PLAID_PRODUCTS_EXTRA"] = spelling
             self.assertEqual(plaid.extra_products(), [], spelling)
 
+    def test_the_words_other_settings_are_switched_off_with_opt_out_too(self):
+        for spelling in ("off", "0", "False", "no"):
+            os.environ["OIKONOME_PLAID_PRODUCTS_EXTRA"] = spelling
+            self.assertEqual(plaid.extra_products(), [], spelling)
+            for product in plaid.BILLED_PRODUCTS + plaid.BILLED_PER_REQUEST:
+                self.assertFalse(plaid.plaid_product_allowed(None, product),
+                                 (spelling, product))
+
+    def test_only_names_the_code_knows_reach_plaid(self):
+        """Plaid refuses a link token naming an unknown product, which
+        would close every new bank link over a typo in this setting."""
+        os.environ["OIKONOME_PLAID_PRODUCTS_EXTRA"] = "Liabilities, investmnts"
+        plaid._products_warned.clear()
+        with self.assertLogs(plaid.log, "WARNING") as logs:
+            self.assertEqual(plaid.extra_products(), ["liabilities"])
+            plaid.extra_products()
+        self.assertEqual(len(logs.output), 1)       # said once, not per sync
+        self.assertIn("OIKONOME_PLAID_PRODUCTS_EXTRA", logs.output[0])
+        self.assertIn("investmnts", logs.output[0])
+
     def test_the_example_env_documents_the_opt_out_the_code_honours(self):
         """`.env.example` is the contract an operator reads. If it names a
         spelling the code does not honour, the operator's opt-out silently

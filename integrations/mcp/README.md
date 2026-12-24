@@ -8,7 +8,7 @@ from your books — and change nothing.
 - **One file, no packages.** `oikonome_mcp.py` needs Python 3.10+ and the
   standard library. Copy it anywhere.
 - **Runs where the assistant runs.** It talks to your instance over HTTP
-  with an integration token (Settings → Integrations → Integration
+  with an integration token (Settings → Advanced → Integration
   tokens), which can read the integrations endpoints and nothing else:
   no import, no settings, no credentials.
 - **stdio transport**, JSON-RPC 2.0, one message per line — what desktop
@@ -16,7 +16,7 @@ from your books — and change nothing.
 
 ## Set up
 
-1. Mint a read token: Settings → Integrations → Integration tokens.
+1. Mint a read token: Settings → Advanced → Integration tokens.
 2. Add the server to your client.
 
 Most clients take a JSON `mcpServers` entry in their config file:

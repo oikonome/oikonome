@@ -60,8 +60,15 @@ class WebOwnerChromeTests(unittest.TestCase):
             self.skipTest("webapp/ not present")
 
     def test_the_export_card_is_owner_chrome(self):
-        self.assertIn("{owner && (\n      <Show on={h.data}>\n"
-                      "      <DataExportCard", self.settings)
+        # which cards a role is drawn is the shared table's answer; the
+        # page draws the export only where the table places it
+        self.assertIn('<At sec="banks" card="export">\n'
+                      '      <DataExportCard part="zip" />', self.settings)
+        index = _read("webapp/src/settingsIndex.ts")
+        self.assertRegex(
+            index, r'screen: "banks", card: "export",[^}]*?roles: OWNER')
+        self.assertIn("if (!shown.has(`${sec}/${card}`)) return null;",
+                      self.settings)
 
     def test_the_roster_offers_only_the_roles_an_owner_may_hand_out(self):
         self.assertIn("assignable_roles", self.settings)
@@ -86,7 +93,7 @@ class MobileRoleChromeTests(unittest.TestCase):
         try:
             self.helper = _read("mobile/src/lib/viewer.ts")
             self.accounts = _read("mobile/src/app/(tabs)/accounts.tsx")
-            self.security = _read("mobile/src/app/security.tsx")
+            self.security = _read("mobile/src/app/settings-household.tsx")
         except FileNotFoundError:
             self.skipTest("mobile/ not present")
 

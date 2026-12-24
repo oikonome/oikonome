@@ -35,6 +35,12 @@ def drop_box_writable() -> bool:
     return cmd.is_dir() and os.access(cmd, os.W_OK)
 
 
+def marked(kind: str) -> bool:
+    """True when the installer of `kind` left its marker on the host,
+    whether or not this container can write to the drop-box."""
+    return (_state() / "ops" / "watchers" / kind).is_file()
+
+
 def ready(kind: str) -> bool:
     """True when the drop-box is writable AND the watcher for `kind` says
     it is installed.
@@ -51,7 +57,7 @@ def ready(kind: str) -> bool:
     ops = _state() / "ops"
     marks = ops / "watchers"
     if marks.is_dir():
-        return (marks / kind).is_file()
+        return marked(kind)
     if kind == "command":
         return (ops / "cmd-results").is_dir()
     return True

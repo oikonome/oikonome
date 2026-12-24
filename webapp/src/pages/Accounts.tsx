@@ -5,7 +5,7 @@
 // Also SimpleFIN connect, Plaid hosted link and manual accounts.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { openPlaidHostedLink, PendingLinkRows, plaidLinkOutcome,
-         BankLinkLine,
+         BankLinkLine, StopWaiting, useLinkWait, useReconnectPending,
          startPlaidLink, usePlaidLinkResume, useRelinkPending,
          firstSyncPending, useFirstSyncLanding }
   from "../components/ConnectHub";
@@ -23,6 +23,7 @@ import { ago, api, errText, holdingSymbol, linkCardVisible, removedConnectionNot
   from "../api/client";
 import { historyRowNote, windowNarrower } from "../components/HistoryChoice";
 import { accountSwitches, kindWords, parseMoneyDraft } from "../moneymath";
+import { connectionPill } from "../connstate";
 import { FailedLine, StaleLine } from "../components/Loaded";
 import { patchList, removeFromList } from "../api/cache";
 import { canEdit, isOwner, isViewer } from "../role";
@@ -63,7 +64,8 @@ const badgeLabel = (c: Connection | null,
   : c === null ? "Import" : c.aggregator === "plaid" ? "Plaid"
   : c.aggregator === "mx" ? "MX"
   // simplefin-org = a per-institution SimpleFIN child item
-  : c.aggregator.startsWith("simplefin") ? "SimpleFIN" : c.aggregator;
+  : c.aggregator.startsWith("simplefin") ? "SimpleFIN"
+  : c.aggregator === "coinbase" ? "Coinbase" : c.aggregator;
 
 // status dot: the whole ok/error/stale signal, left of the name
 function Dot({ conn }: { conn: Connection | null }) {
@@ -94,7 +96,7 @@ function Dot({ conn }: { conn: Connection | null }) {
                         ? "not synced recently"
                         : "the bank is down or slow — retrying automatically"}
                  style={{ ...style, color: "var(--amber)" }}>●</span>;
-  return <span title={conn.status ?? "error"}
+  return <span title={conn.repair_text ?? connectionPill(conn).text}
                style={{ ...style, color: "var(--red)" }}>●</span>;
 }
 
@@ -114,7 +116,7 @@ function ScriptDot({ script }: { script: NonNullable<Account["script"]> }) {
   const why = script.token_revoked_at
     ? `its script token was revoked ${new Date(script.token_revoked_at)
          .toLocaleString()} (a password change or reset revokes them all) — `
-      + "mint a new one under Settings → Connections and put it in the "
+      + "make a new one under Settings → Advanced → Script tokens and put it in the "
       + "collector's config.json"
     : "check the collector on your machine";
   return <span title={`no successful run since ${when} — ${why}`}
@@ -145,8 +147,9 @@ function ScriptRunHint({ script }:
                            color: "var(--red)" }}>
               Its script token was revoked {revoked} — a password change
               or reset revokes every script token, so the collector is
-              likely still running and being refused. Mint a new token
-              under <Link to="/settings/connections">Settings → Connections</Link>{" "}
+              likely still running and being refused. Make a new token
+              under <Link to="/settings/advanced?card=tokens">Settings →
+                Advanced</Link>{" "}
               and put it in the collector&apos;s <code>config.json</code>,
               then run it once by hand.
             </span>
@@ -185,7 +188,8 @@ export default function Accounts({ embedded }: { embedded?: boolean } = {}) {
       (q.state.data?.connections ?? []).some(firstSyncPending) ? 5000 : false });
   useFirstSyncLanding(conns.data?.connections);
   const holds = useQuery({ queryKey: ["holdings"], queryFn: api.holdings });
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] =
+    useState<{ text: string; bad?: boolean } | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
 
   // ?msg= landing banner (the setup wizard's Plaid nudge and the
@@ -198,7 +202,7 @@ export default function Accounts({ embedded }: { embedded?: boolean } = {}) {
     // spoof ("…sign in at evil.com"). The app's own producers are short and
     // never contain a URL, so anything long or link-shaped is dropped.
     if (m) {
-      if (m.length <= 160 && !/https?:|www\.|\/\//i.test(m)) setNotice(m);
+      if (m.length <= 160 && !/https?:|www\.|\/\//i.test(m)) setNotice({ text: m });
       const next = new URLSearchParams(params);
       next.delete("msg");
       setParams(next, { replace: true });
@@ -219,8 +223,11 @@ export default function Accounts({ embedded }: { embedded?: boolean } = {}) {
           "holdings"];
     for (const k of keys) qc.invalidateQueries({ queryKey: [k] });
   };
-  const done: DoneFn = (m, moved) => {
-    setNotice(m); setEditId(null); refresh(moved);
+  // a failure keeps an open editor, and what was typed in it
+  const done: DoneFn = (m, moved, bad) => {
+    setNotice({ text: m, bad });
+    if (!bad) setEditId(null);
+    refresh(moved);
   };
 
   const sync = useMutation({
@@ -228,7 +235,7 @@ export default function Accounts({ embedded }: { embedded?: boolean } = {}) {
     // a pull changes balances, the connection's last-sync and the verdict;
     // the settings and the bill calendar it cannot touch
     onSuccess: (r) => done(r.message, ["accounts", "connections", "today"]),
-    onError: (e) => setNotice(errText(e)),
+    onError: (e) => setNotice({ text: errText(e), bad: true }),
   });
 
   if (accounts.isPending || settings.isPending)
@@ -427,10 +434,12 @@ export default function Accounts({ embedded }: { embedded?: boolean } = {}) {
           pills in the table below carry the read view for viewers */}
       {mayEdit && <LinkSuggestions />}
       {notice && (
-        <div className="card" role="status"
-             style={{ borderColor: "var(--green)", cursor: "pointer" }}
+        <div className="card" role={notice.bad ? "alert" : "status"}
+             style={{ borderColor: notice.bad ? "var(--red)" : "var(--green)",
+                      cursor: "pointer" }}
              onClick={() => setNotice(null)}>
-          <span className="pill g">action</span> {notice}
+          {notice.bad ? <span className="pill r">failed</span>
+            : <span className="pill g">action</span>} {notice.text}
           <button type="button" className="note-x" aria-label="Dismiss"
                   onClick={(e) => { e.stopPropagation(); setNotice(null); }}>✕</button>
         </div>
@@ -659,8 +668,12 @@ function GroupRows({ g, archived, hidden, mayEdit, owner, primary, anchor,
   onSync?: (itemId: string) => void; syncing?: boolean;
 }) {
   // one Link session per click: the bank tab takes a while to come back,
-  // and a second click in the meantime opened a second session
-  const [linking, setLinking] = useState(false);
+  // and a second click in the meantime opened a second session. `opening`
+  // is only the moment before that tab is up (a new link then waits as a
+  // pending row); `wait` is a repair's whole stay at the bank
+  const [opening, setOpening] = useState(false);
+  const wait = useLinkWait();
+  const linking = opening || wait.waiting;
   // every Link session plants or renews a bank credential, which the
   // shared demonstration login is refused: its fix/grant/reconnect buttons
   // are shown switched off, the refusal's sentence on hover
@@ -669,21 +682,42 @@ function GroupRows({ g, archived, hidden, mayEdit, owner, primary, anchor,
   // a relink of this bank started from another door (the connect hub)
   // leaves the bank listed until the new link is in: no second one
   const relinking = useRelinkPending(g.itemId);
+  const reconnecting = useReconnectPending(g.itemId);
   const qcRows = useQueryClient();
   // a fresh link for a removed connection is a new one, which a trial
   // still waiting on confirmation cannot make (the ConnectCard's reason)
   const relinkLock = credLock
     ?? (bankAwaitsConfirm(me.data) ? CONFIRM_TO_CONNECT : null);
-  const openLink = (itemId?: string, manageAccounts = false,
-                    relinkItemId = "") => {
-    setLinking(true);
+  const openLink = (itemId: string, manageAccounts = false) => {
+    wait.begin();
     // a closed window or a refused re-auth resolves too — only a real
-    // update (or a fresh link, for a reaped connection) is "reconnected"
-    void openPlaidHostedLink(itemId, { manageAccounts, relinkItemId })
-      .then((s) => onDone(plaidLinkOutcome(s, itemId ? "fix" : "add").text))
-      .catch((e) => onDone(errText(e)))
-      .finally(() => setLinking(false));
+    // update is "reconnected"
+    void openPlaidHostedLink(itemId, { manageAccounts,
+                                       cancelled: wait.cancelled })
+      .then((s) => onDone(plaidLinkOutcome(s,
+        manageAccounts ? "manage" : "fix").text))
+      .catch((e) => onDone(errText(e), undefined, true))
+      .finally(wait.end);
   };
+  // a removed connection is linked afresh: a new link like the Connect
+  // card's, so it waits as a pending row there, and that row's cancel
+  // frees the place the session holds under the bank allowance
+  const linkAgain = () => {
+    setOpening(true);
+    void startPlaidLink(qcRows, { mode: "add", againFor: g.itemId })
+      .catch((e) => onDone(errText(e), undefined, true))
+      .finally(() => setOpening(false));
+  };
+  // the disconnect door, which on a removed link only stops listing it
+  const forget = useMutation({
+    mutationFn: () => api.connectionDisconnect(g.itemId),
+    onSuccess: () => {
+      removeFromList<{ connections: Connection[] }, Connection>(
+        qcRows, ["connections"], "connections", (c) => c.id === g.itemId);
+      onDone("Forgotten — its history stays.", ["connections"]);
+    },
+    onError: (e) => onDone(errText(e), [], true),
+  });
   // 'reaped' = the connection was auto-removed (30+ days dead, or
   // gone at Plaid's side) — its token no longer exists, so no sync and no
   // update-mode "fix"; the only way forward is a fresh link (reconnect).
@@ -707,6 +741,11 @@ function GroupRows({ g, archived, hidden, mayEdit, owner, primary, anchor,
   const needsFix = owner && !reaped && !hidden &&
     g.conn?.aggregator === "plaid" && (kind === "reauth"
                                        || kind === "attention");
+  // every other feed is repaired where its keys are: the row says what is
+  // wrong and, in the server's words, what brings it back
+  const plaidConn = g.conn?.aggregator === "plaid";
+  const broken = !reaped && !hidden && !!g.conn && !plaidConn
+    && (kind === "reauth" || kind === "attention");
   const retrying = !reaped && !hidden && kind === "retrying"
     && g.conn?.status !== "restored" && g.conn?.status !== "stale";
   // NEW_ACCOUNTS_AVAILABLE: the bank is telling us this household opened
@@ -751,7 +790,7 @@ function GroupRows({ g, archived, hidden, mayEdit, owner, primary, anchor,
           Xm ago", which is only when we last read Plaid's copy. Without
           it, a sync that correctly finds nothing is indistinguishable
           from one that is broken. */}
-      {!quiet && !needsFix && !reaped && g.conn?.bank_updated_at && (
+      {!quiet && !needsFix && !broken && !reaped && g.conn?.bank_updated_at && (
         <>{" "}<span className="pill m"
           title="Plaid last received data from this bank then. Sync reads that copy; it does not make the bank send more.">
           bank sent data {ago(g.conn.bank_updated_at)}</span></>
@@ -779,10 +818,10 @@ function GroupRows({ g, archived, hidden, mayEdit, owner, primary, anchor,
                 // is in the store, so every "more history" door for this
                 // bank waits on it, and the outcome lands under the
                 // Connect card's rows
-                setLinking(true);
+                setOpening(true);
                 void startPlaidLink(qcRows, { mode: "relink", relinkItemId: g.itemId })
-                  .catch((e) => onDone(errText(e)))
-                  .finally(() => setLinking(false));
+                  .catch((e) => onDone(errText(e), undefined, true))
+                  .finally(() => setOpening(false));
               }}>
               more history ↗</button></>)}
         </>
@@ -796,8 +835,17 @@ function GroupRows({ g, archived, hidden, mayEdit, owner, primary, anchor,
           as clearing on their own. */}
       {retrying && (
         <>{" "}<span className="pill a"
-          title="Plaid reports this bank as down or slow. The next sync picks up where it left off — there is nothing to fix.">
+          title={(plaidConn ? "Plaid reports this bank as down or slow."
+                  : "This connection did not answer the last sync.")
+                 + " The next sync picks up where it left off — there is "
+                 + "nothing to fix."}>
           bank having trouble — retrying</span></>
+      )}
+      {broken && (
+        <>{" "}<span className="pill r">{connectionPill(g.conn!).text}</span></>
+      )}
+      {!hidden && g.conn?.repair_text && (
+        <>{" "}<span className="sub">{g.conn.repair_text}</span></>
       )}
       {needsFix && (
         <>
@@ -882,23 +930,41 @@ function GroupRows({ g, archived, hidden, mayEdit, owner, primary, anchor,
       {/* the shared-accounts door lives in the ✎ editor — an every-row
           inline link is chrome the row didn't earn, and the editor is
           where account-shape controls go. */}
-      {reaped && (
+      {/* linked again since: these accounts' old link is history. Another
+          fresh link would be refused as a bank already connected */}
+      {reaped && g.conn?.replaced && (
+        <>
+          {" "}<span className="pill m">{g.conn.removed_text}</span>
+          {owner && (
+            <>{" "}<button style={{ padding: ".05rem .45rem", fontSize: 12 }}
+                    disabled={forget.isPending || !!credLock}
+                    title={credLock ?? "stop listing this removed link — its history stays"}
+                    onClick={() => forget.mutate()}>forget</button></>
+          )}
+        </>
+      )}
+      {reaped && !g.conn?.replaced && (
         <>
           {" "}<span className="pill m" style={{ color: "var(--red)" }}
-            title="removed so it stops billing — its history is kept">
+            title={g.conn?.status === "restored"
+              ? "its history came with the export; the bank sign-in does not"
+              : "removed so it stops billing — its history is kept"}>
             {removedConnectionNote(g.conn ?? {})} — reconnect</span>
           {owner && (
             /* the removed Item's token is gone — reconnect = a FRESH link
                (no item_id), not update mode */
             <>{" "}<button className="pri" style={{ padding: ".05rem .45rem", fontSize: 12 }}
-                    disabled={linking || !!relinkLock}
-                    title={relinkLock ?? "link this bank again"}
-                    onClick={() => openLink()}>
-              reconnect ↗</button>
+                    disabled={linking || reconnecting || !!relinkLock}
+                    title={relinkLock ?? (reconnecting
+                      ? "its row under Connect a bank, below, has the cancel"
+                      : "link this bank again")}
+                    onClick={linkAgain}>
+              {reconnecting ? "linking at your bank…" : "reconnect ↗"}</button>
             </>
           )}
         </>
       )}
+      <StopWaiting wait={wait} />
     </>
   );
 
@@ -1177,7 +1243,9 @@ function LinkSuggestions() {
 // is linked with, whether it serves or backs up, and the two decisions
 // — prefer this source, or unlink the group. Lives here rather than on
 // the status card so the card can be put away without losing them.
-function LinkControls({ a, onDone }: { a: Account; onDone: DoneFn }) {
+function LinkControls({ a, onDone, onFail }: {
+  a: Account; onDone: DoneFn; onFail: (e: unknown) => void;
+}) {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["account-links"],
                        queryFn: api.accountLinks });
@@ -1197,13 +1265,13 @@ function LinkControls({ a, onDone }: { a: Account; onDone: DoneFn }) {
                 .map((m) => m.account_id)]),
     onSuccess: () => { refresh(); onDone(`${a.name} now serves the linked account.`,
                                          ["accounts", "today"]); },
-    onError: (e) => onDone(errText(e)),
+    onError: onFail,
   });
   const unlink = useMutation({
     mutationFn: (gid: string) => api.accountLinkDelete(gid),
     onSuccess: () => { refresh(); onDone(`${a.name} unlinked — each source counts on its own again.`,
                                          ["accounts", "today"]); },
-    onError: (e) => onDone(errText(e)),
+    onError: onFail,
   });
   if (!group) return null;
   const me = group.members.find((m) => m.account_id === a.id)!;
@@ -1272,8 +1340,9 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
     || a.aggregator === "manual";
   // institution disconnect (incl. Plaid /item/remove) only for live pull
   // aggregators; manual/import/script use purge/hide instead
-  const pullAgg = ["plaid", "mx", "simplefin", "simplefin-org"]
-    .includes(a.aggregator || "");
+  const pullAgg = !a.script
+    && ["plaid", "mx", "simplefin", "simplefin-org", "coinbase"]
+      .includes(a.aggregator || "");
   const liveConn = pullAgg && (a.status || "ok") !== "archived";
   const offered = accountSwitches({
     can_pin: a.can_pin, can_exclude: a.can_exclude,
@@ -1287,7 +1356,17 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
   const wantsRevert = !trimmed || trimmed === a.bank_name;
   const nextName = wantsRevert ? (a.bank_name || a.name) : trimmed;
 
+  // A write that failed is said beside the buttons, over the values as
+  // typed; onDone closes the editor, so only a success goes through it.
+  const [err, setErr] = useState<string | null>(null);
+  const fail = (e: unknown) => {
+    setErr(errText(e));
+    for (const k of ["accounts", "settings", "connections", "today"])
+      void qc.invalidateQueries({ queryKey: [k] });
+  };
+
   const save = useMutation({
+    onMutate: () => setErr(null),
     mutationFn: async () => {
       // the name as the server stored it (a typed card number is cut to
       // its last four), which is what the cache and the editor then hold
@@ -1350,10 +1429,11 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
     // a save is several doors in a row: one that fails can leave the
     // earlier ones written (an exclusion lands, the pin is then refused),
     // so the cache is re-read rather than left showing the old switches
-    onError: (e) => onDone(errText(e), ["accounts", "settings", "today"]),
+    onError: fail,
   });
 
   const setHidden = useMutation({
+    onMutate: () => setErr(null),
     mutationFn: (hidden: boolean) => api.accountSetHidden(a.id, hidden),
     onSuccess: (r, hidden) => {
       // the row changes section the moment the server agrees — hidden
@@ -1367,12 +1447,13 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
       // top holdings leaves a hidden account's positions out
       onDone(r.note, ["accounts", "today", "holdings"]);
     },
-    onError: (e) => onDone(errText(e)),
+    onError: fail,
   });
   // A disconnected MX bank is still alive at MX, so it comes back on the
   // owner's word rather than through a new link; the server marks how far
   // back the next sync has to reach.
   const reconnect = useMutation({
+    onMutate: () => setErr(null),
     mutationFn: () => api.connectionReconnect(a.item_id),
     onSuccess: () => {
       patchList<AccountsData, Account>(qc, ["accounts"], "accounts",
@@ -1381,9 +1462,9 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
              + "next sync also brings in what arrived while it was "
              + "disconnected.", ["accounts", "connections", "me"]);
     },
-    onError: (e) => onDone(errText(e)),
+    onError: fail,
   });
-  const [linking, setLinking] = useState(false);
+  const wait = useLinkWait();
   // the shared demonstration login is refused Link's update mode, and
   // reconnecting or disconnecting a bank too: each restarts or ends a
   // connection (and its billing) that outlives the login
@@ -1481,24 +1562,27 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
               bills). Deselected accounts are auto-hidden when the session
               completes. Lives here in the editor, not inline on the
               row. */}
-          {owner && a.aggregator === "plaid" && liveConn && (
-            <button type="button" className="btn"
-                    disabled={linking || !!credLock}
+          {owner && a.aggregator === "plaid" && liveConn
+            && a.status !== "restored" && (
+            <><button type="button" className="btn"
+                    disabled={wait.waiting || !!credLock}
                     title={credLock ?? "choose which accounts "
                            + (a.institution_name || "this bank")
                            + " shares with Oikonome — unshared accounts "
                            + "stop syncing and stop counting toward Plaid "
                            + "usage"}
                     onClick={() => {
-                      setLinking(true);
+                      setErr(null);
+                      wait.begin();
                       void openPlaidHostedLink(a.item_id,
-                        { manageAccounts: true })
+                        { manageAccounts: true, cancelled: wait.cancelled })
                       .then((s) => onDone(
                         plaidLinkOutcome(s, "manage").text))
-                      .catch((e) => onDone(errText(e)))
-                      .finally(() => setLinking(false));
+                      .catch(fail)
+                      .finally(wait.end);
                     }}>
               edit connected accounts ↗</button>
+              <StopWaiting wait={wait} /></>
           )}
           {owner && (a.aggregator === "mx" || a.aggregator === "simplefin-org")
             && a.status === "archived" && (
@@ -1517,7 +1601,8 @@ function EditRow({ a, owner, primary, excluded, onDone, onCancel }: {
             {removing ? "close remove" : "remove…"}</button>
           )}
         </form>
-        <LinkControls a={a} onDone={onDone} />
+        {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}
+        <LinkControls a={a} onDone={onDone} onFail={fail} />
         {removing && (
           <RemoveAccountPanel a={a} liveConn={!!liveConn}
             onDone={onDone} onCancel={() => setRemoving(false)} />
@@ -1543,7 +1628,7 @@ function ConnectCard({ onDone, me, hosted = false, used, cap }: {
       setToken("");
       onDone(`Bank connected — ${r.accounts} accounts, ${r.transactions} transactions pulled.`);
     },
-    onError: (e) => onDone(errText(e)),
+    onError: (e) => onDone(errText(e), undefined, true),
   });
   const full = typeof cap === "number" && typeof used === "number"
     && used >= cap;
@@ -1580,7 +1665,7 @@ function ConnectCard({ onDone, me, hosted = false, used, cap }: {
             // pending row below, and the button is free for the next bank
             setLinking(true);
             void startPlaidLink(qcCard, { mode: "add" })
-            .catch((e) => onDone(errText(e)))
+            .catch((e) => onDone(errText(e), undefined, true))
             .finally(() => setLinking(false));
           }}>
           {linking ? "opening your bank…"
@@ -1660,7 +1745,7 @@ export function ManualAccountRow({ onDone }: { onDone: DoneFn }) {
     mutationFn: () => api.accountAdd(name, kind, bal),
     // a new empty container is a new row and nothing else
     onSuccess: () => { setName(""); onDone(`Added ${name}.`, ["accounts"]); },
-    onError: (e) => onDone(errText(e)),
+    onError: (e) => onDone(errText(e), undefined, true),
   });
   // every request makes a new account, and isPending disables the button
   // a render late: the second click of a double click is dropped here

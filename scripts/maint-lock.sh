@@ -1,5 +1,5 @@
 # Sourced (bash) by every process that takes the instance's maintenance lock,
-# <install>/.maintenance.lock: ./oikonome.sh (restore, reset, uninstall),
+# <install>/.maintenance.lock: ./oikonome.sh (restore, reset, uninstall, install, https, llm),
 # scripts/backup.sh and scripts/pg-major-migrate.sh. Not run on its own.
 #
 # The lock itself is flock(1) on descriptor 9. Beside it, the HOLDER file
@@ -15,6 +15,94 @@
 #     cannot tell a long migration from a hung one, and telling an operator
 #     to delete the lock under a running migration lets a backup start
 #     against a half-loaded database.
+
+# Descriptor 9 is inherited by every child, and a container's monitor process
+# (Podman's conmon) keeps what it inherits for as long as the container runs:
+# a stack started under the lock would hold it for good. So the engine never
+# sees the descriptor: each engine command that is installed becomes a
+# function that closes it first, which `$COMPOSE …` and `$ENGINE …` find
+# before the program. Call it after sourcing this file, and again once the
+# engine was looked for, in case it was only just installed.
+# A trap that fires while such a function runs under a redirection writes into
+# that redirection, unlike with a bare program: a script that explains itself
+# from a trap keeps its own output on descriptors 5 and 6 and restores them
+# there first. The engine must not inherit those either.
+maint_engine_wrappers() {
+  local e
+  for e in docker podman podman-compose; do
+    if type -P "$e" >/dev/null 2>&1; then
+      eval "$e() { command $e \"\$@\" 9>&- 5>&- 6>&-; }"
+    fi
+  done
+}
+
+# maint_lock_leaked <lock-file> — true when the lock is held, and only by
+# processes that outlive an operation because they serve a container. An
+# operation still running always holds it in its own shell too. Reading
+# /proc: `lock:` in fdinfo marks the descriptor that holds it, so one that
+# merely waits does not count. False whenever this host cannot tell.
+maint_lock_leaked() {
+  local lock=$1 p name exe found=1
+  [ -d /proc/self/fdinfo ] || return 1
+  for p in /proc/[0-9]*; do
+    [ "$p/fd/9" -ef "$lock" ] || continue
+    grep -q '^lock:' "$p/fdinfo/9" 2>/dev/null || continue
+    read -r name < "$p/comm" 2>/dev/null || name=""
+    case $name in
+      conmon|conmon-rs|aardvark-dns|rootlessport*|slirp4netns|pasta*|catatonit|fuse-overlayfs) found=0 ;;
+      exe)
+        # the port forwarder's child runs from /proc/self/exe and is called
+        # after it; only the program tells ("(deleted)" once it was updated)
+        exe=$(readlink "$p/exe" 2>/dev/null) || return 1
+        case ${exe%" (deleted)"} in */rootlessport) found=0 ;; *) return 1 ;; esac ;;
+      *) return 1 ;;
+    esac
+  done
+  return "$found"
+}
+
+# maint_lock_replace <lock-file> — puts a new lock file in the place of one
+# only containers still hold (older versions left it with them). They keep
+# the old file, which nothing looks at any more, and run on untouched. One
+# process at a time does this, and looks again first. Nobody can take the old
+# file's lock meanwhile, since the containers never let it go.
+maint_lock_replace() {
+  local lock=$1 new
+  (
+    exec 8>"$lock.replace"
+    flock -w 10 8 || exit 1
+    # another process has done it by now
+    if flock -n "$lock" true; then exit 0; fi
+    maint_lock_leaked "$lock" || exit 1
+    new=$(mktemp "$lock.XXXXXX") || exit 1
+    # root may be doing this for an install that belongs to someone else
+    chown --reference="$lock" "$new" 2>/dev/null || true
+    chmod --reference="$lock" "$new" 2>/dev/null || true
+    mv -f "$new" "$lock" || { rm -f "$new"; exit 1; }
+  )
+}
+
+# maint_acquire <install-root> <seconds> — takes the lock on descriptor 9 of
+# the calling shell, waiting that long for an operation that is running. A
+# lock left with a container is taken back. Returns 1 without the lock.
+maint_acquire() {
+  local lock="$1/.maintenance.lock" left=${2%%.*} step=0
+  left=${left:-0}
+  while :; do
+    exec 9>"$lock"
+    if flock -w "$step" 9; then
+      # not if the file was replaced while this waited on the old one
+      if [ ! -d /proc/self/fd ] || [ "/proc/self/fd/9" -ef "$lock" ]; then return 0; fi
+      continue
+    fi
+    if maint_lock_leaked "$lock" && maint_lock_replace "$lock"; then continue; fi
+    left=$((left - step))
+    if [ "$left" -le 0 ]; then exec 9>&-; return 1; fi
+    # in short steps: each looks again at which file is the lock, and at who
+    # holds it now
+    step=5; [ "$left" -ge 5 ] || step=$left
+  done
+}
 
 # Sets MAINT_PID to this shell's own pid, which is what holds descriptor 9
 # — inside a subshell too, where $$ still names the parent. $BASHPID needs

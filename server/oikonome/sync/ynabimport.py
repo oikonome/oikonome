@@ -19,8 +19,8 @@ from ..engine.compat import as_date
 from . import flowmap, reimport
 from .base import (FileRowCount, FileImportIds, Transaction, drop_before_history, mask_file_raw,
                    upsert_transactions)
-from .csvimport import (bounded_dict_reader, date_order, parse_money_text,
-                        scrub_identifiers)
+from .csvimport import (bounded_dict_reader, date_order, left_out_warnings,
+                        lowered, parse_money_text, scrub_identifiers)
 from .rowcap import capped
 from .dedup import Deduper
 
@@ -99,9 +99,11 @@ def _account_key(row: dict) -> str | None:
     return None
 
 
-def parse(text: str) -> list[_Line]:
+def parse(text: str, left_out: list | None = None) -> list[_Line]:
     """Every line of the register the importer would store, in file
-    order. Refuses (ValueError) a date it cannot read."""
+    order. Refuses (ValueError) a date it cannot read. A row with no date,
+    or nothing in either amount column, is added to `left_out` for the
+    import to count (a row of zeros moves no money)."""
     reader = bounded_dict_reader(text)
     _check_width(reader.fieldnames)
     # day-first or month-first is a property of the FILE (see
@@ -111,12 +113,15 @@ def parse(text: str) -> list[_Line]:
     # it is dropped rather than failing the whole file
     rows = [{k: v for k, v in row.items() if k is not None}
             for row in capped(reader, what="transactions")]
-    lows = [{k.strip().lower(): (v or "") for k, v in row.items()}
-            for row in rows]
+    lows = lowered(rows)
     order = date_order(low.get("date", "") for low in lows)
     key = _account_key(rows[0]) if rows else None
     lines: list[_Line] = []
     for row, low in zip(rows, lows):
+        money = low.get("outflow", "") + low.get("inflow", "")
+        if left_out is not None and any(v.strip() for v in low.values()) \
+                and not (low.get("date") and money.strip()):
+            left_out.append(row)
         if not low.get("date"):
             continue
         out = _money(low.get("outflow", ""))
@@ -278,7 +283,8 @@ def import_ynab(conn, account_id: str, text: str,
     because putting a card's lines on checking counts them twice.
     `remove_earlier` names the YNAB accounts whose rows an earlier
     whole-register import left on `account_id` are to be removed."""
-    lines = parse(text)
+    left_out: list = []
+    lines = parse(text, left_out)
     names = account_names(lines)
     if accounts is None:
         if len(names) > 1:
@@ -287,6 +293,7 @@ def import_ynab(conn, account_id: str, text: str,
                                 batch_id)
         result.pop("_ids", None)
         result.pop("_landed", None)
+        result["warnings"] = left_out_warnings(len(left_out))
         return result
     missing = [n for n in names if n not in accounts]
     if missing:
@@ -344,6 +351,7 @@ def import_ynab(conn, account_id: str, text: str,
     result.pop("_ids", None)
     result.update(out)
     result["split_accounts"] = per
+    result["warnings"] = left_out_warnings(len(left_out))
     notes = []
     if out["removed_earlier"]:
         n = out["removed_earlier"]
@@ -398,8 +406,11 @@ def _import_mapped(conn, lines: list[_Line], dest_of: list,
         line_of: list[int] = []     # the file line each of txns came from
         old_of: list[list[tuple[str, float]]] = []
         absorbed = []   # lines the feed now holds whose earlier row must go
+        covered = iter(deduper.covered(
+            [(ln.date, ln.amount, ln.name) for ln, m in zip(lines, mine)
+             if m]))
         for i, (ln, m) in enumerate(zip(lines, mine)):
-            if m and deduper.claim(ln.date, ln.amount, ln.name):
+            if m and next(covered):
                 skipped_dupes += 1
                 if rule_changed and round(ln.signed_as * 100) != round(ln.amount * 100):
                     # the earlier import landed (and numbered) this row

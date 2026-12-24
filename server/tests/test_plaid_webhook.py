@@ -9,6 +9,7 @@ import os
 import time
 import unittest
 import uuid
+from types import SimpleNamespace
 from unittest import mock
 
 import httpx
@@ -157,6 +158,47 @@ class VerificationTests(WebhookBase):
         self.post(self.BODY, self.signer.jwt(self.BODY))
         self.post(self.BODY, self.signer.jwt(self.BODY))
         self.assertEqual(hits, [KID])            # one fetch, then cache
+
+    def _key_answers(self, *answers):
+        """Plaid answers each key fetch with the next of `answers` (the
+        last one repeats); None is a failed fetch."""
+        self.left = list(answers)
+
+        def handler(request):
+            jwk = self.left.pop(0) if len(self.left) > 1 else self.left[0]
+            if jwk is None:
+                return httpx.Response(500, text="{}")
+            return httpx.Response(200, text=json.dumps({"key": jwk}))
+        plaid_webhook._TRANSPORT = httpx.MockTransport(handler)
+
+    def _later(self, hours):
+        """The webhook module's elapsed-time clock, hours on; the wall
+        clock the token's freshness is judged by stays where it is."""
+        at = time.monotonic() + hours * 3600
+        return mock.patch.object(plaid_webhook, "time", SimpleNamespace(
+            time=time.time, monotonic=lambda: at))
+
+    def _signed(self):
+        return self.post(self.BODY, self.signer.jwt(self.BODY)).status_code
+
+    def test_a_key_plaid_retires_after_its_first_use_stops_being_trusted(
+            self):
+        """Plaid says a key expired only when asked for it again, so a key
+        in the cache has to be asked about again."""
+        self._key_answers(self.signer.jwk(),
+                          self.signer.jwk(expired_at=int(time.time())))
+        self.assertEqual(self._signed(), 200)
+        with self._later(2):
+            self.assertEqual(self._signed(), 401)
+
+    def test_a_failed_recheck_keeps_the_key_only_for_a_while(self):
+        self._key_answers(self.signer.jwk(), None)
+        self.assertEqual(self._signed(), 200)
+        with self._later(2):
+            self.assertEqual(self._signed(), 200)
+            self.assertEqual(self._signed(), 200, "between two tries too")
+        with self._later(24):
+            self.assertEqual(self._signed(), 401)
 
     def test_unknown_kid_negative_cached_no_refetch(self):
         """An attacker spraying novel `kid`s must not turn each request

@@ -14,7 +14,7 @@ import datetime as dt
 
 from ..engine import budget, links, merchant_dedup, merchant_sql, reporting
 from ..engine import categories as _cats
-from ..engine.compat import as_date
+from ..engine.compat import PLAIN_NUMBER_RE_SQL, as_date
 
 _ACCT_FULL = budget.ACCT_LABEL_SQL   # single definition, shared with _spend_rows
 
@@ -1078,9 +1078,9 @@ def search_transactions(conn, search: str, *, account_id: str | None = None,
         arow = conn.execute(
             """SELECT COUNT(*) AS n,
                        COUNT(*) FILTER (WHERE NOT
-                           it->>'price' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                           it->>'price' ~ """ + PLAIN_NUMBER_RE_SQL + """
                            OR it->>'price' IS NULL) AS unpriced,
-                       COALESCE(SUM(CASE WHEN it->>'price' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                       COALESCE(SUM(CASE WHEN it->>'price' ~ """ + PLAIN_NUMBER_RE_SQL + """
                                          THEN (it->>'price')::numeric END), 0) AS s
                   FROM amazon_matches am
                   JOIN amazon_orders ao ON ao.dedup_key = am.dedup_key
@@ -1348,7 +1348,7 @@ def accounts_detail(conn, *, counts: bool = True):
                   -- "N/A" here, and a bare cast on it failed the whole
                   -- Accounts page (same guard as forecast.build)
                   CASE WHEN l.raw ->> 'last_statement_balance'
-                            ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                            ~ """ + PLAIN_NUMBER_RE_SQL + """
                        THEN (l.raw ->> 'last_statement_balance')::double precision
                   END AS card_statement
            FROM accounts a JOIN items i ON i.id=a.item_id
@@ -2117,6 +2117,7 @@ def _teach_merchant(conn, txn_id: str, category: str, _llm) -> dict | None:
 # must select the same rows, or apply() rewrites rows the preview never
 # counted and the undo cannot restore.
 from ..engine.categories import FLOW as _BULK_FLOW  # noqa: E402 — ONE flow list
+from ..sync.flowmap import CC_PAYMENT_DETAILED as _CARD_PAYMENT  # noqa: E402
 # derived, never written twice: the preview's refusal count, the bulk path's
 # consequence count and this guard must name the same categories
 _BULK_FLOW_SQL = "(" + ",".join(f"'{c}'" for c in _BULK_FLOW) + ")"
@@ -2150,7 +2151,9 @@ def _merchant_rows_of(conn, canons: list[str]) -> list[dict]:
     if not canons:
         return []
     return conn.execute(f"""
-        SELECT t.id, t.category_primary, t.category_override
+        SELECT t.id, t.category_primary, t.category_override,
+               COALESCE(t.category_detailed, '') = '{_CARD_PAYMENT}'
+                   AS card_payment
         FROM transactions t
         {_MC_JOIN}
         WHERE t.removed = 0 AND {_DISPLAY_MERCHANT} = ANY(%s)
@@ -2290,12 +2293,7 @@ def _token_family(conn, payee: str) -> list[str]:
     # a live display bucket resolves in SQL: the raw strings displaying
     # under the name, no ledger scan
     if merchant_dedup.display_in_use(conn, payee):
-        fam = [r["m"] for r in conn.execute(
-            f"""SELECT DISTINCT {_RAW_KEY} AS m
-                  FROM transactions t {_MC_JOIN}
-                 WHERE t.removed = 0 AND {_DISPLAY_MERCHANT} = %s""",
-            (payee,)).fetchall() if r["m"]]
-        return sorted(set(fam)) or [payee]
+        return merchant_dedup.raw_strings_for(conn, payee) or [payee]
     # and so does everything else: the match is a predicate over the row's
     # own text, so the database can answer which descriptors satisfy it.
     # Walking the DISTINCT list in Python instead would ship every descriptor
@@ -2379,8 +2377,11 @@ def merchant_category_preview(conn, payee: str, category: str,
     # and refusing them leaves every new payment landing as a transfer — but
     # moving a transfer into spend changes the budget math, so the confirm
     # names the count instead of doing it quietly. Refusing SILENTLY is what
-    # makes "apply to all" look broken.
-    flow_rows = skipped_override = 0
+    # makes "apply to all" look broken. A card payment is counted apart: it
+    # moves like the rest and stays out of spending whatever its category
+    # (budget.SPEND_ONLY_SQL), since the purchases on the card already
+    # count, so promising that it starts counting would be false.
+    flow_rows = skipped_override = card_payments = 0
     counted: set[str] = set()
     for r in rows:
         if r["id"] in counted:
@@ -2389,6 +2390,8 @@ def merchant_category_preview(conn, payee: str, category: str,
         if r["category_override"] is not None:
             if r["category_override"] != category:
                 skipped_override += 1
+        elif r["id"] in seen and r["card_payment"]:
+            card_payments += 1
         elif r["id"] in seen and (r["category_primary"] or "") in _BULK_FLOW:
             flow_rows += 1
     # the merchant the confirm names is the one the write will be keyed on
@@ -2396,6 +2399,7 @@ def merchant_category_preview(conn, payee: str, category: str,
             "count": n,
             "variants": sorted(variants),
             "flow_rows": flow_rows,
+            "card_payments": card_payments,
             "skipped_override": skipped_override}
 
 
@@ -2421,10 +2425,12 @@ def bulk_apply(conn, ids: list[str], action: str,
         raise ValueError("a category is required")
     ids = [i for i in dict.fromkeys(ids) if i]      # de-dup, keep order
     if not ids:
-        return {"applied": 0, "missing": 0, "flow": 0}
+        return {"applied": 0, "missing": 0, "flow": 0, "card_payments": 0}
     live = {r["id"]: r for r in conn.execute(
-        "SELECT id, COALESCE(category_primary,'') AS prim FROM transactions "
-        "WHERE id = ANY(%s) AND removed = 0", (ids,)).fetchall()}
+        "SELECT id, COALESCE(category_primary,'') AS prim, "
+        "COALESCE(category_detailed,'') = %s AS card_payment "
+        "FROM transactions WHERE id = ANY(%s) AND removed = 0",
+        (_CARD_PAYMENT, ids)).fetchall()}
     applied = 0
     with conn.transaction():
         if action == "category":
@@ -2445,7 +2451,8 @@ def bulk_apply(conn, ids: list[str], action: str,
             else:
                 unflag_reimbursement(conn, tid)
             applied += 1
-    return {"applied": applied, "missing": len(ids) - len(live), "flow": 0}
+    return {"applied": applied, "missing": len(ids) - len(live), "flow": 0,
+            "card_payments": 0}
 
 
 def _bulk_set_category(conn, ids: list[str], live: dict,
@@ -2477,8 +2484,12 @@ def _bulk_set_category(conn, ids: list[str], live: dict,
             "UPDATE transactions SET category_override=%s, "
             "override_source='user' WHERE id = ANY(%s)", (category, mine))
     return {"applied": len(live), "missing": len(ids) - len(live),
-            # allowed, but worth telling them
-            "flow": sum(1 for r in live.values() if r["prim"] in _BULK_FLOW)}
+            # allowed, but worth telling them; a card payment is told
+            # apart, because it still counts nowhere
+            "flow": sum(1 for r in live.values()
+                        if r["prim"] in _BULK_FLOW and not r["card_payment"]),
+            "card_payments": sum(1 for r in live.values()
+                                 if r["card_payment"])}
 
 
 def _lock_identity_first(conn) -> None:

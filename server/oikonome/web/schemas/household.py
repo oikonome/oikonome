@@ -134,6 +134,9 @@ class Me(Shape):
     hosted: bool
     timezone: str
     timezone_source: Literal["household", "instance"]
+    timezone_declined: bool = False
+    """The owner chose to follow the instance's zone by hand; no client
+    adopts its device's zone over that."""
     instance_timezone: str
     bank_link: bool
     demo: bool
@@ -247,8 +250,8 @@ class UserNotifyChanged(Shape):
 # ---- this login's own switches -----------------------------------------------
 
 class MeEmailSet(Shape):
-    """POST /api/me/email: either `muted`, or one kind of mail on or off
-    (`kind` + `on`)."""
+    """POST /api/me/email: either `muted`, or one switch on or off
+    (`kind` + `on`): a kind of mail, or `plain` for plain-text mail."""
     muted: bool | None = None
     kind: str | None = None
     on: bool | None = None
@@ -298,6 +301,8 @@ class EmailChanged(Shape):
     sms_number_needs_verify: bool = False
     passkeys_removed: int = 0
     passkeys_kept: int = 0
+    email_change_withdrawn: str | None = None
+    """Always null here: the change that replaced it is the answer."""
     recovery_codes: list[str] | None = None
 
 

@@ -41,6 +41,130 @@ stable doors to push through.
    instance; the [coinbase example](../community-scripts/coinbase/) shows
    the full bridge pattern.
 
+## Pushing store orders by order
+
+`POST /api/import/amazon` has two modes. The ordinary push
+(`{orders: […]}`) stores each row under the key you send and, when the
+same order arrives re-dated within ten days, moves the stored row. That
+suits one script that always reads the store the same way.
+
+When more than one sender feeds an instance, or the same orders can be
+read in more than one shape, push **by order** instead:
+`{"by_order": true, "orders": […]}`. In this mode the app only adds rows.
+It never changes or removes a stored row, and what it cannot decide
+safely it refuses and lists. The full rule is in
+[`specs/store-orders-by-order.md`](../specs/store-orders-by-order.md).
+
+> **Do not mix the two modes on one instance.** An ordinary push beside
+> rows that were pushed by order can re-date them or store an order a
+> second time. If anything pushes by order, everything should.
+
+### The body
+
+```json
+{"kind": "scrape", "source": "export", "by_order": true, "dry_run": false,
+ "orders": [{
+   "dedup_key": "<the row's key, see below>",
+   "account": "main", "date": "2026-03-04", "amount": -18.75,
+   "payee": "Amazon", "seller": "", "memo": "Fabrikam desk lamp",
+   "category": "Shopping", "order_number": "900-0000001-0000001",
+   "is_refund": 0, "payment_method": "Visa - 1234",
+   "items": [{"title": "Fabrikam desk lamp", "price": 18.75, "quantity": 1}],
+   "order_total": 18.75, "reading": "list"}]}
+```
+
+- One row per charge or refund. Purchases are negative; refunds are
+  positive with `is_refund: 1`.
+- `order_total` is what the order says it cost in all, the same on every
+  row of the order. Rows that add up to more are refused.
+- `reading` says how the rows were read, the same on every row of the
+  order: `list`, `order_view` or `shipments` for the order's real rows
+  (the three are treated alike), or `total_only` for a single row at the
+  order's total when nothing finer could be read. A `total_only` row is
+  stored only for an order the instance holds nothing of.
+- `payment_method` is the method's name and, for a card, its last four
+  digits at the end (`Visa - 1234`). A row paid from a store gift-card
+  balance carries exactly `Gift card`. Such a row is stored but never
+  matched to a bank charge, since no bank feed carries it.
+- `source` is `plugin` or `export` (the default). It only decides which
+  heartbeat the push stamps.
+- `dry_run: true` decides everything and writes nothing; the answer is the
+  same. A dry run with no orders is a connection check. It needs
+  `"by_order": true` beside it: `dry_run: true` on an ordinary push is
+  refused with a 400 and nothing is written. Both flags must be the JSON
+  values true or false; the text "true" or a number is a 400.
+- `new_account` names one account label that is new to the instance. A
+  label the instance has never seen is refused without it, so a slip of
+  spelling cannot start a second account.
+
+### The key
+
+`dedup_key` must be exactly:
+
+```
+account|order_number|YYYY-MM-DD|C or R|amount
+```
+
+- `account`: the label as sent; `main` when the row sends none.
+- `C` for a purchase, `R` for a refund.
+- `amount`: built from whole cents, never from float formatting: an
+  optional minus, the dollars, a point and two digits. `-18.75`,
+  `1000.00`, `-0.01`, `-19.90`.
+
+For example, the row in the body above has the key
+`main|900-0000001-0000001|2026-03-04|C|-18.75` (an example order, like
+every value on this page).
+
+The app builds the key from the row's own fields and refuses a row whose
+`dedup_key` differs. Worked examples, including which payment methods
+count as carrying a card's last four, are in
+[`server/tests/fixtures/store_order_keys.json`](../server/tests/fixtures/store_order_keys.json);
+test your script against that table.
+
+### The answer
+
+```json
+{"ok": true, "by_order": true, "dry_run": false, "pushed": 3, "groups": 2,
+ "account_known": true, "known_accounts": ["main"],
+ "new": 1, "grew": 0, "same": 0,
+ "added": ["<the key of each row added>"],
+ "already_stored": [], "other_account": [], "unknown_account": [],
+ "refused": [{"order": "900-0000002-0000002", "why": "sum"}],
+ "amazon_match": {"matched": 1}}
+```
+
+- `pushed` is rows received, `groups` orders received.
+- `new`, `grew` and `same` count orders: stored for the first time, already
+  stored and gained rows, and already stored in full.
+- `added` lists the keys of the rows added (on a dry run: that would be).
+- `already_stored` lists orders the instance holds in a shape your rows
+  could not be mapped onto; nothing was added to that side of them.
+- `other_account` lists orders stored under another account label;
+  `unknown_account` lists orders under a label the instance has never
+  seen. `known_accounts` is the labels it has, and `account_known` says
+  whether every label in your push is one of them.
+- `refused` lists orders that were not stored, each with a `why`:
+
+  | `why` | The order was refused because |
+  |---|---|
+  | `bad_row` | a row could not be read (date, amount, a text field), or its amount is zero, a fraction of a cent, or has the wrong sign |
+  | `no_order_number` | a row names no order |
+  | `key_mismatch` | a row's `dedup_key` is not the key its fields give |
+  | `mixed_account` | its rows name different accounts |
+  | `mixed_total` | its rows state different totals |
+  | `mixed_reading` | its rows state different readings |
+  | `no_total` | `order_total` is missing, negative or not an amount |
+  | `unknown_reading` | `reading` is missing or not a known one |
+  | `identical_charges` | two rows have the same key |
+  | `total_only_shape` | a `total_only` order has more than one row, or a refund |
+  | `sum` | its rows add up to more than `order_total` |
+
+- `amazon_match` is the matcher's answer, or why it did not run; `null` on
+  a dry run.
+
+A refused order is never an error status: read the lists. The ordinary
+push's answer is unchanged.
+
 ## The script convention (what a community script looks like)
 
 A community script is one folder — in this repo under
@@ -90,8 +214,7 @@ half-scraped data, and a failed push never marks the collection bad.
 ## Authenticating pushes: script tokens
 
 HTTP-door scripts (import hub, endpoints) authenticate with a **script
-token** — mint one in the web UI under **Settings → Connections → Script
-tokens** and put it in your credentials file:
+token** — mint one in the web UI under **Settings → Advanced → Script tokens** and put it in your credentials file:
 
 ```json
 { "url": "http://localhost:8042", "api_token": "oik_…" }
@@ -118,7 +241,9 @@ Push-only means push-only, all the way down to the content:
 - **Namespaced doors.** The endpoint doors only touch their own rows —
   the Coinbase door writes `coinbase-*` accounts and `coinbase:*`
   transactions and can't re-home or delete another source's data, no
-  matter what ids or prefix the payload carries.
+  matter what ids or prefix the payload carries. The plan door refuses a
+  `provider` that names another source's connection, or one the app keeps
+  for itself (`manual`, `sfin-main`, `coinbase` and `coinbase-*`).
 - **No cross-source pollution.** A token can push files through the
   import hub, but only into manual or import-fed accounts — never into
   an account a live aggregator (Plaid/SimpleFIN/MX) syncs, and never
@@ -199,7 +324,8 @@ what you send through them or how you obtained it. Scraping may violate
 your institution's terms of service; that trade-off is yours. If your
 bank is supported by SimpleFIN or Plaid, use those instead — that's what
 they're for. And if the app has a **native connector** for your source
-(Coinbase does: link it under Accounts), prefer it over a script — the
+(Coinbase does: link an API key with `POST /api/accounts/coinbase/link`;
+no screen does this), prefer it over a script — the
 examples exist to show the plug-in shape, not to replace connectors.
 
 ## Contributing a script

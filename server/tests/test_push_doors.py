@@ -205,6 +205,44 @@ class PushDoorTests(unittest.TestCase):
         self.assertEqual(bare.post("/api/import/costco", headers=self.hdr,
                                    json={"receipts": []}).status_code, 400)
 
+    def test_an_over_long_id_costs_its_row_or_names_itself(self):
+        """An id is an index entry, which has a size limit: past it the
+        database refuses the write. A store's row with such a key is
+        skipped as any junk row is; the ledger doors, all or nothing, say
+        which id is wrong."""
+        import random
+        rng = random.Random(7)
+        long_id = "".join(rng.choice("0123456789abcdef") for _ in range(8000))
+        day = TODAY.isoformat()
+        r = self.client.post("/api/import/costco", json={"receipts": [
+            {"dedup_key": "long-id-good", "date": day, "amount": -31.0},
+            {"dedup_key": long_id, "date": day, "amount": -32.0}]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["new"], 1)
+
+        txn = {"id": "coinbase:" + long_id, "account_id": "coinbase-test",
+               "date": day, "amount": 9.0, "name": "BUY INV"}
+        r = self.client.post("/api/import/coinbase", json={
+            **CB_PAYLOAD, "transactions": [txn]})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("transaction id", r.text)
+        for where in ("items", "accounts"):
+            body = {**CB_PAYLOAD, "transactions": []}
+            row = {**CB_PAYLOAD[where][0], "id": "coinbase-" + long_id}
+            body[where] = [row]
+            r = self.client.post("/api/import/coinbase", json=body)
+            self.assertEqual(r.status_code, 400, r.text)
+            self.assertIn("is too long", r.text)
+
+        plan = ("Trade Date,Investments,Ticker,Transaction,"
+                "Transaction Amount,Share Price,Total Shares\n"
+                f"03/04/2026,Invented Fund,{long_id},Contribution,"
+                "40.00,10.00,4.0\n")
+        r = self.client.post("/api/import/plan-activity", json={
+            "plan": "401K", "csv": plan})
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("too long", r.text)
+
     def test_session_auth_works_too(self):
         # owner sessions can use the doors as well (not token-only)
         r = self.client.post("/api/import/amazon", json=AZ_PAYLOAD)

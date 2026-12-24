@@ -16,7 +16,9 @@ import SegmentedControl from "../components/segmented-control";
 import { FailedLine, StaleLine } from "../components/loaded";
 import { OfflineNote, offlineGrey, useOffline } from "../components/offline";
 import { Card, H, HelpLink, Note } from "../components/ui";
-import { errText, Account, BudgetPerson, BudgetSettings, CustomBucket, TodayFull } from "../lib/api";
+import { ApiError, errText, Account, BudgetPerson, BudgetSettings, CustomBucket, Onboarding, TodayFull } from "../lib/api";
+import { budgetsStepKept, plannerContinueWrites }
+  from "../components/wizard-logic";
 import { PersonDot, PersonPicker, partKey } from "../components/people-editor";
 import { liveDayKey, usePeople } from "../lib/people";
 import { saveSettings, SETTINGS_SAVES } from "../lib/cache";
@@ -29,7 +31,10 @@ import { goalHasWords, goalNeedsAccount, isPlanOnlySavingsGoal,
          type ScenarioDraft,
          type PlannerRow, catLabel, historyBasisNote, inputPhase,
          PLANNER_HISTORY_FAILED, plannerAtRest, plannerShares, plannerWaits,
-         SAVE_WAITS_LOADING, UNKNOWN_FIGURE }
+         SAVE_WAITS_LOADING, UNKNOWN_FIGURE, BUDGET_STYLE_LINES,
+         startingBudgetLine, BUDGET_ADD, BUDGET_ASKS_PURCHASES,
+         BUDGET_COUNTS_NONE, BUDGET_COUNTS_TITLE, budgetCountsLine,
+         FOOD_REMOVE_CONFIRM, newBudgetRefusal }
   from "../lib/pure";
 import { useRefetchWhenShown } from "../lib/focus";
 import { plannerPreview, plannerUnallocAuto }
@@ -37,7 +42,7 @@ import { plannerPreview, plannerUnallocAuto }
 import { useSession } from "../lib/session";
 import { useViewer } from "../lib/viewer";
 import { C, money } from "../lib/theme";
-import { parseMoneyDraft } from "../lib/pure";
+import { parseMoneyDraft, planSpare, tightMonthLine } from "../lib/pure";
 import { disclosure } from "../lib/a11y";
 import { fieldA11y } from "../components/field";
 
@@ -114,6 +119,16 @@ export default function Budget() {
   // own button sits at the foot of a long card
   const [planDirty, setPlanDirty] = useState(false);
   const planSave = useRef<{ save: () => void; saving: boolean } | null>(null);
+  // the budget whose "which purchases count" editor the planner's ✎ asked
+  // for, and where its card sits, to bring it into view
+  const [openCounts, setOpenCounts] = useState<
+    { name: string; n: number } | null>(null);
+  const scroller = useRef<ScrollView>(null);
+  const countsY = useRef(0);
+  const editCounts = (name: string) => {
+    setOpenCounts((o) => ({ name, n: (o?.n ?? 0) + 1 }));
+    scroller.current?.scrollTo({ y: countsY.current, animated: true });
+  };
   const discardPlan = () => {
     dirty.current.p = false;
     setPlanDirty(false);
@@ -151,6 +166,7 @@ export default function Budget() {
   // under the control.
   const one = d?.one_number ?? null;
   const oneMode = d?.budget_mode === "one_number";
+  const starting = startingBudgetLine(d, { viewer: true, demo: false });
   const [styleBusy, setStyleBusy] = useState(false);
   const [styleErr, setStyleErr] = useState("");
   const [incomeDraft, setIncomeDraft] = useState<string | null>(null);
@@ -200,7 +216,7 @@ export default function Budget() {
 
   return (
     <View style={{ flex: 1, backgroundColor: C.bg }}>
-    <ScrollView style={st.wrap}
+    <ScrollView style={st.wrap} ref={scroller}
                 contentContainerStyle={{ paddingBottom: planDirty ? 96 : 24 }}
       refreshControl={<PullRefresh tintColor={C.accent} colors={[C.accent]}
                                       progressBackgroundColor={C.card}
@@ -217,33 +233,9 @@ export default function Budget() {
         <FailedLine q={today} what="this month's plan" />)}
       {s0 === undefined && settings.isError && (
         <FailedLine q={settings} what="the budget settings" />)}
-      {/* a server from before the one-number budget never sends
-          budget_mode and ignores it on a save: no switch is offered there */}
-      {d && d.budget_mode !== undefined && (
-        <Card>
-          <H>Budget style</H>
-          <SegmentedControl label="Budget style" size="sm"
-            value={oneMode ? "one_number" : "categories"}
-            onChange={(v) => { if (!viewer) void setStyle(v); }}
-            options={[
-              { value: "one_number", label: "One number", disabled: viewer },
-              { value: "categories", label: "By category", disabled: viewer },
-            ] as const} />
-          <Text style={[st.mut, { marginTop: 6 }]}>
-            {oneMode
-              ? "income − bills − savings is the one figure to stay under"
-              : "a budget for each category"}
-          </Text>
-          {styleErr ? (<>
-            <Note bad style={{ color: C.bad, fontSize: 12, marginTop: 6 }}>
-              {styleErr}</Note>
-            <Text style={{ color: C.accent, fontSize: 12 }}
-                  accessibilityRole="link"
-                  onPress={() => router.push("/bills" as never)}>
-              Bills &amp; Income ›</Text>
-          </>) : null}
-        </Card>
-      )}
+      {/* a budget the app guessed says so, in the server's words; saving
+          the plan below makes it the household's */}
+      {starting && <Text style={st.mut}>{starting.text}</Text>}
       {/* ONE NUMBER: the month in the server's words — the same headline
           and sum Today and the email print */}
       {d && oneMode && one && (
@@ -323,12 +315,9 @@ export default function Budget() {
                                  // older-server path: stands in for `plan_excess_words`
                                  : legs.excess >= 0 ? C.good : C.bad,
                                fontWeight: "700" }}>
-                  {m$(legs.excess)}
+                  {planSpare(d.plan_excess_words, m$(legs.excess)).figure}
                 </Text>
-                <M> {d.plan_excess_words !== undefined
-                  ? (d.plan_excess_words?.text ?? "excess")
-                  // older-server path: stands in for `plan_excess_words`
-                  : "excess"}</M>
+                <M> {planSpare(d.plan_excess_words, m$(legs.excess)).text}</M>
               </>
             )}
           </Text>
@@ -341,7 +330,7 @@ export default function Budget() {
               it never flashes away. */}
           <Text style={st.mut}>
             {!(ob.data && !ob.data.budgets_set) && (<>
-              day {d.day_of_month} of {d.days_in_month} · variable spending{" "}
+              day {d.day_of_month} of {d.days_in_month} · everyday spending{" "}
               {m$(d.variable_actual)} of {money(d.variable_budget_paced ?? d.variable_budget, false)}
               {/* the month's spendable share; when it is not the plan's
                   figure the line says why (the web's words and dates) */}
@@ -365,9 +354,8 @@ export default function Budget() {
           </Text>
           {d.variable_scale && (
             <Text style={{ color: C.warn, fontSize: 12, marginTop: 6 }}>
-              Variable budgets auto-scaled from{" "}
-              {m$(d.variable_scale.static_total)} to fit this
-              month&apos;s bills.
+              {tightMonthLine(d.variable_scale,
+              `Variable budgets auto-scaled from ${m$(d.variable_scale.static_total)} to fit this month's bills.`)}
             </Text>
           )}
         </Card>
@@ -396,14 +384,48 @@ export default function Budget() {
       {s0 && !oneMode && (
         <Planner key={`p${gens.p}`} s0={s0} viewer={viewer} byPerson={byPerson}
                  saveRef={planSave}
+                 onEditCounts={viewer ? undefined : editCounts}
                  onSaved={refresh("p")} onDirty={markDirty("p")} />
+      )}
+      {/* how the household budgets: below the figures it changes, each
+          choice with the line that says what it does. A server from
+          before the one-number budget never sends budget_mode and ignores
+          it on a save: no switch is offered there */}
+      {d && d.budget_mode !== undefined && (
+        <Card>
+          <H>Budget style</H>
+          <SegmentedControl label="Budget style" size="sm"
+            value={oneMode ? "one_number" : "categories"}
+            onChange={(v) => { if (!viewer) void setStyle(v); }}
+            options={[
+              { value: "one_number", label: "One number", disabled: viewer },
+              { value: "categories", label: "By category", disabled: viewer },
+            ] as const} />
+          {/* what each choice does, one line each */}
+          <Text style={[st.mut, { marginTop: 6 }]}>
+            <Text style={{ fontWeight: "700" }}>One number</Text>
+            {" — "}{BUDGET_STYLE_LINES.one_number}</Text>
+          <Text style={st.mut}>
+            <Text style={{ fontWeight: "700" }}>By category</Text>
+            {" — "}{BUDGET_STYLE_LINES.categories}</Text>
+          {styleErr ? (<>
+            <Note bad style={{ color: C.bad, fontSize: 12, marginTop: 6 }}>
+              {styleErr}</Note>
+            <Text style={{ color: C.accent, fontSize: 12 }}
+                  accessibilityRole="link"
+                  onPress={() => router.push("/bills" as never)}>
+              Bills &amp; Income ›</Text>
+          </>) : null}
+        </Card>
       )}
       {!viewer && s0 && (
         <>
           {!oneMode && (
-          <BucketRules key={`b${gens.b}`} s0={s0}
+          <View onLayout={(e) => { countsY.current = e.nativeEvent.layout.y; }}>
+          <BucketRules key={`b${gens.b}`} s0={s0} open={openCounts}
                        onSaved={refresh("b")}
-                       onDirty={markDirty("b")} />)}
+                       onDirty={markDirty("b")} />
+          </View>)}
           {/* the plan's two levers, stacked and minimized below the
               bucket rules, mirroring the web — hidden, never unmounted,
               so an open draft survives a toggle */}
@@ -494,7 +516,7 @@ function SpentByPerson({ d, parts }: { d: TodayFull; parts: BudgetPerson[] }) {
         </View>)) : (
         <>
           <Text style={[st.mut, { marginTop: 8 }]}>
-            {one.name}&apos;s variable spending{" "}
+            {one.name}&apos;s everyday spending{" "}
             <Text style={{ color: C.text, fontWeight: "600" }}>
               {m$(one.total)}</Text> of {m$(d.variable_actual)}
             {one.note ? ` — ${one.note}` : ""}</Text>
@@ -589,7 +611,7 @@ function BudgetHistory({ viewer }: { viewer: boolean }) {
             {/* the schedule frozen with the budget — absent on snapshots
                 that predate bill freezing (matches the web's "—") */}
             {r.bills_monthly !== undefined &&
-              ` · Bills ${m$(Math.abs(r.bills_monthly))} evened out`}
+              ` · Bills ${m$(Math.abs(r.bills_monthly))} monthly average`}
           </Text>
         </View>
       ))}
@@ -670,14 +692,46 @@ function M({ children }: { children: React.ReactNode }) {
 // ---- the planner: give every dollar a job ----
 type Row = PlannerRow & { id: string };
 
+// what the planner's save is handed: the rows on screen (or none), or —
+// from the wizard's untouched Continue — the rows plus the ask that the
+// server write them only while no plan is kept
+type PlannerSave = Row[] | null | { rows: Row[] | null; onlyIfUnsaved: true };
+const isGuardedSave = (v: PlannerSave):
+    v is { rows: Row[] | null; onlyIfUnsaved: true } =>
+  !!v && !Array.isArray(v);
+const plannerSaveRows = (v: PlannerSave): Row[] | null =>
+  isGuardedSave(v) ? v.rows : v;
+
+/** The server refused a save sent with only_if_plan_unsaved: a plan was
+ *  kept by the time it held the settings lock, and nothing was written. */
+function planSavedMeanwhile(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 409
+    && (e.body as { error?: unknown } | undefined)?.error
+       === "plan_saved_meanwhile";
+}
+
 export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
-                          byPerson = false }: {
+                          byPerson = false, onPlanState, continueRef,
+                          onEditCounts }: {
+  /** a stored budget's ✎: open the card that edits which purchases it
+   *  counts (the Budget screen has one; the wizard does not) */
+  onEditCounts?: (name: string) => void;
+  /** the wizard: whether the plan on screen holds a food or
+   *  everything-else figure above zero, and why a save must wait (null
+   *  when it need not); null while the plan has not opened. Told after
+   *  every render — the listener keeps the last answer. */
+  onPlanState?: (p: { hasFigure: boolean; waits: string | null } | null)
+    => void;
+  /** the wizard: this planner's own whole save, for Continue; resolves
+   *  true once it is stored */
+  continueRef?: { current: (() => Promise<boolean>) | null };
   /** the host screen reads the live day with by=person (Budget) */
   byPerson?: boolean;
   /** the screen's handle on this card's save, for a Save button it draws
    *  outside the card */
   saveRef?: { current: { save: () => void; saving: boolean } | null };
-  s0: BudgetSettings; viewer: boolean; onSaved: () => void;
+  /** told whether the save stored a food or everything-else figure */
+  s0: BudgetSettings; viewer: boolean; onSaved: (set: boolean) => void;
   onDirty?: (v: boolean) => void;
   /** Set by the welcome wizard (the web's non-standalone BudgetPlanner):
    *  /api/settings always carries the provisional first-run seed once any
@@ -685,7 +739,14 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
    *  so in the wizard the plan counts as saved by the server's
    *  budgets_saved_by_user (wizard-logic planSaved), never by the
    *  settings view's figures. */
-  wizard?: { saved: boolean };
+  wizard?: { saved: boolean;
+             /** figures on screen are unsaved edits (the wizard keeps
+              *  the flag `onDirty` reports) */
+             dirty?: boolean;
+             /** Continue found a plan saved since the screen opened and
+              *  wrote nothing: the wizard takes the fresh read and
+              *  re-seeds the planner from what is stored */
+             onKept?: (fresh: Onboarding) => Promise<void> };
 }) {
   const { client } = useSession();
   const router = useRouter();
@@ -803,13 +864,31 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
     // interleave and erase each other's rows
     scope: SETTINGS_SAVES,
     // the rows being saved ride along, so success can tell whether the
-    // person kept typing while the save was in flight
-    mutationFn: async (sent: Row[] | null) => {
+    // person kept typing while the save was in flight. The wizard's
+    // untouched Continue sends them as `{ rows, onlyIfUnsaved }`: the
+    // server then writes nothing when a plan is kept by the time the save
+    // holds the settings lock (only_if_plan_unsaved), so a plan another
+    // member saved after this screen read is never replaced by the
+    // suggestion (web: BudgetPlanner.tsx)
+    mutationFn: async (v: PlannerSave) => {
+      const sent = plannerSaveRows(v);
       // a plan worked out from a missing input is never saved
       if (holds) throw new Error(holds);
       // merge against a FRESH read — the planner owns only the
       // other-parent buckets and the "Savings" goal
       const cur = await client!.settingsFull();
+      // a budget added here must say which purchases it counts; one the
+      // server already holds by that name is kept as it is
+      const storedNames = new Set((cur.custom_buckets ?? [])
+        .map((b) => b.name.trim().toLowerCase()));
+      const refusal = newBudgetRefusal((sent ?? [])
+        .filter((r) => !r.food && numv(r.monthly) > 0)
+        .map((r) => ({ name: r.name,
+                       // a stored row under a new name is a rename, not an addition
+                       isNew: r.orig === undefined
+                         && !storedNames.has(r.name.trim().toLowerCase()),
+                       purchases: rowPurchases(r).length })));
+      if (refusal) throw new Error(refusal);
       const body: Record<string, unknown> = {
         food_monthly: foodVal,
         other_monthly: unalloc + catsTotal,
@@ -837,9 +916,11 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
         { ...(curGoal ?? { name: "Savings", target: 0, tokens: [],
                            start_balance: 0 }),
           monthly_plan: numv(savingsShown) }];
+      if (isGuardedSave(v)) body.only_if_plan_unsaved = true;
       return saveSettings(qc, client!, body, cur);
     },
-    onSuccess: (v, sent) => {
+    onSuccess: (v, sentV) => {
+      const sent = plannerSaveRows(sentV);
       // every edit makes a new rows array: the same array means nothing
       // was typed since the save began, and only then do the saved
       // buckets replace the rows — edits typed in flight stay, unsaved
@@ -853,10 +934,27 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
         setRows([...sent.filter((r) => r.food),
                  ...next.rows.map((r) => ({ ...r, id: newRowId() }))]);
       setMsg("Plan saved."); if (!edited) onDirty?.(false);
-      onSaved();
+      // what was saved, read from the reply: a plan of $0 and $0 stores
+      // no budget
+      onSaved(numv(String(v.food_monthly ?? 0)) > 0
+              || numv(String(v.other_monthly ?? 0)) > 0);
     },
     onError: (e) => setMsg(errText(e)),
   });
+  // which purchases a row on screen names: its categories and merchants
+  const rowPurchases = (r: Row) =>
+    [...(r.cats ?? (r.category ? [r.category] : [])), ...(r.merch ?? [])];
+  // the categories a new budget chooses from: asked for once a row that
+  // needs them is on screen
+  const needsPicker = (rows ?? []).some((r) => !r.food && r.orig === undefined);
+  const picker = useQuery({ queryKey: ["categories"],
+    queryFn: () => client!.categories(), enabled: !!client && needsPicker });
+  // what the wizard's Continue needs of the plan on screen, set as the
+  // figures below are worked out and told after each render
+  const planState = useRef<{ hasFigure: boolean; waits: string | null }
+    | null>(null);
+  planState.current = null;
+  useEffect(() => { onPlanState?.(planState.current); });
 
   // Every figure below is worked out from the header's bills; until that
   // read has answered, none is shown and nothing is saved (the web
@@ -1008,7 +1106,7 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
                                            hatched: true }] : [])]} />
           {over > 0 && (
             <Text style={st.mut}>
-              Excess cash {m$(overShown)} · {overPct}% — stays in
+              Spare {m$(overShown)} · {overPct}% — stays in
               checking.
             </Text>
           )}
@@ -1056,7 +1154,7 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
                        flex: 1 }}>
           {billsLabel}{" "}
           <Text style={[st.mut, { fontWeight: "400" }]}>
-            ({billsCount !== null ? `${billsCount} tracked, ` : ""}evened out —{" "}
+            ({billsCount !== null ? `${billsCount} tracked, ` : ""}monthly average —{" "}
             {/* the wizard has a Back step instead (the web's words) */}
             {wizard ? "go Back to adjust" : (
               <Text style={{ color: C.accent }} accessibilityRole="link"
@@ -1066,12 +1164,12 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
         <Text style={{ color: C.text, fontSize: 14 }}>
           {bills === null ? UNKNOWN_FIGURE : m$(bills)}</Text>
       </View>
-      <Text style={st.capLbl}>+ Budget categories</Text>
-      {rows.map((r, i) => (
-        <View key={r.id} style={st.rowLine}>
-          <TextInput {...fieldA11y("Budget category name")}
+      <Text style={st.capLbl}>+ Budgets</Text>
+      {rows.map((r, i) => (<View key={r.id}>
+        <View style={st.rowLine}>
+          <TextInput {...fieldA11y("Budget name")}
                      style={[st.input, { flex: 1, paddingVertical: 6 }]}
-                     placeholder="category name" placeholderTextColor={C.mut}
+                     placeholder="budget name" placeholderTextColor={C.mut}
                      maxLength={40}
                      editable={!viewer && !r.food}
                      value={r.name}
@@ -1080,13 +1178,20 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
               web; the row itself can go, and is offered back below */}
           {!viewer && (
             <Text style={{ color: C.mut, fontSize: 16, padding: 4 }}
-                  accessibilityRole="button" accessibilityLabel="Remove this category"
-                  onPress={() => { onDirty?.(true);
-                    setRows((rs) => rs!.filter((_, j) => j !== i)); }}>
+                  accessibilityRole="button" accessibilityLabel="Remove this budget"
+                  onPress={() => {
+                    const drop = () => { onDirty?.(true);
+                      setRows((rs) => rs!.filter((_, j) => j !== i)); };
+                    // removing Food leaves food purchases counted against
+                    // nothing: asked first, in the words of what happens
+                    if (r.food) Alert.alert("Remove Food", FOOD_REMOVE_CONFIRM, [
+                      { text: "Cancel", style: "cancel" },
+                      { text: "Remove", style: "destructive", onPress: drop }]);
+                    else drop(); }}>
               ✕
             </Text>
           )}
-          <TextInput {...fieldA11y(`${r.name || "Category"} per month`)}
+          <TextInput {...fieldA11y(`${r.name || "Budget"} per month`)}
                      style={[st.input, { width: 90, paddingVertical: 6,
                                          textAlign: "right" }]}
                      keyboardType="decimal-pad" editable={!viewer}
@@ -1094,7 +1199,59 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
                      onChangeText={(v) => patch(i, { monthly: v })} />
           {rowHint(r)}
         </View>
-      ))}
+        {/* what the budget counts. A stored one: the server's words (or
+            the warning that it counts nothing yet), with ✎ to the card
+            that edits them. One added here: the question, and the list
+            to answer it from (the web's row). */}
+        {(() => {
+          const line = budgetCountsLine(
+            (now.data?.plan_rows ?? []).find((x) =>
+              x.label === (r.food ? "Food" : r.orig))?.counts_words,
+            !r.food && r.orig !== undefined
+              ? { purchases: rowPurchases(r).length } : null);
+          if (r.food || r.orig !== undefined) return line ? (
+            <Text style={[st.mut, line.warn && { color: C.warn }]}>
+              {line.text}
+              {!r.food && onEditCounts && r.orig !== undefined ? (
+                <Text style={{ color: C.accent }} accessibilityRole="button"
+                      accessibilityLabel={`Choose which purchases count in ${r.orig}`}
+                      onPress={() => onEditCounts(r.orig!)}>{"  "}✎</Text>
+              ) : null}
+            </Text>) : null;
+          if (viewer) return null;
+          const chosen = rowPurchases(r);
+          return (
+            <View style={{ marginBottom: 6 }}>
+              <Text style={st.mut}>{BUDGET_ASKS_PURCHASES}</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {chosen.map((c) => (
+                  <Pressable accessibilityRole="button" key={c} style={st.chip}
+                             accessibilityLabel={`remove ${catLabel(c)}`}
+                             onPress={() => patch(i, {
+                               category: undefined,
+                               cats: (r.cats ?? (r.category ? [r.category] : []))
+                                 .filter((x) => x !== c),
+                               merch: (r.merch ?? []).filter((x) => x !== c) })}>
+                    <Text style={{ color: C.text, fontSize: 11 }}>
+                      {catLabel(c)} ✕</Text>
+                  </Pressable>
+                ))}
+                {(picker.data?.categories ?? [])
+                  .filter((c) => !chosen.includes(c))
+                  .map((c) => (
+                  <Pressable accessibilityRole="button" key={c}
+                             style={[st.chip, { opacity: 0.7 }]}
+                             onPress={() => patch(i, { category: undefined,
+                               cats: [...(r.cats ?? (r.category
+                                 ? [r.category] : [])), c] })}>
+                    <Text style={{ color: C.mut, fontSize: 11 }}>
+                      ＋ {catLabel(c)}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>);
+        })()}
+      </View>))}
       {!viewer && candidates.map((c) => (
         <Text key={c.category} style={{ color: C.accent, fontSize: 12 }}
               onPress={() => { onDirty?.(true); setRows((rs) => [...rs!,
@@ -1111,7 +1268,7 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
         <Text style={{ color: C.accent, fontSize: 12 }}
               onPress={() => { onDirty?.(true); setRows((rs) =>
                 [...rs!, { id: newRowId(), name: "", monthly: "" }]); }}>
-          + add category
+          {BUDGET_ADD}
         </Text>
       )}
       <View style={[st.rowLine, { borderTopColor: C.border,
@@ -1131,6 +1288,11 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
                                           setUnallocEdited(v); }} />
         {hint(sug.data?.suggestions.unallocated_monthly)}
       </View>
+      {(() => {
+        const line = budgetCountsLine((now.data?.plan_rows ?? []).find(
+          (x) => x.label === "Everything else")?.counts_words, null);
+        return line ? <Text style={st.mut}>{line.text}</Text> : null;
+      })()}
 
       <Text style={[st.secHead, { color: C.accent }]}>
         Savings / Investment
@@ -1178,7 +1340,7 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
       {leftover !== null && !waits && (
         <Text style={[st.mut, over < 0 ? { color: C.bad } : null]}>
           {/* the bar's own figure: the plan line's whole dollars at rest */}
-          Excess cash {m$(overShown)}/mo — {over < 0
+          {over < 0 ? "Short" : "Spare"} {m$(Math.abs(overShown))}/mo — {over < 0
             ? "the plan spends more than comes in"
             : "unplanned; stays in checking"}.
         </Text>
@@ -1206,6 +1368,42 @@ export function Planner({ s0, viewer, onSaved, onDirty, wizard, saveRef,
         </Note>
       ) : null}
       {(() => {
+        planState.current = {
+          hasFigure: foodVal + catsTotal + unalloc > 0,
+          waits: holds ?? (save.isPending ? "saving…" : null) };
+        if (continueRef) continueRef.current = async () => {
+          // nothing changed here, so what would be written is the
+          // suggestion the screen opened on: first ask whether a plan
+          // was saved since (another member, another device). One that
+          // was is left as it is — the wizard re-seeds the planner from
+          // it and moves on (wizard-logic plannerContinueWrites)
+          if (wizard?.onKept && !wizard.dirty) {
+            let fresh: Onboarding;
+            try { fresh = await client!.onboarding(); }
+            catch (e) { setMsg(errText(e)); throw e; }
+            if (!plannerContinueWrites({ dirty: false,
+                                         keptNow: budgetsStepKept(fresh) })) {
+              await wizard.onKept(fresh);
+              return true;
+            }
+            // the read above is as old as its answer: the save itself
+            // asks the server to write only while no plan is kept, and a
+            // plan saved in between is kept as it is
+            try {
+              await save.mutateAsync({ rows, onlyIfUnsaved: true });
+              return true;
+            } catch (e) {
+              if (!planSavedMeanwhile(e)) throw e;
+              save.reset();
+              let kept: Onboarding;
+              try { kept = await client!.onboarding(); }
+              catch (e2) { setMsg(errText(e2)); throw e2; }
+              await wizard.onKept(kept);
+              return true;
+            }
+          }
+          return save.mutateAsync(rows).then(() => true);
+        };
         if (saveRef) saveRef.current = {
           save: () => {
             if (holds) { setMsg(holds); return; }
@@ -1566,7 +1764,7 @@ function SavingsGoals({ s0, onSaved, onDirty, byPerson = false }: {
       </H>
       <Text style={st.mut}>
         A goal tracks transfers into its account; its monthly plan comes
-        out of excess cash.
+        out of what&apos;s spare.
       </Text>
       {rows.map((r, i) => {
         const p = (today.data?.savings_goals ?? [])
@@ -1636,8 +1834,8 @@ function SavingsGoals({ s0, onSaved, onDirty, byPerson = false }: {
           </View>
           {/* contribution mode — the web editor's wording, verbatim */}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {([["monthly", "every month (fixed plan)"],
-               ["sweep", "only when the month worked out (sweep)"]] as
+            {([["monthly", "every month"],
+               ["sweep", "From what's spare at month end"]] as
                const).map(([val, label]) => (
               <Pressable accessibilityRole="button" key={val}
                          style={[st.chip, r.mode === val && st.chipOn]}
@@ -1675,8 +1873,8 @@ function SavingsGoals({ s0, onSaved, onDirty, byPerson = false }: {
                     ? ` — swept ${m$(p.swept_this_month)} this month`
                     : ` — swept ${m$(p.swept_this_month)} of `
                       + `${m$(p.monthly_plan)} this month`)
-                : p.on_pace === false ? " — off pace"
-                : p.on_pace ? " — on pace"
+                : p.on_pace === false ? " — behind schedule"
+                : p.on_pace ? " — on track"
                 : p.eta && p.pct < 100 ? ` — ~${mmdd(p.eta)}` : ""}
             </Text>
           )}
@@ -1728,12 +1926,18 @@ function Field({ label, value, onChange, num, placeholder, wide,
 }
 
 // ---- bucket rules (fine-tune) ----
-// `id` is local — a stable React key that mergeBucketRules never needs
-type BucketRow = BucketRuleDraft & { id: string };
+// `id` is local — a stable React key that mergeBucketRules never needs.
+// `orig` is the stored name a row was seeded from (none on a row added
+// here): a stored budget renamed here is a rename, never a new budget
+type BucketRow = BucketRuleDraft & { id: string; orig?: string };
 const bucketRows = (saved: readonly CustomBucket[]): BucketRow[] =>
-  bucketRulesSaved(saved).rows.map((r) => ({ ...r, id: newRowId() }));
+  bucketRulesSaved(saved).rows.map((r) => ({ ...r, id: newRowId(),
+                                             orig: r.name }));
 
-function BucketRules({ s0, onSaved, onDirty }: {
+function BucketRules({ s0, onSaved, onDirty, open }: {
+  /** the budget whose editor to open (the planner's ✎ beside a budget's
+   *  "Counts:" line); `n` makes each ask a new one */
+  open?: { name: string; n: number } | null;
   s0: BudgetSettings; onSaved: () => void;
   onDirty?: (v: boolean) => void;
 }) {
@@ -1767,6 +1971,14 @@ function BucketRules({ s0, onSaved, onDirty }: {
   // the server says no
   const committedDyn = useRef(s0.dynamic_variable_budget !== false);
   const [msg, setMsg] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const i = rowsNow.current.findIndex((b) => b.name === open.name);
+    if (i >= 0) setEditing(i);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open?.name, open?.n]);
+  const purchasesOf = (b: BucketRow) => b.categories.length
+    + b.merchants.split(",").filter((m) => m.trim()).length;
   const save = useMutation({
     // every Budget-page list save reads the server fresh, merges and
     // writes the whole list back: one shared queue, so no two of them
@@ -1779,6 +1991,18 @@ function BucketRules({ s0, onSaved, onDirty }: {
       // win, untouched rows follow the server's copy, buckets added
       // elsewhere since the base are carried through
       const cur = await client!.settingsFull();
+      // a budget added here must say which purchases it counts; one the
+      // server already holds by that name is kept as it is, and so is a
+      // stored one renamed here. Untouched rows are left to the merge
+      // below (deleted elsewhere → stays deleted), as the planner does
+      // (web: BudgetFineTune.tsx)
+      const storedNames = new Set((cur.custom_buckets ?? [])
+        .map((b) => b.name.trim().toLowerCase()));
+      const refusal = newBudgetRefusal(sent.map((b) => ({
+        name: b.name, purchases: purchasesOf(b),
+        isNew: !!b.touched && b.orig === undefined
+          && !storedNames.has(b.name.trim().toLowerCase()) })));
+      if (refusal) throw new Error(refusal);
       const out = mergeBucketRules(sent, cur.custom_buckets ?? [],
                                    baseline.current, savedAmount);
       // partial body on purpose — food/other/income/savings belong to
@@ -1798,7 +2022,7 @@ function BucketRules({ s0, onSaved, onDirty }: {
       baseline.current = bucketRulesSaved(saved, edited ? sent : undefined,
                                           baseline.current).base;
       if (!edited) setRows(bucketRows(saved));
-      setMsg("Bucket rules saved."); if (!edited) onDirty?.(false);
+      setMsg("Budget rules saved."); if (!edited) onDirty?.(false);
       onSaved();
     },
     onError: (e) => {
@@ -1824,15 +2048,16 @@ function BucketRules({ s0, onSaved, onDirty }: {
   return (
     <Card>
       <H>
-        Bucket rules{" "}
+        {BUDGET_COUNTS_TITLE}{" "}
         <Text style={[st.mut, { fontWeight: "400" }]}>
-          — what counts toward each bucket; a merchant match wins
+          — the purchases each budget of your own counts;
+          a merchant match wins
         </Text>
       </H>
       {rows.length === 0 && (
         <Text style={st.mut}>
-          No buckets yet — a bucket carves named spend out of Food or
-          Everything else, and shows as its own bar on Today.
+          No budgets of your own yet — a budget takes named spending out
+          of Food or Everything else, and shows as its own bar on Today.
         </Text>
       )}
       {rows.map((r, i) => editing === i ? (
@@ -1840,13 +2065,13 @@ function BucketRules({ s0, onSaved, onDirty }: {
                                borderTopWidth: StyleSheet.hairlineWidth,
                                paddingVertical: 8, gap: 6 }}>
           <View style={st.rowLine}>
-            <TextInput {...fieldA11y("Bucket name")}
+            <TextInput {...fieldA11y("Budget name")}
                        style={[st.input, { flex: 1, paddingVertical: 6 }]}
                        placeholder="Coffee" placeholderTextColor={C.mut}
                        maxLength={40}
                        value={r.name}
                        onChangeText={(v) => patch(i, { name: v })} />
-            <TextInput {...fieldA11y(`${r.name || "Bucket"} per month`)}
+            <TextInput {...fieldA11y(`${r.name || "Budget"} per month`)}
                        style={[st.input, { width: 80, paddingVertical: 6,
                                            textAlign: "right" }]}
                        keyboardType="decimal-pad" value={r.monthly}
@@ -1898,7 +2123,7 @@ function BucketRules({ s0, onSaved, onDirty }: {
             </Text>
           )}
           <View style={st.rowLine}>
-            <TextInput {...fieldA11y(`${r.name || "Bucket"} merchants, comma-separated`)}
+            <TextInput {...fieldA11y(`${r.name || "Budget"} merchants, comma-separated`)}
                        style={[st.input, { flex: 1, paddingVertical: 6 }]}
                        placeholder="＋ merchant, comma-separated"
                        placeholderTextColor={C.mut} autoCapitalize="none"
@@ -1940,10 +2165,11 @@ function BucketRules({ s0, onSaved, onDirty }: {
                 {r.parent === "food" ? "Food" : "Everything else"}
               </Text>
             </Text>
-            <Text style={st.mut} numberOfLines={1}>
+            <Text style={[st.mut, !purchasesOf(r) && { color: C.warn }]}
+                  numberOfLines={1}>
               {[...r.categories.map((c) => catLabel(c)),
                 ...r.merchants.split(",").map((x) => x.trim())
-                  .filter(Boolean)].join(" · ") || "nothing matched yet"}
+                  .filter(Boolean)].join(" · ") || BUDGET_COUNTS_NONE}
             </Text>
           </View>
           <Text style={{ color: C.accent, fontSize: 14, padding: 6 }}
@@ -1958,7 +2184,7 @@ function BucketRules({ s0, onSaved, onDirty }: {
                 { id: newRowId(), name: "", parent: "other", monthly: "",
                   categories: [], merchants: "", touched: true }]);
                 setEditing(rows.length); }}>
-          + add bucket
+          {BUDGET_ADD}
         </Text>
         <Text style={{ color: C.accent, fontSize: 12 }}
               onPress={() => !suggest.isPending && suggest.mutate()}>
@@ -1972,11 +2198,10 @@ function BucketRules({ s0, onSaved, onDirty }: {
       )}
       <View style={[st.rowLine, { marginTop: 6 }]}>
         <Text style={{ color: C.text, fontSize: 13, flex: 1 }}>
-          Dynamic budget{" "}
-          <Text style={st.mut}>— adapts to the month so far</Text>
+          Shrink budgets when a month&apos;s income can&apos;t cover them
         </Text>
         <Switch value={dynamic} disabled={save.isPending || offline}
-                accessibilityLabel="Dynamic budget"
+                accessibilityLabel="Shrink budgets when a month&apos;s income can&apos;t cover them"
                 onValueChange={(v) => { setDynamic(v);
                                          save.mutate({ dyn: v, sent: rows }); }}
                 trackColor={{ true: C.accent, false: C.hover }}

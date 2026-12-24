@@ -71,6 +71,51 @@ class OverflowCellTests(_Db):
         r = mintimport.import_mint(self.conn, "chk", text)
         self.assertEqual(r["imported"], 1)
 
+    def test_mint_labels_an_income_tax_payment_as_a_bank_feed_does(self):
+        """The business books keep an owner's tax off the P&L, and count it
+        as paid, by the detailed label. Property tax is a cost and a refund
+        is no payment: neither carries it."""
+        head = ("Date,Description,Original Description,Amount,"
+                "Transaction Type,Category,Account Name,Labels,Notes\n")
+        for i, (cat, kind, want) in enumerate((
+                ("Taxes", "debit", True), ("Federal Tax", "debit", True),
+                ("State Tax", "debit", True), ("Local Tax", "debit", True),
+                ("Property Tax", "debit", False),
+                ("Federal Tax", "credit", False))):
+            with self.subTest(cat=cat, kind=kind):
+                text = head + (
+                    f"7/1{i}/2026,Tax Office,TAX OFFICE,30.00,{kind},{cat},"
+                    "Checking,,\n")
+                mintimport.import_mint(self.conn, "chk", text)
+                # a row stored before it was labeled is labeled by the
+                # same file imported again
+                self.conn.execute("UPDATE transactions SET"
+                                  " category_detailed = NULL")
+                mintimport.import_mint(self.conn, "chk", text)
+                row = self.conn.execute(
+                    "SELECT category_detailed d FROM transactions"
+                    " WHERE id LIKE 'mint:%%' AND date=%s",
+                    (f"2026-07-1{i}",)).fetchone()
+                self.assertEqual(
+                    row["d"], "GOVERNMENT_AND_NON_PROFIT_TAX_PAYMENT"
+                    if want else None)
+
+    def test_mint_leaves_a_tax_row_somebody_recategorized_alone(self):
+        text = ("Date,Description,Original Description,Amount,"
+                "Transaction Type,Category,Account Name,Labels,Notes\n"
+                "7/10/2026,Tax Office,TAX OFFICE,30.00,debit,Taxes,"
+                "Checking,,\n")
+        mintimport.import_mint(self.conn, "chk", text)
+        # as an earlier build stored it, then filed by a person
+        self.conn.execute(
+            "UPDATE transactions SET category_detailed = NULL,"
+            " category_override = 'GENERAL_SERVICES' WHERE id LIKE 'mint:%'")
+        mintimport.import_mint(self.conn, "chk", text)
+        row = self.conn.execute(
+            "SELECT category_detailed d, category_override o"
+            " FROM transactions WHERE id LIKE 'mint:%'").fetchone()
+        self.assertEqual((row["d"], row["o"]), (None, "GENERAL_SERVICES"))
+
     def test_monarch_reads_a_row_with_a_trailing_comma(self):
         text = ("Date,Merchant,Category,Account,Original Statement,Notes,"
                 "Amount,Tags\n"

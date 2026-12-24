@@ -36,7 +36,8 @@ class ShortFormRenderTests(unittest.TestCase):
                          "other": {"month_budget": 360.0, "actual": 833.0,
                                    "rows": []}}}
         t = render.short_daily(d)
-        self.assertIn("OVER budget by $199", t)
+        self.assertIn("Over plan so far by $199", t)
+        self.assertIn("Food: $493 over plan so far.", t)
         self.assertIn("Food", t)
         self.assertIn("Spend at most", t)
         self.assertIn("11 days left", t)         # 31 - 21 + 1
@@ -48,8 +49,8 @@ class ShortFormRenderTests(unittest.TestCase):
         # carries
         p = render.push_daily(d)
         self.assertNotIn("\n", p)
-        self.assertTrue(p.startswith("OVER budget by $199"))
-        self.assertIn(" · Food ", p)
+        self.assertTrue(p.startswith("Over plan so far by $199"))
+        self.assertIn(" · Food: $493 over plan so far · ", p)
         self.assertIn("Spend at most", p)
         # sentence stops read as stray dots beside the separators
         self.assertNotIn(". ·", p)
@@ -111,7 +112,7 @@ class ShortFormRenderTests(unittest.TestCase):
     def test_daily_on_budget_minimal(self):
         t = render.short_daily({"verdict": "ON BUDGET", "variance": 3,
                                 "reasons": [], "allow": {}, "days_left": 0})
-        self.assertEqual(t, "Oikonome: ON budget.")
+        self.assertEqual(t, "Oikonome: On plan.")
 
     def test_monthly_and_yearly(self):
         m = render.short_monthly({"verdict": "ON BUDGET", "variance": 2,

@@ -571,7 +571,11 @@ class ARestoreBringsAGroupAsItWas(_Linked):
                           "'card-file', 1)", (gid, gid))
         self.store("card-file", self.alex, _LATE)
         data = export.build_zip(self.conn)
-        # here the link went and the file was cleared by an older client
+        # here the link went with a connection made again since (accounts
+        # unlinked on the same one stay apart) and the file was cleared by
+        # an older client
+        self.conn.execute("UPDATE items SET linked_at = linked_at"
+                          " + interval '1 day'")
         self.conn.execute("DELETE FROM account_links")
         self.conn.execute("UPDATE accounts SET default_member_id = NULL, "
                           "default_member_set_at = NULL")

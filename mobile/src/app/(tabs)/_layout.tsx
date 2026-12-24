@@ -1,20 +1,28 @@
 import { Ionicons } from "@expo/vector-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Tabs, useRouter } from "expo-router";
+import { SvgXml } from "react-native-svg";
 import { useEffect, useRef, useState } from "react";
-import { Alert, ColorValue, Image, Pressable, ScrollView, Text,
+import { Alert, ColorValue, Image, Modal, Pressable, ScrollView, Text,
          View } from "react-native";
 
-import { AccountExit } from "../../components/account-exits";
+import { AccountExit, SupportAccessExit } from "../../components/account-exits";
 import LensSwitch from "../../components/lens-switch";
 import { Lockout } from "../../components/lockout";
 import { ext } from "../../ext";
 import { seedSettings } from "../../lib/cache";
+import { RESTART_EXPECTED_S, RESTART_TEASER, RESTART_WARN_S, backInLabel, mePollMs, restartFailing, restartPhase, splitBroadcast,
+         warnPopupText, warnProgress } from "../../lib/restart-page";
+import { pickRestartFact } from "../../lib/restart-facts";
+import { useHouseholdThemeSave } from "../../lib/theme-save";
 import { useSession } from "../../lib/session";
 import { deviceZone } from "../../lib/zone";
-import { accountTheme, retriesZoneAdopt, themeFollowsHousehold, SIGN_IN_AGAIN, twoFactorRecheck,
+import { accountTheme, retriesZoneAdopt, SIGN_IN_AGAIN, twoFactorRecheck,
          failLine, verifyNagDue, zoneToAdopt } from "../../lib/pure";
-import { C, getThemeMode, mmddyy, setThemeMode } from "../../lib/theme";
+import { C, getThemeMode, mmddyy, setThemeMode,
+         settlePendingTheme, themeOwnChoice, themePendingPick }
+  from "../../lib/theme";
+import { themePick, themeRule } from "../../lib/settings-index";
 import { ApiError, errText, type Me } from "../../lib/api";
 
 // the brand row the web header carries — mark + wordmark
@@ -71,72 +79,144 @@ const icon = (name: IconName) =>
               size={22} color={C.accent} />;
 
 // reboot choreography for a signed-in phone (the web's RebootCountdown):
-// count down to the broadcast deadline, then a full-screen restarting
-// state that polls /readyz and refreshes every query the moment the
-// server answers again — the user always sees SOMETHING, and gets back
-// in without lifting a finger.
-function RebootCountdown({ deadline, message, serverUrl, onBack }: {
-  deadline: string; message: string; serverUrl: string | null;
-  onBack: () => void;
+// the pop-up while the countdown runs, then a full-screen restarting page
+// while the server is away (restartPhase; the layout refreshes the reads
+// when it answers) — the reader always sees SOMETHING, and gets back in
+// without lifting a finger.
+function RebootCountdown({ deadline, message, failing, seen }: {
+  deadline: string; message: string; failing: boolean; seen: "out" | "back" | null;
 }) {
   const [now, setNow] = useState(Date.now());
-  const [serverBack, setServerBack] = useState(false);
   const left = Math.max(0,
     Math.round((new Date(deadline).getTime() - now) / 1000));
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
-  const down = left === 0;
-  useEffect(() => {
-    if (!down || serverBack || !serverUrl) return;
-    // give the box a moment to actually go down, then poll until it
-    // answers — only trust an OK that arrives after the drop window
-    let stop = false;
-    const started = Date.now();
-    const poll = () => {
-      if (stop) return;
-      fetch(`${serverUrl}/readyz`, { cache: "no-store" })
-        .then((r) => {
-          if (r.ok && Date.now() - started > 20_000) {
-            setServerBack(true);
-            setTimeout(onBack, 800);
-          } else setTimeout(poll, 4000);
-        })
-        .catch(() => setTimeout(poll, 4000));
-    };
-    const t = setTimeout(poll, 8000);
-    return () => { stop = true; clearTimeout(t); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [down, serverBack, serverUrl]);
-  if (left > 0)
+  const { head, body } = splitBroadcast(message);
+  const phase = restartPhase(deadline, now, failing, seen);
+  if (phase === "none") return null;
+  if (phase === "warn")
+    return <RestartWarning left={left} head={head} body={body} />;
+  return <RestartPage deadline={deadline} head={head} body={body} now={now} />;
+}
+
+// The minute before a restart: a pop-up in the middle of whatever screen
+// is open (the web's RestartWarning), because a thin line at the top went
+// unnoticed. "OK" folds it into a red pill that keeps counting.
+function RestartWarning({ left, head, body }: {
+  left: number; head: string; body: string[];
+}) {
+  const [folded, setFolded] = useState(false);
+  const [total] = useState(() => Math.max(RESTART_WARN_S, left));
+  const { title, message } = warnPopupText(head, body);
+  if (folded)
     return (
-      <Text style={{ color: C.bad, fontSize: 12, textAlign: "center",
-                     paddingHorizontal: 12, paddingTop: 6,
-                     fontVariant: ["tabular-nums"] }}>
-        ⚠ {message} — restarting in {left}s
-      </Text>
-    );
-  if (serverBack)
-    return (
-      <Text style={{ color: C.good, fontSize: 12, textAlign: "center",
-                     paddingTop: 6 }}>
-        Back — reconnected.
-      </Text>
+      <View style={{ alignItems: "center", paddingTop: 6 }}>
+        <View accessibilityLiveRegion="polite"
+              style={{ backgroundColor: C.danger, borderRadius: 999,
+                       paddingHorizontal: 14, paddingVertical: 6 }}>
+          <Text style={{ color: C.onDanger, fontSize: 13, fontWeight: "600",
+                         fontVariant: ["tabular-nums"] }}>
+            ⚠ {title} · {left}s</Text>
+        </View>
+      </View>
     );
   return (
-    <View style={{ position: "absolute", left: 0, right: 0, top: 0,
-                   bottom: 0, zIndex: 999, backgroundColor: C.bg,
-                   alignItems: "center", justifyContent: "center",
-                   padding: 32, gap: 12 }}>
-      <Text style={{ color: C.text, fontSize: 18, fontWeight: "700" }}>
-        Restarting the server
-      </Text>
-      <Text style={{ color: C.mut, fontSize: 13, textAlign: "center",
-                     lineHeight: 19 }}>
-        Routine maintenance, about a minute. The app reconnects by
-        itself — no need to close it.
-      </Text>
+    <Modal transparent animationType="fade" visible
+           onRequestClose={() => setFolded(true)}>
+      <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.6)",
+                     alignItems: "center", justifyContent: "center", padding: 24 }}>
+        <View accessibilityRole="alert"
+              style={{ width: "100%", maxWidth: 380, backgroundColor: C.card,
+                       borderRadius: 18, borderWidth: 1, borderColor: C.bad,
+                       padding: 22, alignItems: "center" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <SvgXml xml={LOGO_XML} width={22} height={22} />
+            <Text style={{ color: C.text, fontSize: 17, fontWeight: "600" }}>Oikonome</Text>
+          </View>
+          <Text style={{ color: C.bad, fontSize: 64, fontWeight: "800", marginTop: 8,
+                         fontVariant: ["tabular-nums"] }}>{left}</Text>
+          <Text style={{ color: C.mut, fontSize: 12, marginTop: -6 }}>seconds</Text>
+          <View style={{ height: 5, borderRadius: 3, overflow: "hidden", alignSelf: "stretch",
+                         flexDirection: "row", backgroundColor: C.border, marginTop: 12 }}>
+            <View style={{ flex: warnProgress(left, total), backgroundColor: C.bad }} />
+            <View style={{ flex: 100 - warnProgress(left, total) }} />
+          </View>
+          <Text style={{ color: C.text, fontSize: 18, fontWeight: "700", textAlign: "center",
+                         marginTop: 12 }}>{title}</Text>
+          <Text style={{ color: C.mut, fontSize: 14, lineHeight: 21, textAlign: "center",
+                         marginTop: 8 }}>{message}</Text>
+          <Text style={{ color: C.text, fontSize: 14, textAlign: "center", marginTop: 8 }}>
+            The app pauses for about a minute and comes back by itself. You'll stay signed in.</Text>
+          <Text style={{ color: C.accent, fontSize: 13, fontStyle: "italic", textAlign: "center",
+                         marginTop: 12 }}>✨ {RESTART_TEASER}</Text>
+          <Pressable accessibilityRole="button" onPress={() => setFolded(true)}
+                     style={{ marginTop: 18, backgroundColor: C.danger, borderRadius: 10,
+                              paddingVertical: 11, alignSelf: "stretch", alignItems: "center" }}>
+            <Text style={{ color: C.onDanger, fontSize: 16, fontWeight: "600" }}>OK</Text>
+          </Pressable>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+const LOGO_XML = `<svg viewBox="0 0 100 100"><path d="M39.7 78.2 A30 30 0 1 1 60.3 78.2" fill="none" stroke="${C.accent}" stroke-width="11" stroke-linecap="round"/></svg>`;
+
+// The full-screen page while the server is away (the web's RestartPage):
+// the time it should be back, the operator's words, and a short read for
+// the minute it takes.
+function RestartPage({ deadline, head, body, now }: {
+  deadline: string; head: string; body: string[]; now: number;
+}) {
+  const [fact] = useState(() => pickRestartFact());
+  const gone = (now - new Date(deadline).getTime()) / 1000;
+  const left = RESTART_EXPECTED_S - gone;
+  const waiting = left <= 0;
+  const pct = Math.min(100, Math.max(0, 100 * gone / RESTART_EXPECTED_S));
+  const paras = body.length ? body : ["Routine maintenance. It should take about a minute."];
+  return (
+    <View accessibilityRole="summary" accessibilityLiveRegion="polite"
+          style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0,
+                   zIndex: 999, backgroundColor: C.bg }}>
+      <View style={{ flexDirection: "row", alignItems: "center",
+                     justifyContent: "space-between", paddingHorizontal: 16,
+                     paddingTop: 52, paddingBottom: 12 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <SvgXml xml={LOGO_XML} width={22} height={22} />
+          <Text style={{ color: C.text, fontSize: 18, fontWeight: "600" }}>Oikonome</Text>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6,
+                       borderWidth: 1, borderColor: C.border, borderRadius: 999,
+                       paddingHorizontal: 10, paddingVertical: 4 }}>
+          <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: C.accent }} />
+          <Text style={{ color: C.text, fontSize: 12, fontVariant: ["tabular-nums"] }}>
+            {backInLabel(left)}</Text>
+        </View>
+      </View>
+      {/* two flex parts rather than a percentage width, so the bar fills
+          the same way on every phone */}
+      <View style={{ height: 5, flexDirection: "row", backgroundColor: C.border }}>
+        <View style={{ flex: waiting ? 1 : pct, backgroundColor: C.accent,
+                       opacity: waiting ? 0.5 : 1 }} />
+        <View style={{ flex: waiting ? 0 : 100 - pct }} />
+      </View>
+      <Text style={{ color: C.mut, fontSize: 12, textAlign: "center", marginTop: 8 }}>
+        This page refreshes by itself. No need to reload.</Text>
+      <ScrollView contentContainerStyle={{ padding: 18, paddingBottom: 40 }}>
+        {!!head && <Text style={{ color: C.accent, fontSize: 13, marginBottom: 4 }}>{head}</Text>}
+        <Text style={{ color: C.text, fontSize: 26, fontWeight: "700", marginBottom: 12 }}>
+          We'll be right back.</Text>
+        {paras.map((t, i) => (
+          <Text key={i} style={{ color: C.mut, fontSize: 14.5, lineHeight: 22, marginBottom: 10 }}>{t}</Text>
+        ))}
+        <View style={{ height: 1, backgroundColor: C.border, marginVertical: 18 }} />
+        <Text style={{ color: C.accent, fontSize: 12 }}>While you wait · {fact.tag}</Text>
+        <Text style={{ color: C.text, fontSize: 20, fontWeight: "600", marginTop: 4, marginBottom: 8 }}>
+          {fact.title}</Text>
+        <Text style={{ color: C.text, fontSize: 14.5, lineHeight: 24 }}>{fact.body}</Text>
+      </ScrollView>
     </View>
   );
 }
@@ -162,7 +242,46 @@ export default function TabsLayout() {
     },
     enabled: !!client,
     staleTime: 5 * 60_000,
+    // A restart notice is set 30 seconds before the server goes down;
+    // read only when stale, a phone left open never saw the countdown.
+    // On a timer while the app is in front (focusManager pauses it behind):
+    // every 15 s, and every 3 s around a restart (mePollMs), to see the
+    // server return.
+    refetchInterval: (q) => mePollMs(q.state.data?.broadcast?.deadline),
   });
+  // The restart is over when /me answers again after failing past the
+  // deadline, or answers without the notice while the page was up: every
+  // read is marked stale, the open screen's first (the others catch up
+  // when shown — all at once would meet a server that has just started).
+  const [backFrom, setBackFrom] = useState<string | null>(null);
+  const [outage, setOutage] = useState<string | null>(null);
+  const covered = useRef(false);
+  const bcDeadline = me.data?.broadcast?.deadline ?? null;
+  const restartSeen = !bcDeadline ? null : outage === bcDeadline ? "out"
+    : backFrom === bcDeadline ? "back" : null;
+  // failed asks in a row: the errors counted since /me last answered, or
+  // the tries of the ask under way (the web counts the same way)
+  const [errsAtAnswer, setErrsAtAnswer] = useState(0);
+  useEffect(() => { setErrsAtAnswer(me.errorUpdateCount); },
+            // eslint-disable-next-line react-hooks/exhaustive-deps
+            [me.dataUpdatedAt]);
+  const meFailing = restartFailing(
+    Math.max(me.failureCount, me.isError ? 1 : 0,
+             me.isError ? me.errorUpdateCount - errsAtAnswer : 0), restartSeen);
+  useEffect(() => {
+    if (bcDeadline) {
+      const page = restartPhase(bcDeadline, Date.now(), meFailing, restartSeen) === "page";
+      // only a notice this session read from the network: a phone started
+      // offline with a saved one has not watched the server go away
+      if (page && meFailing && freshMe.current?.me.broadcast?.deadline === bcDeadline)
+        setOutage(bcDeadline);
+      covered.current = page;
+      if (meFailing || restartSeen !== "out") return;
+      setBackFrom(bcDeadline);
+    } else if (!(covered.current || outage) || meFailing) return;
+    setOutage(null); covered.current = false;
+    void qc.invalidateQueries({ refetchType: "none" });
+  }, [bcDeadline, restartSeen, outage, meFailing, me.dataUpdatedAt, me.errorUpdatedAt, qc]);
   const meErr = me.isError ? String(me.error) : "";
   // A household with no zone of its own keeps its hours on the instance's
   // clock — 2am mail for a hosted household west of the operator. The
@@ -233,18 +352,28 @@ export default function TabsLayout() {
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [isDemo]);
-  // theme follows the HOUSEHOLD for owners and members (the web's
-  // reconcile; themeFollowsHousehold): the
-  // server-stored preference wins over this device's cache; with no
-  // pin the default is dark, and only an explicit "auto" follows the
-  // OS. Palette resolves at bundle load, so an adopted change applies
-  // at the next launch — same contract the Appearance card states.
+  // The household's theme is the owner's pick (lib/settings-index.ts
+  // themeRule): the owner's phone always follows it, and so does a
+  // member's or a view-only person's until they pick one for this phone.
+  // With nothing pinned the default is Auto, which follows the phone.
+  // The palette resolves at bundle load, so an adopted change applies at
+  // the next launch — the Theme card says so.
   const themePeek = useQuery({ queryKey: ["settings"],
     queryFn: () => client!.settingsFull(),
     select: (v) => ({ theme: v.theme as string | undefined }),
     enabled: !!client, staleTime: 5 * 60_000 });
+  const saveTheme = useHouseholdThemeSave(qc, client);
   useEffect(() => {
-    if (!themeFollowsHousehold(me.data) || !themePeek.data)
+    // a pick made before the role was known comes first: the owner's is
+    // saved the way the Theme card saves one (and waits again if the save
+    // fails and nothing newer was picked), anyone else's makes this
+    // phone's theme its own. The household's theme must not replace it
+    // while it waits.
+    const settled = settlePendingTheme(themePick(me.data),
+      (m) => saveTheme(m, { waited: true }));
+    if (settled !== null || themePendingPick() !== null) return;
+    if (!themeRule(me.data, themeOwnChoice()).followsHousehold
+        || !themePeek.data)
       return;
     const server = accountTheme(themePeek.data.theme);
     if (server && server !== getThemeMode())
@@ -306,8 +435,8 @@ export default function TabsLayout() {
         onOut={signOut} />
       <View style={{ paddingHorizontal: 24, paddingBottom: 24 }}>
         <AccountExit role={me.data?.role}
-          exportHint={"Want a copy first? Secure the account, then export "
-                      + "it under Settings → Your data."}
+          exportHint={"Want a copy first? Secure the account, then "
+                      + "download it under Settings → Banks & data."}
           onDone={signOut} />
       </View>
       </ScrollView>
@@ -326,6 +455,7 @@ export default function TabsLayout() {
               + "intact — nothing has been deleted. If you think this is "
               + "a mistake, contact support and mention the email "
               + "address you sign in with."}
+        exit={<SupportAccessExit />}
         onOut={signOut} />
     );
   }
@@ -337,6 +467,7 @@ export default function TabsLayout() {
               + "account is frozen until someone cancels the deletion. "
               + "Contact support to cancel it, and mention the email "
               + "address you sign in with."}
+        exit={<SupportAccessExit />}
         onOut={signOut} />
     );
   }
@@ -362,6 +493,7 @@ export default function TabsLayout() {
             .catch((e) => Alert.alert("Resend failed", errText(e)))
             .finally(() => setResending(false));
         } }}
+        exit={<SupportAccessExit />}
         onOut={signOut} />
     );
   }
@@ -383,10 +515,9 @@ export default function TabsLayout() {
       {/* a deadline broadcast is a RESTART: the web counts down, then
           overlays and reconnects itself — never a dismissible note */}
       {broadcast?.deadline ? (
-        <RebootCountdown deadline={broadcast.deadline}
-                         message={broadcast.message}
-                         serverUrl={serverUrl}
-                         onBack={() => qc.invalidateQueries({ refetchType: "none" })} />
+        <RebootCountdown deadline={broadcast.deadline} failing={meFailing}
+                         seen={restartSeen}
+                         message={broadcast.message} />
       ) : broadcast && bcDismissed !== broadcast.message ? (
         <Text style={{ color: broadcast.severity === "warn"
                          ? C.warn : C.accent,
@@ -467,7 +598,10 @@ function renderTabs(unread: number, worst = "warn") {
       headerRight: bell,
     }}>
       <Tabs.Screen name="index"
-                   options={{ title: "Oikonome",
+                   options={{ // the tab says where it goes, in the lens
+                              // switch's own word; the header keeps the
+                              // brand (headerTitle below)
+                              title: "Today",
                               // the logo, like the web header's home link —
                               // full-color when focused, dimmed otherwise
                               tabBarIcon: ({ focused }) => (
@@ -492,7 +626,11 @@ function renderTabs(unread: number, worst = "warn") {
       <Tabs.Screen name="transactions"
                    options={{ title: "Transactions", tabBarIcon: icon("list") }} />
       <Tabs.Screen name="bills"
-                   options={{ title: "Bills", tabBarIcon: icon("repeat") }} />
+                   options={{ // the page is the web's "Bills & Income";
+                              // five tabs leave the bar room for the
+                              // short word only
+                              title: "Bills & Income", tabBarLabel: "Bills",
+                              tabBarIcon: icon("repeat") }} />
       <Tabs.Screen name="accounts"
                    options={{ title: "Accounts",
                               tabBarIcon: icon("wallet") }} />

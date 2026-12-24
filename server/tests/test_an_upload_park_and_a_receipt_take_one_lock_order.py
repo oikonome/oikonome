@@ -207,7 +207,7 @@ BYTE_WRITERS = {
     "web/bulk_import.py:analyze": "alone",
     "engine/taxdocs.py:stage": "alone",
     # storage before pairing, in its own body
-    "engine/receipts.py:add": "storage-first",
+    "engine/receipts.py:_store": "storage-first",
     # a restore takes storage first (hold_restore_write_locks); its
     # receipts reserve their bytes in their lander's parse
     "sync/landers.py:_receipt": "ledger",

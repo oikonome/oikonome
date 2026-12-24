@@ -25,7 +25,10 @@ from . import api_conformance
 from .util import _ensure_db, add_txn, seed_accounts, write_config
 
 PW = "correct-horse-battery"
-PNG = ("r.png", b"\x89PNG...", "image/png")
+
+def png():
+    """A photo no other test sent: the same file twice is one receipt."""
+    return ("r.png", b"\x89PNG" + uuid.uuid4().bytes, "image/png")
 TODAY = dt.date.today()
 
 
@@ -55,7 +58,7 @@ class ReceiptShapes(unittest.TestCase):
                     merchant="Copper Kettle", account="chk")
         finally:
             conn.close()
-        r = cls.client.post("/api/receipts", files={"file": PNG})
+        r = cls.client.post("/api/receipts", files={"file": png()})
         assert r.status_code == 200, r.text
         cls.rid = r.json()["id"]
         r = cls.client.post(f"/api/receipts/{cls.rid}/details", json={
@@ -94,7 +97,7 @@ class ReceiptShapes(unittest.TestCase):
         self.assertEqual(rep["count"], len(rep["rows"]))
 
     def test_a_parse_request(self):
-        r = self.client.post("/api/receipts", files={"file": PNG})
+        r = self.client.post("/api/receipts", files={"file": png()})
         self.assertEqual(r.status_code, 200, r.text)
         rid = r.json()["id"]
         from oikonome.engine import llm_categorize

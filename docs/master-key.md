@@ -22,7 +22,9 @@ re-linking and TOTP re-enrolling.
 - `./oikonome.sh reset` and `./oikonome.sh uninstall` write the key,
   owner-only, beside the backups they keep
   (`backups/master-key-before-reset-<date>.env`,
-  `~/oikonome-backups-<project>-<date>/master-key.env`). Move it into your
+  `~/oikonome-backups-<project>-<date>/master-key.env`, or
+  `master-key-<instance>-<date>.env` in an `OIKONOME_BACKUP_DIR` outside the
+  install). Move it into your
   password manager and delete the file.
 - After any restore, verify key/data agreement (from `docker/`):
 

@@ -119,6 +119,11 @@ class issue_here:
     def drop(self, user_id) -> None:
         drop(self._conn, user_id)
 
+    def end_email_requests(self, user_id) -> None:
+        """See `issue_staged.end_email_requests`."""
+        from . import email_change
+        email_change.cancel(self._conn, user_id)
+
 
 class issue_staged:
     """A batch minted inside a door's own transaction and committed only
@@ -177,6 +182,14 @@ class issue_staged:
         """Void the sheet with nothing minted, committed after the door."""
         self._open()
         drop(self._conn, user_id)
+
+    def end_email_requests(self, user_id) -> None:
+        """End the account's pending login-address changes, committed after
+        the door. Here because their table, like the codes', is one the
+        app role may not write."""
+        self._open()
+        from . import email_change
+        email_change.cancel(self._conn, user_id)
 
     def _close(self):
         if self._conn is not None:

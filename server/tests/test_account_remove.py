@@ -232,6 +232,81 @@ class AccountRemoveTests(unittest.TestCase):
                self.client.get("/api/accounts").json()["accounts"]}
         self.assertNotIn(aid, ids)
 
+    def test_a_purge_leaves_an_account_arriving_at_the_same_moment(self):
+        """An import adding an account to the same connection, not yet
+        committed when the purge drops the emptied connection, keeps the
+        account and its rows: both belong to the connection's cascade."""
+        import threading
+        real = sync_base.purge_account_data
+        for item, agg in (("manual", "manual"), ("coinbase-kids", "coinbase")):
+            with self.subTest(aggregator=agg):
+                conn = self._conn()
+                conn.execute(
+                    "INSERT INTO items (id, aggregator, institution_name,"
+                    " status) VALUES (%s, %s, 'Shell', 'ok')"
+                    " ON CONFLICT (tenant_id, id) DO NOTHING", (item, agg))
+                conn.execute(
+                    "INSERT INTO accounts (id, item_id, name, type) VALUES"
+                    " (%s, %s, 'Old', 'depository')", (f"{agg}:old", item))
+                threads = []
+
+                def purge(*a, **kw):
+                    out = real(*a, **kw)
+                    ready = threading.Event()
+
+                    def arrive():
+                        other = self._conn()
+                        try:
+                            with other.transaction():
+                                other.execute(
+                                    "INSERT INTO accounts (id, item_id, name,"
+                                    " type) VALUES (%s, %s, 'New',"
+                                    " 'depository')", (f"{agg}:new", item))
+                                add_txn(other, "2026-06-02", 9.0, "KIOSK",
+                                        account=f"{agg}:new",
+                                        txn_id=f"{agg}:row")
+                                ready.set()
+                                # held open past the purge's last statement
+                                threading.Event().wait(1.0)
+                        finally:
+                            other.close()
+                    t = threading.Thread(target=arrive)
+                    t.start()
+                    threads.append(t)
+                    self.assertTrue(ready.wait(10))
+                    return out
+                try:
+                    with mock.patch.object(sync_base, "purge_account_data",
+                                           purge):
+                        r = self.client.post(
+                            f"/api/accounts/{agg}:old/remove",
+                            json={"mode": "purge"})
+                    self.assertEqual(r.status_code, 200, r.text)
+                    for t in threads:
+                        t.join(20)
+                    for table, ident in (("items", item),
+                                         ("accounts", f"{agg}:new"),
+                                         ("transactions", f"{agg}:row")):
+                        self.assertTrue(self._exists(table, ident), table)
+                finally:
+                    conn.close()
+
+    def test_purging_the_last_account_drops_the_emptied_connection(self):
+        conn = self._conn()
+        try:
+            conn.execute("INSERT INTO items (id, aggregator, institution_name,"
+                         " status) VALUES ('coinbase-x','coinbase','Shell',"
+                         "'ok')")
+            conn.execute("INSERT INTO accounts (id, item_id, name, type)"
+                         " VALUES ('coinbase-x','coinbase-x','Old',"
+                         "'investment')")
+        finally:
+            conn.close()
+        r = self.client.post("/api/accounts/coinbase-x/remove",
+                             json={"mode": "purge"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(self._exists("items", "coinbase-x"))
+
     def _file_account_with_noted_row(self, accounts):
         """A manual account holding one file-imported row whose note says a
         feed set its copy aside — naming `accounts`, or none — and a bank
@@ -375,6 +450,61 @@ class AccountRemoveTests(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("disconnect_purge", r.json()["detail"])
 
+    def test_an_account_a_coinbase_key_pulls_is_disconnected_not_purged(self):
+        conn = self._conn()
+        try:
+            sync_base.upsert_item(conn, "coinbase-main", "coinbase",
+                                  "Coinbase", "stored-key")
+            conn.execute("INSERT INTO accounts (id, item_id, name, type) "
+                         "VALUES ('cb-1','coinbase-main','Wallet',"
+                         "'investment')")
+        finally:
+            conn.close()
+        r = self.client.post("/api/accounts/cb-1/remove",
+                             json={"mode": "purge"})
+        self.assertEqual(r.status_code, 400, r.text)
+        r = self.client.post("/api/connections/coinbase-main/reconnect")
+        self.assertIn("/api/accounts/coinbase/link", r.json()["detail"])
+        self.assertNotIn("Connect a bank", r.json()["detail"])
+
+    def test_a_coinbase_account_a_script_feeds_names_the_script(self):
+        """Both apps warn that the script brings a deleted account back,
+        and they read it off `script`. The collector's heartbeat is one for
+        every Coinbase label it pushes; an account a stored key pulls is
+        not the script's."""
+        from oikonome.sync import coinbase_push
+        conn = self._conn()
+        try:
+            sync_base.upsert_item(conn, "coinbase-keyed", "coinbase",
+                                  "Coinbase", "stored-key")
+            conn.execute("INSERT INTO accounts (id, item_id, name, type) "
+                         "VALUES ('coinbase-keyed','coinbase-keyed','Wallet',"
+                         "'investment')")
+            coinbase_push.import_payload(conn, {
+                "items": [{"id": "coinbase-pushed"}],
+                "accounts": [{"id": "coinbase-pushed",
+                              "item_id": "coinbase-pushed", "name": "Vault",
+                              "type": "investment"}],
+                "transactions": []})
+            # linked here with a key, since disconnected: the key is gone,
+            # and no script pushes this one
+            conn.execute(
+                "INSERT INTO items (id, aggregator, institution_name, raw) "
+                "VALUES ('coinbase-unkeyed','coinbase','Coinbase',"
+                """'{"label": "unkeyed"}'::jsonb)""")
+            conn.execute("INSERT INTO accounts (id, item_id, name, type) "
+                         "VALUES ('coinbase-unkeyed','coinbase-unkeyed',"
+                         "'Old wallet','investment')")
+        finally:
+            conn.close()
+        rows = {a["id"]: a for a in
+                self.client.get("/api/accounts").json()["accounts"]}
+        self.assertIsNone(rows["coinbase-unkeyed"]["script"])
+        self.assertEqual(rows["coinbase-pushed"]["script"]["source"],
+                         "coinbase")
+        self.assertIsNone(rows["coinbase-keyed"]["script"])
+        self.assertIsNone(rows["chk"]["script"])
+
     def test_an_account_purged_from_a_disconnected_bank_stays_deleted(self):
         """The bridge still carries the deleted account. Brought back by
         the reconnect door, the bank's next pull would recreate it with
@@ -409,6 +539,87 @@ class AccountRemoveTests(unittest.TestCase):
                 (child,)).fetchone()["status"], "archived")
         finally:
             conn.close()
+
+    def test_the_owner_sees_a_kept_out_bank_and_adds_it_back(self):
+        child = "sfin-main:demo-bank"
+        conn = self._conn()
+        try:
+            sync_base.upsert_item(conn, "sfin-main", "simplefin",
+                                  "SimpleFIN bridge",
+                                  "https://u:p@bridge.test/simplefin")
+            sync_base.upsert_item(
+                conn, child, "simplefin-org", "Demo Bank", None,
+                raw={"deleted_accounts": ["sf-chk"], "still_sent": True})
+            conn.execute("UPDATE items SET status='archived' WHERE id=%s",
+                         (child,))
+        finally:
+            conn.close()
+        got = self.client.get("/api/connections").json()
+        self.assertEqual(got["kept_out"], [
+            {"id": child, "institution_name": "Demo Bank",
+             "already_connected": None}])
+        self.assertNotIn(child, [c["id"] for c in got["connections"]])
+        from fastapi import HTTPException
+
+        from oikonome.web import api, api_accounts
+        reader = {"tenant_id": self.tid, "role": "member"}
+        self.assertEqual(api_accounts.connections_api(reader)["kept_out"], [])
+        with self.assertRaises(HTTPException) as refused:
+            api.connection_add_back(child, reader)
+        self.assertEqual(refused.exception.status_code, 403)
+        url = f"/api/connections/{child}/add-back"
+        self.assertEqual(self.client.post(url).json(), {"ok": True})
+        self.assertEqual(
+            self.client.get("/api/connections").json()["kept_out"], [])
+        r = self.client.post(url)
+        self.assertEqual(r.status_code, 404, r.text)
+
+    def test_a_kept_out_bank_connected_another_way_asks_first(self):
+        """Added back beside the live connection, its balances would count
+        twice."""
+        child = "sfin-main:demo-bank"
+        conn = self._conn()
+        try:
+            sync_base.upsert_item(conn, "sfin-main", "simplefin",
+                                  "SimpleFIN bridge",
+                                  "https://u:p@bridge.test/simplefin")
+            sync_base.upsert_item(
+                conn, child, "simplefin-org", "Demo Bank", None,
+                raw={"deleted_accounts": ["sf-chk"], "still_sent": True})
+            conn.execute("UPDATE items SET status='archived' WHERE id=%s",
+                         (child,))
+            sync_base.upsert_item(conn, "plaid-d", "plaid", "demo  BANK",
+                                  "tok")
+        finally:
+            conn.close()
+        url = f"/api/connections/{child}/add-back"
+
+        def line():
+            return self.client.get(
+                "/api/connections").json()["kept_out"][0]["already_connected"]
+        self.assertIn("connected through Plaid", line())
+        for body in ({}, {"second_copy": "yes"}):
+            r = self.client.post(url, json=body)
+            self.assertEqual(r.status_code, 409, r.text)
+            self.assertEqual(r.json()["error"], "bank_already_connected")
+            self.assertEqual(r.json()["detail"], line())
+        conn = self._conn()
+        try:
+            conn.execute("UPDATE items SET status='archived' "
+                         "WHERE id='plaid-d'")
+            self.assertIsNone(line(), "no longer connected")
+            conn.execute("UPDATE items SET status='error:X' "
+                         "WHERE id='plaid-d'")
+            self.assertIsNotNone(line(), "a broken one still counts")
+            # a name of its own says nothing: it may be the same bank
+            conn.execute("UPDATE items SET institution_name="
+                         "'Demo Bank, N.A.' WHERE id='plaid-d'")
+            self.assertIn("another name (Demo Bank, N.A.)", line())
+            self.assertEqual(self.client.post(url).status_code, 409)
+        finally:
+            conn.close()
+        r = self.client.post(url, json={"second_copy": True})
+        self.assertEqual(r.json(), {"ok": True})
 
     def test_bad_mode_400(self):
         r = self.client.post("/api/accounts/chk/remove",
@@ -472,6 +683,39 @@ class AccountRemoveTests(unittest.TestCase):
         finally:
             holder.execute("SELECT pg_advisory_unlock_all()")
             holder.close()
+
+    def test_clearing_away_a_bank_gone_at_plaid_holds_no_place(self):
+        """The slot a disconnect holds is for a bank the owner gave up. One
+        the last sync already found gone at Plaid was lost, and linking it
+        again must not wait for that hold."""
+        from oikonome.sync import plaid as plaid_mod
+        for status, held in (("error:ITEM_NOT_FOUND", 0), ("ok", 1)):
+            with self.subTest(status=status):
+                item = f"gone-{uuid.uuid4().hex[:8]}"
+                conn = self._conn()
+                self.addCleanup(conn.close)
+                sync_base.upsert_item(conn, item, "plaid", "Demo Bank", "tok")
+                conn.execute("UPDATE items SET status=%s WHERE id=%s",
+                             (status, item))
+                admin = tenancy.admin_connect()
+                try:
+                    admin.execute(
+                        "INSERT INTO plaid_item_ledger (item_id, tenant,"
+                        " credential_source) VALUES (%s,%s,'platform')",
+                        (item, self.tid))
+                finally:
+                    admin.close()
+                before = sync_base.released_count(conn)
+                fake = mock.MagicMock()
+                fake.remove_item.side_effect = plaid_mod.PlaidError(
+                    {"error_code": "ITEM_NOT_FOUND",
+                     "error_type": "ITEM_ERROR",
+                     "error_message": "already gone"}, 400)
+                with mock.patch.object(plaid_mod, "_release_client",
+                                       return_value=fake):
+                    sync_base.disconnect_item(conn, item)
+                self.assertEqual(sync_base.released_count(conn) - before,
+                                 held)
 
 
 if __name__ == "__main__":

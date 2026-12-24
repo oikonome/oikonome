@@ -111,6 +111,20 @@ def continuity_put(user: dict = Depends(_user()),
         conn.close()
 
 
+def packet_message(sender: str):
+    """The mail the continuity packet travels in."""
+    from ..notify import mailkit
+    return mailkit.Message(
+        heading="Continuity packet",
+        paragraphs=[
+            "Attached is the continuity packet for the household in "
+            "Oikonome, printed today: every account and where it is held, "
+            "the balances that day, the recurring bills and what pays "
+            "them, the income, and the businesses. It holds no passwords — "
+            "its first section says where those are kept.",
+            f"Sent by {sender} from Oikonome."])
+
+
 @router.post("/continuity/email",
              dependencies=[Depends(limit("continuity_email", 6, 3600))])
 @documented(response=ContinuityEmailed, body=ContinuityEmail)
@@ -146,24 +160,16 @@ def continuity_email(user: dict = Depends(_user()),
             raise HTTPException(400, "email is not configured on this "
                                      "instance — download the packet instead")
         pdf, name = _continuity_pdf(user)
-        # the sender's address is account-supplied text; in the HTML part
-        # it is escaped like any other, so it reads as text and never as
+        # the sender's address is account-supplied text; the mail kit
+        # escapes it like any other, so it reads as text and never as
         # markup (a link dressed as a sign-in prompt, say)
-        import html as _html
+        from ..notify import mailkit, mailstyle
         who = to[0]
-        plain = ("Attached is the continuity packet for the household in "
-                 "Oikonome, printed today: every account and where it is "
-                 "held, the balances that day, the recurring bills and what "
-                 "pays them, the income, and the businesses. It holds no "
-                 "passwords — its first section says where those are "
-                 f"kept.\n\nSent by {user['email']} from Oikonome.")
-        html = ("<p>Attached is the continuity packet for the household in "
-                "Oikonome, printed today: every account and where it is "
-                "held, the balances that day, the recurring bills and what "
-                "pays them, the income, and the businesses. It holds no "
-                "passwords — its first section says where those are "
-                f"kept.</p><p>Sent by {_html.escape(user['email'])} from "
-                "Oikonome.</p>")
+        plain, html = mailkit.render(
+            packet_message(user["email"]),
+            # the sending household's face; text alone when the address
+            # is one of its own that asked for plain-text mail
+            mailstyle.face_for(mailstyle.stored_cfg(conn), who))
         try:
             _send("Continuity packet from Oikonome", plain, html, [who],
                   attachments=[(name, pdf, "application/pdf")],

@@ -72,8 +72,7 @@ export function SplitRows({ split, people, onChange, disabled = false }: {
             && (<option value={p.member}>
               {nameIn(people)(p.member)} (archived)</option>)}
         </select>
-        <input type="number" inputMode="decimal" min={0} max={100}
-               step="0.01" aria-label={`percent ${i + 1}`}
+        <input inputMode="decimal" aria-label={`percent ${i + 1}`}
                value={p.pct} style={{ width: "5rem" }} disabled={disabled}
                onChange={(e) => set(i, { pct: e.target.value })} /> %
         {split.length > 2 && (

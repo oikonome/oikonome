@@ -20,7 +20,7 @@ import { FailedLine } from "./Loaded";
 import { useRef, useState } from "react";
 import { api, errText, kindIs, type BusinessSummary } from "../api/client";
 import { patchQuery, SETTINGS_SAVES, saveSettings } from "../api/cache";
-import { bizWizardEntryStep } from "../bizmath";
+import { bizSetupAccounts, bizWizardEntryStep } from "../bizmath";
 import { isOwner } from "../role";
 import { useSingleFlight } from "../useSingleFlight";
 import { openPlaidHostedLink, plaidLinkOutcome } from "./ConnectHub";
@@ -165,11 +165,15 @@ export default function BusinessWizard({ resume, onDone, onCancel }: {
   });
 
   const assign = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (ids: string[]) => {
       const eid = needEntity();
-      for (const id of picked) await api.accountAssignEntity(id, eid);
+      for (const id of ids) await api.accountAssignEntity(id, eid);
     },
-    onSuccess: () => {
+    onSuccess: () => { setErr(null); go(3, "accounts"); },
+    onError: fail,
+    // after a refusal too: some may have moved before it, and the one
+    // refused has another business by now, so the list drops it
+    onSettled: () => {
       // assignment moves the picked accounts' money to the business side:
       // the accounts, the verdict, the summary and everything derived from
       // the entity's ledger — and the personal ledger views, lenses and
@@ -179,10 +183,7 @@ export default function BusinessWizard({ resume, onDone, onCancel }: {
                        "txns", "lens-month", "lens-year", "report",
                        "holdings"])
         qc.invalidateQueries({ queryKey: [k] });
-      setErr(null);
-      go(3, "accounts");
     },
-    onError: fail,
   });
 
   // create + assign in one go: an unassigned manual account would sit in the
@@ -266,10 +267,11 @@ export default function BusinessWizard({ resume, onDone, onCancel }: {
   // `kind` is "<type>/<subtype>" on this payload (there is no bare `type`),
   // so it must be matched by prefix — see kindIs. Loans and investments are
   // never business-assignable here.
-  const allEligible = (accounts.data?.accounts || [])
+  const allEligible = bizSetupAccounts(accounts.data?.accounts || [], entityId)
     .filter((a) => kindIs(a, "depository", "credit"));
   const live = allEligible.filter(
     (a) => a.status !== "archived" && a.balance_current != null);
+  const chosen = allEligible.filter((a) => picked.has(a.id)).map((a) => a.id);
   const q = acctQ.trim().toLowerCase();
   const eligible = (showAll ? allEligible : live)
     .filter((a) => !q
@@ -478,7 +480,7 @@ export default function BusinessWizard({ resume, onDone, onCancel }: {
       {step.key === "done" && (
         <p className="mut">
           <b>{name || "Your business"}</b> is set up
-          {picked.size ? ` with ${picked.size} account${picked.size > 1 ? "s" : ""}` : ""}
+          {chosen.length ? ` with ${chosen.length} account${chosen.length > 1 ? "s" : ""}` : ""}
           {imported ? `, and ${imported} flagged transaction${imported > 1 ? "s" : ""} imported` : ""}.
           Everything is editable on the Business page.
         </p>
@@ -506,10 +508,10 @@ export default function BusinessWizard({ resume, onDone, onCancel }: {
         )}
         {step.key === "accounts" && (
           <>
-            <button className="pri" disabled={busy || picked.size === 0}
-                    onClick={() => assign.mutate()}>
+            <button className="pri" disabled={busy || chosen.length === 0}
+                    onClick={() => assign.mutate(chosen)}>
               {assign.isPending ? "assigning…"
-                : `Assign ${picked.size || ""} account${picked.size === 1 ? "" : "s"}`}</button>
+                : `Assign ${chosen.length || ""} account${chosen.length === 1 ? "" : "s"}`}</button>
             <button disabled={busy} onClick={() => {
               setErr(null);
               mark.mutate({ accounts: "skipped" }); setI(3); }}>

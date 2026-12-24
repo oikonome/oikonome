@@ -21,15 +21,16 @@ import { ApiError, errText, Account, BizData, BizTxn, Entity,
          EstimatedTax,
          Obligation,
          Vendor } from "../lib/api";
-import { patchList, patchQueries, patchQuery, removeFromList, bizKeys, personalKeys, invalidateAll } from "../lib/cache";
+import { patchList, patchQueries, patchQuery, removeFromList, bizKeys, costFigureKeys, personalKeys, invalidateAll } from "../lib/cache";
 import { ymd } from "../lib/dates";
 import { bizDefaultTaxYear, bizTaxYears,
   householdDay,
-  isValidYmd, catLabel, numberDraft, parseMoneyDraft, bizShownBucket,
+  isValidYmd, catLabel, numberDraft, percentDraft, parseMoneyDraft, bizShownBucket,
   bizNeedsLine, bizUnchosen,
-  numberFieldsPatch, bizMemberDoorMissing, figureGreyed, knownOr,
+  changedText, memberPatch, numberFieldsPatch, bizMemberDoorMissing, figureGreyed, knownOr,
   UNKNOWN_FIGURE, EMPTY_LINES, accountLabel, kindWords, bizViewWithout,
-  bizPairingAnswers, bizPairingQuestion, bizQuestionsNote }
+  bizPairingAnswers, bizPairingQuestion, bizQuestionsNote, bizLoanWords,
+  bizPrincipalLines }
   from "../lib/pure";
 import { useSingleFlight } from "../lib/single-flight";
 import { DownloadButton } from "../components/download-button";
@@ -151,17 +152,20 @@ export default function Business() {
     onSettled: () => invalidateAll(qc, [["accounts"], ...personalKeys]),
   });
   const importFlags = useMutation({
-    mutationFn: () => client!.entityImportFlags(entityId!),
-    onSuccess: (r) => {
+    // the business travels with the call: another may be picked by the time
+    // the reply lands
+    mutationFn: (e: { id: string; name: string }) =>
+      client!.entityImportFlags(e.id),
+    onSuccess: (r, e) => {
       Alert.alert("Imported",
         `${r.moved} transaction${r.moved === 1 ? "" : "s"} moved into `
-        + `${entity!.name}.`);
+        + `${e.name}.`);
       // the "N carry the old flag" line reads the summary — clear it now
       patchQuery<Summary>(qc, ["biz-summary"], { flagged_unassigned: 0 });
       // flagged rows sit in the personal budget until assigned (the
       // personal filter excludes entity rows, not the flag), so the
       // verdict, reports and lenses move with them
-      invalidateAll(qc, [...bizKeys(entityId!), ["biz-summary"],
+      invalidateAll(qc, [...bizKeys(e.id), ["biz-summary"],
                          ["business"], ...personalKeys]);
     },
     onError: (e) => Alert.alert("Import failed", errText(e)),
@@ -273,26 +277,31 @@ export default function Business() {
                 the old business flag.{" "}
                 <Text style={{ color: C.accent }}
                       onPress={() => !importFlags.isPending
-                        && importFlags.mutate()}>
+                        && importFlags.mutate({ id: entity.id,
+                                                name: entity.name })}>
                   Import them into this entity
                 </Text>
               </Text>
             )}
           </Card>
 
-          {tab === "overview" && <Overview entity={entity} />}
+          {/* every tab is keyed by the business: all it holds for one (an
+              open form, a typed name, a draft) ends with the switch to
+              another, and a save already sent finishes on the business it
+              was made for */}
+          {tab === "overview" && <Overview key={entity.id} entity={entity} />}
           {tab === "transactions" && (
             <>
-              <ReviewQueue entityId={entity.id} ro={ro} />
+              <ReviewQueue key={entity.id} entityId={entity.id} ro={ro} />
               <FlaggedLedger />
             </>
           )}
-          {tab === "books" && <Books entity={entity} ro={ro} />}
-          {tab === "tax" && <Tax entity={entity} ro={ro}
+          {tab === "books" && <Books key={entity.id} entity={entity} ro={ro} />}
+          {tab === "tax" && <Tax key={entity.id} entity={entity} ro={ro}
                                  onChanged={refreshSummary} />}
-          {tab === "log" && <ReceiptsTab entity={entity} ro={ro} />}
+          {tab === "log" && <ReceiptsTab key={entity.id} entity={entity} ro={ro} />}
           {tab === "settings" && (
-            <SettingsTab entity={entity} ro={ro}
+            <SettingsTab key={entity.id} entity={entity} ro={ro}
                          onChanged={refreshSummary} onSelect={setPicked} />
           )}
         </>
@@ -372,7 +381,8 @@ function ArchivedBusinesses({ archived, viewer, onView }: {
           {nuking === e.id && owner && (
             <DeleteForeverConfirm entity={e}
               onDone={() => {
-                setNuking(null);
+                // only its own card: another may be open by now
+                setNuking((n) => n === e.id ? null : n);
                 qc.invalidateQueries({ queryKey: ["biz-summary"] });
               }}
               onCancel={() => setNuking(null)} />
@@ -536,6 +546,11 @@ function Overview({ entity }: { entity: Entity }) {
           {cash.accounts} account{cash.accounts === 1 ? "" : "s"}
         </Text>)}
       </View>
+      {/* a figure that counts loan payments whole, principal included,
+          says so: the server's sentence for each (an older server sends
+          none) */}
+      {bizPrincipalLines(pnl.data, est.data).map((line) => (
+        <Text key={line} style={s.mut}>{line}</Text>))}
       <View style={figureGreyed(compliance) ? { opacity: 0.55 } : undefined}>
       <KV k="Next deadline"
           v={deadlines === null ? UNKNOWN_FIGURE
@@ -600,9 +615,7 @@ function ReviewQueue({ entityId, ro }: {
         unclassified: Math.max(
           0, (o.unclassified ?? o.suggestions.length) - 1),
       });
-      for (const k of [["biz-suggestions", entityId],
-                       ["pnl", entityId], ["biztxns", entityId]])
-        qc.invalidateQueries({ queryKey: k });
+      invalidateAll(qc, [...costFigureKeys(entityId), ["biztxns", entityId]]);
     },
     onError: (e) => Alert.alert("Couldn't classify", errText(e)),
   });
@@ -941,6 +954,42 @@ function PairingQuestion({ entityId, ask, ro, onDone }:
   );
 }
 
+/** The interest part of one loan payment, read off the lender's statement:
+ *  only that much of the payment is a cost. Blank forgets it. The text
+ *  goes to the server as typed, which reads and judges it. */
+function InterestBox({ entityId, txn, onSaved }:
+  { entityId: string; txn: BizTxn; onSaved: () => void }) {
+  const { client } = useSession();
+  const stored = txn.interest_amount != null
+    ? txn.interest_amount.toFixed(2) : "";
+  const [v, setV] = useState(stored);
+  const save = useMutation({
+    mutationFn: () => client!.bizClassify(entityId, txn.id,
+      { bucket: txn.bucket ?? bizShownBucket(txn),
+        interest_amount: v.trim() }),
+    onSuccess: onSaved,
+    onError: (e) => Alert.alert("Couldn't save the interest", errText(e)),
+  });
+  const saveOnce = useSingleFlight(save);
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6,
+                   marginTop: 4 }}>
+      <Text style={s.mut}>Interest</Text>
+      <TextInput {...fieldA11y(`Interest part of the payment to ${txn.payee}`)}
+                 style={[s.input, { width: 90 }]}
+                 keyboardType="decimal-pad" value={v} onChangeText={setV} />
+      {v.trim() !== stored && (
+        <Text accessibilityRole="button"
+              style={{ color: save.isPending ? C.mut : C.accent,
+                       fontSize: 12, padding: 4 }}
+              onPress={save.isPending ? undefined : () => saveOnce()}>
+          save
+        </Text>
+      )}
+    </View>
+  );
+}
+
 function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
   const { client } = useSession();
   const qc = useQueryClient();
@@ -1004,7 +1053,8 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
     // `line` undefined leaves the stored line alone; null clears it (the
     // body names the key, which the server reads as "set this line")
     mutationFn: ({ txnId, bucket, line }:
-        { txnId: string; bucket: string; line?: string | null }) =>
+        { txnId: string; bucket: string; line?: string | null;
+          loan?: boolean }) =>
       client!.bizClassify(entity.id, txnId,
         line !== undefined ? { bucket, sched_c_line: line } : { bucket }),
     onMutate: async ({ txnId, bucket, line }) => {
@@ -1023,17 +1073,26 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
           : { ...o, transactions: flip(o.transactions) });
       return { prev };
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["pnl", entity.id] });
-      qc.invalidateQueries({ queryKey: ["esttax", entity.id] });
-      // a bucket or line set here moves the row in or out of review
-      qc.invalidateQueries({ queryKey: ["biz-suggestions", entity.id] });
+    onSuccess: (_r, { loan }) => {
+      // on a loan payment the line decides whether it is said to include
+      // principal (a lease does not), which the other figures repeat
+      if (loan) { interestSaved(); return; }
+      // a bucket or line set here moves the row in or out of review, and
+      // every figure its cost is in
+      invalidateAll(qc, costFigureKeys(entity.id));
     },
     onError: (e, _v, ctx) => {
       for (const [k, v] of ctx?.prev ?? []) qc.setQueryData(k, v);
       Alert.alert("Couldn't classify", errText(e));
     },
   });
+  // A loan payment's interest moves every figure its cost is in, and the
+  // server words the row, so nothing is flipped up front: all of them are
+  // read again, the paged list too.
+  const interestSaved = () => {
+    invalidateAll(qc, [...costFigureKeys(entity.id),
+                       ["biztxns", entity.id]]);
+  };
   const [eqKind, setEqKind] = useState("contribution");
   const [eqAmt, setEqAmt] = useState("");
   const [eqDate, setEqDate] = useState(ymd(day));
@@ -1187,6 +1246,9 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
             <Text style={s.mut}>
               Estimates — confirm the tax treatment with your CPA.
             </Text>
+            {/* loan payments counted whole, in the server's sentence */}
+            {p.principal_note
+              ? <Text style={s.mut}>{p.principal_note}</Text> : null}
             {owner && (
               <DownloadButton
                 path={`/api/business/entities/${entity.id}/pnl.csv${
@@ -1216,6 +1278,13 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
               <Text style={s.mut}>
                 {x.date ? mmddyy(x.date) : "·"} · {money(x.amount)}
               </Text>
+              {bizLoanWords(x, money)
+                ? <Text style={s.mut}>{bizLoanWords(x, money)}</Text>
+                : null}
+              {!ro && x.loan_payment
+                ? <InterestBox key={x.interest_amount ?? ""}
+                    entityId={entity.id} txn={x} onSaved={interestSaved} />
+                : null}
               {bucketFor === x.id && !ro && (
                 <View style={{ flexDirection: "row", flexWrap: "wrap",
                                gap: 4, marginTop: 4 }}>
@@ -1249,7 +1318,7 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
                                  if (ln !== x.sched_c_line)
                                    classify.mutate({ txnId: x.id,
                                      bucket: x.bucket ?? "operating",
-                                     line: ln }); }}>
+                                     line: ln, loan: x.loan_payment }); }}>
                       <Text style={{ color: C.mut, fontSize: 11 }}>
                         {ln}
                       </Text>
@@ -1262,7 +1331,7 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
                                onPress={() => { setLineFor(null);
                                  classify.mutate({ txnId: x.id,
                                    bucket: x.bucket ?? "operating",
-                                   line: null }); }}>
+                                   line: null, loan: x.loan_payment }); }}>
                       <Text style={{ color: C.bad, fontSize: 11 }}>
                         clear line
                       </Text>
@@ -1317,6 +1386,13 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
         )}
       </Card>
 
+      {/* a failed balance sheet keeps the card's place */}
+      {!bs.data && bs.isError && (
+        <Card>
+          <H>Balance sheet</H>
+          <FailedLine q={bs} what="the balance sheet" />
+        </Card>
+      )}
       {bs.data && (
         <Card>
           <H>Balance sheet</H>
@@ -1343,6 +1419,8 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
                       <B>{m$(bs.data.household_capital)}</B></>
                   : null}
               </Text>
+              {bs.data.principal_note
+                ? <Text style={s.mut}>{bs.data.principal_note}</Text> : null}
               {(bs.data.reconcile ?? []).map((line) => (
                 <Text key={line} style={s.mut}>{line}</Text>))}
               <Text style={s.mut}>
@@ -1356,6 +1434,8 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
 
       <Card>
         <H>Owner equity</H>
+        {equity.data === undefined && equity.isError && (
+          <FailedLine q={equity} what="the owner equity" />)}
         {cap && (
           <Text style={{ color: C.text, fontSize: 13 }}>
             Capital account:{" "}
@@ -1383,6 +1463,15 @@ function Books({ entity, ro }: { entity: Entity; ro: boolean }) {
             {bizQuestionsNote(cap.questions)
               ? <Text style={{ color: C.accent }}>
                   {" "}{bizQuestionsNote(cap.questions)}</Text>
+              : null}
+            {/* records the bank's withdrawal left out, which no question
+                asks about: the server's sentence (none from an older one) */}
+            {cap.withdrawn_note
+              ? <Text style={s.mut}>{" · "}{cap.withdrawn_note}</Text>
+              : null}
+            {/* its retained earnings count loan payments whole */}
+            {cap.principal_note
+              ? <Text style={s.mut}>{"\n"}{cap.principal_note}</Text>
               : null}
           </Text>
         )}
@@ -1795,7 +1884,7 @@ function Tax({ entity, ro, onChanged }: {
     mutationFn: async () => {
       const patch = numberFieldsPatch({
         income_tax_rate: { draft: rate, loaded: taxLoaded.rate,
-                           label: "tax rate" },
+                           label: "tax rate", percent: true },
         home_office_sqft: { draft: sqft, loaded: taxLoaded.sqft,
                             label: "home office size" } });
       if (!Object.keys(patch).length) return null;
@@ -1815,11 +1904,12 @@ function Tax({ entity, ro, onChanged }: {
   // back if the server refuses; needs_1099 is derived, so still refetch
   const mark = useMutation({
     // a toggle leaves the TIN out (the door keeps the one on file); only
-    // the TIN field sends one
+    // the TIN field sends one, and it leaves the mark out the same way
     mutationFn: ({ merchant, reportable, tin_last4 }:
-        { merchant: string; reportable: boolean;
+        { merchant: string; reportable?: boolean;
           tin_last4?: string | null }) =>
-      client!.vendorMark(entity.id, { merchant, reportable,
+      client!.vendorMark(entity.id, { merchant,
+        ...(reportable === undefined ? {} : { reportable }),
         ...(tin_last4 === undefined ? {} : { tin_last4 }) }),
     onMutate: async ({ merchant, reportable, tin_last4 }) => {
       setTouched((t) => t.includes(merchant) ? t : [...t, merchant]);
@@ -1828,7 +1918,8 @@ function Tax({ entity, ro, onChanged }: {
       const prev = qc.getQueryData<VendorList>(key);
       patchList<VendorList, Vendor>(qc, key, "vendors",
         (v) => v.merchant === merchant,
-        { reportable, ...(tin_last4 === undefined ? {} : { tin_last4 }) });
+        { ...(reportable === undefined ? {} : { reportable }),
+          ...(tin_last4 === undefined ? {} : { tin_last4 }) });
       return { prev, key };
     },
     onError: (e, _v, ctx) => {
@@ -1855,8 +1946,7 @@ function Tax({ entity, ro, onChanged }: {
   const saveTin = (v: Vendor) => {
     const draft = tinDraft[v.merchant];
     if (draft == null || draft === (v.tin_last4 ?? "")) return;
-    mark.mutate({ merchant: v.merchant, reportable: v.reportable,
-                  tin_last4: draft || null });
+    mark.mutate({ merchant: v.merchant, tin_last4: draft || null });
   };
   const [oTitle, setOTitle] = useState("");
   const [oDue, setODue] = useState("");
@@ -1957,6 +2047,9 @@ function Tax({ entity, ro, onChanged }: {
               )}
             </>
           )}
+          {/* the estimate counts loan payments whole */}
+          {e0.principal_note
+            ? <Text style={s.mut}>{e0.principal_note}</Text> : null}
           {sa?.stale && (
             <Text style={{ color: C.warn, fontSize: 12 }}>
               The account nominated as this business&apos;s tax reserve
@@ -2033,6 +2126,9 @@ function Tax({ entity, ro, onChanged }: {
         )}
         {/* a loss: whose return it lands on, in the server's words */}
         {e0?.loss_note ? <Text style={s.mut}>{e0.loss_note}</Text> : null}
+        {/* loan payments counted whole, in the server's sentence */}
+        {e0?.principal_note
+          ? <Text style={s.mut}>{e0.principal_note}</Text> : null}
         {/* which W-2 wages the SE tax's Social Security part starts
             after, in the server's words, as on the web (an older server
             sends none) */}
@@ -2318,6 +2414,8 @@ function ReceiptsTab({ entity, ro }: { entity: Entity; ro: boolean }) {
     onSuccess: () => {
       setMMiles(""); setMPurpose("");
       qc.invalidateQueries({ queryKey: ["mileage", entity.id] });
+      // the estimate deducts the miles, so it moves with every trip
+      qc.invalidateQueries({ queryKey: ["esttax", entity.id] });
     },
     onError: (e) => Alert.alert("Couldn't log", errText(e)),
   });
@@ -2328,8 +2426,9 @@ function ReceiptsTab({ entity, ro }: { entity: Entity; ro: boolean }) {
     onSuccess: (_r, tripId) => {
       removeFromList<MileageView, MileageView["trips"][number]>(qc,
         ["mileage", entity.id], "trips", (x) => x.id === tripId);
-      // the deduction summary is recomputed server-side
+      // the deduction summary and the estimate are recomputed server-side
       qc.invalidateQueries({ queryKey: ["mileage", entity.id] });
+      qc.invalidateQueries({ queryKey: ["esttax", entity.id] });
     },
     onError: (e) => Alert.alert("Couldn't delete", errText(e)),
   });
@@ -2367,6 +2466,8 @@ function ReceiptsTab({ entity, ro }: { entity: Entity; ro: boolean }) {
     <>
       <Card>
         <H>Mileage log</H>
+        {mileage.data === undefined && mileage.isError && (
+          <FailedLine q={mileage} what="the mileage log" />)}
         {sum && (
           <Text style={{ color: C.text, fontSize: 13 }}>
             {sum.miles} mi {mileageRateLabel(sum)} ={" "}
@@ -2588,7 +2689,7 @@ function SettingsTab({ entity, ro, onChanged, onSelect }: {
   const [memberHousehold, setMemberHousehold] = useState(false);
   const addMember = useMutation({
     mutationFn: () => {
-      const pct = numberDraft(memberPct);
+      const pct = percentDraft(memberPct);
       if (pct === undefined)
         throw new Error("The ownership share is not a number");
       return client!.entityAddMember(entity.id,
@@ -2859,6 +2960,9 @@ function SettingsTab({ entity, ro, onChanged, onSelect }: {
 
       <Card>
         <H>Members</H>
+        {/* unread members are not "none" */}
+        {full.data === undefined && full.isError && (
+          <FailedLine q={full} what="the members" />)}
         <MemberList entityId={entity.id}
                     members={full.data?.members ?? []}
                     editable={!ro && owner} />
@@ -2919,6 +3023,9 @@ function MemberList({ entityId, members, editable }: {
   const [pct, setPct] = useState("");
   const [manager, setManager] = useState(false);
   const [household, setHousehold] = useState(false);
+  // what the fields held when the edit opened: only one changed is sent
+  const [opened, setOpened] = useState(
+    { name, pct, manager, household });
   const refused = (title: string, e: unknown) => {
     const st = e instanceof ApiError ? e.status : undefined;
     if (bizMemberDoorMissing(st, e instanceof ApiError ? e.detail : null)) {
@@ -2932,16 +3039,13 @@ function MemberList({ entityId, members, editable }: {
   };
   const afterChange = () => bizMembersChanged(qc, entityId);
   const save = useMutation({
-    mutationFn: (id: string) => {
-      const share = numberDraft(pct);
-      if (share === undefined)
-        throw new Error("The ownership share is not a number");
-      if (!name.trim()) throw new Error("A member needs a name");
-      return client!.entityUpdateMember(entityId, id,
-        { member_name: name.trim(), ownership_pct: share,
-          is_manager: manager, is_household: household });
+    mutationFn: async (id: string) => {
+      const patch = memberPatch({ name, pct, manager, household }, opened);
+      return Object.keys(patch).length
+        ? client!.entityUpdateMember(entityId, id, patch) : null;
     },
     onSuccess: (saved, id) => {
+      if (!saved) { setEditing(null); return; }      // nothing was changed
       qc.setQueryData<Entity>(key, (o) => o && { ...o,
         members: (o.members ?? []).map((x) =>
           x.id === id ? { ...x, ...saved } : x) });
@@ -3011,11 +3115,15 @@ function MemberList({ entityId, members, editable }: {
             <>
               <Text style={{ color: C.accent, fontSize: 12, padding: 4 }}
                     onPress={busy ? undefined : () => {
-                      setEditing(m0.id); setName(m0.member_name);
-                      setPct(m0.ownership_pct != null
-                        ? String(m0.ownership_pct) : "");
-                      setManager(!!m0.is_manager);
-                      setHousehold(!!m0.is_household); }}>
+                      const now = { name: m0.member_name,
+                        pct: m0.ownership_pct != null
+                          ? String(m0.ownership_pct) : "",
+                        manager: !!m0.is_manager,
+                        household: !!m0.is_household };
+                      setEditing(m0.id); setOpened(now);
+                      setName(now.name); setPct(now.pct);
+                      setManager(now.manager);
+                      setHousehold(now.household); }}>
                 edit
               </Text>
               <Text style={{ color: C.mut, fontSize: 14, padding: 4,
@@ -3045,19 +3153,25 @@ function EntityForm({ entity, onDone }: {
 }) {
   const { client } = useSession();
   const qc = useQueryClient();
-  const [name, setName] = useState(entity?.name ?? "");
-  const [structure, setStructure] =
-    useState(entity?.structure ?? "single_member_llc");
-  const [state, setState] = useState(entity?.state ?? "");
+  // what the fields held when the form opened: only one changed since is
+  // sent, so a save never undoes a change made elsewhere meanwhile
+  const [loaded] = useState({
+    name: entity?.name ?? "",
+    structure: entity?.structure ?? "single_member_llc",
+    state: entity?.state ?? "",
+    formation_date: entity?.formation_date ?? "",
+    business_start_date: entity?.business_start_date ?? "",
+    owner: entity?.owner ?? "unknown" });
+  const [name, setName] = useState(loaded.name);
+  const [structure, setStructure] = useState(loaded.structure);
+  const [state, setState] = useState(loaded.state);
   const [ein, setEin] = useState("");
-  const [started, setStarted] =
-    useState(entity?.business_start_date ?? "");
-  const [formed, setFormed] =
-    useState(entity?.formation_date ?? "");
+  const [started, setStarted] = useState(loaded.business_start_date);
+  const [formed, setFormed] = useState(loaded.formation_date);
   // whose business it is, with the server's labels, as on the web's Edit
   // details; an older server sends no choices: nothing drawn or sent
   const owners = entity?.owner_options ?? [];
-  const [owner, setOwner] = useState(entity?.owner ?? "unknown");
+  const [owner, setOwner] = useState(loaded.owner);
   const [err, setErr] = useState<string | null>(null);
   // the web's STRUCTURES, verbatim — order and labels
   const STRUCTURES: [string, string][] = [
@@ -3066,21 +3180,25 @@ function EntityForm({ entity, onDone }: {
     ["sole_prop", "Sole proprietorship"],
     ["s_corp", "S-corp"]];
   const save = useMutation({
-    mutationFn: () => entity
-      ? client!.entityUpdate(entity.id, {
-          name: name.trim(), structure,
-          state: state.trim() || null,
-          formation_date: formed.trim() || null,
-          business_start_date: started.trim() || null,
-          ...(owners.length ? { owner } : {}),
-          ...(ein.trim() ? { ein: ein.trim() } : {}) })
-      : client!.entityCreate({ name: name.trim(), structure,
+    mutationFn: async () => {
+      if (entity) {
+        // the EIN is write-only and opens blank: it goes out only when typed
+        const body = changedText({ name, structure, state,
+          formation_date: formed, business_start_date: started, owner },
+          loaded);
+        if (ein.trim()) body.ein = ein.trim();
+        return Object.keys(body).length
+          ? client!.entityUpdate(entity.id, body) : null;
+      }
+      return client!.entityCreate({ name: name.trim(), structure,
           ...(state.trim() ? { state: state.trim() } : {}),
           ...(formed.trim() ? { formation_date: formed.trim() } : {}),
           ...(started.trim()
             ? { business_start_date: started.trim() } : {}),
-          ...(ein.trim() ? { ein: ein.trim() } : {}) }),
+          ...(ein.trim() ? { ein: ein.trim() } : {}) });
+    },
     onSuccess: (r) => {
+      if (!r) { onDone(); return; }          // nothing was changed
       // the reply is the Entity: an edit lands on the summary row it
       // renders from, a new business joins the switcher before the
       // summary comes back

@@ -4,7 +4,7 @@
 Run it on the machine where your assistant runs (any MCP client that
 speaks stdio). It needs nothing but Python 3.10+:
 no packages, no build. It talks to your instance over HTTP with a READ
-scoped script token (Settings → Integrations → Integration tokens), which
+scoped script token (Settings → Advanced → Integration tokens), which
 can reach the summary and query endpoints and nothing else — it cannot
 import a row, change a setting or read a credential.
 
@@ -320,7 +320,8 @@ def main() -> int:
     token = os.environ.get("OIKONOME_TOKEN", "").strip()
     if not url or not token:
         log("set OIKONOME_URL (your instance) and OIKONOME_TOKEN (a read "
-            "scoped script token from Settings → Integrations)")
+            "scoped script token from Settings → Advanced → "
+            "Integration tokens)")
         return 2
     inst = Instance(url, token)
     log(f"serving {url}")

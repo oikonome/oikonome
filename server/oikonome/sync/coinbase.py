@@ -33,10 +33,16 @@ Gotchas baked in:
     by /v2.
   * /v2/accounts does not return native_balance, so holdings are valued
     via /v2/prices/<code>-USD/spot.
-  * A failed spot-price lookup must abort the WHOLE holdings write: valuing
-    that coin at $0 would silently overwrite the account balance with a
-    partial total, which lands straight in net worth. Holdings are computed
-    first, written only when complete.
+  * A spot-price lookup that FAILED (an outage, a rate limit) never values
+    a coin at $0: that partial total would land straight in net worth. The
+    coins not priced keep their last price, on what is held now: the new
+    transactions are stored by the same pull, and profit is the value
+    against them, so an old value beside a new deposit would read as a loss
+    of the whole deposit. The pull is still an error. A coin with no price
+    to fall back on stops the WHOLE holdings write.
+  * A coin Coinbase answers it has no USD price for (a delisted token) will
+    have none on the next pull either. It keeps its last price, or is held
+    with no value when it never had one, and stops nothing.
 
 Testable: pass `transport=` (httpx.MockTransport) — no live HTTP in tests.
 """
@@ -45,6 +51,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import json
+import logging
 import math
 import secrets
 import time
@@ -56,13 +63,23 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from ..engine.compat import as_date, jsonb
-from .coinbase_push import ledger_amount, transfer_label
-from .base import (MAX_DESCRIPTOR, MERCHANT_NAME_ON_CONFLICT,
-                   get_access_token, log_sync, upsert_item)
+from .coinbase_push import is_void, ledger_amount, transfer_label
+from .base import (MAX_DESCRIPTOR, MERCHANT_NAME_ASSIGNMENTS,
+                   get_access_token, log_sync, set_when_changed, upsert_item)
+
+log = logging.getLogger(__name__)
 
 HOST = "api.coinbase.com"
 INSTITUTION = "Coinbase"
 AGGREGATOR = "coinbase"
+
+# How long one pull may spend waiting between retries, over all its requests.
+# The household's sync lock is held meanwhile, and an outage answers every
+# request of the pull the same way.
+RETRY_WAIT_SECONDS = 90
+# A price is asked for again fewer times than a page is: without it the
+# holdings keep their last value and the next pull asks again.
+SPOT_TRIES = 3
 
 
 def item_id(label: str) -> str:
@@ -99,6 +116,17 @@ def _jwt_es256(key, key_name: str, path_only: str) -> str:
                                        s.to_bytes(size, "big"))
 
 
+class NotFound(RuntimeError):
+    """Coinbase answered that there is no such thing (400 or 404), which
+    asking again will not change."""
+
+
+class LoginRequired(RuntimeError):
+    """Coinbase refused the key (deleted, or its access taken away). The
+    class name is the status the item is stored under, one
+    jobs/link_alert tells the owner about."""
+
+
 class CoinbaseClient:
     """Signs a fresh short-lived ES256 JWT per request (CDP App API auth)."""
 
@@ -107,6 +135,8 @@ class CoinbaseClient:
         self._key = serialization.load_pem_private_key(
             priv_pem.encode(), password=None)
         self._http = httpx.Client(transport=transport, timeout=30)
+        self.no_price: set[str] = set()     # coins with no USD price at all
+        self._waited = 0
 
     def get(self, full_path: str, tries: int = 6) -> dict:
         path_only = urlparse(full_path).path  # uri claim: path only, never query
@@ -120,17 +150,30 @@ class CoinbaseClient:
             if r.status_code == 200:
                 return r.json()
             last = f"{r.status_code} {r.text[:200]}"
-            if r.status_code in (429, 500, 502, 503, 504) and i < tries - 1:
-                time.sleep(min(2 ** i, 20))
+            wait = min(2 ** i, 20)
+            if r.status_code in (429, 500, 502, 503, 504) \
+                    and i < tries - 1 \
+                    and self._waited + wait <= RETRY_WAIT_SECONDS:
+                self._waited += wait
+                time.sleep(wait)
                 continue
+            if r.status_code in (401, 403):
+                raise LoginRequired(f"Coinbase {full_path}: {last}")
+            if r.status_code in (400, 404):
+                raise NotFound(f"Coinbase {full_path}: {last}")
             raise RuntimeError(f"Coinbase {full_path}: {last}")
         raise RuntimeError(f"Coinbase retries exhausted {full_path}: {last}")
 
     def paginate(self, path: str):
-        """Yield every item across next_uri pages."""
+        """Yield every item across next_uri pages. An answer with no list
+        in it raises: read as an empty one, it would say the account holds
+        nothing."""
         while path:
             body = self.get(path)
-            yield from body.get("data", [])
+            if not isinstance(body, dict) \
+                    or not isinstance(body.get("data"), list):
+                raise RuntimeError(f"Coinbase {path}: an answer with no data")
+            yield from body["data"]
             nxt = (body.get("pagination") or {}).get("next_uri")
             path = nxt or None
 
@@ -138,13 +181,17 @@ class CoinbaseClient:
         if code in cache:
             return cache[code]
         try:
-            v = float(self.get(f"/v2/prices/{code}-USD/spot")["data"]["amount"])
+            v = float(self.get(f"/v2/prices/{code}-USD/spot",
+                               SPOT_TRIES)["data"]["amount"])
             # "NaN"/"Infinity" parse as floats and would poison every sum
             # they touch; a negative price is no price either. A literal
             # 0 is a real answer (a delisted asset) and stays one — turning
             # it into "missing" would stall the whole account's sync.
             if not math.isfinite(v) or v < 0:
                 v = None
+        except NotFound:
+            self.no_price.add(code)
+            v = None
         except Exception:                        # noqa: BLE001 — None = unpriced
             v = None
         cache[code] = v
@@ -152,6 +199,22 @@ class CoinbaseClient:
 
 
 # -- linking ---------------------------------------------------------------
+
+
+def key_problem(private_key_pem: str) -> str | None:
+    """Why a pasted private key could never sign a request, or None. Read
+    here, with no request made: the wrong kind of key, or part of one."""
+    try:
+        key = serialization.load_pem_private_key(
+            private_key_pem.encode(), password=None)
+    except Exception:                            # noqa: BLE001 — unreadable
+        return ("private_key could not be read; paste the whole privateKey "
+                "value from the key file Coinbase gives you")
+    if not isinstance(key, ec.EllipticCurvePrivateKey) \
+            or not isinstance(key.curve, ec.SECP256R1):
+        return ("private_key is not an ECDSA (ES256) key; create the "
+                "Coinbase API key with that signature algorithm")
+    return None
 
 
 def link(conn, label: str, key_name: str, private_key_pem: str) -> str:
@@ -199,7 +262,8 @@ def _ensure_account(conn, label: str) -> str:
 def sync(conn, item_id_: str, *, transport=None, tries: int = 6) -> dict:
     """Full pull for one linked Coinbase account: wallets → crypto_holdings
     (all-or-nothing, see docstring) + balance, transactions across ALL
-    wallets (zero-balance wallets still hold history) → idempotent upserts."""
+    wallets (zero-balance wallets still hold history) → idempotent upserts.
+    A price that did not arrive raises, after everything is stored."""
     label = item_id_.removeprefix("coinbase-")
     stored = get_access_token(conn, item_id_)
     if not stored:
@@ -210,36 +274,72 @@ def sync(conn, item_id_: str, *, transport=None, tries: int = 6) -> dict:
     aid = _ensure_account(conn, label)
     spot_cache: dict[str, float | None] = {}
 
+    def _failed(e: Exception, added: int = 0) -> None:
+        log_sync(conn, item_id_, added, error=f"{type(e).__name__}: {e}")
+        # never over a disconnect that landed mid-pull, nor a restored
+        # shell (see the worker's error write)
+        conn.execute("UPDATE items SET status=%s WHERE id=%s "
+                     "AND COALESCE(status,'') NOT IN ('archived', 'restored')",
+                     (f"error:{type(e).__name__}", item_id_))
+
     try:
         wallets = list(client.paginate("/v2/accounts?limit=100"))
+        if not wallets and _holds_anything(conn, aid):
+            # taken at its word this would zero the balance and retire the
+            # whole ledger; an emptied account still lists its wallets
+            raise RuntimeError("Coinbase listed no wallets; keeping what "
+                               "is stored")
 
         # holdings (refresh from scratch each run) + total USD. Compute
         # FIRST, write only if complete (the partial-total guard).
         total_usd = 0.0
         priced_rows: list[tuple] = []
-        missing_price: list[str] = []
+        missing_price: list[str] = []        # no price of any kind
+        failed: str | None = None            # the coin whose lookup failed
+        late: list[tuple[str, float, bool]] = []
         for w in wallets:
             code = w["balance"]["currency"]
             qty = float(w["balance"]["amount"])
             if qty == 0:
                 continue
             is_crypto = (w.get("currency") or {}).get("type") == "crypto"
-            # fiat wallet = its own USD
-            px = client.spot(code, spot_cache) if is_crypto else 1.0
+            # only a dollar is worth a dollar: other cash has a price too
+            # once one lookup failed the rest are not asked: each would wait
+            # out the same outage
+            px = (1.0 if code == "USD" else spot_cache.get(code) if failed
+                  else client.spot(code, spot_cache))
+            if px is None and code in client.no_price:
+                # cash was once stored at one dollar a unit, whatever its
+                # currency, so its last price is no price
+                px = _last_price(conn, aid, code) if is_crypto else None
+                if px is None:
+                    priced_rows.append((aid, code, qty, None))
+                    continue
             if px is None:
-                missing_price.append(code)
+                failed = failed or code
+                late.append((code, qty, is_crypto))
                 continue
             usd = qty * px
             total_usd += usd
             priced_rows.append((aid, code, qty, round(usd, 2)))
-        if missing_price:
-            raise RuntimeError(
-                f"coinbase {label}: no spot price for {missing_price} — "
-                f"keeping previous holdings/balance rather than writing a "
-                f"partial total")
-
+        # a record Coinbase failed or canceled moved no money: it is not
+        # stored, and one stored while it was pending is retired below, as
+        # a row the pull no longer carries
         txns = [t for w in wallets for t in client.paginate(
-            f"/v2/accounts/{w['id']}/transactions?limit=100")]
+            f"/v2/accounts/{w['id']}/transactions?limit=100")
+            if not is_void(t)]
+        for code, qty, is_crypto in late:
+            px = (_last_price(conn, aid, code, least=ROUNDED_USD)
+                  if is_crypto else None)
+            if px is None:
+                px = _recorded_price(txns, code)
+            if px is None and is_crypto:
+                px = _last_price(conn, aid, code)
+            if px is None:
+                missing_price.append(code)
+                continue
+            total_usd += qty * px
+            priced_rows.append((aid, code, qty, round(qty * px, 2)))
         # attach raw wallet objects for the holdings rows (kept out of the
         # priced tuple above so the guard math stays readable). Every
         # non-empty wallet of a currency is kept, not the last one seen.
@@ -255,18 +355,15 @@ def sync(conn, item_id_: str, *, transport=None, tries: int = 6) -> dict:
         # are added together first.
         by_code: dict[str, list] = {}
         for haid, code, qty, usd in priced_rows:
-            agg = by_code.setdefault(code, [haid, code, 0.0, 0.0])
+            agg = by_code.setdefault(code, [haid, code, 0.0, None])
             agg[2] += qty
-            agg[3] += usd
-        priced_rows = [(haid, code, qty, round(usd, 2))
+            if usd is not None:
+                agg[3] = (agg[3] or 0.0) + usd
+        priced_rows = [(haid, code, qty,
+                        None if usd is None else round(usd, 2))
                        for haid, code, qty, usd in by_code.values()]
     except Exception as e:                       # noqa: BLE001
-        log_sync(conn, item_id_, 0, error=f"{type(e).__name__}: {e}")
-        # never over a disconnect that landed mid-pull, nor a restored
-        # shell (see the worker's error write)
-        conn.execute("UPDATE items SET status=%s WHERE id=%s "
-                     "AND COALESCE(status,'') NOT IN ('archived', 'restored')",
-                     (f"error:{type(e).__name__}", item_id_))
+        _failed(e)
         raise
 
     now = dt.datetime.now(dt.timezone.utc)
@@ -275,21 +372,22 @@ def sync(conn, item_id_: str, *, transport=None, tries: int = 6) -> dict:
         # any row is written (see reanchor.hold_pairing_lock)
         from .reanchor import hold_pairing_lock
         hold_pairing_lock(conn)
-        conn.execute("DELETE FROM crypto_holdings WHERE account_id=%s", (aid,))
-        for haid, code, qty, usd in priced_rows:
+        if not missing_price:
+            conn.execute("DELETE FROM crypto_holdings WHERE account_id=%s", (aid,))
+            for haid, code, qty, usd in priced_rows:
+                conn.execute(
+                    """INSERT INTO crypto_holdings
+                           (account_id, currency, quantity, native_usd, as_of, raw)
+                       VALUES (%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (tenant_id, account_id, currency) DO UPDATE SET
+                           quantity=EXCLUDED.quantity,
+                           native_usd=EXCLUDED.native_usd,
+                           as_of=EXCLUDED.as_of, raw=EXCLUDED.raw""",
+                    (haid, code, qty, usd, now, jsonb(_holding_raw(
+                        raw_by_code.get(code) or []))))
             conn.execute(
-                """INSERT INTO crypto_holdings
-                       (account_id, currency, quantity, native_usd, as_of, raw)
-                   VALUES (%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT (tenant_id, account_id, currency) DO UPDATE SET
-                       quantity=EXCLUDED.quantity,
-                       native_usd=EXCLUDED.native_usd,
-                       as_of=EXCLUDED.as_of, raw=EXCLUDED.raw""",
-                (haid, code, qty, usd, now, jsonb(_holding_raw(
-                    raw_by_code.get(code) or []))))
-        conn.execute(
-            "UPDATE accounts SET balance_current=%s, updated_at=%s WHERE id=%s",
-            (round(total_usd, 2), now, aid))
+                "UPDATE accounts SET balance_current=%s, updated_at=%s WHERE id=%s",
+                (round(total_usd, 2), now, aid))
         n_txn = 0
         for t in txns:
             _upsert_txn(conn, aid, t)
@@ -312,6 +410,18 @@ def sync(conn, item_id_: str, *, transport=None, tries: int = 6) -> dict:
                 "UPDATE transactions SET removed=1 WHERE id = ANY(%s)",
                 (stale,))
 
+    if failed:
+        e = RuntimeError(
+            f"coinbase {label}: no spot price for {failed} — " + (
+                f"keeping previous holdings/balance: {missing_price} has no "
+                f"earlier price either" if missing_price else
+                "valued at the last price known"))
+        _failed(e, n_txn)
+        raise e
+    unpriced = sorted(client.no_price)
+    if unpriced:
+        log.warning("coinbase %s: no USD price at Coinbase for %s", label,
+                    unpriced)
     log_sync(conn, item_id_, n_txn)
     # the owner may have disconnected this key while the pull ran; 'ok'
     # here would put it back into every hourly sweep
@@ -319,7 +429,52 @@ def sync(conn, item_id_: str, *, transport=None, tries: int = 6) -> dict:
                  "AND COALESCE(status,'') != 'archived'", (item_id_,))
     return {"label": label, "wallets": len(wallets),
             "holdings_usd": round(total_usd, 2), "transactions": n_txn,
-            "stale_removed": len(stale)}
+            "stale_removed": len(stale), "unpriced": unpriced}
+
+
+def _holds_anything(conn, aid: str) -> bool:
+    """Whether earlier pulls stored a holding or a live row here."""
+    return bool(conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM crypto_holdings WHERE account_id=%s)"
+        " OR EXISTS (SELECT 1 FROM transactions WHERE account_id=%s"
+        " AND id LIKE 'coinbase:%%' AND removed=0) AS y",
+        (aid, aid)).fetchone()["y"])
+
+
+# A stored value is rounded to the cent. Under a dollar that rounding is the
+# price: a few coins' dust left by a sale, worth $0.00 as stored, would value
+# the next buy at nothing.
+ROUNDED_USD = 1.0
+
+
+def _last_price(conn, aid: str, code: str, least: float = 0.0
+                ) -> float | None:
+    """The USD price per coin the last holdings write stored, or None, as
+    for a holding then worth less than `least` dollars."""
+    r = conn.execute(
+        "SELECT native_usd / NULLIF(quantity, 0) AS px FROM crypto_holdings "
+        "WHERE account_id=%s AND currency=%s AND native_usd >= %s",
+        (aid, code, least)).fetchone()
+    return r["px"] if r else None
+
+
+def _recorded_price(txns: list, code: str) -> float | None:
+    """The dollars per coin of the newest transaction in `code`, by the
+    record's own two amounts, or None. One too small to say
+    (ROUNDED_USD) only where no other does."""
+    for t in sorted(txns, key=lambda t: (
+            abs(ledger_amount(t) or 0) >= ROUNDED_USD,
+            str(t.get("created_at") or "")), reverse=True):
+        coin, usd = t.get("amount") or {}, ledger_amount(t)
+        if coin.get("currency") != code or not usd:
+            continue
+        try:
+            px = abs(usd / float(coin.get("amount")))
+        except (TypeError, ValueError, ZeroDivisionError):
+            continue
+        if math.isfinite(px):
+            return px
+    return None
 
 
 def _holding_raw(wallets: list) -> dict:
@@ -328,6 +483,21 @@ def _holding_raw(wallets: list) -> dict:
     if len(wallets) == 1:
         return wallets[0]
     return {"wallets": wallets} if wallets else {}
+
+
+# Every pull carries the whole history, so a row that would come out as it is
+# stays as it is (base.set_when_changed). category_override is not here: it
+# is never synced.
+_TXN_SET = set_when_changed("transactions", (
+    *((c, f"EXCLUDED.{c}") for c in (
+        "date", "amount", "name", "category_primary", "category_source",
+        "category_detailed", "pending", "raw")),
+    *MERCHANT_NAME_ASSIGNMENTS,
+    # a re-pulled row comes back unless it was retired by a decision (see
+    # upsert_transactions in sync/base.py)
+    ("removed", "CASE WHEN transactions.retired_at IS NOT NULL"
+     " THEN 1 ELSE 0 END"),
+))
 
 
 def _upsert_txn(conn, aid: str, t: dict) -> None:
@@ -350,23 +520,10 @@ def _upsert_txn(conn, aid: str, t: dict) -> None:
                 category_primary, category_detailed, pending, removed, raw,
                 category_source)
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,'flow')
-           ON CONFLICT (tenant_id, id) DO UPDATE SET
-               date=EXCLUDED.date, amount=EXCLUDED.amount,
-               name=EXCLUDED.name,
-               """ + MERCHANT_NAME_ON_CONFLICT + """,
-               category_primary=EXCLUDED.category_primary,
-               category_source=EXCLUDED.category_source,
-               category_detailed=EXCLUDED.category_detailed,
-               pending=EXCLUDED.pending,
-               -- a re-pulled row comes back unless it was retired by a
-               -- decision (see upsert_transactions in sync/base.py)
-               removed=CASE WHEN transactions.retired_at IS NOT NULL
-                            THEN 1 ELSE 0 END,
-               raw=EXCLUDED.raw""",
+           ON CONFLICT (tenant_id, id) DO UPDATE """ + _TXN_SET,
         (f"coinbase:{t['id']}", aid, date, amount, name, "Coinbase",
          cat, f"COINBASE_{ttype.upper()}"[:MAX_DESCRIPTOR], pending,
          jsonb(t)))
-    # category_override deliberately untouched — sacred, never synced
 
 
 def rollback(conn, label: str) -> int:

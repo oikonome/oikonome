@@ -3,6 +3,7 @@ status route that completes the exchange or clears the error status, the
 tenant pinning on link sessions, and the per-item manual sync route."""
 
 import json
+import re
 import unittest
 import uuid
 from unittest import mock
@@ -47,8 +48,17 @@ def _transport(state: dict):
                 return httpx.Response(200, text=json.dumps(
                     {"link_sessions": []}))
             if state.get("mode") == "update":
+                # how it ended is said beside the stamp: Link's HANDOFF
+                # event when the person finished, `exit` when they left
+                ended = {"finished": {"events": [
+                             {"event_name": "OPEN"},
+                             {"event_name": "HANDOFF"}]},
+                         "exited": {"events": [{"event_name": "OPEN"}],
+                                    "exit": {"error": None, "metadata": {}}},
+                         "unsaid": {}}[state.get("ended", "finished")]
                 return httpx.Response(200, text=json.dumps(
-                    {"link_sessions": [{"finished_at": "2026-07-15T00:00:00Z"}]}))
+                    {"link_sessions": [
+                        {"finished_at": "2026-07-15T00:00:00Z", **ended}]}))
             return httpx.Response(200, text=json.dumps(
                 {"link_sessions": [{"results": {"item_add_results": [
                     {"public_token": "pub-1"}]}}]}))
@@ -460,6 +470,7 @@ class PlaidLinkPagesTests(unittest.TestCase):
         finally:
             conn.close()
         state = {"link_token": "lt-bad", "mode": "update", "link_done": True,
+                 "ended": "exited",
                  "item_error": {"error_code": "ITEM_LOGIN_REQUIRED"}}
         with _patch_client(state):
             self.client.post("/accounts/plaid/link",
@@ -473,6 +484,142 @@ class PlaidLinkPagesTests(unittest.TestCase):
             st = conn.execute("SELECT status FROM items WHERE id='pl-bad'"
                               ).fetchone()["status"]
             self.assertEqual(st, "error:ITEM_LOGIN_REQUIRED")
+        finally:
+            conn.close()
+
+    def _flagged(self, item, flag, status="ok"):
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            sync_base.upsert_item(conn, item, "plaid", "Demo",
+                                  "access-prod-abc")
+            conn.execute("UPDATE items SET status=%s, webhook_status=%s, "
+                         "webhook_status_at=now() WHERE id=%s",
+                         (status, flag, item))
+        finally:
+            conn.close()
+
+    def _run_update(self, item, **state):
+        token = f"lt-{item}"
+        state = {"link_token": token, "mode": "update", "link_done": True,
+                 **state}
+        with _patch_client(state):
+            self.client.post("/accounts/plaid/link", data={"item_id": item},
+                             headers={"accept": "application/json"})
+            return self.client.get(
+                f"/accounts/plaid/link/{token}/status").json()
+
+    def test_leaving_the_window_keeps_the_warning_it_was_opened_for(self):
+        """These three flags sit on a bank that still works, so a healthy
+        item says nothing about whether the person finished. Plaid stamps
+        the session finished when they leave too, and does not send the
+        flag again: clearing it then would lose the warning for good."""
+        for flag in ("pending_expiration", "pending_disconnect",
+                     "new_accounts"):
+            with self.subTest(flag):
+                item = f"it-left-{flag}"
+                self._flagged(item, flag)
+                s = self._run_update(item, ended="exited")
+                self.assertEqual((s["done"], s["kind"]), (True, "exited"))
+                self.assertEqual(self._webhook_status(item), flag)
+
+    def test_finishing_the_window_clears_the_warning(self):
+        for flag in ("pending_expiration", "pending_disconnect",
+                     "new_accounts"):
+            with self.subTest(flag):
+                item = f"it-did-{flag}"
+                self._flagged(item, flag)
+                self.assertEqual(self._run_update(item)["kind"], "update")
+                self.assertIsNone(self._webhook_status(item))
+
+    def test_a_sign_in_answered_with_a_token_clears_the_warning(self):
+        """Plaid can report a re-auth as an added Item, the Item being the
+        one that was signed in to. The expiry it warned of is answered, and
+        nothing else would ever clear the warning."""
+        for flag in ("pending_expiration", "pending_disconnect"):
+            with self.subTest(flag):
+                item = f"it-tok-{flag}"
+                self._flagged(item, flag)
+                s = self._run_update(item, mode="add", item_id=item)
+                self.assertEqual(s["kind"], "update")
+                self.assertIsNone(self._webhook_status(item))
+
+    def test_a_bank_disconnected_while_its_window_was_open_is_not_reconnected(self):
+        item = "it-cut"
+        self._flagged(item, None, status="error:ITEM_LOGIN_REQUIRED")
+        state = {"link_token": "lt-cut", "mode": "update", "link_done": True}
+        with _patch_client(state):
+            self.client.post("/accounts/plaid/link", data={"item_id": item},
+                             headers={"accept": "application/json"})
+            conn = tenancy.tenant_connect(self.tid)
+            try:
+                # a release Plaid did not confirm keeps the token
+                conn.execute("UPDATE items SET status='archived', "
+                             "archived_reason='disconnect-release-failed' "
+                             "WHERE id=%s", (item,))
+            finally:
+                conn.close()
+            s = self.client.get("/accounts/plaid/link/lt-cut/status").json()
+        self.assertEqual((s["done"], s["kind"], s["error"]),
+                         (True, "update_failed", "archived"))
+
+    def test_a_disconnect_that_cleared_the_token_reads_as_disconnected_too(self):
+        """A release Plaid confirmed leaves no token to ask Plaid about the
+        bank with. The answer is that the bank was disconnected here, not
+        Plaid's word for a question asked without a token."""
+        item = "it-cut-clean"
+        self._flagged(item, None, status="error:ITEM_LOGIN_REQUIRED")
+        state = {"link_token": "lt-cut-clean", "mode": "update",
+                 "link_done": True, "item_get_fails": "plaid"}
+        with _patch_client(state), mock.patch.object(
+                plaid.Client, "remove_item", lambda c, t: {}):
+            self.client.post("/accounts/plaid/link", data={"item_id": item},
+                             headers={"accept": "application/json"})
+            conn = tenancy.tenant_connect(self.tid)
+            try:
+                sync_base.disconnect_item(conn, item)
+            finally:
+                conn.close()
+            s = self.client.get(
+                "/accounts/plaid/link/lt-cut-clean/status").json()
+        self.assertEqual((s["done"], s["kind"], s["error"]),
+                         (True, "update_failed", "archived"))
+
+    def test_a_finish_that_does_not_say_how_is_looked_at_again(self):
+        """The word on how a session ended can lag its finished stamp. It
+        is waited for briefly; one that never comes is not a success."""
+        import time
+        self._flagged("it-lag", "pending_expiration")
+        self.assertEqual(self._run_update("it-lag", ended="unsaid"),
+                         {"done": False})
+        with _patch_client({"link_done": True, "mode": "update"}):
+            s = self.client.get("/accounts/plaid/link/lt-it-lag/status")
+        self.assertEqual(s.json()["kind"], "update")
+        self.assertIsNone(self._webhook_status("it-lag"))
+
+        self._flagged("it-mute", "pending_expiration")
+        self._run_update("it-mute", ended="unsaid")
+        pages._PLAID_LINK["lt-it-mute"]["finished_empty_at"] = \
+            time.time() - 30
+        with _patch_client({"link_done": True, "mode": "update",
+                            "ended": "unsaid"}):
+            s = self.client.get("/accounts/plaid/link/lt-it-mute/status")
+        self.assertEqual(s.json()["kind"], "exited")
+        self.assertEqual(self._webhook_status("it-mute"),
+                         "pending_expiration")
+
+    def test_a_bank_that_works_again_is_ok_but_keeps_an_unanswered_offer(self):
+        """An error is disproved by the bank answering, however the window
+        closed; the new accounts waiting beside it were still not shared."""
+        self._flagged("it-both", "new_accounts",
+                      status="error:ITEM_LOGIN_REQUIRED")
+        s = self._run_update("it-both", ended="exited")
+        self.assertEqual(s["kind"], "update")
+        self.assertEqual(self._webhook_status("it-both"), "new_accounts")
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            self.assertEqual(conn.execute(
+                "SELECT status FROM items WHERE id='it-both'"
+            ).fetchone()["status"], "ok")
         finally:
             conn.close()
 
@@ -1227,6 +1374,9 @@ class PlaidLinkPagesTests(unittest.TestCase):
                  ({"OIKONOME_PLAID_COMPLETION_REDIRECT": "1",
                    "OIKONOME_BASE_URL": "https://money.example.test/"},
                   "https://money.example.test/app/plaid/done"),
+                 ({"OIKONOME_PLAID_COMPLETION_REDIRECT": "on",
+                   "OIKONOME_BASE_URL": "https://money.example.test/"},
+                  "https://money.example.test/app/plaid/done"),
                  ({"OIKONOME_PLAID_COMPLETION_REDIRECT": "1"}, None),
                  ({"OIKONOME_PLAID_COMPLETION_REDIRECT":
                    "https://x.example.test/done"}, "https://x.example.test/done"),
@@ -1353,6 +1503,82 @@ class PlaidLinkPagesTests(unittest.TestCase):
                                      headers={"Accept": "application/json"})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertIn("lt-cap-3", pages._PLAID_LINK)
+
+    def _held(self):
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            return sync_base.institutions_held(conn)
+        finally:
+            conn.close()
+
+    def test_a_bank_gone_at_plaid_is_replaced_at_the_cap(self):
+        """The dead connection still counts as an institution until the
+        nightly pass archives it. Its reconnect must not be refused for the
+        place it holds itself, and the swap must cost no other."""
+        self._narrow_bank("pl-gone-old")
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            conn.execute("UPDATE items SET status='error:ITEM_NOT_FOUND' "
+                         "WHERE id='pl-gone-old'")
+        finally:
+            conn.close()
+        held = self._held()
+        state = {"link_token": "lt-swap", "item_id": "pl-gone-new"}
+
+        def gone(_client, _token):
+            raise plaid.PlaidError({"error_code": "ITEM_NOT_FOUND"}, 400)
+        with mock.patch.object(sync_base, "institution_cap",
+                               lambda conn=None: held), \
+                _patch_client(state), \
+                mock.patch.object(plaid.Client, "remove_item", gone):
+            start = {"headers": {"accept": "application/json"}}
+            # a connection that works gives up no place
+            r = self.client.post("/accounts/plaid/link", **start,
+                                 data={"replace_item_id": "it1"})
+            self.assertEqual(r.status_code, 400, r.text)
+            r = self.client.post("/accounts/plaid/link", **start,
+                                 data={"replace_item_id": "pl-gone-old"})
+            self.assertEqual(r.status_code, 200, r.text)
+            state["link_done"] = True
+            s = self.client.get("/accounts/plaid/link/lt-swap/status").json()
+        self.assertEqual((s["done"], s["kind"]), (True, "add"), s)
+        rows = {c["id"]: c for c in
+                self.client.get("/api/connections").json()["connections"]}
+        self.assertIn("pl-gone-new", rows)
+        self.assertNotIn("pl-gone-old", rows)
+        self.assertEqual(self._held(), held)
+
+    def test_an_abandoned_reconnect_does_not_shut_the_next_one_out(self):
+        self._narrow_bank("pl-gone-twice")
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            conn.execute("UPDATE items SET status='error:ITEM_NOT_FOUND' "
+                         "WHERE id='pl-gone-twice'")
+        finally:
+            conn.close()
+        for token in ("lt-first", "lt-second"):
+            with _patch_client({"link_token": token}):
+                r = self.client.post(
+                    "/accounts/plaid/link",
+                    data={"replace_item_id": "pl-gone-twice"},
+                    headers={"accept": "application/json"})
+            self.assertEqual(r.status_code, 200, r.text)
+
+    def test_a_coinbase_key_syncs_from_its_button(self):
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            sync_base.upsert_item(conn, "coinbase-main", "coinbase",
+                                  "Coinbase", "stored-key")
+        finally:
+            conn.close()
+        from oikonome.sync import coinbase
+        with mock.patch.object(coinbase, "sync",
+                               return_value={"transactions": 3}) as pull:
+            r = self.client.post("/api/accounts/sync",
+                                 json={"item_id": "coinbase-main"})
+        self.assertEqual(r.status_code, 200, r.text)
+        pull.assert_called_once()
+        self.assertIn("3 transactions", r.json()["message"])
 
     def _cap_one_slot(self):
         conn = tenancy.tenant_connect(self.tid)
@@ -1542,13 +1768,25 @@ class LinkOutcomesAreHonest(unittest.TestCase):
 
     def test_manage_accounts_sites(self):
         s = self._src("components/ManageAccounts.tsx")
-        self.assertEqual(s.count('plaidLinkOutcome(s, '), 2,
+        self.assertEqual(len(re.findall(r"plaidLinkOutcome\(s,\s", s)), 2,
                          "both the fix door and the shared-accounts door")
 
     def test_accounts_editor_site(self):
         s = self._src("pages/Accounts.tsx")
         self.assertIn('plaidLinkOutcome(s, "manage")', s)
-        self.assertIn('plaidLinkOutcome(s, itemId ? "fix" : "add")', s)
+        self.assertRegex(
+            s, r'plaidLinkOutcome\(s,\s+manageAccounts \? "manage" : "fix"\)')
+
+    def test_sharing_new_accounts_is_never_called_a_reconnect(self):
+        """A bank holding accounts it was not told to share works: every
+        web door that opens its account list says what it did, not that a
+        broken sign-in was mended."""
+        hub = self._src("components/ConnectHub.tsx")
+        self.assertIn('plaidLinkOutcome(s, share ? "manage" : "fix")', hub)
+        self.assertIn('share ? "share ↗" : "fix ↗"', hub)
+        self.assertRegex(
+            self._src("components/ManageAccounts.tsx"),
+            r'c!\.status === "new_accounts" \? "manage" : "fix"')
 
 
 if __name__ == "__main__":

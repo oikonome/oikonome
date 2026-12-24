@@ -20,6 +20,8 @@ import types
 import unittest
 from unittest import mock
 
+from starlette.datastructures import Headers
+
 from oikonome.web import security
 
 
@@ -29,7 +31,7 @@ def _req(peer="203.0.113.9", xff=None):
         headers["x-forwarded-for"] = xff
     return types.SimpleNamespace(
         client=types.SimpleNamespace(host=peer),
-        headers=headers)
+        headers=Headers(headers))
 
 
 class ClientIpTests(unittest.TestCase):

@@ -1,7 +1,8 @@
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useMemo, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, catLabel, errText, promptCategoryName, type SplitPart, type Txn } from "../api/client";
 import { patchQueries } from "../api/cache";
+import { failureStatus } from "../moneymath";
 
 // One charge, several categories — the editor for a row's hand split.
 // Parts are category + amount and must add up to the charge to the cent;
@@ -56,10 +57,19 @@ export default function SplitPanel({ t, catGroups, known, onDone }:
   // names them (the same rule the save keeps); null until asked
   const [dropping, setDropping] = useState<
     { category: string; words: string }[] | null>(null);
+  // the `check` of the dry run whose drops are shown: "Save anyway" sends
+  // it back, so a change to the lines since is refused, never dropped
+  // unseen. An older server returns none and none is sent.
+  const checked = useRef<string | null>(null);
+  const preview = async () => {
+    const pre = await api.txnSplitPreview(t.id, body());
+    checked.current = pre.check ?? null;
+    return pre;
+  };
   const save = useMutation({
     mutationFn: async (anyway: boolean) => {
       if (!anyway) {
-        const pre = await api.txnSplitPreview(t.id, body());
+        const pre = await preview();
         // older-server path: stands in for drops — a reply without them
         // came from a server that ignores dry_run and has saved already
         if (!("drops" in pre)) return pre;
@@ -68,7 +78,19 @@ export default function SplitPanel({ t, catGroups, known, onDone }:
           return null;
         }
       }
-      return api.txnSplitSet(t.id, body());
+      try {
+        return await api.txnSplitSet(t.id, body(), checked.current);
+      } catch (e) {
+        if (failureStatus(e) !== 409) throw e;
+        // the lines changed since the dry run: say so in the server's
+        // words and ask it again, so what is shown is what the save drops
+        window.dispatchEvent(new CustomEvent("oiko-toast",
+          { detail: `Couldn't save the split — ${errText(e)}` }));
+        setDropping(null);
+        const again = await preview();
+        if (again.drops && again.drops.length) setDropping(again.drops);
+        return null;
+      }
     },
     onSuccess: (r) => { if (r) { patchRow(r.split); onDone(); } },
     onError: (e) => window.dispatchEvent(new CustomEvent("oiko-toast",
@@ -109,7 +131,7 @@ export default function SplitPanel({ t, catGroups, known, onDone }:
                   aria-label={`category of part ${i + 1}`}
                   onChange={(e) => {
                     if (e.target.value === "__customcat__") {
-                      const name = promptCategoryName();
+                      const name = promptCategoryName([...known]);
                       if (name) set(i, { category: name });
                       return;
                     }

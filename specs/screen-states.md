@@ -105,7 +105,10 @@ no way out but a reload. The rule:
   and never an abort (the web reads an abort as the account switch).
 - **A write (POST, PUT, PATCH, DELETE) is never timed out by the
   client.** Its outcome would be unknown, and a second attempt could
-  double it; uploads and the assistant's answers legitimately run long.
+  double it; uploads and the assistant's answers legitimately run long. One exception: the
+  phone's upload of a receipt or check ends after ten minutes
+  (`fetchUpload`), because the server stores the same file sent again once
+  and the photo is kept to be sent again (receipts.md).
 - **The limit is time to the response's headers.** Once the server has
   started to answer the clock stops, so a long body or a stream is not
   cut off, and no path needs an exemption for streaming.

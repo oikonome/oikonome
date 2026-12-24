@@ -59,8 +59,8 @@ Changing the password is treated as a full credential rotation:
   you made the change from can keep its own; turn them back on elsewhere.
 - **The household's text-message number is paused** (owners only — a
   member's change leaves it alone). Texts stop until the number is
-  confirmed again with a fresh code; the SMS number on the Settings →
-  Email & Push card shows it as paused, where you can confirm it again or
+  confirmed again with a fresh code; Settings → Notifications → Text
+  messages shows it as paused, where you can confirm it again or
   remove it. A number someone else verified with a stolen session stops
   receiving the household's summaries the moment you change the password.
 
@@ -108,10 +108,14 @@ its own address, so a change made from a stolen session is never silent:
   opens; only then does the account move. The link works for **24
   hours** and **once**, and stops working if you ask for a different
   address, withdraw the change, sign out the browser or phone you asked
-  from, or reset your password. If someone else signs up with that
+  from (or everywhere else), change or reset your password, turn a second
+  factor on or off, or regenerate your recovery codes. If the app asks you
+  to set up a second factor before you have opened the link, that ends the
+  change too: the page says so, and you ask for the address again. If someone else signs up with that
   address first, it is theirs and the link says so. The sign-outs, token
   revocations and passkey removals that come with an email change (see
-  Gotchas) happen when you ask, not when you confirm.
+  Gotchas) happen when you ask, not when you confirm, so the address you
+  still sign in with gets the short security notice when you ask.
   If the mail does not arrive, check that inbox's spam folder, then ask
   for the **same** address again (or call `POST /api/email/change/resend`
   from the browser or app that asked): a fresh link goes out, the earlier
@@ -307,7 +311,8 @@ issues none: there is no factor left for them to stand in for.
 a few steps, and each step always takes the same things. A routine
 **regenerate** signs out your other browsers and devices, stops browser
 notifications everywhere but this browser, and cancels unspent reset
-links, emailed sign-in links and pending recoveries — nothing else. **Turning the authenticator on or off,
+links, emailed sign-in links, pending recoveries and a sign-in email
+change still waiting to be confirmed — nothing else. **Turning the authenticator on or off,
 a first passkey, or removing a passkey with a new sheet** add the rest of
 the hijack clean-up: script tokens, webhooks, the household's outbound
 settings and text number, invitations and recently invited members, and
@@ -318,9 +323,10 @@ shows you a new sheet, kept when it can't, and voided outright when the
 change leaves no second factor for them to stand in for. **An emailed reset
 or the operator clearing your factors** takes everything, including this
 browser, the authenticator and every code. **Undoing an email change** from
-the link signs everything out and pauses tokens, webhooks and support
-access, but leaves your second factor and codes alone — the reset it mails
-still asks for one. Removing a passkey **without** a new sheet ends only
+the link signs everything out, ends script tokens and support access,
+pauses webhooks, cancels your pending invitations and removes members who
+joined through your invitations since that change was asked for, but leaves
+your second factor and codes alone — the reset it mails still asks for one. Removing a passkey **without** a new sheet ends only
 what that key signed in.
 
 ## Lost the password, the authenticator AND the recovery codes
@@ -393,9 +399,13 @@ WebAuthn, so the button doesn't appear there.
 
 ## Sessions
 
-The Sessions card lists everywhere you're signed in — device and
-browser, sign-in date, and last activity (dates as MM/DD/YY), with
-**this device** marked. A session dies after **30 days idle** (activity
+**Where you're signed in** (Settings → Your account) lists every
+browser and phone signed in as you, each with when it was last used
+(dates as MM/DD/YY), and the one in your hand marked. A browser's row
+also shows the address it connects from and the day it expires: two
+sign-ins from the same kind of browser look alike by name, and the
+address is what tells one you don't recognise from your own. A session
+dies after **30 days idle** (activity
 slides the deadline) and never outlives **90 days** from sign-in.
 **Sign out everywhere else** is a step-up action: unless you confirmed
 in the last ten minutes, the confirm-it's-you sheet opens first. To drop
@@ -424,10 +434,10 @@ Owner-only bearer credentials (prefix `oik_`) for programs, not people.
 Minted once and **shown once**, and each one has exactly one of two
 scopes:
 
-- **push** (Settings → Connections → Script tokens): a host-side collector
+- **push** (Settings → Advanced → Script tokens): a host-side collector
   script — see the import history guide. It can push data through the
   import doors, never read or manage the account.
-- **read** (Settings → Integrations → Integration tokens): a Prometheus
+- **read** (Settings → Advanced → Integration tokens): a Prometheus
   scrape, a Home Assistant sensor, the local MCP server. It can read the
   integrations endpoints — a bounded picture of the books — and nothing
   else: no import, no settings, no credentials. See the integrations
@@ -475,8 +485,7 @@ configured print the link to the server log instead.
 
 ## Household members
 
-**Invite** (Settings → Household on the web; **Security & household** in the
-mobile app) gives someone their own login on this household — their own
+**Invite** (Settings → Household, on the web and the phone) gives someone their own login on this household — their own
 password, their own second factor, the same accounts and history.
 Invitations are one-time and expire in 7 days. You pick what the new login
 can do when you create one, and can change it afterwards from the same
@@ -505,15 +514,17 @@ A member's login is theirs, not a shared one:
   the same typed confirmation as in Settings.
 - **They control their own copy of the email.** A member's Email card
   turns *their* address on or off in the household's scheduled summaries,
-  and picks which kinds they get (Daily, Monthly, Yearly, Alerts).
+  and picks which kinds they get (Daily, Monthly, Yearly, Alerts), and
+  whether their address gets **Plain-text email** (text only, no
+  formatting or images) instead of the designed one.
   The schedule itself — the hour, the shape, who else is on it — stays
   the owner's. A member's recipient list shows only their own address
-  (the owner sees everyone), and their **Daily email** card says whether
+  (the owner sees everyone), and their **My email and push** card says whether
   the daily email reaches them and, when it does not, why: muted or
   turned off by them, not on the owner's list, held until the owner
   confirms the list, an invitation not yet accepted or declined, or an
   address not yet confirmed.
-- **They can leave.** **Delete my login** removes that person's sign-in
+- **They can leave.** **Leave household** removes that person's sign-in
   and nothing else: the household's accounts, transactions and settings
   are untouched, and it re-authenticates like any other destructive door.
   The owner can remove a member from the same page (a step-up action).
@@ -529,14 +540,16 @@ A member's login is theirs, not a shared one:
   owner's stolen session could otherwise invite an address of their own
   and keep a login of their own after the owner shuts them out; nothing
   tells a routine change from one made to close a hijack, so every one
-  of these does it. The banner at the top of Settings (and the phone's
-  Security & household screen) names each one to the owner, with their
+  of these does it. The banner at the top of Settings (web and phone) names each one to the owner, with their
   role and the day they joined — other members see only how many were
   removed — the household list refreshes, and their addresses come off
   the household's email lists, so resuming the paused settings never
   mails them. If one of them is a person you invited, invite them again.
   A self-hosted instance sets the window in days with
-  `OIKONOME_RECOVERY_MEMBER_WINDOW_DAYS` (`0` turns it off). A member's
+  `OIKONOME_RECOVERY_MEMBER_WINDOW_DAYS`. `0` turns it off, for the undo
+  of an email change too, whose page then does not promise it. After a
+  recovery that had to wait out its cooling-off, the days are counted
+  back from when you first asked for it, not from when it landed. A member's
   own reset or credential change removes nobody.
 - An invite link opened in a browser where **another account is already
   signed in** offers **sign out and accept the invite**, rather than
@@ -558,6 +571,7 @@ bills, reports. The roles differ in what they can change.
 | Export the data (the full export, the ledger CSV / XLSX, the business CSVs, the itemized expense CSV and the year-end package), restore a backup, connections bundle | ✓ | | |
 | Invite, remove, or change what another member can do | ✓ | | |
 | SMTP, the daily-email recipient list, AI backend | ✓ | | |
+| The household's theme, which every device and the emails follow (anyone else's pick stays on their own device; if an older phone app sends a member's pick, the server keeps the owner's and saves the rest of that change) | ✓ | | |
 | The account section of Settings, and deleting the account | ✓ | | |
 
 **View-only is the default** — an invite creates a view-only login unless
@@ -572,22 +586,44 @@ undo or that reach outside the instance.
 There is no way to make somebody else the owner. A household has exactly
 one, and transferring it is not something an invite or a dropdown does.
 
-A view-only login's Settings holds two sections: **Email & Push** — whether
-the household's email reaches their inbox and which kinds, and whether
-its push notices reach their phones and browsers — and **Security** for
-their own login. It does not see the **Household** roster. A member finds the
-same **Push** card under Email & Push: **Turn off for me** stops the
-household's push notices (the daily verdict, alerts, reports) reaching
-that person's devices without unregistering them, and **This browser:
-enable** subscribes the browser in hand. The owner sees and sets every
-member's email and push switches — their own included — on each row of
-the **Household** roster (**Settings → Household** on the web, the Household card
-under **Security & household** on the phone), beside how many browsers
-and phones each person has registered; a change made on either side
-shows on the other, because both write the same setting. Notices about
+A view-only login's Settings holds three sections: **Your account** for
+their own login, **Notifications** — whether the household's email
+reaches their inbox and which kinds, and whether its push notices reach
+their phones and browsers — and **App & display** for a theme on the
+device in hand. It does not see the **Household** roster. Everyone,
+the owner included, has the same **My email and push** card under
+Notifications: **Turn off for me** stops the household's push notices
+(the daily email's, alerts, reports) reaching that person's devices
+without unregistering them, and **This browser: enable** subscribes the
+browser in hand. The owner sees and sets every member's email and push
+switches — **Plain-text email** among them — under **Settings →
+Notifications → Who gets household email and push**, beside how many
+browsers and phones each person has registered; a change made on either side
+shows on the other, because both write the same setting. Switches belong
+to addresses on the household's mail (its list, or someone who signs in):
+one is refused for any other address, and an address taken off the list
+that signs in nowhere here loses its switches. When a person changes
+their sign-in address, their switches move with them and replace any the
+new address held. Notices about
 a person's own login, a warning that a reset of a household account can
 still go through, and their own **Send a test** push always reach them,
 switch or no switch.
+
+## Support access
+
+Whoever runs the instance sees none of your ledger in the admin console
+unless you let them. Support access lets them download a copy of it there,
+to help you with a problem. The owner opens
+**Settings → Your account → Support access**, picks 1 hour, 24 hours, 3 days or
+7 days, gives a reason if they like, and confirms who they are. The card
+then says until when it is on, and every access it allows is logged.
+
+**revoke now** ends it at once and asks for no confirmation. If the account
+is locked meanwhile (suspended, or waiting to be deleted), the locked screen
+shows the owner the same button, because the access would otherwise run until
+its time is up. A password reset or a first passkey ends it too (see
+Recovery codes above for the full list), and so does restoring the whole
+database from a backup.
 
 ## Activity — who changed what
 
@@ -645,6 +681,12 @@ brings in that time is handed straight back to Plaid, and the record is
 then deleted. Export your data first (Your data section) if you want a
 copy; there is no undo.
 
+On a hosted instance whose billing part is down at that moment, the
+request is recorded instead: the account is locked at once and the nightly
+run erases it when billing is back, with nothing more for you to do. The
+page says so, and the receipt is mailed when it is done. Until then the
+operator can call it off.
+
 The same card is offered on the screen that asks a new account to set
 up a second factor, and on any screen that holds an account out of the
 app, so wanting to leave never means enrolling a factor first. From
@@ -675,8 +717,10 @@ there the export is not available until a factor is set up.
 - Security doors are rate-limited — repeated wrong passwords lock the
   door for a while rather than allowing unlimited guesses. Wrong codes
   typed while already signed in (confirming a sensitive action) lock only
-  that signed-in session's confirmations, never your sign-in. Either lock
-  sends you a security notice the first time it happens in a day: after
+  that signed-in session's confirmations, never your sign-in. The message
+  says how long the lock lasts, which grows if it trips again; resetting
+  your password from the sign-in page ends a sign-in lock at once. Either
+  lock sends you a security notice the first time it happens in a day: after
   a right password and wrong sign-in codes, that your password is known
   to someone; after repeated failed confirmations in a signed-in browser
   or device, that someone using it tried to confirm a sensitive change.

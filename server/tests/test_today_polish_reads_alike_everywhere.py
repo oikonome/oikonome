@@ -120,7 +120,8 @@ class ClientsShowTheSameLinesTests(unittest.TestCase):
     def test_the_app_shows_the_line_and_the_whole_alert(self):
         app = self.read("mobile/src/app/(tabs)/index.tsx")
         self.assertIn("a.day_line", app)
-        alert = app[app.index("things need you"):][:600]
+        # the next-thing row, where the most serious alert is printed
+        alert = app[app.index('"next-thing": () =>'):][:900]
         self.assertIn("numberOfLines={2}", alert)
         self.assertIn("-webkit-line-clamp:2", self.read("webapp/src/index.css"))
 

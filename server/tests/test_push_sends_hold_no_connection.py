@@ -142,6 +142,39 @@ class PushSendsHoldNoConnection(unittest.TestCase):
                 dt.datetime(2026, 10, 9, tzinfo=dt.timezone.utc), "tok")
         self._assert_none_held(t)
 
+    def test_a_failed_push_does_not_log_the_browsers_endpoint(self):
+        """The endpoint's path is all it takes to address that browser, and
+        the network library's error quotes the path it could not reach."""
+        import requests
+        from pywebpush import WebPushException
+
+        def text(kw):
+            path = kw["subscription_info"]["endpoint"].split(".com", 1)[1]
+            return f"Max retries exceeded with url: {path}"
+
+        def unreachable(**kw):
+            raise requests.ConnectionError(text(kw))
+
+        def refused(**kw):
+            raise WebPushException(text(kw),
+                                   response=mock.Mock(status_code=503))
+
+        def broken(**kw):
+            raise RuntimeError(text(kw))
+
+        for send in (unreachable, refused, broken):
+            with self.subTest(send.__name__), \
+                    mock.patch("pywebpush.webpush", send), \
+                    mock.patch.object(push, "available", return_value=True), \
+                    mock.patch.object(push, "keys_usable",
+                                      return_value=True), \
+                    self.assertLogs(push.log, "WARNING") as logs:
+                push.send_tenant(None, self.tid, "t", "b",
+                                 connect=tenancy.control_connect)
+            said = "\n".join(logs.output)
+            self.assertIn("fcm.googleapis.com", said)
+            self.assertNotIn("/fcm/send/", said)
+
     def test_a_gone_subscription_is_still_retired(self):
         """Holding no connection across the send must not lose the write
         that follows it: a 410 from the push service retires the row."""

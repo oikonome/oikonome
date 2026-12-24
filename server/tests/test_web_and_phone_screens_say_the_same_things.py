@@ -20,6 +20,18 @@ WEB = "webapp/src/pages/"
 PHONE = "mobile/src/app/"
 
 
+def web_today() -> str:
+    """Today on the web: the page and the cards it opens on their own
+    pages (specs/today-layout.md)."""
+    return src(WEB + "Today.tsx") + src("webapp/src/components/TodayCards.tsx")
+
+
+def phone_today() -> str:
+    """Today on the phone: the tab and the cards its screens show."""
+    return (src(PHONE + "(tabs)/index.tsx")
+            + src("mobile/src/components/today-cards.tsx"))
+
+
 class AFailedRefetchSaysSoOnBothClients(unittest.TestCase):
     def test_every_listed_web_page_carries_the_stale_line(self):
         for page in ["NetWorth.tsx", "MonthLens.tsx", "YearLens.tsx",
@@ -203,9 +215,13 @@ class BusinessTax(unittest.TestCase):
             self.assertIn("{o.label}", side)
             self.assertIn("whose W-2 wages the self-employment tax counts",
                           side.replace("Whose W-2", "whose W-2"))
-        # an older server sends no choices, and nothing is sent back
-        self.assertIn("if (owners.length) body.owner = f.owner;", self.web)
-        self.assertIn("...(owners.length ? { owner } : {}),", self.phone)
+        # an older server sends no choices: no picker is drawn, and a save
+        # sends only what was changed in the form, so nothing goes back
+        for side in (self.web, self.phone):
+            self.assertIn("{owners.length > 0 && (", side)
+        self.assertIn("const body = changedText(draft, loaded);", self.web)
+        self.assertRegex(self.phone, r"const body = changedText\(\{[^}]*"
+                                     r"\bowner \},\s+loaded\);")
 
 
 class Budget(unittest.TestCase):
@@ -278,7 +294,10 @@ class OlderServerPaths(unittest.TestCase):
                       "`shown_used` / `shown_of`"],
         "year.tsx": ["`label`/`figure`", "`unknown_text`"],
         "alerts.tsx": ["`group`"],
-        "(tabs)/index.tsx": ["`scenarios`", "`due_marks`", "`month_end_label`"],
+        "(tabs)/index.tsx": ["`scenarios`", "`headline`", "`month_words`",
+                             "`left_label`"],
+        "../components/today-cards.tsx": ["`scenarios`", "`due_marks`",
+                                          "`month_end_label`"],
     }
 
     def test_every_stand_in_names_the_field_it_stands_in_for(self):
@@ -301,6 +320,9 @@ class OlderServerPaths(unittest.TestCase):
         # the server chose
         for f, needle in [("merchants.tsx", "p.merged !== undefined"),
                           ("(tabs)/index.tsx", "fc.scenarios !== undefined"),
+                          ("../components/today-cards.tsx",
+                           "fc.scenarios !== undefined"),
+                          ("(tabs)/index.tsx", "d.month_words != null"),
                           ("reimburse.tsx", "oldest_label !== undefined"),
                           ("month.tsx", "d.pace_expected !== undefined"),
                           ("budget.tsx", "live.monthly !== undefined"),
@@ -338,13 +360,13 @@ class Bills(unittest.TestCase):
 
 class CashTimeline(unittest.TestCase):
     def test_a_card_paid_bill_greys_its_label_and_its_amount(self):
-        web = src(WEB + "Today.tsx")
-        phone = src(PHONE + "(tabs)/index.tsx")
+        web = web_today()
+        phone = phone_today()
         self.assertIn('r.bal_now === null || r.card || r.kind === "month_end"'
                       ' ? "mut"', web)
-        self.assertIn("(r.bal_now === null || !!r.card)\n"
-                      "                                  && { color: C.mut }",
-                      phone)
+        self.assertRegex(
+            phone, r"\(r\.bal_now === null \|\| !!r\.card\)\s+"
+                   r"&& \{ color: C\.mut \}")
 
 
 if __name__ == "__main__":
@@ -399,8 +421,8 @@ class TheForecastsTrackRecord(unittest.TestCase):
     server's words on both clients, and its band replaces the heavier line
     only when the server sends one; an older server's phone keeps the
     heavier line, marked."""
-    web = src(WEB + "Today.tsx")
-    phone = src(PHONE + "(tabs)/index.tsx")
+    web = web_today()
+    phone = phone_today()
 
     def test_both_print_the_servers_sentences(self):
         for page, rec in ((self.web, "<ForecastRecord text={fc.score.text}"),
@@ -442,8 +464,8 @@ class AStoppedPaycheckIsSaid(unittest.TestCase):
     the phone prints it outright, not under its folded notes."""
 
     def test_all_three_print_the_servers_sentence(self):
-        self.assertIn("{fc.stopped_paychecks_note}", src(WEB + "Today.tsx"))
-        phone = src(PHONE + "(tabs)/index.tsx")
+        self.assertIn("{fc.stopped_paychecks_note}", web_today())
+        phone = phone_today()
         self.assertIn("{fc.stopped_paychecks_note}", phone)
         self.assertLess(phone.index("{fc.stopped_paychecks_note}"),
                         phone.index("disclosure(aboutOpen"))
@@ -459,8 +481,8 @@ class WhatTheWalkCountsIsSaid(unittest.TestCase):
     forecast", the phone."""
 
     def test_all_three_print_the_servers_sentence(self):
-        self.assertIn("{fc.counted_note}", src(WEB + "Today.tsx"))
-        phone = src(PHONE + "(tabs)/index.tsx")
+        self.assertIn("{fc.counted_note}", web_today())
+        phone = phone_today()
         self.assertIn("{fc.counted_note}", phone)
         self.assertGreater(phone.index("{fc.counted_note}"),
                            phone.index("disclosure(aboutOpen"))
@@ -476,16 +498,16 @@ class CashAfterCardBalances(unittest.TestCase):
     on the web and on the phone alike."""
 
     def test_the_web_heads_it_in_the_servers_words(self):
-        web = src(WEB + "Today.tsx")
+        web = web_today()
         self.assertIn("fc?.after_cards_label", web)
         self.assertIn('<th className="num hide-m">{afterLabel}</th>', web)
         self.assertIn("money(r.after_cards)", web)
 
     def test_the_phone_follows_the_webs_phone_width(self):
-        phone = src(PHONE + "(tabs)/index.tsx")
+        phone = phone_today()
         self.assertIn("the rows' after_cards (the web's hide-m column,", phone)
         # the selector and the low words are the server's on both
-        for client in (src(WEB + "Today.tsx"), phone):
+        for client in (web_today(), phone):
             self.assertIn("x.low_words", client)
             self.assertIn("label: x.label", client)
 
@@ -555,10 +577,10 @@ class CardDueDates(unittest.TestCase):
     only for an older server."""
 
     def test_both_draw_the_servers_due_marks(self):
-        for client in (src(WEB + "Today.tsx"), src(PHONE + "(tabs)/index.tsx")):
+        for client in (web_today(), phone_today()):
             self.assertIn("dueMarks(scen.series, scen.due_marks ?? [])",
                           client)
             self.assertIn("scen.due_marks !== undefined", client)
             self.assertIn("older-server path: stands in for", client)
-        for lib in (src(WEB + "Today.tsx"), src("mobile/src/lib/pure.ts")):
+        for lib in (web_today(), src("mobile/src/lib/pure.ts")):
             self.assertIn("[{ i, label: m.label, note: m.words }]", lib)

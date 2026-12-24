@@ -384,6 +384,8 @@ class EveryTableRoundTrips(unittest.TestCase):
             # connection, and an adoption is a connection's history: the
             # restore reports the row orphaned
             lost = [k for k in lost if k[0] not in d["unlinked"]]
+        if lost:
+            lost = self._not_given_way(c, d, table, lost)
         self.assertEqual(lost, [], f"seed {seed} D: {table} lost archived "
                                    "rows")
         dest_lost = sorted((d["before"][table][0] - after[0]).elements())
@@ -393,6 +395,64 @@ class EveryTableRoundTrips(unittest.TestCase):
             twice = {v: n for v, n in got.items() if n > 1}
             self.assertEqual(twice, {}, f"seed {seed} D: {table} holds an "
                                         f"identity twice under {k.cols}")
+
+    def _not_given_way(self, c, d, table, lost):
+        """The rows of `lost` that did not give way to what the destination
+        held under the same parent before the restore (specs/
+        restore-landers.md, "A parent already here"): a receipt's lines and
+        an account's positions are one set, a repaid charge or a used
+        deposit keeps its own pairs and is awaiting nothing, a linked
+        account keeps its own link, a store order its own charge, and a
+        business its own members."""
+        before = d["before"][table][0]
+        if table in ("receipt_items", "holdings", "crypto_holdings"):
+            held = {k[0] for k in before}
+            return [k for k in lost if k[0] not in held]
+        if table == "reimbursements":
+            held = {i for k in before for i in k}
+            return [k for k in lost if not held & set(k)]
+        if table == "reimburse_flags":
+            held = {i for k in d["before"]["reimbursements"][0] for i in k}
+            return [k for k in lost if k[0] not in held]
+        if table in ("amazon_matches", "costco_matches"):
+            def order(conn):
+                return {r["t"]: r["k"] for r in conn.execute(
+                    f"SELECT transaction_id AS t, dedup_key AS k"
+                    f" FROM {table}")}
+            now, src = order(d["dest"]), order(c.src)
+            held = {now[k[0]] for k in before}
+            return [k for k in lost if src[k[0]] not in held]
+        if table == "account_links":
+            group = {r["a"]: r["g"] for r in c.src.execute(
+                "SELECT account_id AS a, group_id AS g FROM account_links")}
+            shut = {group.get(k[0]) for k in before} - {None}
+            return [k for k in lost if group[k[0]] not in shut]
+        if table == "entity_membership":
+            def business(conn):
+                return {r["i"]: r["e"] for r in conn.execute(
+                    "SELECT id::text AS i, entity_id::text AS e"
+                    " FROM entity_membership")}
+            theirs = business(d["dest"])
+            held = {theirs[k[0]] for k in before}
+            src = business(c.src)
+            return [k for k in lost if src[k[0]] not in held]
+        if table == "equity_movement":
+            # a movement for a charge that is in other books here is capital
+            # from nothing: left out, and said so
+            src = {r["i"]: (r["e"], r["t"]) for r in c.src.execute(
+                "SELECT id::text AS i, entity_id::text AS e, txn_id AS t"
+                "  FROM equity_movement WHERE txn_id IS NOT NULL")}
+            booked = {r["i"]: r["e"] for r in d["dest"].execute(
+                "SELECT t.id AS i,"
+                " COALESCE(t.entity_id, a.entity_id)::text AS e"
+                "  FROM transactions t LEFT JOIN accounts a"
+                "    ON a.id = t.account_id")}
+            apart = {i for i, (e, t) in src.items()
+                     if t in booked and booked[t] != e}
+            told = any("not in that business here" in n
+                       for n in d["result"].get("_notes") or [])
+            return [k for k in lost if k[0] not in apart or not told]
+        return lost
 
     def _not_pruned(self, c, d, lost):
         """The archived merchants of `lost` the restore had no reason to

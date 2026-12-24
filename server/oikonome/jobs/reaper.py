@@ -22,9 +22,9 @@ Every active plaid item with no recent successful sync gets a cheap
 The OTHER direction cannot be reconciled: Plaid has no list-all-Items
 endpoint, so a stray Plaid-side Item with no DB row (billable to the
 key owner with nothing to show) cannot be enumerated via
-the API. The admin console's
-slot ledger (plaid_item_ledger — one append-only row per Item ever
-created, now with removed_at) is the audit surface for that direction:
+the API. The slot ledger (plaid_item_ledger — one append-only row per
+Item ever created, with removed_at; read in the database, no screen shows
+it) is the audit surface for that direction:
 ledger rows without removed_at should match the live Item count on the
 Plaid dashboard.
 """

@@ -218,8 +218,38 @@ class HostDoorHandsTheShownListBackTests(unittest.TestCase):
         clears = [ln for ln in log.read_text().splitlines()
                   if "clear-2fa" in ln and "--preview" not in ln]
         self.assertEqual(len(clears), 1, log.read_text())
-        self.assertIn("--expect-members a@example.dev,b@example.dev "
-                      "own@example.dev", clears[0])
+        self.assertIn("--expect-members=a@example.dev,b@example.dev "
+                      "-- own@example.dev", clears[0])
+
+    def test_an_address_that_looks_like_an_option_is_still_an_address(self):
+        # an address may begin with a dash, and one planted in a household
+        # must not make the owner's recovery command unreadable
+        from . import lifecycle_stub as ls
+        from unittest import mock
+        from oikonome import cli
+        t = ls.tempdir(self)
+        inst = ls.stage(t, "COMPOSE_PROJECT_NAME=acme\nOIKONOME_PORT=8999\n")
+        binp = ls.make_bin(t)
+        log = t / "log"
+        env = ls.run_env(binp, log, STUB_APP_CONTAINER="acme-app-1",
+                         STUB_PREVIEW="-x@example.dev (member)")
+        for cmd in ("clear-2fa", "reset-password"):
+            r = ls.bash(f'bash "{inst}/oikonome.sh" {cmd} -o@example.dev '
+                        '<<< -o@example.dev', env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ran = [ln.split(" oikonome ", 1)[1].split()
+               for ln in log.read_text().splitlines() if " oikonome " in ln]
+        self.assertEqual(len(ran), 3, ran)
+        with mock.patch.object(cli, "clear_2fa") as clear, \
+                mock.patch.object(cli, "clear_2fa_preview") as preview, \
+                mock.patch.object(cli, "reset_password") as reset:
+            for argv in ran:
+                with mock.patch("sys.argv", ["oikonome", *argv]):
+                    cli.main()
+        preview.assert_called_once_with("-o@example.dev")
+        clear.assert_called_once_with("-o@example.dev",
+                                      expect_members=["-x@example.dev"])
+        reset.assert_called_once_with("-o@example.dev")
 
 
 if __name__ == "__main__":

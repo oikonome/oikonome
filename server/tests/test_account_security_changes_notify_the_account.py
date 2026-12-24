@@ -449,6 +449,34 @@ class AccountSecurityChangesNotifyTheAccount(unittest.TestCase):
             _wait_for(seen)
         self.assertEqual([(a[0], a[2]) for a in seen], [(email, "password")])
 
+    def test_a_replaced_authenticator_says_the_old_codes_are_dead(self):
+        """Replacing the authenticator voids the printed recovery sheet;
+        the first one voids nothing. Every key a door can send has a text:
+        a missing one would drop the mail in silence."""
+        from oikonome.auth import totp
+        from .util import clear_totp_burn
+        c, _ = self._fresh()
+        seen = []
+        first = ""
+        with mock.patch.object(self.appmod, "_notify_security_change",
+                               lambda user, change: seen.append(change)):
+            for _ in range(2):
+                secret = totp.new_secret()
+                clear_totp_burn()
+                data = {"secret": secret, "code": totp.code_now(secret),
+                        "password": PW}
+                if first:
+                    data["current_code"] = totp.code_now(first)
+                r = c.post("/api/totp/confirm", data=data)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertTrue(r.json()["recovery_codes"])
+                first = secret
+        self.assertEqual(seen, ["totp_enrolled", "totp_replaced_reissued"])
+        for change in seen:
+            self.assertIn(change, self.appmod._SECURITY_CHANGES)
+        self.assertIn("no longer work",
+                      self.appmod._SECURITY_CHANGES[seen[1]])
+
     def test_a_security_notice_is_mailed_to_the_account_without_a_link(self):
         sent = []
         with mock.patch.object(self.appmod, "_smtp_for",

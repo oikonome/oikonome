@@ -1,4 +1,5 @@
-"""PDF text extraction, run in a child process under hard limits.
+"""Reading a member's PDF — its text, or a picture of its first page —
+in a child process under hard limits.
 
 pypdf builds a font's character map, its width table and its encoding
 once per font NAME, on every page, in both extraction passes, and reaches
@@ -11,26 +12,36 @@ separate interpreter (`run`) with a ceiling on its address space and its
 CPU time and a wall-clock deadline on the wait: whatever a member's PDF
 makes pypdf do — a shape these budgets miss included — costs at most
 that child, which is killed and the upload refused with the same
-size-limit message. The web process never parses a member's PDF itself.
+size-limit message. The server process never parses a member's PDF itself.
+
+Drawing the first page for the vision model (`first_page_png`) runs the
+same way, the budget walk that comes before the renderer included. That
+walk resolves references, and resolving one can make pypdf inflate a
+whole object stream and keep it, which no charge made by the walk sees:
+a file of a few hundred KB could take the server past its memory limit
+before anything was refused.
+
+An uploaded photo is decoded here too (`scaled_image`). What decoding
+costs is the format's business, not the pixel count's: a WebP of under a
+hundred bytes that declares a canvas inside the pixel ceiling makes its
+decoder hold several full copies of that canvas, several hundred MB.
 
 The child is started fresh (never forked from the server, whose threads
-and database pools do not survive a fork) and imports only this module
-and pypdf: nothing here may import the rest of the app, the database or
-the settings. It reads the PDF from a private temporary file and writes
-its result as JSON to another, which the parent reads only when it is
-within the size the extraction caps allow.
+and database pools do not survive a fork) and imports only this module,
+pypdf, the environment's number reader and, where one is drawn, pdfium and
+Pillow: nothing here may import the rest of the app, the database or the
+household's settings. It reads the PDF from a private temporary file and writes
+its result to another (JSON for text, a PNG for a page), which the
+parent reads only when it is within the size the caps allow.
 
-`IN_PROCESS` runs the extraction inline instead. It exists for tests
-that substitute a constant or a pypdf call inside the extraction, which a
+`IN_PROCESS` runs the work inline instead. It exists for tests
+that substitute a constant or a pypdf call inside it, which a
 child process would not see; it is never switched on by the app.
-
-first_page_within_budget stays in the caller's process: it walks a
-page's objects with pypdf's capped decoders and builds no font, so none
-of the per-name work the child exists to contain happens there.
 """
 
 from __future__ import annotations
 
+import gc
 import io
 import json
 import logging
@@ -41,12 +52,15 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 
 import pypdf.filters
-from pypdf import PdfReader
+from pypdf import PdfReader, apply_configuration, get_configuration
 from pypdf.errors import LimitReachedError
 from pypdf.generic import (ArrayObject, DictionaryObject, EncodedStreamObject,
                            NameObject, StreamObject)
+
+from ..envnum import env_int
 
 log = logging.getLogger(__name__)
 
@@ -68,9 +82,8 @@ MAX_TEXT_BYTES = 2_000_000  # decompression-bomb ceiling on extracted text
 # CPU per MB of content. A 40 KB upload can inflate to tens of MB, which
 # is enough to kill the whole app process. So the expansion itself is
 # bounded, before it happens:
-#   * every pypdf decoder stops at STREAM_LIMIT bytes (pypdf reads these
-#     module globals at call time, and nothing else in the server uses
-#     pypdf, so lowering them process-wide costs nothing);
+#   * every pypdf decoder stops at STREAM_LIMIT bytes, for as long as one
+#     of the entry points below is running (_capped_decoders);
 #   * each page's content (its streams plus every form it can draw) is
 #     measured before extraction and refused past PAGE_CONTENT_LIMIT, with
 #     a running DOC_CONTENT_LIMIT across pages;
@@ -86,17 +99,39 @@ MAX_OPERATIONS = 2_500_000
 EXTRACT_SECONDS = 30.0
 MAX_FORMS_PER_PAGE = 2_000
 
-# Every name below exists from pypdf 6.11, the declared floor in
-# pyproject.toml; the test suite checks each one is present and lowered.
-DECODER_LIMITS = ("ZLIB_MAX_OUTPUT_LENGTH",
-                  "MAX_ARRAY_BASED_STREAM_OUTPUT_LENGTH",
-                  "MAX_DECLARED_STREAM_LENGTH", "LZW_MAX_OUTPUT_LENGTH",
-                  "RUN_LENGTH_MAX_OUTPUT_LENGTH", "JBIG2_MAX_OUTPUT_LENGTH",
-                  "FLATE_MAX_BUFFER_SIZE")
-for _name in DECODER_LIMITS:
-    if hasattr(pypdf.filters, _name):
-        setattr(pypdf.filters, _name,
-                min(getattr(pypdf.filters, _name), STREAM_LIMIT))
+# The fields of pypdf's Configuration that cap what a decoder (or the image
+# buffer built from one) may produce. All exist from pypdf 7.2, the declared
+# floor in pyproject.toml, except the ASCII85 one, which came with 7.4.1; the
+# test suite checks each one is present and lowered.
+DECODER_LIMITS = ("zlib_maximum_output_length",
+                  "array_based_stream_maximum_output_length",
+                  "maximum_declared_stream_length",
+                  "lzw_maximum_output_length",
+                  "run_length_maximum_output_length",
+                  "brotli_maximum_output_length",
+                  "jbig2_maximum_output_length",
+                  "image_maximum_buffer_size",
+                  "ascii85_maximum_output_length")
+_LIMITS_ABOVE_FLOOR = frozenset(("ascii85_maximum_output_length",))
+
+
+@contextmanager
+def _capped_decoders():
+    """Run the body with every decoder limit lowered to STREAM_LIMIT.
+
+    pypdf keeps its configuration in a context variable, so a value set
+    once at import holds only in the thread that did the importing: a
+    request served by any other thread would decode at pypdf's own 75 MB
+    defaults. So each entry point that opens a PDF applies the caps around
+    its own work. A limit pypdf no longer knows by its name here raises,
+    rather than leaving that decoder uncapped."""
+    current = get_configuration()
+    with apply_configuration(**{
+            name: min(getattr(current, name), STREAM_LIMIT)
+            for name in DECODER_LIMITS
+            if name not in _LIMITS_ABOVE_FLOOR or hasattr(current, name)}):
+        yield
+
 
 # The layout rendering extract_statement reads column hints from is a
 # second pass with costs of its own, which the plain pass's budgets do not
@@ -158,14 +193,15 @@ MAX_OBJECTS_PER_PAGE = 20_000
 # page shares counts once, as it is decoded once — and drops pypdf's
 # decoded copy after each page, so what stays resident is one page's worth.
 DOC_DATA_LIMIT = 64_000_000
-# pypdf builds a font's character map (from its ToUnicode CMap, or from
-# the embedded program of a Type 1 font without one) and its width table
+# pypdf builds a font's character map (from its ToUnicode CMap), its
+# encoding (from the embedded program of a Type 1 font) and its width table
 # once per NAME the font is listed under — not once per font — on every
 # page, in the plain pass and again in the layout pass, and all of it
 # before the first content operator reaches the operator or time budgets
-# above. The layout pass also reads the /Font dict of the page and of
-# every /Pages node above it, each one name by name, even when they are
-# all one shared dict. So before any extraction each pass's font names are
+# above. The layout pass of pypdf before 7.4.2 also reads the /Font dict of
+# the page and of every /Pages node above it, each one name by name, even
+# when they are all one shared dict; later ones read only the page's own,
+# and are charged the same. So before any extraction each pass's font names are
 # counted and charged (_charge_font_names) — a page over budget in the
 # plain pass is refused, one over budget in the layout pass gets no layout
 # pass:
@@ -561,8 +597,9 @@ def _font_cost(font) -> tuple[int, int]:
         raw = _stream_bytes(tu)
         data += len(raw)
         entries += _cmap_entries(raw)
-    elif font.get("/Subtype") == "/Type1":
-        # with no map, pypdf reads the encoding out of the font program
+    if font.get("/Subtype") == "/Type1":
+        # pypdf reads the encoding out of the font program, map or no map,
+        # unless /Encoding names one outright
         fd = font.get("/FontDescriptor")
         fd = fd.get_object() if fd is not None else None
         if isinstance(fd, DictionaryObject):
@@ -698,30 +735,66 @@ def _page_content_bytes(page, raster: bool = False,
     return budget.content
 
 
-def first_page_within_budget(data: bytes) -> None:
+_PAGE_TOO_BIG_MSG = "this PDF's first page expands past the size limit"
+
+
+@_capped_decoders()
+def _check_first_page(data: bytes) -> None:
     """Refuse, with ValueError, a PDF whose first page would make the
     rasterizer inflate more than the budgets above allow. pdfium caps
     nothing it decodes — content, images, fonts, appearance streams — so
     a 40 KB bomb attached as a receipt would be inflated there instead.
-    Measuring uses pypdf's capped decoders (set at import) and keeps none
-    of what it decodes, so the check itself stays small."""
+    Measuring uses pypdf's capped decoders (_capped_decoders) and keeps
+    none of the page's streams it decodes; an object stream inflated to
+    resolve a reference is kept by pypdf and charged nowhere, which is why
+    this runs only where memory is capped (_first_page_png)."""
     try:
         reader = PdfReader(io.BytesIO(data))
         if len(reader.pages) == 0:
             raise ValueError("the PDF has no pages")
         if (_page_content_bytes(reader.pages[0], raster=True)
                 > PAGE_CONTENT_LIMIT):
-            raise ValueError("this PDF's first page expands past the "
-                             "size limit")
+            raise ValueError(_PAGE_TOO_BIG_MSG)
     except LimitReachedError:
         raise ValueError("this PDF expands past the size limit")
     except ValueError:
         raise
+    except MemoryError:                      # the child's address-space cap
+        raise ValueError(_PAGE_TOO_BIG_MSG) from None
     except Exception as e:                        # noqa: BLE001
         raise ValueError(f"couldn't read this PDF ({type(e).__name__})")
 
 
+def _first_page_png(data: bytes, max_px: int) -> bytes:
+    """Page 1 as a PNG no longer than `max_px` on its longest side, behind
+    the budget check above. Raises ValueError for a file the rasterizer
+    cannot handle — a truncated upload, an encrypted document, a page
+    whose geometry pdfium refuses."""
+    _check_first_page(data)
+    gc.collect()                  # what the check's reader held, before pdfium
+    import pypdfium2 as pdfium
+    try:
+        doc = pdfium.PdfDocument(data)
+    except Exception as e:                        # noqa: BLE001 — see above
+        raise ValueError(f"couldn't read this PDF ({type(e).__name__})")
+    try:
+        page = doc[0]
+        w, h = page.get_size()
+        scale = min(2.0, max_px / max(w, h))
+        pil = page.render(scale=scale).to_pil()
+        buf = io.BytesIO()
+        pil.save(buf, format="PNG")
+        return buf.getvalue()
+    except MemoryError:                      # the child's address-space cap
+        raise ValueError(_PAGE_TOO_BIG_MSG) from None
+    except Exception as e:                        # noqa: BLE001 — see above
+        raise ValueError(f"couldn't render page 1 of this PDF "
+                         f"({type(e).__name__})")
+    finally:
+        doc.close()
 
+
+@_capped_decoders()
 def _extract(data: bytes, *, with_layout: bool
              ) -> tuple[str, list[str], list[str | None]]:
     """The page loop behind extract_text / extract_statement: the joined
@@ -856,6 +929,92 @@ def _extract(data: bytes, *, with_layout: bool
         raise ValueError(_NO_TEXT_MSG)
     return text, parts, ([] if layout_dropped else laid_parts)
 
+# ---- images -----------------------------------------------------------------
+
+class ImageUnreadable(ValueError):
+    """Not an image any decoder here knows, or a broken one."""
+
+
+class ImageTooLarge(ValueError):
+    """More pixels than allowed, or more memory than a child may use."""
+
+
+# An image comes back from the child as a kind byte and its payload: the
+# uploaded bytes are good as they are, a JPEG, or bare RGB rows behind
+# their width and height.
+_KEEP, _JPEG, _RGB = b"K", b"J", b"R"
+
+# Every format decodes inside the child's memory up to here; past it, it
+# depends on the format (a WebP is held as several whole copies). So an
+# image that fails above this size failed for its size, whatever the
+# decoder called it, and the refusal can name a size that will work.
+IMAGE_SURE_PIXELS = 16_000_000
+IMAGE_TOO_LARGE_ADVICE = "upload a smaller one (up to 16 megapixels)"
+# A JPEG going to the vision model is decoded at a reduced scale, so it is
+# allowed this many times the pixels: a phone's 50 megapixel mode still fits.
+_JPEG_PIXELS = 2.5
+
+
+def _webp_pixels(data: bytes) -> int:
+    """The canvas a WebP's header declares, 0 for anything else. Its decoder
+    takes its memory as the file is opened, so one too large fails before
+    the library can say its size."""
+    kind = data[12:16] if data[:4] == b"RIFF" and data[8:12] == b"WEBP" else b""
+    if len(data) < 30:
+        return 0
+    if kind == b"VP8X":
+        return ((int.from_bytes(data[24:27], "little") + 1)
+                * (int.from_bytes(data[27:30], "little") + 1))
+    if kind == b"VP8L":
+        bits = int.from_bytes(data[21:25], "little")
+        return ((bits & 0x3FFF) + 1) * ((bits >> 14 & 0x3FFF) + 1)
+    if kind == b"VP8 ":
+        return ((int.from_bytes(data[26:28], "little") & 0x3FFF)
+                * (int.from_bytes(data[28:30], "little") & 0x3FFF))
+    return 0
+
+
+def _scaled_image(data: bytes, max_px: int, max_pixels: int,
+                  bitmap: bool) -> tuple[bytes, bytes]:
+    """(kind, payload) for `scaled_image`, decoded in this process."""
+    from PIL import Image, ImageOps
+    pixels = _webp_pixels(data)
+    try:
+        im = Image.open(io.BytesIO(data))
+        pixels = (im.width or 0) * (im.height or 0)
+        if im.format == "JPEG" and not bitmap:
+            max_pixels = int(max_pixels * _JPEG_PIXELS)
+        if pixels > max_pixels:
+            raise ImageTooLarge("too many pixels")
+        if bitmap:
+            im = ImageOps.exif_transpose(im)
+            if max(im.size) > max_px:
+                im.thumbnail((max_px, max_px))
+            im = im.convert("RGB")
+            return _RGB, (im.width.to_bytes(4, "big")
+                          + im.height.to_bytes(4, "big") + im.tobytes())
+        if max(im.size) <= max_px:
+            return _KEEP, b""
+        # JPEG can decode at a reduced scale (DCT draft mode) — a phone
+        # photo then never materializes at full resolution at all.
+        try:
+            im.draft("RGB", (max_px, max_px))
+        except Exception:                         # noqa: BLE001
+            pass
+        im.thumbnail((max_px, max_px))
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=88)
+        return _JPEG, buf.getvalue()
+    except (ImageTooLarge, MemoryError, Image.DecompressionBombError):
+        raise ImageTooLarge("too large to decode") from None
+    except Exception as e:                        # noqa: BLE001
+        if pixels > IMAGE_SURE_PIXELS:
+            raise ImageTooLarge("too large to decode") from None
+        raise ImageUnreadable(type(e).__name__) from None
+
+
 # ---- the child process ------------------------------------------------------
 
 # Tests only: run the extraction in this process (see the module docstring).
@@ -874,8 +1033,14 @@ CHILD_MEMORY = 384 * 1024 * 1024
 # server can exceed a small container's memory limit; what keeps the
 # server safe then is that each child asks the kernel to be the first
 # one killed when memory runs out (oom_score_adj below), so the worst
-# case is one refused upload, never a restarted app.
-CHILD_SLOTS = 2
+# case is one refused upload, never a restarted app. The receipt settings
+# say how many photos may be decoded at once, and every decode is a child,
+# so the operator's larger number is the limit here too (the defaults are
+# engine/receipts.py's gates'). PDF statements share the slots and always
+# find two of them.
+CHILD_SLOTS = max(2,
+                  env_int("OIKONOME_RECEIPT_PARSE_CONCURRENCY", 2, lo=1),
+                  env_int("OIKONOME_RECEIPT_OPTIMIZE_CONCURRENCY", 3, lo=1))
 # Over EXTRACT_SECONDS for interpreter start-up and the pypdf import; the
 # extraction's own deadline normally ends it well inside this.
 CHILD_GRACE_SECONDS = 8.0
@@ -884,8 +1049,22 @@ CHILD_GRACE_SECONDS = 8.0
 # JSON escaping of control characters and the per-page framing.
 MAX_RESULT_BYTES = 6 * (MAX_TEXT_BYTES + LAYOUT_TEXT_BYTES) + 1_000_000
 
+# The mode that draws the first page is spelled with its size limit
+# ("png:1568"). An image that small is a few MB as a PNG; the result file
+# is one kind byte and then the image or a refusal's message.
+_PNG_MODE = "png:"
+# The image modes carry their longest side and pixel ceiling
+# ("jpeg:1568:40000000"); see _scaled_image.
+_IMAGE_MODES = {"jpeg": False, "bitmap": True}
+MAX_PNG_BYTES = 32_000_000
+
 _BUSY_MSG = ("too many PDFs are being read right now — try again in a "
              "minute")
+
+
+class PdfBusy(ValueError):
+    """No child could be started in time: nothing is wrong with the file."""
+
 
 _slots = threading.BoundedSemaphore(CHILD_SLOTS)
 
@@ -939,7 +1118,7 @@ def _child_command(src: str, dst: str, mode: str) -> list[str]:
 
 
 def _child_main(src: str, dst: str, mode: str) -> int:
-    """The child's whole life: read the PDF, extract, write the result.
+    """The child's whole life: read the PDF, do `mode`, write the result.
     A refusal the extraction raises itself travels back as its message;
     running out of memory exits non-zero, which the parent reads as the
     file being too big."""
@@ -947,6 +1126,27 @@ def _child_main(src: str, dst: str, mode: str) -> int:
     try:
         with open(src, "rb") as f:
             data = f.read()
+        if mode.partition(":")[0] in _IMAGE_MODES:
+            name, px, pixels = mode.split(":")
+            try:
+                out = b"".join(_scaled_image(data, int(px), int(pixels),
+                                             _IMAGE_MODES[name]))
+            except ImageTooLarge:
+                out = b"L"
+            except ImageUnreadable:
+                out = b"U"
+            with open(dst, "wb") as f:
+                f.write(out)
+            return 0
+        if mode.startswith(_PNG_MODE):
+            try:
+                out = b"P" + _first_page_png(data,
+                                             int(mode[len(_PNG_MODE):]))
+            except ValueError as e:
+                out = b"E" + str(e).encode("utf-8", "replace")
+            with open(dst, "wb") as f:
+                f.write(out)
+            return 0
         try:
             _text, parts, laid = _extract(data, with_layout=mode == "layout")
             result = {"parts": parts, "laid": laid}
@@ -982,19 +1182,14 @@ def run(data: bytes, *, with_layout: bool
     of memory, CPU or time, crashes, or answers with anything malformed."""
     if IN_PROCESS:
         return _extract(data, with_layout=with_layout)
-    wait = EXTRACT_SECONDS + CHILD_GRACE_SECONDS
-    if not _slots.acquire(timeout=wait):
-        raise ValueError(_BUSY_MSG)
+    raw = _run_child(data, "layout" if with_layout else "plain",
+                     MAX_RESULT_BYTES, _TOO_BIG_MSG)
     try:
-        with tempfile.TemporaryDirectory(prefix="oikonome-pdf-") as tmp:
-            src = os.path.join(tmp, "in.pdf")
-            dst = os.path.join(tmp, "out.json")
-            with open(src, "wb") as f:
-                f.write(data)
-            result = _run_child(src, dst, "layout" if with_layout
-                                else "plain", tmp, wait)
-    finally:
-        _slots.release()
+        result = json.loads(raw.decode("utf-8", "surrogatepass"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        raise ValueError(_TOO_BIG_MSG) from None
+    if not isinstance(result, dict):
+        raise ValueError(_TOO_BIG_MSG)
     if "error" in result:
         error = result["error"]
         raise ValueError(error if isinstance(error, str) and error
@@ -1008,8 +1203,89 @@ def run(data: bytes, *, with_layout: bool
     return "\n".join(parts), parts, laid
 
 
-def _run_child(src: str, dst: str, mode: str, tmp: str,
-               wait: float) -> dict:
+def first_page_png(data: bytes, max_px: int,
+                   wait: float | None = None) -> bytes:
+    """_first_page_png(data, max_px) in a child process: the same PNG, the
+    same ValueError messages, the size-limit refusal for a child that runs
+    out of memory, CPU or time or crashes, and PdfBusy when none came free
+    within `wait` seconds. The only door to the rasterizer: a page is never measured or
+    drawn in the server process."""
+    if IN_PROCESS:
+        return _first_page_png(data, max_px)
+    raw = _run_child(data, f"{_PNG_MODE}{int(max_px)}", MAX_PNG_BYTES,
+                     _PAGE_TOO_BIG_MSG, wait)
+    if raw[:1] == b"P":
+        return raw[1:]
+    raise ValueError((raw[1:].decode("utf-8", "replace")
+                      if raw[:1] == b"E" else "") or _PAGE_TOO_BIG_MSG)
+
+
+def scaled_image(data: bytes, *, max_px: int, max_pixels: int,
+                 bitmap: bool = False, wait: float | None = None):
+    """An uploaded image decoded in a child process, no longer than
+    `max_px` on its longest side. The only door to an image decoder for
+    bytes a member sent.
+
+    As a JPEG for the vision model: its bytes, or None when the upload is
+    already that small and goes as it is. With `bitmap`, turned upright as
+    its EXIF says, for the clean-up that works on pixels: (width, height,
+    RGB rows). ImageTooLarge past `max_pixels` or the child's own limits,
+    ImageUnreadable for bytes that are no image, PdfBusy when no child came
+    free within `wait` seconds."""
+    if IN_PROCESS:
+        kind, body = _scaled_image(data, max_px, max_pixels, bitmap)
+    else:
+        name = "bitmap" if bitmap else "jpeg"
+        try:
+            raw = _run_child(data, f"{name}:{int(max_px)}:{int(max_pixels)}",
+                             3 * max_px * max_px + 1_000_000, "", wait)
+        except PdfBusy:
+            raise
+        except ValueError:
+            raise ImageTooLarge("too large to decode") from None
+        kind, body = raw[:1], raw[1:]
+        if kind == b"L":
+            raise ImageTooLarge("too large to decode")
+    if bitmap and kind == _RGB:
+        w, h = (int.from_bytes(body[i:i + 4], "big") for i in (0, 4))
+        if w and h and len(body) == 8 + 3 * w * h:
+            return w, h, body[8:]
+    elif not bitmap and kind == _KEEP:
+        return None
+    elif not bitmap and kind == _JPEG and body:
+        return body
+    raise ImageUnreadable("no image")
+
+
+def _run_child(data: bytes, mode: str, max_bytes: int,
+               too_big: str, slot_wait: float | None = None) -> bytes:
+    """What a child run in `mode` over `data` wrote, once one of the
+    CHILD_SLOTS is free. PdfBusy when none comes free in time; ValueError
+    saying `too_big` for a child that died, hung, or wrote nothing or more
+    than `max_bytes`."""
+    wait = EXTRACT_SECONDS + CHILD_GRACE_SECONDS
+    if not _slots.acquire(timeout=wait if slot_wait is None else slot_wait):
+        raise PdfBusy(_BUSY_MSG)
+    try:
+        with tempfile.TemporaryDirectory(prefix="oikonome-pdf-") as tmp:
+            src = os.path.join(tmp, "in.pdf")
+            dst = os.path.join(tmp, "out")
+            with open(src, "wb") as f:
+                f.write(data)
+            _wait_for_child(src, dst, mode, tmp, wait, too_big)
+            try:
+                if os.path.getsize(dst) > max_bytes:
+                    raise ValueError(too_big)
+                with open(dst, "rb") as f:
+                    return f.read()
+            except OSError:
+                raise ValueError(too_big) from None
+    finally:
+        _slots.release()
+
+
+def _wait_for_child(src: str, dst: str, mode: str, tmp: str,
+                    wait: float, too_big: str) -> None:
     err_path = os.path.join(tmp, "err.txt")
     with open(err_path, "wb") as err:
         # a fixed argv (this interpreter, a constant script, paths this
@@ -1024,28 +1300,14 @@ def _run_child(src: str, dst: str, mode: str, tmp: str,
             code = proc.wait(timeout=wait)
         except subprocess.TimeoutExpired:
             _kill(proc)
-            log.warning("PDF extraction child passed its %.0f s deadline",
-                        wait)
-            raise ValueError(_TOO_BIG_MSG) from None
+            log.warning("PDF child passed its %.0f s deadline", wait)
+            raise ValueError(too_big) from None
         except BaseException:
             _kill(proc)
             raise
     if code != 0:
-        log.warning("PDF extraction child exited %s: %s", code,
-                    _tail(err_path))
-        raise ValueError(_TOO_BIG_MSG)
-    try:
-        size = os.path.getsize(dst)
-        if size > MAX_RESULT_BYTES:
-            raise ValueError(_TOO_BIG_MSG)
-        with open(dst, "rb") as f:
-            result = json.loads(f.read().decode("utf-8", "surrogatepass"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError,
-            RecursionError):
-        raise ValueError(_TOO_BIG_MSG) from None
-    if not isinstance(result, dict):
-        raise ValueError(_TOO_BIG_MSG)
-    return result
+        log.warning("PDF child exited %s: %s", code, _tail(err_path))
+        raise ValueError(too_big)
 
 
 def _tail(path: str, limit: int = 2_000) -> str:

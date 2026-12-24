@@ -646,6 +646,31 @@ def _split_answer(r) -> tuple | None:
     return tuple(sorted(((str(m) if m else "", p) for m, p in parts)))
 
 
+# The distinct stored categories of live rows and split lines. The rows'
+# are read by stepping through the category index (migration 250) from
+# one category to the next — a lookup per distinct category, however
+# many rows carry each — rather than grouping every live row; the index
+# keys the same expression under the same `removed = 0`, so the planner
+# can use it. It is a CASE and not COALESCE because under row-level
+# security a comparison bounds an index scan only when the planner can
+# prove it leaks nothing, which it does for CASE but not for COALESCE.
+# Split lines are few and read whole.
+_CAT = ("CASE WHEN t.category_override IS NOT NULL "
+        "THEN t.category_override ELSE t.category_primary END")
+_STORED_CATEGORIES = f"""
+WITH RECURSIVE step AS (
+    (SELECT {_CAT} AS c FROM transactions t
+      WHERE t.removed = 0 AND {_CAT} IS NOT NULL ORDER BY 1 LIMIT 1)
+    UNION ALL
+    SELECT (SELECT {_CAT} FROM transactions t
+             WHERE t.removed = 0 AND {_CAT} > step.c ORDER BY 1 LIMIT 1)
+      FROM step WHERE step.c IS NOT NULL)
+SELECT c FROM step WHERE c IS NOT NULL
+UNION
+SELECT sp.category FROM transaction_splits sp
+  JOIN transactions t ON t.id = sp.txn_id WHERE t.removed = 0"""
+
+
 def _pool_categories(conn, bills) -> dict[str, list[str]]:
     """{payee: the category rule keys its payments carry} for each bill
     that is a category pool (an envelope counting every charge of its
@@ -655,7 +680,7 @@ def _pool_categories(conn, bills) -> dict[str, list[str]]:
     read as the pool's category; the bill's own spelling where no charge
     carries one yet. One statement however many bills, and none for a
     household with no such bill; it reads the ledger's distinct
-    categories (no index holds them)."""
+    categories by index (`_STORED_CATEGORIES`)."""
     from ..engine import attribution, budget
     from ..engine.compat import as_dict
     want: dict[str, str] = {}
@@ -669,15 +694,11 @@ def _pool_categories(conn, bills) -> dict[str, list[str]]:
         return {}
     norms = {budget._cat_norm(c) for c in want.values()}
     # the distinct stored categories only — a household has a few dozen —
-    # read by two plain aggregates with no join and no per-row spelling
-    # work; they are spelled out and compared here. A split charge's own
+    # read with no per-row spelling work; they are spelled out and
+    # compared here. A split charge's own
     # category counts beside its lines', as the pool reads the charge.
     carried: dict[str, set] = {}
-    for r in conn.execute(
-            "SELECT COALESCE(t.category_override, t.category_primary) AS c "
-            "FROM transactions t WHERE t.removed = 0 GROUP BY 1 "
-            "UNION SELECT sp.category FROM transaction_splits sp "
-            "JOIN transactions t ON t.id = sp.txn_id WHERE t.removed = 0"):
+    for r in conn.execute(_STORED_CATEGORIES):
         k = attribution.category_key(r["c"])
         if k and budget._cat_norm(k) in norms:
             carried.setdefault(budget._cat_norm(k), set()).add(k)
@@ -989,7 +1010,7 @@ def _account_would_move(conn, group: list[str], member) -> int:
                                    after={"defaults": after})
 
 
-@router.post("/accounts/{account_id}/person",
+@router.post("/accounts/{account_id:path}/person",
              dependencies=[Depends(_people_rate)])
 @documented(response=AccountPersonSet, body=AccountPersonInput)
 def account_person_set(account_id: str, user: dict = Depends(_user()),

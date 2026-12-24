@@ -139,17 +139,17 @@ class CapCheckTests(unittest.TestCase):
         return f"{name}-{self._sfx}"
 
     def _ledger(self, item_id, *, removed_days_ago=None, created_days_ago=0,
-                source="platform"):
+                source="platform", reason=None):
         self.conn.execute(
             """INSERT INTO plaid_item_ledger
-                   (item_id, credential_source, tenant, created_at,
-                    removed_at)
-               VALUES (%s, %s, current_setting('app.tenant_id'),
+                   (item_id, credential_source, tenant, removed_reason,
+                    created_at, removed_at)
+               VALUES (%s, %s, current_setting('app.tenant_id'), %s,
                        now() - make_interval(days => %s),
                        CASE WHEN %s::int IS NULL THEN NULL
                             ELSE now() - make_interval(days => %s::int)
                        END)""",
-            (item_id, source, created_days_ago, removed_days_ago,
+            (item_id, source, reason, created_days_ago, removed_days_ago,
              removed_days_ago))
 
     def test_link_disconnect_relink_churn_reaches_the_cap(self):
@@ -185,6 +185,65 @@ class CapCheckTests(unittest.TestCase):
         _item(self.conn, self._id("p-gone"), "plaid", status="archived")
         self._ledger(self._id("p-gone"), created_days_ago=5)          # no removed_at
         self.assertEqual(sync_base.released_count(self.conn), 1)
+
+    def _released_by_the_instance(self, name, reason, *, stamped=True):
+        iid = self._id(name)
+        _item(self.conn, iid, "plaid", status="archived")
+        self.conn.execute("UPDATE items SET archived_reason=%s WHERE id=%s",
+                          (reason, iid))
+        self._ledger(iid, removed_days_ago=1, created_days_ago=10,
+                     reason=reason if stamped else None)
+
+    def test_every_bank_released_at_a_lapse_can_be_linked_again(self):
+        # the trial ended with the plan's banks all connected, the instance
+        # released them, and the household then paid: each one comes back,
+        # and the plan's own number is still the most it can hold
+        for i in range(6):
+            self._released_by_the_instance(f"p-lapsed{i}", "sub-ended")
+        with mock.patch.object(sync_base, "institution_cap", return_value=6):
+            for i in range(6):
+                self.assertEqual(sync_base.institutions_held(self.conn), i)
+                sync_base.check_institution_cap(self.conn)   # no raise
+                _item(self.conn, self._id(f"p-back{i}"), "plaid")
+                self._ledger(self._id(f"p-back{i}"))
+            with self.assertRaises(ValueError):
+                sync_base.check_institution_cap(self.conn)
+
+    def test_a_bank_the_reaper_removed_can_be_linked_again_at_the_cap(self):
+        _item(self.conn, self._id("p-live"), "plaid")
+        self._released_by_the_instance("p-reaped", "auto-reap")
+        self._released_by_the_instance("p-vanished", "plaid-gone")
+        with mock.patch.object(sync_base, "institution_cap", return_value=3):
+            for i in range(2):
+                sync_base.check_institution_cap(self.conn)   # no raise
+                _item(self.conn, self._id(f"p-back{i}"), "plaid")
+            with self.assertRaises(ValueError):
+                sync_base.check_institution_cap(self.conn)
+
+    def test_a_release_the_household_must_undo_frees_its_place_unstamped(self):
+        # the ledger never learned why; the connection's own row says it
+        self._released_by_the_instance("p-gone", "plaid-gone", stamped=False)
+        with mock.patch.object(sync_base, "institution_cap", return_value=1):
+            sync_base.check_institution_cap(self.conn)   # no raise
+
+    def test_lapsing_again_and_again_still_reaches_the_cap(self):
+        # one full set of replacements in the hold window, not one per lapse
+        for i in range(4):
+            self._released_by_the_instance(f"p-lapsed{i}", "sub-ended")
+        with mock.patch.object(sync_base, "institution_cap", return_value=2):
+            self.assertEqual(sync_base.institutions_held(self.conn), 2)
+            with self.assertRaises(ValueError):
+                sync_base.check_institution_cap(self.conn)
+
+    def test_a_lapse_does_not_excuse_the_households_own_churn(self):
+        self._released_by_the_instance("p-lapsed", "sub-ended")
+        self._ledger(self._id("p-cut1"), removed_days_ago=1,
+                     reason="disconnect")
+        self._ledger(self._id("p-cut2"), removed_days_ago=1,
+                     reason="disconnect")
+        with mock.patch.object(sync_base, "institution_cap", return_value=2), \
+                self.assertRaises(ValueError):
+            sync_base.check_institution_cap(self.conn)
 
 
 class PlaidDoorTests(unittest.TestCase):

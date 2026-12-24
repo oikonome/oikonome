@@ -24,6 +24,10 @@ export type AccountSection = {
   keywords: string;
   // the section's card; it asks the server what to show
   Card: ComponentType;
+  // whether this household has the section at all — a hook, since the
+  // answer usually comes from the server. Optional: an add-on that
+  // supplies none has the section for every household.
+  useEnabled?: () => boolean;
 };
 
 export const ext = {

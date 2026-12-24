@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <a href="https://demo.oikonome.com"><img src="docs/screenshots/1-today.png" width="880" alt="The Today page: the verdict, the number left to spend today, and what is driving it" /></a>
+  <a href="https://demo.oikonome.com"><img src="docs/screenshots/1-today.png" width="880" alt="The Today page: the verdict, the number left to spend today, and the biggest spends behind it" /></a>
 </p>
 
 <p align="center">
@@ -85,7 +85,7 @@ around a single daily email, so the tool does the checking, not you.
 
 | Capability |
 |---|
-| Daily budget verdict email (on / over / under + today's number), ending in a *Needs you* section whose buttons confirm a bill or file a charge without signing in |
+| Daily budget verdict email (on / over / under + today's number), ending in a *Needs you* section whose buttons confirm a bill or file a charge without signing in — and a Today page that leads with the same number, one sentence on how the month is going and the one next thing to do |
 | 60-day cash-flow forecast in three card views (your usual, pay all cards today, pay on the due date), with each card's due dates marked and what is still on the cards at each low |
 | A forecast that grades itself: every night it keeps what it predicted, checks it against your real balance, and shows its track record ("How has the forecast done?") with why it missed on any day |
 | Cash Flow report — flow picture, left over by month with a 60-day forecast tail, spending & income breakdowns with income by source (every Spending figure opens the exact charges it counted), and interest & fees paid by year |
@@ -94,7 +94,7 @@ around a single daily email, so the tool does the checking, not you.
 | Budget by category or by one number (this month's income less its bills less what you save, judged as left or over) — one switch, the category plan kept as you left it |
 | Envelope budgets — monthly **and** lumpy annual pools; a first month paces from the day the ledger begins, with suggestions scaled from the days seen so far |
 | Retirement projection led by a replay of every past market since 1928, with your saving read from the ledger |
-| Savings goals measured from the ledger, each with a target and date read against its own schedule: on pace or off pace, however your deposits arrive |
+| Savings goals measured from the ledger, each with a target and date read against its own schedule: on track or behind, however your deposits arrive |
 | Lifetime income history from SSA earnings records, IRS transcripts, 1040s and W-2s — every stored document listed with the years it wrote, removable with a 30-day put-back |
 | Bank sync — Plaid · MX · SimpleFIN, on your own keys; several banks in one Plaid sign-in |
 | File imports — CSV · OFX/QFX · Quicken QIF · Mint · YNAB · PDF, one file or a whole folder at once (run in the background); re-importing a file corrects rows an earlier version read differently; one history window (last month to everything) bounds every import and new bank link |
@@ -114,7 +114,7 @@ around a single daily email, so the tool does the checking, not you.
 | Passkeys / TOTP 2FA, per-tenant encryption at rest |
 | Email, SMS (your own Twilio credentials) and push delivery of the summaries |
 | Webhooks, a Prometheus `/metrics` exporter, Home Assistant sensors, a local MCP server and an MCP endpoint on the instance itself (off by default) — on read-only tokens |
-| One-command manager (install / backup / restore / upgrade), with a database snapshot before every upgrade, a documented rollback, a configurable backup folder the admin console also reads, and a self-refreshing "back in a moment" page behind the bundled HTTPS proxy while the app restarts |
+| One-command manager (install / backup / restore / upgrade), with a database snapshot before every upgrade, a documented rollback, a configurable backup folder the admin console also reads, and a self-refreshing "back in a moment" page behind the bundled HTTPS proxy while the app restarts; an announced restart (the admin console's reboot, or the nightly reboot when the host has an update waiting) gives everyone signed in a countdown, then a page that brings them back by itself |
 | Accessible on both apps — every chart says its figures in a sentence with a **Show numbers** table, keyboard and screen-reader reachable controls, reduced motion honoured, phone text that grows without cutting money short |
 | Native iOS and Android app with a home-screen widget — it offers the store's newer build when one exists; source in `mobile/`, built pinned to your own server |
 
@@ -186,7 +186,7 @@ in the **[quick start guide](docs/quickstart.md)**.
 - **Web** — React + Vite + TypeScript SPA, served by FastAPI at `/app`.
 - **Categorization** — a bundled local LLM classifies transactions on-box.
   Optionally add your own AI backends (local or cloud, any OpenAI-compatible
-  endpoint) under Settings → AI and route each task — assistant,
+  endpoint) under Settings → Advanced → AI and route each task — assistant,
   categorization, receipts — to a different one.
 - **Packaging** — Docker / Podman Compose, one folder, one manager script;
   Caddy provides automatic-certificate TLS. The image installs exactly the

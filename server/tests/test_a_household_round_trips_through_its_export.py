@@ -115,6 +115,10 @@ def fill_every_table(conn) -> None:
       (str(uuid.uuid4()), ent, m1))
     x("INSERT INTO transaction_notes (txn_id, note)"
       " VALUES (%s, 'an invented note')", (t1,))
+    x("""INSERT INTO payee_answers (txn_id, verdict, payee_key, bank_line,
+                                    feed_name, rule)
+         VALUES (%s, 'bank', 'Invented Mailer', 'INVENTED MARKET LINE',
+                 'Invented Market', 'hold')""", (t1,))
     splits.set_split(conn, t3, [{"category": "GENERAL_MERCHANDISE",
                                  "amount": 60},
                                 {"category": "HOME_IMPROVEMENT",

@@ -24,11 +24,11 @@ from .api_common import (_category_name, _category_why, _ck_ym, _conn,
                          _may_edit, _merchant_name_or_400,
                          _new_category_or_400, _owner_only,
                          _recurring_stamper, router, _same_site_download,
-                         _ser, _stamp_people, _stamp_recurring, _today,
-                         _user)
+                         _payee_stamper, _ser, _stamp_payee, _stamp_people,
+                         _stamp_recurring, _today, _user)
 from .fields import Fields, json_fields
 from .schemas import documented, Ok
-from .schemas.ledger import (AccountOwnerSet, Categories, CategoryRename,
+from .schemas.ledger import (PayeeAnswer, PayeeAnswered, AccountOwnerSet, Categories, CategoryRename,
                              CheckPayee, CheckPayeeSaved,
                              CategoryRenamed, MerchantCatalog,
                              MerchantDetail, MerchantMergeAnswer,
@@ -100,9 +100,11 @@ def _decorated(conn, rows, chunk: int):
             o["category_why"] = _category_why(o)
         _stamp_recurring(conn, out)
         _stamp_people(conn, out)
+        _stamp_payee(conn, out)
         return out
     stamp = _recurring_stamper(conn)
     people = _people_stamper(conn)
+    payee = _payee_stamper(conn)
 
     def _gen():
         for part in rows:
@@ -111,6 +113,7 @@ def _decorated(conn, rows, chunk: int):
                 o["category_why"] = _category_why(o)
             stamp(out)
             people(out)
+            payee(out)
             yield out
     return _gen()
 
@@ -897,6 +900,7 @@ def _transactions_payload(conn, *, y: int = 0, m: int = 0, q: str = "",
         o["category_why"] = _category_why(o)
     _stamp_recurring(conn, out)
     _stamp_people(conn, out)
+    _stamp_payee(conn, out)
     # The month header states the month's CASH FLOW — income in, spend
     # out, net — by the same definitions the Cash Flow page uses, not a
     # raw sum of the listed rows. Raw sums would count a credit-card
@@ -1083,6 +1087,23 @@ def _split_parts(body: Fields) -> list | None:
     return out
 
 
+def _split_check(conn, txn_id: str) -> str:
+    """A fingerprint of the charge's stored split lines — line, category,
+    amount, writer and people. The dry run hands it out; a save that sends
+    it back is refused when the lines changed in between, since the dry
+    run's word on whose lines would be dropped was about the lines it saw."""
+    import hashlib
+    import json
+    rows = conn.execute(
+        "SELECT line, category, amount, source, people "
+        "FROM transaction_splits WHERE txn_id = %s ORDER BY line",
+        (txn_id,)).fetchall()
+    seen = [[r["line"], r["category"], f"{float(r['amount']):.2f}",
+             r["source"], r["people"]] for r in rows]
+    return hashlib.sha256(json.dumps(seen, sort_keys=True, default=str)
+                          .encode()).hexdigest()[:32]
+
+
 # one charge, several categories — the parts a person wrote for a single
 # ledger row (engine/splits.py holds the rules). PUT replaces, DELETE
 # removes; the ledger row carries the result as `split`, so a client that
@@ -1095,6 +1116,8 @@ def set_split_api(txn_id: str, user: dict = Depends(_user()),
     from ..engine import splits as _splits
     parts = _split_parts(body)
     dry = bool(body.flag("dry_run", False))
+    # what the dry run saw; an older client sends none and saves as before
+    check = None if dry else body.text("check", 64) or None
     conn = _conn(user)
     try:
         try:
@@ -1108,6 +1131,15 @@ def set_split_api(txn_id: str, user: dict = Depends(_user()),
                     # answers busy), before set_split locks the row
                     from ..engine import people as _people
                     _people.lock_for_request(conn)
+                    if check is not None:
+                        # the row lock too (in set_split's order): a
+                        # store's parts are written under it alone
+                        conn.execute("SELECT 1 FROM transactions WHERE "
+                                     "id = %s FOR UPDATE", (txn_id,))
+                        if _split_check(conn, txn_id) != check:
+                            raise HTTPException(
+                                409, "this charge's split changed since it "
+                                     "was checked — check it again")
                 clean = _splits.set_split(conn, txn_id, parts, dry_run=dry)
         except LookupError:
             raise HTTPException(404, "transaction not found")
@@ -1130,7 +1162,8 @@ def set_split_api(txn_id: str, user: dict = Depends(_user()),
                               "amount": g["amount"],
                               "words": attribution._answer_json(
                                   a, names)["words"]})
-            return {"ok": True, "split": clean, "drops": drops}
+            return {"ok": True, "split": clean, "drops": drops,
+                    "check": _split_check(conn, txn_id)}
         _activity.record(conn, user, "split", "set", target=txn_id,
                          label=_activity.txn_label(conn, txn_id),
                          detail={"parts": clean})
@@ -1185,7 +1218,7 @@ def owners_api(user: dict = Depends(_user())):
         conn.close()
 
 
-@router.post("/accounts/{account_id}/owner")
+@router.post("/accounts/{account_id:path}/owner")
 @documented(response=AccountOwnerSet, body=OwnerInput)
 def set_account_owner_api(account_id: str, user: dict = Depends(_user()),
                           body: Fields = Depends(json_fields)):
@@ -1252,7 +1285,8 @@ def transactions_bulk(user: dict = Depends(_user()),
                 raise HTTPException(
                     400, "not a known category — pick one of the standard "
                          "categories or one of your own")
-        out = {"applied": 0, "missing": 0, "flow": 0}
+        out = {"applied": 0, "missing": 0, "flow": 0,
+               "card_payments": 0}
         try:
             # Worked through in slices so no single statement carries an
             # unbounded id array, but inside ONE transaction: the person
@@ -1548,6 +1582,10 @@ def merchant_rename(user: dict = Depends(_user()),
             merchant_identity.lock_identity_for_request(conn)
             _people.lock_for_request(conn)
             result = merchant_dedup.rename(conn, display, to)
+            changed = (None if result["raws"]
+                       else merchant_dedup.why_not(conn, display))
+        if changed:
+            raise HTTPException(409, changed)
         if not result["raws"]:
             raise HTTPException(404, f"no merchant displaying as {display!r}")
         _activity.record(conn, user, "merchant",
@@ -1646,6 +1684,67 @@ def set_txn_note(txn_id: str, user: dict = Depends(_user()),
                 target=txn_id, label=_activity.txn_label(conn, txn_id),
                 detail={"before": prev or None, "after": note or None})
         return {"ok": True, "note": note}
+    finally:
+        conn.close()
+
+
+@router.post("/transactions/{txn_id:path}/payee-answer")
+@documented(response=PayeeAnswered, body=PayeeAnswer)
+def set_payee_answer(txn_id: str, user: dict = Depends(_user()),
+                     body: Fields = Depends(json_fields)):
+    """Answer "which payee is this?" for one charge: `other` files it under
+    the payee the server offered, `bank` keeps the bank's. `fp` is the one
+    the client read; a charge that changed since answers 409 with its
+    current `payee_check` and nothing is written. The same answer sent
+    again is a 200 that writes nothing (specs/payee-answers.md)."""
+    demoguard.deny(user)
+    _may_edit(user)
+    verdict = body.text("verdict", 16)
+    fp = body.text("fp", 64)
+    if verdict not in ("other", "bank"):
+        raise HTTPException(400, "verdict must be other or bank")
+    if not fp:
+        raise HTTPException(400, "fp is required")
+    from fastapi.responses import JSONResponse
+    from ..engine import merchant_identity, payee_check
+    conn = _conn(user)
+    try:
+        try:
+            with conn.transaction():
+                # the household's identity lock, bounded, then the row:
+                # the order the rename door takes them in
+                merchant_identity.lock_identity_for_request(conn)
+                got = payee_check.answer(conn, txn_id, verdict, fp,
+                                         today=_today(conn))
+                label = ""
+                if got["changed"]:
+                    r = conn.execute(
+                        "SELECT amount, date FROM transactions WHERE id = %s",
+                        (txn_id,)).fetchone()
+                    label = (f"the {_activity.money(r['amount'])} charge on "
+                             f"{_activity._mmddyy(r['date'])}")
+        except LookupError:
+            raise HTTPException(404, "transaction not found")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except payee_check.Changed as e:
+            return JSONResponse(status_code=409, content={
+                "detail": "This charge changed since you opened it.",
+                "payee_check": e.state})
+        except payee_check.QuestionsOff:
+            return JSONResponse(status_code=409, content={
+                "detail": "Payee questions are off for this household here",
+                "payee_check": None})
+        if got["changed"]:
+            # the answer is committed and its locks (identity, then the
+            # row) are released: the alerts lock is taken alone, last
+            payee_check.settle_alert(conn, got["asked"])
+            _activity.record(
+                conn, user, "merchant", f"payee_{verdict}", target=txn_id,
+                label=label, detail={"before": got["bank_payee"],
+                                     "after": got["offered_payee"]})
+        return {"ok": True, "changed": got["changed"], "payee": got["payee"],
+                "payee_check": got["payee_check"]}
     finally:
         conn.close()
 

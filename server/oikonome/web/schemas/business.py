@@ -57,6 +57,15 @@ class Capital(Shape):
     """owner transfers waiting for the person to say whether a movement
     recorded by hand is the same money; the figures already count each
     such pair once"""
+    withdrawn: int = 0
+    """records of owner money left out of capital because the bank
+    withdrew their transfer; no question asks about them"""
+    withdrawn_note: str | None = None
+    """the sentence the page and the phone print beside the questions
+    while `withdrawn` is not zero: what settles them; null when none"""
+    principal_note: str | None = None
+    """the sentence printed beside the balance while its net income counts
+    loan payments whole, principal included; null when it does not"""
 
 
 class OwnerOption(Shape):
@@ -363,6 +372,15 @@ class LineSuggestions(Shape):
     unclassified: int
 
 
+class ReturnedPayment(Shape):
+    """One loan payment (or part of it) a refund gives back."""
+    txn_id: str
+    amount: float
+    """how much of the payment came back"""
+    cost_amount: float
+    """how much of its cost that reverses (zero or negative)"""
+
+
 class BizTxn(Shape):
     id: str
     date: str | None
@@ -381,7 +399,7 @@ class BizTxn(Shape):
     effective_bucket: str | None
     role: Literal["cost", "revenue", "refund", "owner_in", "owner_out",
                   "owner_side", "internal", "card_payment",
-                  "owner_tax"] | None = None
+                  "owner_tax", "loan_in"] | None = None
     """what the row is on the books (books.row_roles): the Books list shows
     `cost` rows; owner_in / owner_out are offered as a contribution / draw"""
     paid_personally: bool = False
@@ -397,6 +415,10 @@ class BizTxn(Shape):
     owner_repeated: OwnerRepeat | None = None
     """on a recorded owner transfer: the movement recorded by hand that
     repeats it, or null"""
+    counted_line: str | None = None
+    """the Schedule C line an operating cost or refund counts on in
+    `operating_by_line`, or that total's key for a row with no line; null
+    on every other row"""
     ledger_line: str | None = None
     """what the downloads print in their Schedule C line column"""
     account_id: str | None = None
@@ -405,6 +427,27 @@ class BizTxn(Shape):
     operating with no line — exactly the rows the Overview counts as
     unclassified; a row with no class still counts in `effective_bucket`,
     and the clients say that bucket was not chosen"""
+    cost_amount: float | None = None
+    """how much of a cost the P&L counts (negative: how much a refund
+    reverses); null on a row that is neither"""
+    loan_payment: bool = False
+    """a cost that is a payment on a loan: the row takes an interest
+    amount (TxnClass.interest_amount)"""
+    interest_amount: float | None = None
+    """the interest the person entered for this payment; null: not said"""
+    principal_amount: float | None = None
+    """the rest of a payment whose interest was entered, which is no cost;
+    null when it was not"""
+    includes_principal: bool = False
+    """a loan payment counted whole because its interest was not entered"""
+    returned_payments: list[ReturnedPayment] | None = None
+    """on a refund that is loan payments coming back: which, latest first"""
+    unmatched_return: float | None = None
+    """the part of a returned loan payment that no payment in the books has
+    room for, taken off in full (in `cost_amount`)"""
+    unfiled_return: bool = False
+    """a refund that equals a loan payment and may be it coming back, but
+    is not filed as one: taken off in full, and `principal_note` asks"""
 
 
 class BizTxns(Shape):
@@ -418,6 +461,27 @@ class TxnClass(Shape):
     bucket: str | None = None
     sched_c_line: str | None = None
     note: str | None = None
+    interest_amount: float | str | None = None
+    """the interest part of a loan payment, 0 to its amount; null or ""
+    forgets it, absent keeps it. The stored bucket then stays, and a row
+    with no line lands on Interest"""
+
+
+class PrincipalUnknown(Shape):
+    """books.principal_unknown: the loan payments a figure counts whole,
+    principal included, because nobody has entered their interest; net of
+    the ones that came back."""
+    amount: float
+    """in operating expenses"""
+    count: int
+    capitalized_amount: float
+    """in organizational and start-up costs"""
+    unmatched_returns: float
+    """returned loan payments with no payment in the books to match, taken
+    off in full"""
+    unfiled_returns: float = 0.0
+    """refunds that equal a loan payment but are not filed as one, taken
+    off in full"""
 
 
 class Deduction(Shape):
@@ -435,6 +499,11 @@ class PeriodProfit(Shape):
     rules."""
     period: str
     net_operating: float
+    principal_unknown: PrincipalUnknown | None = None
+    """the loan payments this figure counts whole; null when none"""
+    principal_note: str | None = None
+    """the sentence that says so, which the clients print beside the figure
+    exactly as sent; null when none"""
 
 
 class EntityCash(Shape):
@@ -457,6 +526,11 @@ class Pnl(Shape):
     startup_195: float
     organizational_deduction: Deduction
     startup_deduction: Deduction
+    principal_unknown: PrincipalUnknown | None = None
+    """the loan payments this figure counts whole; null when none"""
+    principal_note: str | None = None
+    """the sentence that says so, which the clients print beside the figure
+    exactly as sent; null when none"""
     capital: Capital
     this_month: PeriodProfit
     """The household's current month, by the same rules."""
@@ -730,6 +804,11 @@ class EstimatedTax(Shape):
     next_payment: float | None
     deadlines: list[str]
     set_aside: TaxSetAside
+    principal_unknown: PrincipalUnknown | None = None
+    """the loan payments this figure counts whole; null when none"""
+    principal_note: str | None = None
+    """the sentence that says so, which the clients print beside the figure
+    exactly as sent; null when none"""
 
 
 class NamedAmount(Shape):
@@ -754,6 +833,8 @@ class BalanceSheet(Shape):
     questions: int = 0
     """owner transfers waiting for the person to say whether a movement
     recorded by hand is the same money (Capital.questions)"""
+    principal_note: str | None = None
+    """Capital.principal_note, printed beside the capital account"""
 
 
 class MileageTrip(Shape):
@@ -805,7 +886,8 @@ class Vendors(Shape):
 
 class VendorMark(Shape):
     """Left out, `reportable` is true and the TIN on file is kept; a TIN
-    sent ("" or null clears it) keeps only its digits."""
+    sent ("" or null clears it) keeps only its digits, and sent alone it
+    leaves the mark on file as it is."""
     merchant: str
     reportable: bool | None = None
     tin_last4: str | int | None = None
@@ -828,6 +910,12 @@ class Combined(Shape):
 class EntityAssign(Shape):
     """null takes it back to personal."""
     entity_id: str | None = None
+
+
+class AccountEntityAssign(EntityAssign):
+    """`move` true takes the account out of the business that has it now;
+    without it, an account another business has is refused (409)."""
+    move: bool = False
 
 
 class AccountEntitySet(Shape):

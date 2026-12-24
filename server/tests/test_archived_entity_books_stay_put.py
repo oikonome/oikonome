@@ -179,6 +179,79 @@ class ArchivedEntityHttpDoors(unittest.TestCase):
                              json={"entity_id": None})
         self.assertEqual(r.status_code, 409, r.text)
 
+    def _account_entity(self, account_id):
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            row = conn.execute("SELECT entity_id FROM accounts WHERE id=%s",
+                               (account_id,)).fetchone()
+        finally:
+            conn.close()
+        return str(row["entity_id"]) if row["entity_id"] else None
+
+    def test_another_businesss_account_moves_only_when_the_caller_says_so(self):
+        """Assigning an account takes all its transactions along, so an
+        account another business holds is not taken by a caller that never
+        said it knew: a setup screen that lists it unmarked, or a page
+        loaded before somebody else assigned it."""
+        name = f"Holder {uuid.uuid4().hex[:6]} LLC"
+        holder, taker = self._entity(name), self._entity(
+            f"Taker {uuid.uuid4().hex[:6]} LLC")
+        door = "/api/accounts/chk/entity"
+        self.assertEqual(self.client.post(
+            door, json={"entity_id": holder}).status_code, 200)
+        try:
+            for body in ({"entity_id": taker},
+                         {"entity_id": taker, "move": False},
+                         {"entity_id": taker, "move": "yes"}):
+                r = self.client.post(door, json=body)
+                self.assertEqual(r.status_code, 409, r.text)
+                self.assertIn(name, r.json()["detail"])
+                self.assertEqual(self._account_entity("chk"), holder)
+            # assigning it to the business that has it is still a no-op
+            self.assertEqual(self.client.post(
+                door, json={"entity_id": holder}).status_code, 200)
+            r = self.client.post(door, json={"entity_id": taker,
+                                             "move": True})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(self._account_entity("chk"), taker)
+        finally:
+            r = self.client.post(door, json={"entity_id": None})
+            self.assertEqual(r.status_code, 200, r.text)
+
+    def test_a_tin_saved_alone_leaves_the_contractor_mark_as_it_is(self):
+        """A page still showing the TIN box for a payee somebody else has
+        since unmarked must not mark them again by saving the TIN."""
+        eid = self._entity(f"Payees {uuid.uuid4().hex[:6]} LLC")
+        door = f"/api/business/entities/{eid}/vendors"
+
+        def stored(merchant):
+            conn = tenancy.tenant_connect(self.tid)
+            try:
+                r = conn.execute(
+                    "SELECT reportable, tin_last4 FROM vendor_1099 "
+                    "WHERE entity_id = %s AND merchant = %s",
+                    (eid, merchant)).fetchone()
+            finally:
+                conn.close()
+            return r["reportable"], r["tin_last4"]
+
+        def save(**body):
+            r = self.client.post(door, json=body)
+            self.assertEqual(r.status_code, 200, r.text)
+
+        save(merchant="Quill Studio", reportable=False)
+        save(merchant="Quill Studio", tin_last4="4321")
+        self.assertEqual(stored("Quill Studio"), (False, "4321"))
+        save(merchant="Quill Studio", reportable=True)
+        self.assertEqual(stored("Quill Studio"), (True, "4321"))
+        # a payee with no mark yet, and a body that says neither, are
+        # marked as they always were
+        save(merchant="Fern Print", tin_last4="8765")
+        self.assertEqual(stored("Fern Print"), (True, "8765"))
+        save(merchant="Quill Studio", reportable=False)
+        save(merchant="Quill Studio")
+        self.assertEqual(stored("Quill Studio"), (True, "4321"))
+
     def test_malformed_numbers_and_text_are_400_not_500(self):
         eid = self._entity(f"Inputs {uuid.uuid4().hex[:6]} LLC")
         base = f"/api/business/entities/{eid}"

@@ -207,6 +207,40 @@ class DeadSyncRunTests(unittest.TestCase):
         self.assertIsNone(conn.execute(
             "SELECT 1 FROM job_progress WHERE id='sync-nudge'").fetchone())
 
+    def test_a_second_holder_gone_by_the_last_ask_does_not_strand_it(self):
+        """Another holder can take the lock between the door taking its ask
+        back and its claim, and let go before the ask is written again. That
+        holder has already looked for one, so the door queues the sync."""
+        from oikonome.jobs import worker
+        first = psycopg.connect(tenancy.APP_DSN, autocommit=True)
+        second = psycopg.connect(tenancy.APP_DSN, autocommit=True)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        key = (f"oikonome:sync:{self.tid}",)
+        first.execute("SELECT pg_advisory_lock(hashtext(%s))", key)
+        self._row("running", "4 minutes")
+        nudge, take_back = worker._nudge_sync, worker._claim_sync_nudge
+        asks = []
+
+        def nudged(conn):
+            asks.append(1)
+            (first if len(asks) == 1 else second).execute(
+                "SELECT pg_advisory_unlock_all()")
+            nudge(conn)
+
+        def taken_back(conn):
+            got = take_back(conn)
+            if len(asks) == 1:
+                second.execute("SELECT pg_advisory_lock(hashtext(%s))", key)
+            return got
+        with mock.patch.object(worker, "_nudge_sync", nudged), \
+                mock.patch.object(worker, "_claim_sync_nudge", taken_back), \
+                mock.patch.object(worker, "_enqueue_tenant_sync") as enqueue:
+            start = self.client.post("/api/jobs/sync/start").json()
+        self.assertFalse(start["started"], start)
+        self.assertEqual(len(asks), 2)
+        enqueue.assert_called_once_with(self.tid)
+
     def test_a_holder_that_answers_the_ask_is_not_doubled_by_the_door(self):
         """A holder that lets go after the ask lands answers it by queueing
         the sync itself; the door must then start nothing of its own."""

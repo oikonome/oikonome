@@ -108,11 +108,16 @@ def lookup(conn, token: str) -> dict | None:
                  -- tokens today; this keeps that true if one forgets.
                  AND u.tenant_id = d.tenant_id""", (_h(token),)).fetchone()
     if row is not None:
+        # The stamp is bookkeeping, and the request it rides on may be a
+        # photo the phone deletes on any error: a row another change holds
+        # is skipped, never waited for. The next request stamps it.
         conn.execute(
             """UPDATE device_tokens SET last_seen = now(),
                    expires_at = now() + %s
-               WHERE token_hash = %s AND (last_seen IS NULL
-                     OR last_seen < now() - interval '60 seconds')""",
+               WHERE id = (SELECT id FROM device_tokens
+                            WHERE token_hash = %s AND (last_seen IS NULL
+                              OR last_seen < now() - interval '60 seconds')
+                              FOR NO KEY UPDATE SKIP LOCKED)""",
             (IDLE_TTL, _h(token)))
     return row
 

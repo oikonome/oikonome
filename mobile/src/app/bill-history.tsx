@@ -5,7 +5,7 @@
 // payee-scoped proposals, lifetime totals, the ledger over the site-wide
 // timeframe chips (All by default), monthly totals.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams, useNavigation, useRouter } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput,
          View } from "react-native";
@@ -14,20 +14,22 @@ import { EmptyState, FailedLine, StaleLine } from "../components/loaded";
 import Sheet from "../components/sheet";
 import TxnRow from "../components/txn-row";
 import { Card, H, KV, Pill, Note } from "../components/ui";
-import { ApiError, errText, setBillPrefill, setHandedOffTxn, type Bill, type BillsData, type BillsHistoryData,
+import { ApiError, billHintShown, errText, setBillPrefill, setHandedOffTxn, type Bill, type BillsData, type BillsHistoryData,
          PICKER_ROWS, type Proposal } from "../lib/api";
 import { patchDismissedHint, patchList, patchQueries, patchQuery,
          removeFromList } from "../lib/cache";
-import { cadenceFields, cadencePick, onSeveralDays, severalDaysWords,
+import { cadenceFields, cadencePick, fitDaysFor, onSeveralDays, severalDaysWords,
          withSeveralDays } from "../lib/monthdays";
 import { useSession } from "../lib/session";
 import { useDemo, useViewer } from "../lib/viewer";
 import { C, mmddyy, money } from "../lib/theme";
 import MerchantAvatar from "../components/merchant-avatar";
-import { ADD_CADENCES, CATEGORY_MAX, CUSTOM_UNITS, cadenceChoices, cadenceWords, catLabel,
-         dominantCategory,
+import { ADD_CADENCES, CATEGORY_MAX, CUSTOM_UNITS, cadenceChoices, cadenceWords, cardPaymentsNote,
+         catLabel,
+         dominantCategory, billHistoryTitle, categoryPickerGroups, OWN_CATEGORIES,
+         foodFirstCategories,
          customCadence, customMax, filterCategories, missedBillPill,
-         proposalSuperseded, rangeCaption, TREND_RANGES, type TrendRange, EMPTY_LINES }
+         proposalSuperseded, rangeCaption, routeText, TREND_RANGES, type TrendRange, EMPTY_LINES }
   from "../lib/pure";
 import { RangePicker } from "../components/segmented-control";
 import { fieldA11y } from "../components/field";
@@ -50,8 +52,15 @@ const healthPill = (h: string) =>
 
 
 export default function BillHistory() {
-  const { payee, window: linked } =
-    useLocalSearchParams<{ payee: string; window?: string }>();
+  const sp = useLocalSearchParams<{ payee: string; window?: string }>();
+  const payee = routeText(sp.payee);
+  const linked = routeText(sp.window);
+  // the header names whose history this is, the web page's heading;
+  // without a payee it keeps the page's own name
+  const navigation = useNavigation();
+  useEffect(() => {
+    navigation.setOptions({ title: billHistoryTitle(payee) });
+  }, [navigation, payee]);
   const { client } = useSession();
   const router = useRouter();
   const viewer = useViewer();
@@ -102,8 +111,12 @@ export default function BillHistory() {
     qc.invalidateQueries({ queryKey: ["lens"] });
   };
   const hint = useMutation({
+    // the 💡 hint this hides is the Bills list's fit, held here as
+    // health.fit: a dismissal sends it as read, so the one kept is the
+    // one on screen at the press
     mutationFn: (action: "dismiss" | "restore") =>
-      client!.billsHint(String(payee), action),
+      client!.billsHint(String(payee), action, "fit", action === "dismiss"
+        ? billHintShown((q.data ?? lastGood)?.health, "fit") : undefined),
     onSuccess: (r) => {
       // Dismiss ↔ Restore swap the moment the reply lands, here, on the
       // Bills row, and (via the settings patch) Budget's tweak count —
@@ -618,7 +631,8 @@ function AddAsBill({ payee, fit, inflow, onDone }: {
     ? customCadence(customUnit, customN) : cadence;
   const add = useMutation({
     mutationFn: () => client!.billsSave({
-      payee, amount, ...cadenceFields(effCadence, null, fitDays, nextDue),
+      payee, amount, ...cadenceFields(effCadence, null,
+        fitDaysFor(fitDays, fit?.next_due, nextDue), nextDue),
       next_due: nextDue || undefined,
       income: inflow }),
     onSuccess: onDone,
@@ -729,7 +743,8 @@ function MerchantCategory({ payee, current, onDone }: {
   const [cat, setCat] = useState("");
   const [confirm, setConfirm] = useState<{
     merchant: string; count: number; variants?: string[];
-    flow_rows?: number; skipped_override?: number } | null>(null);
+    flow_rows?: number; skipped_override?: number;
+    card_payments?: number } | null>(null);
   const [undo, setUndo] = useState<{ count: number; merchant: string;
                                      undo: unknown } | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -757,9 +772,16 @@ function MerchantCategory({ payee, current, onDone }: {
       ...(cats.data?.categories ?? []),
     ])].filter((c) => !flow.has(c)), filter);
   }, [cats.data, flow, filter]);
+  // the household's own names under their own heading (the web's group):
+  // one that prints like a standard category is told apart from it, and
+  // every key stays pickable
+  const catGroups = useMemo(() => categoryPickerGroups(
+    catList, cats.data?.plaid_spend ?? []), [catList, cats.data]);
   // a typed name that is no listed option (and no flow name, which the
   // server refuses for a merchant rule) is offered as a new category
   const typed = filter.trim();
+  const foodFirst = useMemo(() => foodFirstCategories(
+    filter, cats.data?.categories ?? []), [filter, cats.data]);
   const creatable = typed.length > 1
     && !flow.has(typed.replace(/\s+/g, "_").toUpperCase())
     && !catList.some((c) => catLabel(c).toLowerCase() === typed.toLowerCase());
@@ -841,6 +863,9 @@ function MerchantCategory({ payee, current, onDone }: {
               spending.
             </Text>
           )}
+          {!!confirm.card_payments && (
+            <Text style={s.mut}>{cardPaymentsNote(confirm.card_payments)}</Text>
+          )}
           {!!confirm.skipped_override && (
             <Text style={s.mut}>
               {confirm.skipped_override} row
@@ -900,6 +925,15 @@ function MerchantCategory({ payee, current, onDone }: {
                        value={filter} onChangeText={setFilter} />
             <ScrollView style={{ maxHeight: 420 }}>
               {cats.isPending && <Text style={s.mut}>Loading…</Text>}
+              {/* typed text that means food lists Food and Drink first,
+                  above Create (foodFirstCategories) */}
+              {foodFirst.map((c) => (
+                <Pressable accessibilityRole="button" key={`first ${c}`}
+                           style={s.catRow} onPress={() => preview(c)}>
+                  <Text style={{ color: C.text, fontSize: 15 }}>
+                    {catLabel(c)}</Text>
+                </Pressable>
+              ))}
               {creatable && (
                 <Pressable accessibilityRole="button"
                            style={s.catRow} onPress={() => preview(typed)}>
@@ -908,7 +942,16 @@ function MerchantCategory({ payee, current, onDone }: {
                   </Text>
                 </Pressable>
               )}
-              {catList.map((c) => (
+              {[...catGroups.standard.filter((c) => !foodFirst.includes(c)),
+                ...(catGroups.own.some((c) => !foodFirst.includes(c))
+                  ? [null] : []),
+                ...catGroups.own.filter((c) => !foodFirst.includes(c)),
+              ].map((c) => c === null ? (
+                <Text key=" own" accessibilityRole="header"
+                      style={[s.catRow, { color: C.mut, fontSize: 12,
+                                          fontWeight: "700" }]}>
+                  {OWN_CATEGORIES}</Text>
+              ) : (
                 <Pressable accessibilityRole="button" key={c} style={s.catRow}
                            onPress={() => preview(c)}>
                   <Text style={{ color: catLabel(c) === catLabel(current)

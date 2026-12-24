@@ -320,18 +320,52 @@ def claimed_accounts(conn, door: str, text: str) -> set[str]:
         (door, len(head), head, mine)).fetchall()}
 
 
+def unread_claims(conn, door: str) -> list[str]:
+    """The live accounts, by name, that at this door answer to more numbers
+    recorded under another secret than under this household's own: after a
+    restore, or once the secret is gone, nothing here can say which numbers
+    those were. Each one answered again since is counted off. Reads only."""
+    secret = _secret(conn, create=False)
+    head = f"d:{key_mark(secret)}:" if secret is not None else ""
+    rows = conn.execute(
+        """SELECT s.account_id FROM account_sources s
+             JOIN accounts a ON a.id = s.account_id
+            WHERE s.door = %(door)s AND left(s.source_hmac, 2) = 'd:'
+              AND a.user_removed_at IS NULL
+            GROUP BY s.account_id, a.name
+           HAVING count(*) > 2 * count(*) FILTER (
+                  WHERE %(head)s <> ''
+                    AND left(s.source_hmac, %(n)s) = %(head)s)
+            ORDER BY a.name, s.account_id""",
+        {"door": door, "head": head, "n": len(head)}).fetchall()
+    return [r["account_id"] for r in rows]
+
+
 def claimed_by_another(conn, door: str, text: str, account_id: str) -> bool:
     """Whether `account_id` is one of claimed_accounts."""
     return account_id in claimed_accounts(conn, door, text)
 
 
 def remember(conn, door: str, text: str, account_id: str, *,
-             replace: bool = True) -> None:
+             replace: bool = True, corrects: bool = False) -> None:
     """Record that `text` at `door` fills `account_id`, and which card it
     spells. A later answer replaces an earlier one (a picker choice; a new
     account made because the one the row named is hidden or gone) unless
-    `replace` is false."""
+    `replace` is false. With `corrects`, the account the earlier answer
+    named no longer answers to the number either (another source spelling it
+    that does fill that account claims it again when its next file lands)."""
     secret = _secret(conn, create=True)
+    card = card_key(secret, door, text)
+    if corrects and card is not None:
+        conn.execute(
+            """DELETE FROM account_sources d USING account_sources s
+                WHERE d.door = %(door)s AND d.source_hmac = %(card)s
+                  AND s.door = %(door)s AND s.source_hmac = %(source)s
+                  AND s.tenant_id = d.tenant_id
+                  AND d.account_id = s.account_id
+                  AND s.account_id <> %(account)s""",
+            {"door": door, "card": card, "account": account_id,
+             "source": keyed(secret, door, text)})
     conn.execute(
         """INSERT INTO account_sources (door, source_hmac, account_id)
            VALUES (%s, %s, %s)
@@ -341,7 +375,6 @@ def remember(conn, door: str, text: str, account_id: str, *,
                          THEN EXCLUDED.account_id
                          ELSE account_sources.account_id END""",
         (door, keyed(secret, door, text), account_id, replace))
-    card = card_key(secret, door, text)
     if card is not None:
         conn.execute(
             "INSERT INTO account_sources (door, source_hmac, account_id)"

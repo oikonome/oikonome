@@ -6,12 +6,16 @@
 // `plan_rows` by Today and both lenses); nothing here builds one.
 import { Link } from "react-router";
 import { RowAddsUp } from "./BillsTable";
+import { planRowTitle } from "../moneymath";
 import { money, type PlanTotal, type RowStatus, type ServerPlanRow }
   from "../api/client";
 
 export interface PlanRow {
   label: string; actual: number; expected: number; budget: number;
   pending?: number; caption?: string; judged: boolean;
+  // what a person reads for the row, and its stable key (the server's
+  // `title` and `key`); absent from an older server
+  title?: string; rowKey?: string;
   // where the row's transactions are — the label opens them
   to?: string;
   // header override for the actual side — "—" when nothing is measurable
@@ -31,6 +35,7 @@ export interface PlanRow {
 export function sentPlanRows(rows: readonly ServerPlanRow[]): PlanRow[] {
   return rows.map((r) => ({
     label: r.label, judged: r.judged, actual: r.actual,
+    title: r.title ?? undefined, rowKey: r.key ?? undefined,
     expected: r.expected, budget: r.budget,
     pending: r.pending || undefined, to: r.to ?? undefined,
     actualLabel: r.actual_label ?? undefined,
@@ -70,7 +75,7 @@ function PlanBar({ row, indent = 0 }: { row: PlanRow; indent?: number }) {
     return (
       <div style={{ margin: ".6rem 0", fontSize: 13,
                     ...(indent ? { marginLeft: `${1.5 * indent}rem` } : {}) }}>
-        <span>{row.label}</span>
+        <span>{planRowTitle(row)}</span>
         {row.caption && <div className="sub" style={{ fontSize: 11 }}>
           {row.caption}</div>}
       </div>);
@@ -79,7 +84,7 @@ function PlanBar({ row, indent = 0 }: { row: PlanRow; indent?: number }) {
                   ...(indent ? { marginLeft: `${1.5 * indent}rem` } : {}) }}>
       <div style={{ display: "flex", justifyContent: "space-between",
                     fontSize: 13 }}>
-        <span>{row.label}</span>
+        <span>{planRowTitle(row)}</span>
         <span className="sub" style={{ textAlign: "right" }}>
           {row.actualLabel ?? money(row.actual)} / {unbudgeted ? "—" : money(row.budget)}
           {/* the Bills and Envelopes rows' words, as the map prints them

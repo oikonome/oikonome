@@ -199,8 +199,8 @@ def _host_health() -> dict:
 
 def _redis_mem() -> dict:
     import redis as _r
-    r = _r.from_url(os.environ.get("REDIS_URL",
-                                   "redis://localhost:6379/0"),
+    from ..envurls import redis_url
+    r = _r.from_url(redis_url(),
                     socket_connect_timeout=2, socket_timeout=2)
     return {"redis_mem_mb": round(r.info("memory")["used_memory"] / 1e6, 2)}
 

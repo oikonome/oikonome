@@ -65,6 +65,23 @@ class _ArchiveBase(unittest.TestCase):
 
 class ArchivePreservesRecordsTests(_ArchiveBase):
 
+    def test_archiving_twice_keeps_the_first_closing_date(self):
+        """A page loaded before the business was closed still offers
+        Archive; using it must not move the date the business closed."""
+        eid = self.ent["id"]
+        entities.archive_entity(self.conn, eid)
+        self.conn.execute(
+            "UPDATE business_entity SET archived_at = archived_at "
+            "- interval '40 days' WHERE id = %s", (eid,))
+        first = entities.get_entity(self.conn, eid)["archived_at"]
+        self.assertEqual(
+            entities.archive_entity(self.conn, eid)["archived_at"], first)
+        # closed again after a restore is a new closing date
+        self.assertIsNone(
+            entities.restore_entity(self.conn, eid)["archived_at"])
+        self.assertNotEqual(
+            entities.archive_entity(self.conn, eid)["archived_at"], first)
+
     def test_archive_hides_from_active_use_but_keeps_every_row(self):
         before = self._counts()
         self.assertTrue(all(before.values()), before)

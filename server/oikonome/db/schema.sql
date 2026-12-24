@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS users (
 ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'owner';
 -- a person's own switch for the household's push notices (migration 198)
 ALTER TABLE users ADD COLUMN IF NOT EXISTS push_muted BOOLEAN NOT NULL DEFAULT FALSE;
+-- confirmed while the gate add-on was not loaded; the nightly job asks it
+-- once it is (migration 256)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS verify_hook_owed_at TIMESTAMPTZ;
 
 -- passkeys (WebAuthn) — control-plane like users/sessions
 CREATE TABLE IF NOT EXISTS passkeys (
@@ -506,6 +509,8 @@ CREATE TABLE IF NOT EXISTS receipts (
         CHECK (slip_source IS NULL OR slip_source IN ('image', 'person')),
     slip_decided_at   TIMESTAMPTZ,
     not_same_slip     UUID[] NOT NULL DEFAULT '{}',
+    -- migration 259: the phone's id for the photo, the same on every try
+    send_id           UUID,
     PRIMARY KEY (tenant_id, id),
     -- migration 071: the FK migration 067 gave every other transaction-child
     -- table. Without it a purge/resync (collector ids are content hashes, so
@@ -827,6 +832,10 @@ CREATE TABLE IF NOT EXISTS equity_movement (
     -- nothing until it is paired with an owner transfer
     -- (transactions_stop_their_records, equity.counted_movements)
     stopped_at TIMESTAMPTZ,
+    -- (migration 251) when the transfer this hand record was taken to be
+    -- was deleted; while set it pairs only with an open transfer, never
+    -- as a repeat of a recorded one (books.cover_owner_transfers)
+    cover_lost_at TIMESTAMPTZ,
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, entity_id) REFERENCES business_entity(tenant_id, id) ON DELETE CASCADE,
     CONSTRAINT equity_movement_stopped_is_unlinked
@@ -844,11 +853,14 @@ ALTER TABLE equity_movement
 -- default: the catalog only. The CHECK on a table that already exists is
 -- the migration's to add.
 ALTER TABLE equity_movement ADD COLUMN IF NOT EXISTS stopped_at TIMESTAMPTZ;
+-- And the column the trigger below clears (migration 251).
+ALTER TABLE equity_movement ADD COLUMN IF NOT EXISTS cover_lost_at TIMESTAMPTZ;
 
 -- (migration 247) the answer follows its link: when a linked movement's
 -- transaction goes (the foreign key's SET NULL included), it is asked
 -- about again. (migration 248) And a record linked again is no longer
--- stopped: the row it is linked to says whether it counts.
+-- stopped: the row it is linked to says whether it counts. (migration
+-- 251) Nor waiting for a deleted transfer: it is linked to one.
 CREATE OR REPLACE FUNCTION equity_movement_answer_follows_link()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -857,6 +869,7 @@ BEGIN
     END IF;
     IF NEW.txn_id IS NOT NULL THEN
         NEW.stopped_at := NULL;
+        NEW.cover_lost_at := NULL;
     END IF;
     RETURN NEW;
 END $$;
@@ -895,6 +908,10 @@ CREATE TABLE IF NOT EXISTS business_txn_class (
     sched_c_line TEXT,
     note         TEXT,
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- a loan payment's interest, NULL when not said (migration 253)
+    interest_amount NUMERIC(14,2)
+        CONSTRAINT business_txn_class_interest_not_negative
+        CHECK (interest_amount >= 0),
     PRIMARY KEY (tenant_id, txn_id)
 );
 
@@ -1677,6 +1694,31 @@ CREATE INDEX IF NOT EXISTS card_users_by_member
 GRANT SELECT, INSERT, UPDATE, DELETE ON card_users
     TO oikonome_app, oikonome_admin;
 
+-- a person's answer about which payee a charge belongs to (migration 252,
+-- specs/payee-answers.md): one row per charge, holding while the row still
+-- carries the bank line and the feed name it was answered under
+CREATE TABLE IF NOT EXISTS payee_answers (
+    tenant_id   UUID NOT NULL DEFAULT NULLIF(current_setting('app.tenant_id', true), '')::uuid,
+    txn_id      TEXT NOT NULL,
+    verdict     TEXT NOT NULL
+        CONSTRAINT payee_answers_verdict_is_known
+            CHECK (verdict IN ('other', 'bank')),
+    payee_key   TEXT NOT NULL
+        CONSTRAINT payee_answers_key_is_bounded
+            CHECK (char_length(payee_key) BETWEEN 1 AND 600),
+    bank_line   TEXT,
+    feed_name   TEXT,
+    rule        TEXT NOT NULL
+        CONSTRAINT payee_answers_rule_is_known
+            CHECK (rule IN ('hold', 'repeat')),
+    answered_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, txn_id),
+    CONSTRAINT payee_answers_txn_fk FOREIGN KEY (tenant_id, txn_id)
+        REFERENCES transactions (tenant_id, id) ON DELETE CASCADE
+);
+GRANT SELECT, INSERT, UPDATE, DELETE ON payee_answers
+    TO oikonome_app, oikonome_admin;
+
 -- the household's secret that file-row ids hashed over a full account
 -- number are keyed with (migration 202): never exported, gone with the
 -- household
@@ -1738,7 +1780,7 @@ BEGIN
         'category_undo','txn_id_keys','account_sources','ledger_writes',
         'plaid_users','forecast_learned','forecast_nights',
         'household_members','member_roles','person_rules',
-        'card_users']
+        'card_users','payee_answers']
     LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);

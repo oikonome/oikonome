@@ -2,7 +2,7 @@
 
 Your instance can tell other programs what is happening with your money,
 and answer their questions — without giving any of them your password.
-Three doors, all in **Settings → Integrations** (owner only):
+Three doors, all in **Settings → Advanced** (owner only):
 
 | Door | What it is | Who uses it |
 |---|---|---|
@@ -22,7 +22,7 @@ URL a household supplies — see [deployment-modes.md](deployment-modes.md).
 
 ## Integration tokens
 
-Settings → Integrations → **Integration tokens** → name what will use it
+Settings → Advanced → **Integration tokens** → name what will use it
 ("grafana", "home-assistant") → **Create token**. The token is shown once.
 Send it as a bearer:
 
@@ -40,7 +40,7 @@ may read them too (they disclose nothing the pages do not).
 
 | Path | Returns |
 |---|---|
-| `/api/integrations/summary` | The picture: `verdict`, `today.left` (dollars left to spend today), `today.allowance`, `today.spent`, `month` (budget, spent, expected, variance, days left, headroom), `cash` (checking, card debt, bills due in 14 days), `net_worth`, `accounts[]` with balances (`counted: false` marks the second copy of a linked account), `bills_due[]` (next 7 days; `bills_due_ok: false` means the bill forecast failed and the list is not to be trusted), `alerts[]`, `connections[]` with `last_sync_age_seconds`, `transactions` counts |
+| `/api/integrations/summary` | The picture: `verdict` (the stored value) and `verdict_label` (the words a page prints for it, such as "Over plan so far"), `today.left` (dollars left to spend today), `today.allowance`, `today.spent`, `month` (budget, spent, expected, variance, days left, headroom), `cash` (checking, card debt, bills due in 14 days), `net_worth`, `accounts[]` with balances (`counted: false` marks the second copy of a linked account), `bills_due[]` (next 7 days; `bills_due_ok: false` means the bill forecast failed and the list is not to be trusted), `alerts[]`, `connections[]` with `last_sync_age_seconds`, `transactions` counts |
 | `/api/integrations/accounts` | Every account: id, name, institution, type, balance, available, transaction count, `counted` (false for the second copy of a linked account — the money math reads the other one, so skip it when summing balances) |
 | `/api/integrations/transactions?q=&since=&until=&account=&category=&limit=&page=` | The universal ledger search, newest first, paged (`limit` ≤ 200). Amounts are positive for money out |
 | `/api/integrations/spending?months=3` | Spend by month and by category over the last N months — the Spending page's figures: a linked account counted once, a hidden one not at all, a split charge in each of its categories at its share. Each category key (`?` for none) can be passed to `transactions?category=` to list the rows behind it |
@@ -90,11 +90,11 @@ target page says why it is down.
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `oikonome_verdict` | `verdict` | 1 on the row that applies: `ON BUDGET`, `OVER BUDGET`, `UNDER BUDGET` |
+| `oikonome_verdict` | `verdict` | 1 on the row that applies: `ON BUDGET`, `OVER BUDGET`, `UNDER BUDGET` — stored values, unchanged; the words a page prints for them are `verdict_label` in the summary |
 | `oikonome_left_today_dollars` | | variable money left to spend today |
 | `oikonome_today_allowance_dollars`, `oikonome_spent_today_dollars` | | today's allowance and what has posted against it |
 | `oikonome_bucket_left_today_dollars` | `bucket` | the same, per budget bucket |
-| `oikonome_month_budget_dollars`, `_month_spent_`, `_month_expected_`, `_month_variance_` | | the month verdict's numbers; variance positive = over pace |
+| `oikonome_month_budget_dollars`, `_month_spent_`, `_month_expected_`, `_month_variance_` | | the month verdict's numbers; variance positive = over plan so far |
 | `oikonome_month_fixed_spent_dollars`, `oikonome_month_days_left` | | bills paid so far; days left including today |
 | `oikonome_headroom_dollars` | | checking − card debt − bills due (when checking is known) |
 | `oikonome_checking_dollars`, `oikonome_card_debt_dollars` | | the cash runway inputs |
@@ -125,7 +125,7 @@ config is in [`integrations/prometheus/`](../integrations/prometheus/).
 
 ## Webhooks
 
-Settings → Integrations → **Webhooks** → **Add a webhook**: a name, the
+Settings → Advanced → **Webhooks** → **Add a webhook**: a name, the
 URL, and the events you want. Creating one is a step-up action (your
 password, or your second factor) because it points your ledger at a
 server. Changing a webhook's URL, or switching it back on after a pause

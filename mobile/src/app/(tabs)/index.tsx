@@ -1,51 +1,50 @@
-// Today — the verdict, what's left to spend today, and the recent pane.
-// Read-only mirror of the web Today page's core; every number is
-// server-composed.
+// Today — what is left to spend today, first; one sentence on how the
+// month is going; the one next thing to do; the rest a tap away
+// (specs/today-layout.md). Read-only mirror of the web Today page; every
+// number and sentence is server-composed.
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter, useScrollToTop } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert as RNAlert, Pressable, ScrollView, StyleSheet, Text, View,
-         useWindowDimensions } from "react-native";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { Alert as RNAlert, Pressable, ScrollView, StyleSheet, Text,
+         View } from "react-native";
 import PullRefresh from "../../components/pull-refresh";
 
-import MoneyMap, { ledgerRoute, sentPlanRows, sentPlanTotal }
-  from "../../components/money-map";
-import SegmentedControl from "../../components/segmented-control";
-import Sparkline from "../../components/sparkline";
-import ForecastRecord from "../../components/forecast-record";
-import { disclosure } from "../../lib/a11y";
+import { ledgerRoute } from "../../components/money-map";
 import { FailedLine, StaleLine } from "../../components/loaded";
-import TxnRow from "../../components/txn-row";
-import { Meter } from "../../components/ui";
-import { checklistOpen, checklistSteps } from "../../components/wizard-logic";
-import { PrimaryCheckingPick } from "../../components/wizard-primary-checking";
+import { cashAskOf, cashCardShown,
+         sevColor } from "../../components/today-cards";
+import { HelpLink, Meter } from "../../components/ui";
+import { checklistLeft, checklistOpen } from "../../components/wizard-logic";
 import { consumeLaunch, launchSettled } from "../../lib/launch";
-import { errText, setHandedOffTxn, type Txn,
-         type TodayFull } from "../../lib/api";
-import { patchQuery, useQueuedSettingsSave } from "../../lib/cache";
+import { errText, type TodayFull } from "../../lib/api";
+import { patchQueries, patchQuery, useQueuedSettingsSave } from "../../lib/cache";
 import { shiftYmd, ymd } from "../../lib/dates";
-import { autopayMarks, dueMarks, noCheckingLinked,
-         nearDay, pendingRecoveryLine, resolveFace } from "../../lib/pure";
+import { noCheckingLinked, pendingRecoveryLine, resolveFace,
+         LEFT_TODAY_COVERS, noPlanYet, PLAN_NOT_SET_UP, PLANNER_SCREEN,
+         SET_BUDGET_LINE, STARTING_BUDGET_ACCEPT, STARTING_BUDGET_REVIEW,
+         startingBudgetLine,
+         nextThingMore, todayBlocks, todayDetailRows, todayNextThing,
+         tightMonthLine, todayScreenHref, type TodayBlock, verdictShown }
+  from "../../lib/pure";
 import { useRefetchWhenShown } from "../../lib/focus";
 
 const TODAY_KEY = ["today"];
 import { useSession } from "../../lib/session";
 import { hasLeftWizard } from "../../lib/storage";
-import { heroLabel, VERDICT } from "../../lib/verdict";
+import { heroLabel } from "../../lib/verdict";
 import { useDemo, useOwner, useViewer } from "../../lib/viewer";
 import { C, mmddyy, money } from "../../lib/theme";
 
 // where a demo instance keeps the hero face, since it cannot keep it on
 // the account (mirrors the web's oiko-today-face)
 const FACE_KEY = "oikonome.todayFace";
-// the most serious alert leads the needs-you line (the web's sevRank)
-const SEV_RANK: Record<string, number> = { bad: 3, warn: 2, info: 1, good: 0 };
-const sevRank = (sev: string) => SEV_RANK[sev] ?? 2;
+// the sentence wears the verdict's colour (todayview.headline's tone)
+const TONE = { over: C.bad, under: C.good, on: C.good } as const;
 
 
 export default function Today() {
-  const { client, serverUrl } = useSession();
+  const { client } = useSession();
   // the household's default tab, applied ONCE per app launch: Today is
   // the navigator's home, so the first mount of this screen is the moment
   // the app "opens" — a later tap on the Today tab really means Today
@@ -73,7 +72,6 @@ export default function Today() {
   const viewer = useViewer();
   const owner = useOwner();
   const demo = useDemo();
-  const { width } = useWindowDimensions();
   const qc = useQueryClient();
   // two face taps a moment apart commit in the order they were made
   const saveQueued = useQueuedSettingsSave(qc, client);
@@ -131,14 +129,6 @@ export default function Today() {
   // re-tapping the active tab scrolls back to the top
   const topRef = useRef<ScrollView>(null);
   useScrollToTop(topRef);
-  const [allEvents, setAllEvents] = useState(false);
-  // the forecast's explanatory sentences, folded away until asked for
-  const [aboutOpen, setAboutOpen] = useState(false);
-  // the card scenario the cash chart and timeline show (the web's
-  // selector); "usual" is the server's headline and the default
-  const [scenKey, setScenKey] = useState<string>("usual");
-  // the nearly-done setup list is folded until asked for
-  const [setupAll, setSetupAll] = useState(false);
   // hero face override while the settings write lands — the server's
   // today_view is the durable value the web follows too; the daily
   // email's face is its own setting (email_schedule.daily.summary)
@@ -208,10 +198,13 @@ export default function Today() {
     if (next >= today) setViewDate(null);
     else if (!d.min_date || next >= d.min_date) setViewDate(next);
   };
-  // setup incomplete → the checklist card. OWNER only — the wizard
+  // setup incomplete → the setup row. OWNER only — the wizard
   // connects banks and configures the household, so a member's button
   // would lead to a page that turns them away (web: useSetupPending)
   const setupOpen = owner && ob.data && checklistOpen(ob.data);
+  // no budget saved yet (and the setup state has answered so): the hero
+  // and the Monthly budget bars have no plan to report on
+  const noPlan = noPlanYet(ob.data, !!d?.one_number);
 
   // A new account lands IN the guided setup, not on an empty dashboard —
   // the web's rule (App.tsx: wantsWizard). Signup and login both end up
@@ -270,59 +263,604 @@ export default function Today() {
   // quotes, the date it runs to) — the web's and the email's
   const note = noChecking ? null : (d?.cash_notice ?? null);
 
-  // ---- cash timeline: paid ✓ rows arrive in forecast_rows with no
-  // balance; future events show through the low point by default ----
-  // the three card scenarios as sent (your usual, pay all cards now, pay
-  // on the due date), each with its walk, low point in words, chart lines
-  // and rows; null from an older server
+  // ---- the one next thing (pure.todayNextThing): any alert, then the
+  // cash ask, then setup — one row under the number, never a card over it
+  const cashAsk = d ? cashAskOf(d) : null;
+  const next = d ? todayNextThing({
+    isToday: d.is_today, alerts: d.alerts ?? [], cashAsk,
+    setup: setupOpen ? { wizardDone: !!ob.data!.wizard_done,
+                         left: checklistLeft(ob.data) ?? 0 } : null,
+  }) : null;
+  // a budget the app guessed says so under the sentence (the server's
+  // budget_origin and words); "Looks right" keeps it as the household's
+  const starting = startingBudgetLine(d, { viewer, demo });
+  const acceptStarting = () => {
+    if (!client) return;
+    client.budgetStartingAccept()
+      // the line with the two links goes at once; the words the server
+      // derives from the budget's origin (the sentence and its colour,
+      // the Month lens, the Budget screen) are fetched again — the
+      // widget follows the refetched day (refreshWidgetIfPlaced) — or
+      // they keep saying "Starting budget" until the next refetch
+      .then((r) => {
+        patchQueries<TodayFull>(qc, ["today"], (old) => ({
+          ...old, budget_origin: r.budget_origin, starting_budget: null }));
+        qc.invalidateQueries({ queryKey: ["today"] });
+        qc.invalidateQueries({ queryKey: ["lens"] });
+        qc.invalidateQueries({ queryKey: ["onboarding"] });
+      })
+      .catch((e) => RNAlert.alert("Couldn't save that", errText(e)));
+  };
+  // the past day on view rides along to the screens Detail opens
+  const dayOnView = d && !d.is_today ? String(d.date).slice(0, 10) : null;
+  // the usual card payments' low point, the figure the Cash timeline
+  // card shows first (older-server path: stands in for `scenarios`)
   const scens = fc && fc.scenarios !== undefined ? (fc.scenarios ?? []) : null;
-  const scen = scens?.find((x) => x.key === scenKey) ?? scens?.[0] ?? null;
-  const { paidRows, futureRows } = useMemo(() => {
-    const all = d?.forecast_rows ?? [];
-    const paid = new Set(all.filter(
-      (r) => r.bal_now === null && r.bal_stmt === null && r.date <= d!.date));
-    // the selected scenario's rows after today; an older server's
-    // forecast_rows otherwise (older-server path: stands in for `scenarios`)
-    const future = scen
-      ? scen.rows.map((r) => ({ date: r.date, amount: r.amount ?? 0,
-                                label: r.label, bal_now: r.balance,
-                                bal_stmt: r.balance, kind: r.kind,
-                                card: r.card ?? null }))
-      : all.filter((r) => !paid.has(r));
-    return { paidRows: [...paid], futureRows: future };
-  }, [d, scen]);
-  const openTxn = useCallback((x: Txn) => {
-    setHandedOffTxn(x);
-    router.push({ pathname: "/txn", params: { id: x.id } });
-  }, [router]);
-  // the month-end row always shows: the tile above quotes its balance
-  const lowDate = (scen ?? p0)?.min_date ?? null;
-  const preLow = lowDate
-    ? futureRows.filter((r) => r.kind === "month_end"
-                        || r.date <= lowDate) : futureRows;
-  const shownFuture = allEvents || preLow.length === 0
-    ? futureRows : preLow;
-  // the recent window's variable spending: the server's sum, the
-  // figure the email prints
-  const recentSum = d?.recent_variable_spending ?? 0;
-  // dates carry the year, like the web's mmdd() — a truncated 08/10
-  // reads wrong the moment a forecast or ETA crosses New Year
+  const low = scens
+    ? scens.find((x) => x.key === "usual") ?? scens[0] ?? null : p0;
+  const detailRows = d ? todayDetailRows({
+    isToday: d.is_today, noPlan, date: dayOnView,
+    // a viewer cannot add a goal, so is not invited to
+    mayEdit: !viewer,
+    goals: d.savings_goals ?? [],
+    budget: { remaining: heroRemaining,
+              // a one-number month is told in its own sentence
+              // (older-server path: stands in for `month_words`)
+              monthWords: one ? null
+                : d.month_words ?? (heroRemaining == null ? null
+                : (heroRemaining < 0
+                    ? `over the ${money(heroBudget, false)}`
+                    : `of ${money(heroBudget, false)} left`)
+                  + ` · ${d.days_left} day${d.days_left === 1 ? "" : "s"}`),
+              // with no income its "sentence" is an ask, not a figure
+              oneHeadline: one && one.state !== "no_income"
+                ? one.headline || null : null },
+    cash: { shown: cashCardShown(d),
+            balanceUnreliable: !!d.runway?.balance_unreliable, noChecking,
+            low: low ? { min: low.min, min_date: low.min_date } : null,
+            // the card's own recent window (today-cards.CashCard)
+            recentFrom: d.yesterday ?? shiftYmd(String(d.date).slice(0, 10), -1) },
+  }, (n) => money(n, false), mmddyy) : [];
   const mmdd = mmddyy;
-  // the footnote's two kinds of missed bill: never posted, and posted then
-  // withdrawn by the bank feed (the fourth slot; an older server omits it)
-  const lateBills = (d?.overdue_unpaid ?? []).filter((o) => !o[3]);
-  const goneBills = (d?.overdue_unpaid ?? []).filter((o) => !!o[3]);
-  // the web's converged rule: the two card scenarios collapse to one
-  // line only when min AND min_date agree (same trough on a different
-  // day is still two stories)
-  const lows = fc ? [
-    { label: "pay all cards now", short: "cards now", s: fc.pace_now },
-    { label: "autopay statement", short: "autopay", s: fc.pace_stmt },
-  ] : [];
-  const converged = lows.length > 0 &&
-    lows.every((l) => l.s.min === lows[0].s.min
-                      && l.s.min_date === lows[0].s.min_date);
-  const yesterday = d ? shiftYmd(d.date, -1) : "";
+  const blocks = d ? todayBlocks({
+    isToday: d.is_today, recovery: !!recovery,
+    face: adv ? "detail" : "summary", oneNumber: !!one, noPlan,
+    headline: !!d.headline, nextThing: !!next,
+    goalsRow: detailRows.some((r) => r.key === "goals"),
+    cashRow: detailRows.some((r) => r.key === "cash"),
+  }, { owner, viewer }) : [];
+  // the cash sentence when it is a statement; an ask is the next-thing row
+  const cashLine = !d || cashAsk ? null
+    : note?.state && note.text
+      ? { text: note.text, color: note.state === "critical" ? C.bad : C.warn }
+    : d.cash_band ? { text: d.cash_band.text, color: C.mut } : null;
+  const hasSupporting = !!d && ((!one && d.is_today)
+    || (d.bill_cards ?? []).length > 0 || !!d.variable_scale || !!cashLine
+    || (d.why_chips ?? []).length > 0);
+
+  const detailRow = (key: "goals" | "budget" | "cash") => {
+    const r = detailRows.find((x) => x.key === key);
+    if (!r) return null;
+    return (
+      <Pressable accessibilityRole="link" style={s.linkRow}
+                 onPress={() => router.push(r.to as never)}>
+        <Text style={{ color: C.text, fontSize: 14, fontWeight: "600" }}>
+          {r.title}</Text>
+        <Text numberOfLines={2}
+              style={{ color: C.mut, fontSize: 13, flex: 1 }}>
+          {r.detail ? `— ${r.detail}` : ""}</Text>
+        <Text style={{ color: C.accent, fontSize: 16 }}>›</Text>
+      </Pressable>
+    );
+  };
+
+  // the hero's own lines, drawn inside its card in the order
+  // todayBlocks gives them
+  const heroPart: Partial<Record<TodayBlock, () => ReactNode>> = d ? {
+    label: () => (
+      <View style={{ flexDirection: "row", alignItems: "center" }}>
+        {/* the server's label verbatim; a one-number month's figure says
+            what it is, so its label is empty and the row carries only
+            the day arrows (older-server path: stands in for `left_label`) */}
+        <Text style={[s.starLbl, { flex: 1, marginTop: 0 }]}>
+          {one ? "" : d.left_label ?? "Left to spend today"}</Text>
+        {/* day back-nav — any past day is a final report card;
+            dimmed at the ledger floor like the web's disabled ‹ */}
+        {(() => {
+          const atFloor = !!d.min_date && d.date <= d.min_date;
+          return (
+            <Text style={{ color: C.mut, fontSize: 20,
+                           paddingHorizontal: 8,
+                           opacity: atFloor ? 0.3 : 1 }}
+                  accessibilityRole="button" accessibilityLabel="Previous day"
+                  onPress={atFloor ? undefined : () => shiftDay(-1)}>
+              ‹
+            </Text>
+          );
+        })()}
+        {!d.is_today && (
+          <Text style={{ color: C.accent, fontSize: 20,
+                         paddingHorizontal: 8 }}
+                accessibilityRole="button" accessibilityLabel="Next day"
+                onPress={() => shiftDay(1)}>
+            ›
+          </Text>
+        )}
+      </View>
+    ),
+    number: () => one ? (
+      // ONE NUMBER: what a day may spend for the days left, in the
+      // server's words — the web's figure, the email's line
+      one.day_line ? (
+        <Text style={[s.tileBig, { fontSize: 22 }]}>{one.day_line}</Text>
+      ) : null
+    ) : d.simple ? (
+      // the one total, on both faces: what is still spendable today
+      // across every budget (d.simple, the web's and the email's)
+      <Text style={[s.tileBig, { fontSize: 40 }]}>
+        {money(d.simple.left_today, false)}
+      </Text>
+    ) : null,
+    sentence: () => (<>
+      {/* how the month is going, the server's one sentence
+          (todayview.headline): its colour is the verdict's, and it opens
+          Monthly budget for the day on view, where that month's plan and
+          money map are */}
+      <Text style={{ color: d.verdict_tone === "neutral" ? C.text
+                       : TONE[d.headline!.tone] ?? C.text, fontSize: 15,
+                     fontWeight: "600", lineHeight: 21 }}
+            accessibilityRole="link"
+            accessibilityLabel={one
+              ? `${d.verdict_label ?? heroLabel(d.verdict)}. ${d.headline!.text}`
+              : d.headline!.text}
+            onPress={() => router.push(
+              todayScreenHref("budget", dayOnView) as never)}>
+        {d.headline!.text}
+      </Text>
+      {/* directly under it: a budget nobody chose is called a guess,
+          with the two things to do about it (the web's line) */}
+      {starting && (
+        <View style={{ marginTop: 4 }}>
+          <Text style={s.mut}>{starting.text}</Text>
+          {starting.links && (
+            <View style={{ flexDirection: "row", alignItems: "center",
+                           gap: 14, marginTop: 2 }}>
+              <Text accessibilityRole="link"
+                    style={{ color: C.accent, fontSize: 14,
+                             fontWeight: "600", paddingVertical: 8 }}
+                    onPress={() => router.push(PLANNER_SCREEN as never)}>
+                {STARTING_BUDGET_REVIEW} ›</Text>
+              <Text accessibilityRole="button"
+                    style={{ color: C.accent, fontSize: 14,
+                             fontWeight: "600", paddingVertical: 8 }}
+                    onPress={acceptStarting}>
+                {STARTING_BUDGET_ACCEPT}</Text>
+            </View>
+          )}
+        </View>
+      )}
+    </>),
+    // older-server path: stands in for `headline` — the verdict word, the
+    // pace line and the month line, as they read before the sentence
+    "old-lines": () => {
+      // the words and their colour from one source (pure.verdictShown),
+      // as the web's old lines draw them
+      const shown = verdictShown(d, heroLabel(d.verdict));
+      const oldLines = {
+        label: shown.label,
+        color: shown.tone === "over" ? C.bad
+          : shown.tone === "neutral" ? C.mut : C.good,
+      };
+      return (
+      <>
+        {/* no income to start from: no verdict to give */}
+        {one?.state === "no_income" ? null : (
+          <Text style={[s.verdict, { color: oldLines.color }]}>
+            {oldLines.label}
+          </Text>)}
+        {d.pace_line ? (
+          <Text style={{ color: oldLines.color,
+                         fontSize: 14, fontWeight: "600" }}>
+            {d.pace_line}
+          </Text>
+        ) : null}
+        {heroRemaining != null && !one && (
+        <Text style={s.mut} accessibilityRole="link"
+              onPress={() => router.push("/budget" as never)}>
+          <Text style={heroRemaining < 0
+                         ? { color: C.bad } : undefined}>
+            {money(Math.abs(heroRemaining), false)}
+          </Text>
+          {d.month_words != null
+            ? ` ${d.month_words}`
+            // older-server path: stands in for `month_words`
+            : (heroRemaining < 0
+                ? ` over the ${money(heroBudget, false)}`
+                : ` of ${money(heroBudget, false)} left`)
+              + ` · ${d.days_left} day${d.days_left === 1 ? "" : "s"}`}
+          {" ›"}
+        </Text>)}
+      </>
+      );
+    },
+  } : {};
+  const HERO_PARTS: TodayBlock[] = ["label", "number", "sentence", "old-lines"];
+
+  // every block of the page; todayBlocks decides which are drawn and in
+  // what order
+  const draw: Partial<Record<TodayBlock, () => ReactNode>> = d ? {
+    recovery: () => (
+      <Pressable style={s.card} accessibilityRole="link"
+                 onPress={() => router.push("/security" as never)}>
+        <Text style={{ color: C.warn, fontSize: 13 }}>{recovery} ›</Text>
+      </Pressable>
+    ),
+    // past-day banner — cash forecast and alerts describe NOW, so the
+    // server omits them for a past date
+    "past-day": () => (
+      <View style={[s.alert, { borderColor: C.accent }]}>
+        <Text style={{ color: C.mut, fontSize: 13, flex: 1 }}>
+          Viewing a past day — {mmdd(d.date)}. Cash forecast and
+          alerts are hidden (they describe now, not this day).
+        </Text>
+        <Text style={{ color: C.accent, fontSize: 13,
+                       fontWeight: "700" }}
+              onPress={() => setViewDate(null)}>
+          ‹ today
+        </Text>
+      </View>
+    ),
+    // no budget saved: with no plan the engine still produces a
+    // consistent "$0 of $0 left · $0 to spend today", which is
+    // arithmetic, not news. Whoever runs setup gets one line straight
+    // to the planner, where a budget is set …
+    "set-budget": () => (
+      <Pressable accessibilityRole="link" style={s.linkRow}
+                 onPress={() => router.push(PLANNER_SCREEN as never)}>
+        <Text style={{ color: C.text, fontSize: 14, fontWeight: "600",
+                       flex: 1 }}>
+          {SET_BUDGET_LINE}</Text>
+        <Text style={{ color: C.accent, fontSize: 16 }}>›</Text>
+      </Pressable>
+    ),
+    // … and someone who cannot is told why the page has no numbers,
+    // instead of being left with a blank one
+    "no-plan": () => tenantId ? (
+      <View style={s.card}>
+        <Text style={s.mut}>{PLAN_NOT_SET_UP}</Text>
+      </View>
+    ) : null,
+    // THE hero: the label, the number, the one sentence — nothing else
+    // shares the first screen with them
+    label: () => (
+      <View style={s.card}>
+        {blocks.filter((b) => HERO_PARTS.includes(b)).map((b) => (
+          <Fragment key={b}>{heroPart[b]?.()}</Fragment>))}
+        {one && (
+          // a one-number month's own second line, and the doors behind
+          // its total
+          <View>
+            {one.note ? (
+              <Text style={[s.mut, { marginTop: 4 }]}>
+                {one.note}
+                {one.state === "no_income" ? (
+                  <Text style={{ color: C.accent }}
+                        onPress={() => router.push("/bills" as never)}>
+                    {"  Bills & Income ›"}</Text>) : null}
+              </Text>) : null}
+            <Text style={[s.mut, { fontSize: 12, marginTop: 6 }]}>
+              <Text style={{ color: C.accent }} accessibilityRole="link"
+                    onPress={() => router.push(
+                      ledgerRoute(tileTo("Everything else")) as never)}>
+                what it was spent on ›</Text>
+              {"  ·  "}
+              <Text style={{ color: C.accent }} accessibilityRole="link"
+                    onPress={() => router.push("/budget" as never)}>
+                budget ›</Text>
+            </Text>
+          </View>
+        )}
+      </View>
+    ),
+    // the one next thing, as ONE row: what it is and, when more wait,
+    // a single count of the rest — opening where it is dealt with
+    "next-thing": () => next ? (
+      <Pressable accessibilityRole="link"
+                 onPress={() => router.push(next.to as never)}
+                 style={[s.needsRow,
+                         { borderLeftColor: sevColor(next.severity) }]}>
+        {next.lead ? (
+          <Text style={{ color: C.text, fontSize: 13, fontWeight: "700",
+                         flexShrink: 1 }}>
+            {next.lead}
+          </Text>) : null}
+        {/* two lines: one cut the amount and the ask off the end */}
+        <Text numberOfLines={2}
+              style={{ color: C.mut, fontSize: 13, flex: 1 }}>
+          {next.text}
+        </Text>
+        {next.more > 0 ? (
+          <Text style={{ color: C.mut, fontSize: 13 }}>
+            {nextThingMore(next.more)}</Text>) : null}
+        <Text style={{ color: C.accent, fontSize: 16 }}>›</Text>
+      </Pressable>
+    ) : null,
+    // SUMMARY: a DAY meter (no pace tick — the day is the unit) and a
+    // chip per budget — strings composed by the server (d.simple),
+    // identical on web + email
+    meter: () => (
+      <View style={s.card}>
+        <Meter big frac={dayFrac(daySpent, dayAllow)}
+               tone={daySpent > dayAllow + 0.5 ? "bad" : undefined} />
+        <View style={{ flexDirection: "row", flexWrap: "wrap",
+                       gap: 6, marginTop: 8 }}>
+          {d.simple.chips.map((c) => (
+            <Text key={c.text}
+                  style={{ color: c.tone === "neg" ? C.bad : C.text,
+                           backgroundColor: C.hover,
+                           borderColor: C.border, borderWidth: 1,
+                           borderRadius: 999, overflow: "hidden",
+                           paddingHorizontal: 10,
+                           paddingVertical: 2, fontSize: 12 }}>
+              {c.text}
+            </Text>
+          ))}
+        </View>
+        {d.sweep_line ? (
+          <Text style={[s.mut, { fontSize: 12, marginTop: 6 }]}>
+            {d.sweep_line}
+          </Text>
+        ) : null}
+      </View>
+    ),
+    // DETAIL: under the total, a row a budget
+    "bucket-rows": () => (
+      <View style={s.card}>
+        {/* the web's fixed pair, in its order — never key iteration,
+            which follows payload key order and can leak engine keys.
+            Map-style ROWS, not tiles — full-width bars, one idiom
+            with the money map card */}
+        {[
+          ["Food", d.allow.food] as const,
+          ["Everything else", d.allow.other] as const,
+          ...(d.allow_kids ?? []).map((k) => [k.name, k] as const),
+        ].filter(([, a]) => a && !(a as { empty?: boolean }).empty)
+         .map(([name, a]) => {
+          const overT = a.left_today < -0.5;
+          // nothing to hand out and nothing spent (server-decided):
+          // ONE line, as on the web and in the email
+          if (a.zero_day && !overT) return (
+            <Text key={name} style={{ marginTop: 10, color: C.mut,
+                                      fontSize: 12, lineHeight: 18 }}>
+              <Text style={{ color: C.text, fontWeight: "700",
+                             fontSize: 13 }}
+                    onPress={() => router.push(ledgerRoute(tileTo(name)) as never)}>
+                {a.title ?? name}</Text>
+              {" $0 today"}
+              {a.daily_note ? (<>
+                {" · "}
+                <Text style={{ color: a.rate < a.plan ? C.bad : C.good }}>
+                  {a.daily_note}</Text>
+              </>) : null}
+              {a.recover_note ? ` · ${a.recover_note}` : ""}
+            </Text>
+          );
+          return (
+            <View key={name} style={{ marginTop: 10 }}>
+              {/* one line a budget — its name, what is left today —
+                  and its bar under it, so every budget fits one
+                  screen. The label opens the rows behind the number:
+                  the category's ledger for the month on view */}
+              <View style={{ flexDirection: "row", alignItems: "center",
+                             justifyContent: "space-between", gap: 8 }}>
+                <Pressable accessibilityRole="button"
+                           onPress={() => router.push(ledgerRoute(tileTo(name)) as never)}
+                           style={[s.lblPress, { flexShrink: 1 }]}>
+                  {({ pressed }) => (
+                    <Text style={[s.h2, pressed && { color: C.accent }]}>{a.title ?? name}</Text>)}
+                </Pressable>
+                <Text style={{ color: overT ? C.bad : C.text,
+                               fontSize: 17, fontWeight: "800",
+                               fontVariant: ["tabular-nums"] }}
+                      accessibilityLabel={overT
+                        ? `over today by ${money(-a.left_today, false)}`
+                        : `${money(a.left_dollars
+                            ?? Math.max(0, a.left_today), false)} left of ${
+                            money(a.today_allowance_dollars
+                              ?? a.today_allowance, false)} today`}>
+                  {/* the server's whole dollars (floored once, the
+                      figure the recovery sentence and the SMS say);
+                      an older server sends only the cents */}
+                  {overT ? `over by ${money(-a.left_today, false)}`
+                    : money(a.left_dollars
+                        ?? Math.max(0, a.left_today), false)}
+                </Text>
+              </View>
+              {/* the line under the figure — the server's words, as
+                  on the web at every width and in the email */}
+              {a.day_line ? (
+                <Text style={{ color: overT ? C.bad : C.mut,
+                               fontSize: 11 }}>
+                  {a.day_line}
+                </Text>
+              ) : null}
+              <Meter frac={dayFrac(a.spent_today, a.today_allowance)}
+                     tone={overT ? "bad" : undefined} />
+              {a.daily_note ? (
+                <Text style={{ color: a.rate < a.plan ? C.bad : C.good,
+                               fontSize: 11 }}>
+                  {a.daily_note}
+                </Text>
+              ) : null}
+              {/* how many no-spend days bring the reduced daily
+                  back — the web's line under the note */}
+              {a.recover_note ? (
+                <Text style={{ color: C.mut, fontSize: 11 }}>
+                  {a.recover_note}
+                </Text>
+              ) : null}
+            </View>
+          );
+        })}
+      </View>
+    ),
+    // the face toggle scopes the WHOLE page, the same rule as the web:
+    // summary = the number, its sentence and the day's meter; detail
+    // adds the per-budget rows and the doors to goals, the month's
+    // budget and the cash timeline. A preference, not information, so
+    // it sits below the first screenful. Remembered server-side — web
+    // follows the same choice — except on a demo, which refuses
+    // settings writes, where it is remembered per device; the daily
+    // email's face is set separately in notification settings. Hidden
+    // from a viewer, like the web: the save goes through
+    // /api/settings, which 403s them.
+    "view-toggle": () => (
+      <View style={{ flexDirection: "row", justifyContent: "flex-end",
+                     alignItems: "center", gap: 8,
+                     marginHorizontal: 12, marginTop: 10 }}>
+        <Text style={{ color: C.mut, fontSize: 12.5 }}>View</Text>
+        <View style={{ flexDirection: "row", borderColor: C.border,
+                       borderWidth: 1, borderRadius: 999,
+                       overflow: "hidden" }}>
+          {(["summary", "detail"] as const).map((f) => {
+            const on = (adv ? "detail" : "summary") === f;
+            return (
+              <Text key={f}
+                    onPress={() => setFace(f)}
+                    style={{ paddingHorizontal: 14, paddingVertical: 5,
+                             fontSize: 12.5,
+                             backgroundColor: on ? C.hover : undefined,
+                             color: on ? C.text : C.mut,
+                             fontWeight: on ? "600" : "400" }}>
+                {f === "summary" ? "Summary" : "Detail"}
+              </Text>
+            );
+          })}
+        </View>
+      </View>
+    ),
+    // what stands behind the number: what it covers, pinned bills, the
+    // auto-scale note, the cash sentence, what is driving an overrun
+    supporting: () => hasSupporting ? (
+      <View style={s.card}>
+        {/* what the number covers, once, in plain words — the guide
+            behind the "?" at the foot of the page has the rest */}
+        {!one && d.is_today && (
+          <Text style={[s.mut, { fontSize: 12 }]}>
+            {LEFT_TODAY_COVERS}
+          </Text>
+        )}
+        {/* pinned bills sit with the lines behind the number — the
+            web's anatomy: they answer the same "what's left" question */}
+        {(d.bill_cards ?? []).length > 0 && (
+          <>
+            <Text style={s.starLbl}>Pinned bills</Text>
+            {d.bill_cards.map((b) => (
+              <View key={b.label} style={{ gap: 2, marginTop: 6 }}>
+                {/* number under the label, left — the pane's one
+                    anatomy */}
+                {/* the label opens the bill's history */}
+                <Pressable accessibilityRole="button"
+                           onPress={() => router.push({ pathname: "/bill-history",
+                                                        params: { payee: b.label } } as never)}
+                           style={s.lblPress}>
+                  {({ pressed }) => (
+                    <Text style={[s.h2, pressed && { color: C.accent }]}>{b.label}</Text>)}
+                </Pressable>
+                <Text style={[s.tileBig,
+                              { color: b.over ? C.bad : C.text }]}>
+                  {money(b.left, false)}
+                </Text>
+                <Text style={s.mut}>
+                  {b.kind === "envelope" ? "left · " : "to go · "}{b.sub}
+                </Text>
+                <Meter big frac={b.frac} pace={b.pace_frac}
+                       tone={b.over ? "bad" : undefined} />
+                {b.status ? (
+                  <Text style={{ color: b.status_tone === "neg" ? C.bad
+                                   : b.status_tone === "pos" ? C.good
+                                   : b.status_tone === "warn" ? C.warn
+                                   : C.mut, fontSize: 12 }}>
+                    {b.status}
+                  </Text>
+                ) : null}
+              </View>
+            ))}
+          </>
+        )}
+
+        {d.variable_scale && (
+          <Text style={{ color: C.warn, fontSize: 12, marginTop: 6 }}>
+            {tightMonthLine(d.variable_scale,
+              `Variable budgets auto-scaled from ${money(d.variable_scale.static_total, false)} to fit this month's bills.`)}
+          </Text>
+        )}
+        {cashLine ? (
+          // the sentence is the server's (todayview.cash_sentence, or
+          // the quiet heavier-month line), the web's and the email's
+          <Text style={[s.watch, { color: cashLine.color }]}>
+            {`● ${cashLine.text}`}
+          </Text>
+        ) : null}
+        {(d.why_chips ?? []).length > 0 && (
+          <View style={{ marginTop: 8, gap: 4 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap",
+                           gap: 6, alignItems: "center" }}>
+              <Text style={s.mut}>Biggest spends:</Text>
+              {d.why_chips!.map((c) => (
+                <View key={c.payee} style={s.chip}>
+                  <Text style={{ color: C.text, fontSize: 12 }}
+                        numberOfLines={1}>
+                    {c.payee}{" "}
+                    <Text style={{ color: C.bad, fontWeight: "700" }}>
+                      {money(c.amount, false)}
+                    </Text>
+                    {c.count > 1 ? (
+                      <Text style={{ color: C.mut }}> {c.count}×</Text>
+                    ) : null}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            {d.why && d.why.entries.length > 0 && (
+              <>
+                <Text style={{ color: C.accent, fontSize: 12 }}
+                      onPress={() => setWhyOpen((x) => !x)}>
+                  by category {whyOpen ? "▾" : "▸"}
+                </Text>
+                {whyOpen && d.why.entries.map((e) => (
+                  <Text key={e.name} style={{ fontSize: 13,
+                                              lineHeight: 19 }}>
+                    {/* the line's bucket is a tile's bucket: same door */}
+                    <Text style={{ color: C.text, fontWeight: "700" }}
+                          onPress={() => router.push(
+                            ledgerRoute(tileTo(e.name)) as never)}>
+                      {e.title ?? e.name}{" "}
+                    </Text>
+                    <Text style={{ color: e.tone === "over" ? C.bad
+                                     : e.tone === "under" ? C.good
+                                     : C.mut }}>
+                      {e.text}
+                    </Text>
+                  </Text>
+                ))}
+                {whyOpen && d.why.recovery ? (
+                  <Text style={{ color: C.warn, fontSize: 13,
+                                 lineHeight: 19 }}>
+                    {d.why.recovery}
+                  </Text>
+                ) : null}
+              </>
+            )}
+          </View>
+        )}
+      </View>
+    ) : null,
+    "goals-row": () => detailRow("goals"),
+    "budget-row": () => detailRow("budget"),
+    "cash-row": () => detailRow("cash"),
+    help: () => <HelpLink topic="today" />,
+  } : {};
 
   return (
     <ScrollView
@@ -333,7 +871,9 @@ export default function Today() {
                                       progressBackgroundColor={C.card}
                                       onRefresh={() => q.refetch()} />}>
       <StaleLine query={q} />
-      {recovery && (
+      {/* before the payload lands the recovery notice still shows: it is
+          about the account, not the day */}
+      {!d && recovery && (
         <Pressable style={s.card} accessibilityRole="link"
                    onPress={() => router.push("/security" as never)}>
           <Text style={{ color: C.warn, fontSize: 13 }}>{recovery} ›</Text>
@@ -343,1120 +883,19 @@ export default function Today() {
       {q.isError && !d && (
         <FailedLine q={q} what="Today" />
       )}
-      {d && (
-        <>
-          {/* past-day banner — cash forecast and alerts describe NOW,
-              so the server omits them for a past date */}
-          {!d.is_today && (
-            <View style={[s.alert, { borderColor: C.accent }]}>
-              <Text style={{ color: C.mut, fontSize: 13, flex: 1 }}>
-                Viewing a past day — {mmdd(d.date)}. Cash forecast and
-                alerts are hidden (they describe now, not this day).
-              </Text>
-              <Text style={{ color: C.accent, fontSize: 13,
-                             fontWeight: "700" }}
-                    onPress={() => setViewDate(null)}>
-                ‹ today
-              </Text>
-            </View>
-          )}
-          {/* While the guided wizard is unfinished it is THE setup path,
-              so Today offers exactly one door into it — the web's rule
-              verbatim: "a parallel checklist whose links bypass it just
-              competes". The checklist returns once the wizard is done or
-              dismissed. */}
-          {/* an unread setup state is not "setup finished": the failed
-              line sits where the setup card would */}
-          {d.is_today && owner && ob.data === undefined && ob.isError && (
-            <FailedLine q={ob} what="the setup progress" />)}
-          {d.is_today && setupOpen && !ob.data!.wizard_done && (
-            <View style={s.card}>
-              <Text style={s.h2}>Welcome — let&apos;s finish setting up</Text>
-              <Text style={s.mut}>
-                The guided setup picks up right where you left off —
-                connect accounts, bring in history, confirm bills, set
-                budgets.
-              </Text>
-              <Pressable accessibilityRole="button" style={s.btn}
-                         onPress={() => router.push("/welcome" as never)}>
-                <Text style={s.btnText}>Resume setup →</Text>
-              </Pressable>
-            </View>
-          )}
-          {d.is_today && setupOpen && ob.data!.wizard_done && (() => {
-            const steps = checklistSteps(ob.data!);
-            const left = steps.filter((x) => !x.done);
-            // nearly done, the list is mostly ticked rows above the
-            // verdict: it folds to ONE slim line naming what is left —
-            // the needs-you anatomy, like the web's Onboarding row
-            if (setupAll || left.length === 0 || left.length > 2) return null;
-            return (
-              <View style={[s.needsRow, { borderLeftColor: C.accent }]}>
-                <Text style={{ color: C.text, fontSize: 13,
-                               fontWeight: "700" }}>
-                  {left.length === 1 ? "1 setup step left"
-                    : "2 setup steps left"}
-                </Text>
-                <Text numberOfLines={1}
-                      style={{ color: C.mut, fontSize: 13, flex: 1 }}>
-                  {left.map((x, i) => (
-                    <Text key={x.key} style={{ color: C.accent }}
-                          onPress={x.key === "checking"
-                            ? () => setSetupAll(true)
-                            : () => router.push(x.href as never)}>
-                      {i > 0 ? " · " : ""}{x.label}
-                    </Text>
-                  ))}
-                </Text>
-                <Text style={{ color: C.mut, fontSize: 13 }}
-                      onPress={() => setSetupAll(true)}>
-                  show all
-                </Text>
-              </View>
-            );
-          })()}
-          {d.is_today && setupOpen && ob.data!.wizard_done && (() => {
-            const steps = checklistSteps(ob.data!);
-            const left = steps.filter((x) => !x.done);
-            if (!setupAll && left.length > 0 && left.length <= 2) return null;
-            return (
-            <View style={s.card}>
-              <Text style={s.h2}>Welcome — let&apos;s finish setting up</Text>
-              {(() => {
-                const done = steps.filter((x) => x.done).length;
-                return (
-                  <>
-                    <Text style={s.mut}>
-                      {done}/{steps.length} done. Every step is reversible.
-                    </Text>
-                    {steps.map((x) => (
-                      <View key={x.key}>
-                        <Text style={{ color: x.done ? C.mut : C.accent,
-                                       fontSize: 13, paddingVertical: 2,
-                                       textDecorationLine: x.done
-                                         ? "line-through" : "none" }}
-                              accessibilityRole={x.done ? "text" : "link"}
-                              accessibilityLabel={x.done ? `${x.label}, done`
-                                : x.label}
-                              onPress={x.done ? undefined
-                                : () => router.push(x.href as never)}>
-                          {x.done ? "☑" : "☐"} {x.label}
-                        </Text>
-                        {/* the choice is made here, on the tap — the
-                            Accounts edit sheet is the long way round */}
-                        {!x.done && x.key === "checking" && (
-                          <PrimaryCheckingPick compact
-                            candidates={ob.data!.checking_candidates ?? []}
-                            pinned={ob.data!.primary_checking_id ?? null} />
-                        )}
-                      </View>
-                    ))}
-                  </>
-                );
-              })()}
-              {ob.data!.pending_proposals > 0 && (
-                <Text style={{ color: C.warn, fontSize: 12 }}>
-                  {ob.data!.pending_proposals} detected bill
-                  {ob.data!.pending_proposals === 1 ? "" : "s"} await
-                  review on Bills.
-                </Text>
-              )}
-            </View>
-            );
-          })()}
-          {/* what needs you, as ONE line (the web's needs-you row): how
-              many alerts wait and the most serious one, opening Alerts —
-              where each is fixed or dismissed with the same verbs. A bar
-              per alert pushed the day's number off the first screen. */}
-          {(d.alerts ?? []).length > 0 && (() => {
-            const worst = [...d.alerts].sort((x, y) =>
-              sevRank(y.severity) - sevRank(x.severity))[0];
-            const n = d.alerts.length;
-            const tone = worst.severity === "bad" ? C.bad
-              : worst.severity === "good" ? C.good
-              : worst.severity === "info" ? C.accent : C.warn;
-            return (
-              <Pressable accessibilityRole="link"
-                         onPress={() => router.push("/alerts" as never)}
-                         style={[s.needsRow, { borderLeftColor: tone }]}>
-                <Text style={{ color: C.text, fontSize: 13,
-                               fontWeight: "700" }}>
-                  {n === 1 ? "1 thing needs you" : `${n} things need you`}
-                </Text>
-                {/* two lines: one cut the amount and the ask off the end */}
-                <Text numberOfLines={2}
-                      style={{ color: C.mut, fontSize: 13, flex: 1 }}>
-                  {worst.message}
-                </Text>
-                <Text style={{ color: C.accent, fontSize: 16 }}>›</Text>
-              </Pressable>
-            );
-          })()}
-          {/* the face toggle sits OUTSIDE the cards and scopes the WHOLE
-              page, the same rule as the web: summary = the verdict card
-              IS the page; detail brings back the plan line, goals, money
-              map and cash timeline. Remembered server-side — web follows
-              the same choice — except on a demo, which refuses settings
-              writes, where it is remembered per device; the daily email's
-              face is set separately in
-              notification settings. OWNER only, like the web: the save
-              goes through /api/settings, which 403s a viewer. */}
-          {!viewer && (
-          <View style={{ flexDirection: "row", justifyContent: "flex-end",
-                         alignItems: "center", gap: 8,
-                         marginHorizontal: 12, marginTop: 10 }}>
-            <Text style={{ color: C.mut, fontSize: 12.5 }}>View</Text>
-            <View style={{ flexDirection: "row", borderColor: C.border,
-                           borderWidth: 1, borderRadius: 999,
-                           overflow: "hidden" }}>
-              {(["summary", "detail"] as const).map((f) => {
-                const on = (adv ? "detail" : "summary") === f;
-                return (
-                  <Text key={f}
-                        onPress={() => setFace(f)}
-                        style={{ paddingHorizontal: 14, paddingVertical: 5,
-                                 fontSize: 12.5,
-                                 backgroundColor: on ? C.hover : undefined,
-                                 color: on ? C.text : C.mut,
-                                 fontWeight: on ? "600" : "400" }}>
-                    {f === "summary" ? "Summary" : "Detail"}
-                  </Text>
-                );
-              })}
-            </View>
-          </View>
-          )}
-          {/* Hidden entirely until budgets exist, like the web hero:
-              with no plan the engine still produces a
-              consistent "On budget · $0 of $0 left · $0 to spend today",
-              which is arithmetic, not news, and reads as a verdict on a
-              plan the household has not made. Loading onboarding data
-              keeps the hero so it never flashes away. */}
-          {/* (a one-number household with no income yet keeps the card:
-              it carries the one sentence that says what to add) */}
-          {(!(ob.data && !ob.data.budgets_set) || one) && (<>
-          {/* THE hero card, mirroring the web's anatomy: the colored
-              verdict sentence with the pace phrase, the month total
-              demoted to context, then the star — LEFT TO SPEND TODAY
-              rows with the big number stacked left, today sub-line, and
-              the DAY-scoped meter (the month gauges live in the Monthly
-              budget card). */}
-          <View style={s.card}>
-            <View style={{ flexDirection: "row", alignItems: "center" }}>
-              <Text style={[s.verdict, { flex: 1,
-                            color: VERDICT[d.verdict]?.color ?? C.text }]}>
-                {/* no income to start from: no verdict to give */}
-                {one?.state === "no_income" ? "" : heroLabel(d.verdict)}
-              </Text>
-              {/* day back-nav — any past day is a final report card;
-                  dimmed at the ledger floor like the web's disabled ‹ */}
-              {(() => {
-                const atFloor = !!d.min_date && d.date <= d.min_date;
-                return (
-                  <Text style={{ color: C.mut, fontSize: 20,
-                                 paddingHorizontal: 8,
-                                 opacity: atFloor ? 0.3 : 1 }}
-                        accessibilityRole="button" accessibilityLabel="Previous day"
-                        onPress={atFloor ? undefined : () => shiftDay(-1)}>
-                    ‹
-                  </Text>
-                );
-              })()}
-              {!d.is_today && (
-                <Text style={{ color: C.accent, fontSize: 20,
-                               paddingHorizontal: 8 }}
-                      accessibilityRole="button" accessibilityLabel="Next day"
-                      onPress={() => shiftDay(1)}>
-                  ›
-                </Text>
-              )}
-            </View>
-            {d.pace_line ? (
-              <Text style={{ color: VERDICT[d.verdict]?.color ?? C.mut,
-                             fontSize: 14, fontWeight: "600" }}>
-                {d.pace_line}
-              </Text>
-            ) : null}
-            {heroRemaining != null && !one && (
-            <Text style={s.mut} accessibilityRole="link"
-                  onPress={() => router.push("/budget" as never)}>
-              {/* the month's one figure on Today opens Budget, where its
-                  bars and the plan live (the web's link);
-                  whole dollars, like the web hero and the daily email;
-                  the month's spendable share and what is left of it,
-                  composed once on the server */}
-              <Text style={heroRemaining < 0
-                             ? { color: C.bad } : undefined}>
-                {money(Math.abs(heroRemaining), false)}
-              </Text>
-              {d.month_words != null
-                ? ` ${d.month_words}`
-                // older-server path: stands in for `month_words`
-                : (heroRemaining < 0
-                    ? ` over the ${money(heroBudget, false)}`
-                    : ` of ${money(heroBudget, false)} left`)
-                  + ` · ${d.days_left} day${d.days_left === 1 ? "" : "s"}`}
-              {" ›"}
-            </Text>)}
-
-            {one && (
-              // ONE NUMBER: what a day may spend for the days left, in
-              // the server's words — the web's block, the email's lines
-              <View style={{ marginTop: 6 }}>
-                {one.day_line ? (
-                  <Text style={[s.tileBig, { fontSize: 22 }]}>
-                    {one.day_line}</Text>) : null}
-                {one.note ? (
-                  <Text style={[s.mut, { marginTop: 4 }]}>
-                    {one.note}
-                    {one.state === "no_income" ? (
-                      <Text style={{ color: C.accent }}
-                            onPress={() => router.push("/bills" as never)}>
-                        {"  Bills & Income ›"}</Text>) : null}
-                  </Text>) : null}
-                <Text style={[s.mut, { fontSize: 12, marginTop: 6 }]}>
-                  <Text style={{ color: C.accent }} accessibilityRole="link"
-                        onPress={() => router.push(
-                          ledgerRoute(tileTo("Everything else")) as never)}>
-                    what it was spent on ›</Text>
-                  {"  ·  "}
-                  <Text style={{ color: C.accent }} accessibilityRole="link"
-                        onPress={() => router.push("/budget" as never)}>
-                    budget ›</Text>
-                </Text>
-              </View>
-            )}
-            {!one && (
-            <Text style={s.starLbl}>
-              {/* older-server path: stands in for `left_label` */}
-              {d.left_label ?? "Left to spend today"}</Text>)}
-            {!adv && !one && (
-              <View>
-                {/* SIMPLE face (the default): the one number, a DAY meter
-                    (no pace tick — the day is the unit), and a chip per
-                    bucket — strings composed by the server (d.simple),
-                    identical on web + email */}
-                <Text style={[s.tileBig, { fontSize: 40 }]}>
-                  {money(d.simple.left_today, false)}
-                </Text>
-                <Meter big frac={dayFrac(daySpent, dayAllow)}
-                       tone={daySpent > dayAllow + 0.5 ? "bad" : undefined} />
-                <View style={{ flexDirection: "row", flexWrap: "wrap",
-                               gap: 6, marginTop: 8 }}>
-                  {d.simple.chips.map((c) => (
-                    <Text key={c.text}
-                          style={{ color: c.tone === "neg" ? C.bad : C.text,
-                                   backgroundColor: C.hover,
-                                   borderColor: C.border, borderWidth: 1,
-                                   borderRadius: 999, overflow: "hidden",
-                                   paddingHorizontal: 10,
-                                   paddingVertical: 2, fontSize: 12 }}>
-                      {c.text}
-                    </Text>
-                  ))}
-                </View>
-                {d.sweep_line ? (
-                  <Text style={[s.mut, { fontSize: 12, marginTop: 6 }]}>
-                    {d.sweep_line}
-                  </Text>
-                ) : null}
-              </View>
-            )}
-            {adv && !one && (
-            <View>
-              {/* the web's fixed pair, in its order — never key iteration,
-                  which follows payload key order and can leak engine keys.
-                  Map-style ROWS, not tiles — full-width bars, one idiom
-                  with the money map card */}
-              {[
-                ["Food", d.allow.food] as const,
-                ["Everything else", d.allow.other] as const,
-                ...(d.allow_kids ?? []).map((k) => [k.name, k] as const),
-              ].filter(([, a]) => a && !(a as { empty?: boolean }).empty)
-               .map(([name, a]) => {
-                const overT = a.left_today < -0.5;
-                // nothing to hand out and nothing spent (server-decided):
-                // ONE line, as on the web and in the email
-                if (a.zero_day && !overT) return (
-                  <Text key={name} style={{ marginTop: 10, color: C.mut,
-                                            fontSize: 12, lineHeight: 18 }}>
-                    <Text style={{ color: C.text, fontWeight: "700",
-                                   fontSize: 13 }}
-                          onPress={() => router.push(ledgerRoute(tileTo(name)) as never)}>
-                      {name}</Text>
-                    {" $0 today"}
-                    {a.daily_note ? (<>
-                      {" · "}
-                      <Text style={{ color: a.rate < a.plan ? C.bad : C.good }}>
-                        {a.daily_note}</Text>
-                    </>) : null}
-                    {a.recover_note ? ` · ${a.recover_note}` : ""}
-                  </Text>
-                );
-                return (
-                  <View key={name} style={{ marginTop: 10 }}>
-                    {/* one line a budget — its name, what is left today —
-                        and its bar under it, so every budget fits one
-                        screen. The label opens the rows behind the number:
-                        the category's ledger for the month on view */}
-                    <View style={{ flexDirection: "row", alignItems: "center",
-                                   justifyContent: "space-between", gap: 8 }}>
-                      <Pressable accessibilityRole="button"
-                                 onPress={() => router.push(ledgerRoute(tileTo(name)) as never)}
-                                 style={[s.lblPress, { flexShrink: 1 }]}>
-                        {({ pressed }) => (
-                          <Text style={[s.h2, pressed && { color: C.accent }]}>{name}</Text>)}
-                      </Pressable>
-                      <Text style={{ color: overT ? C.bad : C.text,
-                                     fontSize: 17, fontWeight: "800",
-                                     fontVariant: ["tabular-nums"] }}
-                            accessibilityLabel={overT
-                              ? `over today by ${money(-a.left_today, false)}`
-                              : `${money(a.left_dollars
-                                  ?? Math.max(0, a.left_today), false)} left of ${
-                                  money(a.today_allowance_dollars
-                                    ?? a.today_allowance, false)} today`}>
-                        {/* the server's whole dollars (floored once, the
-                            figure the recovery sentence and the SMS say);
-                            an older server sends only the cents */}
-                        {overT ? `over by ${money(-a.left_today, false)}`
-                          : money(a.left_dollars
-                              ?? Math.max(0, a.left_today), false)}
-                      </Text>
-                    </View>
-                    {/* the line under the figure — the server's words, as
-                        on the web at every width and in the email */}
-                    {a.day_line ? (
-                      <Text style={{ color: overT ? C.bad : C.mut,
-                                     fontSize: 11 }}>
-                        {a.day_line}
-                      </Text>
-                    ) : null}
-                    <Meter frac={dayFrac(a.spent_today, a.today_allowance)}
-                           tone={overT ? "bad" : undefined} />
-                    {a.daily_note ? (
-                      <Text style={{ color: a.rate < a.plan ? C.bad : C.good,
-                                     fontSize: 11 }}>
-                        {a.daily_note}
-                      </Text>
-                    ) : null}
-                    {/* how many no-spend days bring the reduced daily
-                        back — the web's line under the note */}
-                    {a.recover_note ? (
-                      <Text style={{ color: C.mut, fontSize: 11 }}>
-                        {a.recover_note}
-                      </Text>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </View>
-            )}
-
-            {/* pinned bills live INSIDE the hero, under the tiles —
-                the web's anatomy: they answer the same "what's left"
-                question the tiles do */}
-            {(d.bill_cards ?? []).length > 0 && (
-              <>
-                <Text style={s.starLbl}>Pinned</Text>
-                {d.bill_cards.map((b) => (
-                  <View key={b.label} style={{ gap: 2, marginTop: 6 }}>
-                    {/* number under the label, left — the pane's one
-                        anatomy */}
-                    {/* the label opens the bill's history */}
-                    <Pressable accessibilityRole="button"
-                               onPress={() => router.push({ pathname: "/bill-history",
-                                                            params: { payee: b.label } } as never)}
-                               style={s.lblPress}>
-                      {({ pressed }) => (
-                        <Text style={[s.h2, pressed && { color: C.accent }]}>{b.label}</Text>)}
-                    </Pressable>
-                    <Text style={[s.tileBig,
-                                  { color: b.over ? C.bad : C.text }]}>
-                      {money(b.left, false)}
-                    </Text>
-                    <Text style={s.mut}>
-                      {b.kind === "envelope" ? "left · " : "to go · "}{b.sub}
-                    </Text>
-                    <Meter big frac={b.frac} pace={b.pace_frac}
-                           tone={b.over ? "bad" : undefined} />
-                    {b.status ? (
-                      <Text style={{ color: b.status_tone === "neg" ? C.bad
-                                       : b.status_tone === "pos" ? C.good
-                                       : b.status_tone === "warn" ? C.warn
-                                       : C.mut, fontSize: 12 }}>
-                        {b.status}
-                      </Text>
-                    ) : null}
-                  </View>
-                ))}
-              </>
-            )}
-
-            {d.variable_scale && (
-              <Text style={{ color: C.warn, fontSize: 12, marginTop: 6 }}>
-                Variable budgets auto-scaled from{" "}
-                {money(d.variable_scale.static_total, false)} to fit this
-                month&apos;s bills.
-              </Text>
-            )}
-            {d.runway?.balance_unreliable ? (
-              <Text style={[s.watch, { color: C.text }]}>
-                <Text style={{ fontWeight: "700" }}>
-                  Cash forecast is waiting on your balance
-                </Text>
-                {" — imported accounts start at $0. "}
-                <Text style={{ color: C.accent }}
-                      onPress={() => router.push("/accounts" as never)}>
-                  Set today&apos;s checking balance on Accounts
-                </Text>
-                {" and everything here comes alive."}
-              </Text>
-            ) : noChecking ? (
-              <Text style={[s.watch, { color: C.text }]}>
-                <Text style={{ fontWeight: "700" }}>
-                  No checking account linked
-                </Text>
-                {" — cash ahead starts from your checking balance, so "
-                  + "there is nothing to forecast yet. "}
-                <Text style={{ color: C.accent }}
-                      onPress={() => router.push("/accounts" as never)}>
-                  Link your checking account on Accounts
-                </Text>
-                {" to see cash ahead."}
-              </Text>
-            ) : note?.state && note.ask ? (
-              <Text style={[s.watch, { color: C.accent }]}
-                    onPress={() => router.push("/bills" as never)}>
-                {note.ask}
-              </Text>
-            ) : note?.state && note.text ? (
-              // the sentence is the server's (todayview.cash_sentence),
-              // the web's and the email's; a server from before it was
-              // sent shows no sentence rather than this screen writing one
-              <Text style={[s.watch,
-                            { color: note.state === "critical" ? C.bad : C.warn }]}>
-                {`● ${note.text}`}
-              </Text>
-            ) : !noChecking && d.cash_band ? (
-              // the quiet heavier-month line, the web's and the email's
-              <Text style={[s.watch, { color: C.mut }]}>
-                {`● ${d.cash_band.text}`}
-              </Text>
-            ) : null}
-
-            {(d.why_chips ?? []).length > 0 && (
-              <View style={{ marginTop: 8, gap: 4 }}>
-                <View style={{ flexDirection: "row", flexWrap: "wrap",
-                               gap: 6, alignItems: "center" }}>
-                  <Text style={s.mut}>Driving it:</Text>
-                  {d.why_chips!.map((c) => (
-                    <View key={c.payee} style={s.chip}>
-                      <Text style={{ color: C.text, fontSize: 12 }}
-                            numberOfLines={1}>
-                        {c.payee}{" "}
-                        <Text style={{ color: C.bad, fontWeight: "700" }}>
-                          {money(c.amount, false)}
-                        </Text>
-                        {c.count > 1 ? (
-                          <Text style={{ color: C.mut }}> {c.count}×</Text>
-                        ) : null}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-                {d.why && d.why.entries.length > 0 && (
-                  <>
-                    <Text style={{ color: C.accent, fontSize: 12 }}
-                          onPress={() => setWhyOpen((x) => !x)}>
-                      by category {whyOpen ? "▾" : "▸"}
-                    </Text>
-                    {whyOpen && d.why.entries.map((e) => (
-                      <Text key={e.name} style={{ fontSize: 13,
-                                                  lineHeight: 19 }}>
-                        {/* the line's bucket is a tile's bucket: same door */}
-                        <Text style={{ color: C.text, fontWeight: "700" }}
-                              onPress={() => router.push(
-                                ledgerRoute(tileTo(e.name)) as never)}>
-                          {e.name}{" "}
-                        </Text>
-                        <Text style={{ color: e.tone === "over" ? C.bad
-                                         : e.tone === "under" ? C.good
-                                         : C.mut }}>
-                          {e.text}
-                        </Text>
-                      </Text>
-                    ))}
-                    {whyOpen && d.why.recovery ? (
-                      <Text style={{ color: C.warn, fontSize: 13,
-                                     lineHeight: 19 }}>
-                        {d.why.recovery}
-                      </Text>
-                    ) : null}
-                  </>
-                )}
-              </View>
-            )}
-
-            {/* a one-number month's plan is the sum itself, in the
-                server's words (one_number.line) */}
-            {adv && one?.line ? (
-              <Text style={[s.mut, { marginTop: 8, borderTopColor: C.border,
-                                     borderTopWidth: StyleSheet.hairlineWidth,
-                                     paddingTop: 8 }]}>
-                {"Plan: "}<Text style={{ color: C.text }}>{one.line}</Text>
-              </Text>) : null}
-            {adv && !one && d.plan_line && d.buckets && (() => {
-              const pl = d.plan_line;
-              return (
-              <Text style={[s.mut, { marginTop: 8, borderTopColor: C.border,
-                                     borderTopWidth: StyleSheet.hairlineWidth,
-                                     paddingTop: 8 }]}>
-                {/* the terms in the whole dollars the server rounded to
-                    the printed excess (plan_line), so the line adds up as
-                    printed; an older server that sends none shows no line
-                    rather than this screen picking other figures */}
-                {/* each arrow is held to the figure after it by a no-break
-                    space, so a wrapped line never ends on an arrow */}
-                Plan: <B>{money(pl.income, false)}</B> in {"→\u00a0"}
-                {/* the plan's own figures, the basis the excess is
-                    computed from (same figures and words as web) */}
-                <B>{money(pl.bills, false)}</B>{" "}
-                {/* "bills & envelopes" with a pool; older-server path:
-                    stands in for `plan_bills_label` — "bills" */}
-                {d.plan_bills_label ?? "bills"}
-                {/* this month against the average — the server's words */}
-                {d.bills_weight ? ` (${d.bills_weight})` : ""} {"→\u00a0"}
-                <B>{money(pl.to_spend, false)}</B> to spend {"→\u00a0"}
-                {pl.saved !== null ? (
-                  <>
-                    <B>{money(pl.saved, false)}</B> saved {"→\u00a0"}
-                  </>
-                ) : null}
-                {/* the excess in the Budget screen's words and tone
-                    (todayview.plan_excess_words) */}
-                <Text style={{ color: d.plan_excess_words !== undefined
-                                 && d.plan_excess_words !== null
-                                 ? (d.plan_excess_words.tone === "neg" ? C.bad
-                                    : d.plan_excess_words.tone === "mut" ? C.mut
-                                    : C.good)
-                                 // older-server path: stands in for `plan_excess_words`
-                                 : pl.excess >= 0 ? C.good : C.bad,
-                               fontWeight: "700" }}>
-                  {money(pl.excess, false)}
-                </Text> {d.plan_excess_words !== undefined
-                  ? (d.plan_excess_words?.text ?? "excess")
-                  // older-server path: stands in for `plan_excess_words`
-                  : "excess"}
-                {/* sweep goals sit beside the chain, not inside it — the
-                    sentence is server-composed so no surface can drift */}
-                {d.sweep_line ? <> · {d.sweep_line}</> : null}
-                {"   "}
-                <Text style={{ color: C.accent, fontWeight: "400" }}
-                      onPress={() => router.push("/budget" as never)}>
-                  balance the budget →
-                </Text>
-              </Text>
-              );
-            })()}
-          </View>
-          </>)}
-
-          {/* only when a TRACKABLE goal exists, or one that needs an
-              account to become trackable — a card of plan-only zero rows
-              is chrome, not information (the web's filter) */}
-          {adv && (d.savings_goals ?? []).some(
-              (g) => !g.plan_only || g.needs_account) && (
-            <View style={s.card}>
-              <Text style={s.h2}>Savings goals</Text>
-              {d.savings_goals.filter((g) =>
-                  !(g.plan_only && !g.monthly_plan && !g.target)).map((g) => {
-                // the web's pace phrase, verbatim priority order — and the
-                // web's gate: plan_only alone (a null saved with a real
-                // destination is "no contributions", not "plan only")
-                const pace = g.needs_account
-                  ? "match words need an account — pick one on the "
-                    + "Budget page"
-                  : g.plan_only
-                  ? "plan only — set a destination account on the "
-                    + "Budget page to track progress"
-                  : g.saved === null
-                    ? "no contributions in 3 months"
-                  : !g.target
-                    ? ((g.saved_90d ?? 0) > 0
-                        ? `${money(g.saved_90d!, false)} in the last 3 months`
-                        // a server from before the window net was sent
-                        : g.saved_90d === undefined && (g.rate_90d ?? 0) > 0
-                        ? `saving ${money(g.rate_90d!, false)}/mo`
-                        // withdrawals outweighing deposits is not the
-                        // same news as nothing arriving
-                        : g.contributed_90d
-                          ? "no net saving in the last 3 months"
-                          : "no contributions in 3 months")
-                  : g.pct != null && g.pct >= 100 ? "funded ✓"
-                  : g.on_pace === false
-                    ? `off pace for ${mmdd(g.target_date!)}`
-                  : g.on_pace ? `on pace for ${mmdd(g.target_date!)}`
-                  : g.eta ? `~${mmdd(g.eta)} at the current rate`
-                  : g.contributed_90d
-                    ? "no net saving in the last 3 months"
-                  : "no contributions in 3 months";
-                const paceColor = g.on_pace === false ? C.bad
-                  : g.plan_only || g.saved === null ? C.mut
-                  : g.pct != null && g.pct >= 100 ? C.good : C.mut;
-                return (
-                <View key={g.name} style={{ gap: 2, marginTop: 4 }}>
-                  <View style={s.row}>
-                    <Text style={{ color: C.text, fontSize: 14,
-                                   fontWeight: "600" }}>{g.name}</Text>
-                    <Text style={{ color: C.mut, fontSize: 13 }}>
-                      {/* the web's figure: a goal with a destination
-                          but nothing posted yet reads $0, not its plan */}
-                      {g.plan_only
-                        ? `plan ${money(g.monthly_plan, false)}/mo`
-                        : g.target
-                          ? `${money(g.saved ?? 0, false)} of ${
-                              money(g.target, false)}${
-                              g.pct != null ? ` (${g.pct}%)` : ""}`
-                          : `${money(g.saved ?? 0, false)} saved`}
-                    </Text>
-                  </View>
-                  <Text style={{ color: paceColor, fontSize: 12 }}>
-                    {pace}
-                  </Text>
-                  {/* bar only with a target — pct is meaningless without
-                      one (web rule); pct arrives 0-100, Meter wants 0-1 */}
-                  {!g.plan_only && !!g.target && g.pct !== null && (
-                    <Meter frac={Math.min(1, g.pct / 100)} />
-                  )}
-                </View>
-                );
-              })}
-            </View>
-          )}
-
-          {/* ---- where it's going — the money map, bars only (its
-               headline lives in the hero card; plan-only rows fold into
-               the map's own footer line). DETAIL-ONLY, the same rule as
-               the web: in summary the verdict card is the whole page. */}
-          {adv && d.buckets && (() => {
-            return (
-            <View style={s.card}>
-              <Text style={s.h2}>Monthly budget</Text>
-              <MoneyMap
-                // the server's rows (todayview._plan_rows), the web's and
-                // the email's
-                rows={sentPlanRows(d.plan_rows ?? [])}
-                total={sentPlanTotal(d.plan_total)}
-                footnote={((d.overdue_unpaid ?? []).length > 0
-                           || (d.irregular_bills ?? []).length > 0) ? (
-                  <Text style={{ color: C.mut, fontSize: 12, marginTop: 4,
-                                 lineHeight: 17 }}>
-                    {(d.irregular_bills ?? []).length > 0 && (
-                      <>
-                        Non-monthly bills this month:{" "}
-                        {d.irregular_bills!.slice(0, 4).map((x, k) => (
-                          <Text key={k}>
-                            {x.payee} <B>{money(x.amount, false)}</B> ({x.label})
-                            {k < Math.min(d.irregular_bills!.length, 4) - 1
-                              ? " · " : ""}
-                          </Text>
-                        ))}
-                      </>
-                    )}
-                    {(d.irregular_bills ?? []).length > 0
-                      && lateBills.length > 0 && "\n"}
-                    {lateBills.length > 0 && (
-                      <>
-                        Scheduled but not yet posted:{" "}
-                        {lateBills.slice(0, 4).map(([p, a, due], k) => (
-                          <Text key={k}>
-                            {p} {money(a, false)} (due {mmdd(due)})
-                            {k < Math.min(lateBills.length, 4) - 1
-                              ? ", " : ""}
-                          </Text>
-                        ))}
-                      </>
-                    )}
-                    {/* a charge the bank feed withdrew is not a bill that
-                        never posted — its own line, as on the web */}
-                    {((d.irregular_bills ?? []).length > 0
-                      || lateBills.length > 0)
-                      && goneBills.length > 0 && "\n"}
-                    {goneBills.length > 0 && (
-                      <Text style={{ color: C.warn }}>
-                        withdrawn by the bank feed:{" "}
-                        {goneBills.slice(0, 4).map(([p, a, , on], k) => (
-                          <Text key={k}>
-                            {p} {money(a, false)} ({mmdd(on)})
-                            {k < Math.min(goneBills.length, 4) - 1
-                              ? ", " : ""}
-                          </Text>
-                        ))}
-                      </Text>
-                    )}
-                  </Text>
-                ) : undefined}
-              />
-            </View>
-            );
-          })()}
-
-          {/* detail-only, like the map */}
-          {adv && (fc || d.recent.length > 0 || paidRows.length > 0) && (
-            <View style={s.card}>
-              <Text style={s.h2}>
-                Cash timeline{" "}
-                <Text style={[s.mut, { fontWeight: "400" }]}>
-                  {fc ? `recent activity & next ${fc.days} days`
-                      : `(${mmdd(yesterday)} – ${mmdd(d.date)} · variable `
-                        + `spending ${money(recentSum, false)})`}
-                </Text>
-              </Text>
-              {fc && (
-                <View style={{ flexDirection: "row", flexWrap: "wrap",
-                               gap: 14 }}>
-                  <Kpi label="checking now" value={fc.checking} />
-                  <Kpi label="card debt" value={fc.card_debt} plain />
-                  {/* paychecks still due, then the balance the month
-                      ends on — the same day the timeline's month-end row
-                      shows (todayview.month_end_left), with the server's
-                      note under it. An older server sends no month-end
-                      figure, and the tile is left out. */}
-                  {typeof d.income_due_total === "number" && (
-                    <View>
-                      <Text style={s.kpiLbl}>paychecks still due</Text>
-                      <Text style={[s.kpi, { color: C.good }]}>
-                        +{money(d.income_due_total, false)}</Text>
-                      {(d.income_due_dates ?? []).length > 0 && (
-                        <Text style={{ color: C.mut, fontSize: 10 }}>
-                          {(d.income_due_dates ?? []).slice(0, 3).map(mmdd).join(", ")}
-                        </Text>)}
-                    </View>
-                  )}
-                  {typeof d.month_end_left === "number" && (
-                    <View style={{ maxWidth: 220 }}>
-                      {/* the server's label (older-server path: stands in for `month_end_label`) */}
-                      <Kpi label={d.month_end_label !== undefined
-                                    ? (d.month_end_label ?? "")
-                                    : "left at month end"}
-                           value={d.month_end_left} signed />
-                      {/* its notes (what it counts, what the cards hold
-                          then) are in "About this forecast" below: a phone
-                          keeps the figures up top and the sentences a tap
-                          away */}
-                    </View>
-                  )}
-                  {/* the card scenarios' lows: the selected view's, under
-                      the selector below (the web shows all three side by
-                      side; a phone shows the one being looked at) */}
-                  {scens ? null : converged ? (
-                    <View>
-                      <Text style={s.kpiLbl}>low point</Text>
-                      <Text style={[s.kpi,
-                                    p0!.min < 0 && { color: C.bad }]}>
-                        {money(p0!.min, false)}{" "}
-                        <Text style={s.mut}>{mmdd(p0!.min_date)}</Text>
-                      </Text>
-                      {(() => {
-                        const negs = lows.filter((l) => l.s.negative_date);
-                        if (!negs.length) return null;
-                        return (
-                          <Text style={{ color: C.mut, fontSize: 11 }}>
-                            {negs.every((l) => l.s.negative_date
-                                === negs[0].s.negative_date)
-                              ? `negative from ${
-                                  mmdd(negs[0].s.negative_date!)}`
-                              : "negative from: " + negs.map((l) =>
-                                  `${l.short} ${
-                                    mmdd(l.s.negative_date!)}`).join(" · ")}
-                          </Text>
-                        );
-                      })()}
-                    </View>
-                  ) : lows.map((l) => (
-                    <View key={l.label}>
-                      <Text style={s.kpiLbl}>low — {l.label}</Text>
-                      <Text style={[s.kpi,
-                                    l.s.min < 0 && { color: C.bad }]}>
-                        {money(l.s.min, false)}{" "}
-                        <Text style={s.mut}>{mmdd(l.s.min_date)}</Text>
-                      </Text>
-                      {l.s.negative_date && (
-                        <Text style={{ color: C.mut, fontSize: 11 }}>
-                          negative from {mmdd(l.s.negative_date)}
-                        </Text>
-                      )}
-                    </View>
-                  ))}
-                </View>
-              )}
-              {/* one selector for the chart and the timeline below it */}
-              {fc && scens && scens.length > 1 && (
-                <SegmentedControl label="Card payments" size="sm"
-                  value={scen?.key ?? null} onChange={setScenKey}
-                  style={{ marginTop: 6 }}
-                  options={scens.map((x) => ({ value: x.key, label: x.label }))} />
-              )}
-              {/* the selected view's low point, in the server's words, with
-                  what that walk still holds on the cards that day */}
-              {fc && scens && scens.filter((x) => x.key === scen?.key).map((x) => (
-                <View key={x.key} style={{ marginTop: 6 }}>
-                  <Text style={s.kpiLbl}>low — {x.label.toLowerCase()}</Text>
-                  <Text style={[s.mut, { fontSize: 13 },
-                                x.min < 0 && { color: C.bad }]}>
-                    {x.low_words}</Text>
-                  {x.low_cards_note ? (
-                    <Text style={{ color: C.mut, fontSize: 10 }}>
-                      {x.low_cards_note}
-                    </Text>
-                  ) : null}
-                </View>
-              ))}
-              {fc && scen && (
-                <Sparkline width={width - 24 - 28} height={120}
-                  subject={`Cash timeline for the next ${fc.days} days, ${scen.label.toLowerCase()}`}
-                  data={scen.series}
-                  markX={(() => {
-                    const i = scen.series.findIndex(([, v]) => v < 0);
-                    return i === -1 ? null : i;
-                  })()}
-                  markLabel={scen.runs_out_label}
-                  // each card's due dates in every scenario, the web's
-                  // (older-server path: stands in for `due_marks`)
-                  events={scen.due_marks !== undefined
-                    ? dueMarks(scen.series, scen.due_marks ?? [])
-                    : autopayMarks(scen.series, scen.marks)}
-                  // the range the forecast's own past misses suggest,
-                  // landed, shaded, when the server sends it
-                  band={scen.band ?? undefined}
-                  // older-server path: stands in for `band` — the same
-                  // walk in a heavier month, dashed beside it
-                  second={scen.band ? undefined : scen.heavy ?? undefined}
-                  // the second line's name up to its dash ("heavier
-                  // month"); the whole label is under "About this forecast"
-                  legend={[scen.label, (scen.band
-                                     // older-server path: stands in for `band_label`
-                                     ? scen.band_label ?? ""
-                                     : scen.heavy_label ?? "").split(" — ")[0]]} />
-              )}
-              {/* older-server path: stands in for `scenarios` */}
-              {fc && !scens && (
-                <Sparkline width={width - 24 - 28} height={120}
-                  subject={`Cash timeline for the next ${fc.days} days, autopay statement balance`}
-                  data={fc.pace_stmt.series}
-                  second={fc.pace_now.series}
-                  markX={(() => {
-                    const i = fc.pace_stmt.series
-                      .findIndex(([, v]) => v < 0);
-                    return i === -1 ? null : i;
-                  })()}
-                  // the server's mark, in the page's MM/DD/YY (an older
-                  // server sends none, and the chart draws no label)
-                  markLabel={fc.runs_out_label ?? ""}
-                  events={autopayMarks(fc.pace_stmt.series, fc.card_autopay)}
-                  legend={["autopay statement balance",
-                           "pay all cards now"]} />
-              )}
-              {/* how close the forecast has landed
-                  (todayview.score_sentences), printed as sent; an older
-                  server sends no `score` and the phone prints none
-                  (older-server path: stands in for `score` — nothing) */}
-              {fc?.score?.text && client ? (
-                <ForecastRecord client={client} text={fc.score.text}
-                                width={width - 24 - 28} />
-              ) : null}
-              {/* a paycheck the forecast leaves out because it stopped
-                  arriving: said outright, not folded away — the walk is
-                  missing income the person may expect (the web's line) */}
-              {fc?.stopped_paychecks_note ? (
-                <Text style={{ color: C.warn, fontSize: 11, marginTop: 4 }}>
-                  {fc.stopped_paychecks_note}
-                </Text>
-              ) : null}
-              {/* every sentence about how the forecast is made, one tap
-                  away: a phone's screen is for the figures and the chart.
-                  All of it is the server's words, the web's lines. */}
-              {fc && (
-                <Pressable {...disclosure(aboutOpen, "About this forecast")}
-                           onPress={() => setAboutOpen(!aboutOpen)}
-                           style={{ marginTop: 6 }}>
-                  <Text style={{ color: C.mut, fontSize: 11 }}>
-                    {aboutOpen ? "▾ " : "▸ "}About this forecast</Text>
-                </Pressable>
-              )}
-              {fc && aboutOpen && (
-                <View>
-                  {d.month_end_note ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {/* the month-end tile's label, then its two notes */}
-                      {d.month_end_label ?? "left at month end"}: {d.month_end_note}
-                      {d.month_end_cards_note ? ` ${d.month_end_cards_note}` : ""}
-                    </Text>
-                  ) : null}
-                  {scen && !scen.band && scen.heavy_label ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {scen.heavy_label}
-                    </Text>
-                  ) : null}
-                  {/* the one-offs the daily pace leaves out — the server's
-                      sentence, the web's and the email's */}
-                  {fc?.pace_note ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {fc.pace_note}
-                    </Text>
-                  ) : null}
-                  {/* the band's sentence while it is drawn — the server's */}
-                  {scen?.band_text ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {scen.band_text}
-                    </Text>
-                  ) : null}
-                  {fc?.score?.bias_text ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {fc.score.bias_text}
-                    </Text>
-                  ) : null}
-                  {/* how close the quoted low has landed — absent from an
-                      older server */}
-                  {fc?.score?.low_text ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {fc.score.low_text}
-                    </Text>
-                  ) : null}
-                  {fc?.score?.note ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {fc.score.note}
-                    </Text>
-                  ) : null}
-                  {/* card spending the selected walk still owes at its end */}
-                  {scen?.cards_note ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {scen.cards_note}
-                    </Text>
-                  ) : null}
-                  {/* when card spending reaches checking — the server's words */}
-                  {fc?.card_timing_note ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {fc.card_timing_note}
-                    </Text>
-                  ) : null}
-                  {/* money the walk moves that no bill names — the
-                      server's words (the web's line); an older server
-                      sends none */}
-                  {fc?.counted_note ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {fc.counted_note}
-                    </Text>
-                  ) : null}
-                  {/* own-account transfers the forecast leaves out — the
-                      server's words (the web's line) */}
-                  {fc?.transfers_note ? (
-                    <Text style={{ color: C.mut, fontSize: 11, marginTop: 4 }}>
-                      {fc.transfers_note}
-                    </Text>
-                  ) : null}
-                </View>
-              )}
-              {/* column headers, like the web's cash-tl table at phone
-                  width: the rows' after_cards (the web's hide-m column,
-                  headed fc.after_cards_label) is not printed here */}
-              {(fc || paidRows.length > 0 || shownFuture.length > 0) && (
-                <View style={[s.tlRow, { marginTop: 8 }]}>
-                  <Text style={[s.tlDate, { color: C.mut, fontSize: 10 }]}>
-                    Date</Text>
-                  <Text style={[s.tlLabel, { color: C.mut, fontSize: 10 }]}>
-                    Event</Text>
-                  <Text style={[s.tlAmt, { color: C.mut, fontSize: 10 }]}>
-                    Amount</Text>
-                  {fc && (
-                    <Text style={[s.tlBal, { color: C.mut, fontSize: 10 }]}>
-                      Balance</Text>
-                  )}
-                </View>
-              )}
-              {paidRows.map((r, i) => (
-                <View key={`p${i}`} style={s.tlRow}>
-                  <Text style={s.tlDate} numberOfLines={1}>{mmdd(r.date)}</Text>
-                  <Text style={[s.tlLabel, { color: C.mut }]}
-                        numberOfLines={1}>{r.label}</Text>
-                  <Text style={s.tlAmt}>{money(r.amount, false)}</Text>
-                </View>
-              ))}
-              {d.recent.map((t) => (
-                <TxnRow key={t.id} t={t} onPress={openTxn} />))}
-              {fc && (
-                <View style={s.todayRow}>
-                  <Text style={{ color: C.accent, fontSize: 12,
-                                 fontWeight: "700" }}>
-                    TODAY
-                    <Text style={[s.mut, { fontWeight: "400" }]}>
-                      {"  checking "}{money(fc.checking, false)} · recent
-                      variable spending {money(recentSum, false)}
-                    </Text>
-                  </Text>
-                </View>
-              )}
-              {shownFuture.map((r, i) => (
-                <View key={`f${i}`} style={s.tlRow}>
-                  <Text style={s.tlDate} numberOfLines={1}>
-                    {nearDay(r.date, d.date) ?? mmdd(r.date)}</Text>
-                  {/* a bill on a card moves no checking balance: greyed */}
-                  <Text style={[s.tlLabel,
-                                (r.bal_now === null || !!r.card) && { color: C.mut }]}
-                        numberOfLines={1}>{r.label}</Text>
-                  {/* a bill on a card greys its amount too, as the web's
-                      does: it moves no checking balance that day */}
-                  <Text style={[s.tlAmt, r.bal_now !== null && !r.card
-                                  && r.amount > 0 && { color: C.good },
-                                (r.bal_now === null || !!r.card)
-                                  && { color: C.mut }]}>
-                    {/* the month-end row is a balance with no amount */}
-                    {r.kind === "month_end" ? "" : money(r.amount, false)}
-                  </Text>
-                  {/* without checking the walk's balances start from
-                      nothing — the events stand, their balances do not */}
-                  <Text style={[s.tlBal, !noChecking && r.bal_stmt !== null
-                                  && r.bal_stmt < 0 && { color: C.bad }]}>
-                    {!noChecking && r.bal_stmt !== null
-                      ? money(r.bal_stmt, false) : "·"}
-                  </Text>
-                </View>
-              ))}
-              {futureRows.length > shownFuture.length && !allEvents && (
-                <Pressable accessibilityRole="button" onPress={() => setAllEvents(true)}>
-                  <Text style={{ color: C.accent, fontSize: 13,
-                                 marginTop: 4 }}>
-                    all {futureRows.length} events →
-                  </Text>
-                </Pressable>
-              )}
-            </View>
-          )}
-
-        </>
-      )}
+      {d && blocks.filter((b) => b === "label" || !HERO_PARTS.includes(b))
+        .map((b) => (
+          <Fragment key={b}>
+            {draw[b]?.()}
+            {/* an unread setup state is not "setup finished": the failed
+                line sits where the setup row would, under the hero */}
+            {(b === "label" || b === "set-budget" || b === "no-plan")
+              && d.is_today && owner && ob.data === undefined
+              && ob.isError && (
+              <FailedLine q={ob} what="the setup progress" />)}
+          </Fragment>
+        ))}
     </ScrollView>
-  );
-}
-
-// bold-ink inline number, the web planflow's <b> — Text nesting keeps it
-function B({ children }: { children: React.ReactNode }) {
-  return (
-    <Text style={{ color: C.text, fontWeight: "700" }}>{children}</Text>
-  );
-}
-
-function Kpi({ label, value, plain, signed }:
-    { label: string; value: number; plain?: boolean; signed?: boolean }) {
-  const color = plain ? C.text
-    : signed ? (value >= 0 ? C.good : C.bad)
-    : value < 0 ? C.bad : C.text;
-  return (
-    <View>
-      <Text style={s.kpiLbl}>{label}</Text>
-      <Text style={[s.kpi, { color }]}>{money(value, false)}</Text>
-    </View>
   );
 }
 
@@ -1510,6 +949,11 @@ const s = StyleSheet.create({
               paddingHorizontal: 12, paddingVertical: 6,
               backgroundColor: C.card, borderColor: C.border, borderWidth: 1,
               borderLeftWidth: 4, borderRadius: 10 },
+  // a row that opens a screen: its name, one figure, a chevron
+  linkRow: { flexDirection: "row", alignItems: "center", gap: 8,
+             minHeight: 44, paddingHorizontal: 14, paddingVertical: 8,
+             backgroundColor: C.card, borderColor: C.border, borderWidth: 1,
+             borderRadius: 12 },
   alert: { flexDirection: "row", alignItems: "center", gap: 8,
            backgroundColor: C.card, borderWidth: 1, borderColor: C.border,
            borderLeftWidth: 4, borderRadius: 10,

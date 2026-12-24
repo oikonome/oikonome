@@ -52,7 +52,7 @@ links a bank.
   import, which would make the nudge unnecessary; the Accounts-page nudge
   is the smaller change.
 - The forecast card and the checking-allocation bar still render $0-based
-  curves while the balance is unreliable; the nudge in the verdict card
+  curves while the balance is unreliable; Today's next-thing row
   explains the state.
 
 Tests: `tests/test_onboarding.py` — the unreliable-balance flag set,

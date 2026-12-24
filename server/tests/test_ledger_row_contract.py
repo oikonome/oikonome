@@ -86,6 +86,24 @@ class ApiShapeTests(unittest.TestCase):
             # two marks (HistoryTxn = Txn & {txn_id, hit} on both clients)
             self._check(h["txns"][0], "merchant history", extras={"txn_id", "hit"})
 
+    def test_todays_recent_rows_and_a_merchants_history_carry_every_field(self):
+        """Every door that sends ledger rows sends the whole row: a field
+        stamped by the list door alone would be missing where the same
+        table is drawn on Today and on a merchant's history."""
+        conn = tenancy.tenant_connect(self.tid)
+        try:
+            add_txn(conn, dt.date.today(), 18.0, "SAMPLE SHOP", account="chk")
+        finally:
+            conn.close()
+        recent = self.client.get("/api/today/full").json().get("recent") or []
+        self.assertTrue(recent, "Today sent no recent rows")
+        self._check(recent[0], "today")
+        h = self.client.get("/api/bills/history",
+                            params={"payee": "Sample Shop"}).json()
+        self.assertTrue(h.get("txns"), "the history sent no rows")
+        self._check(h["txns"][0], "merchant history",
+                    extras={"txn_id", "hit"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,8 +10,8 @@
 <div class="card" style="max-width:30rem">
   {% if state == 'confirm' %}
   <p>Stop every Oikonome email to <b>{{ email }}</b>?</p>
-  <p class="sub" style="margin-top:0">That is the daily verdict, the monthly
-    report card, the year in review, and the household alerts. Sign-in and
+  <p class="sub" style="margin-top:0">That is the daily email, the monthly
+    report, the yearly report, and the household alerts. Sign-in and
     security emails are not affected.</p>
   <form method="post" action="/unsubscribe" style="margin-top:1rem">
     <input type="hidden" name="token" value="{{ token }}">
@@ -19,23 +19,23 @@
       {{ email }}</button>
   </form>
   <p class="sub">Changed your mind later? The household owner can turn it
-    back on under Settings → Email.</p>
+    back on under Settings → Notifications.</p>
   {% elif state == 'done' %}
   <p>Done — <b>{{ email }}</b> will not receive any more Oikonome household
     emails.</p>
   <p class="sub">Stops immediately. The household owner can turn it back on
-    under Settings → Email, and you can close this page.</p>
+    under Settings → Notifications, and you can close this page.</p>
   {% elif state == 'failed' %}
   <div class="note" style="margin-bottom:.8rem">That did not save — the
     instance could not update its settings just now.</div>
   <p class="sub" style="margin-top:0">Try the link again in a minute, or ask
-    the household owner to mute <b>{{ email }}</b> under Settings → Email.</p>
+    the household owner to mute <b>{{ email }}</b> under Settings → Notifications.</p>
   {% else %}
   <div class="note" style="margin-bottom:.8rem">That unsubscribe link is
     not valid for this instance.</div>
   <p class="sub" style="margin-top:0">Use the link at the bottom of the most
     recent email, or ask the household owner to mute your address under
-    Settings → Email.</p>
+    Settings → Notifications.</p>
   {% endif %}
 </div>
 {% endblock %}

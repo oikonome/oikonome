@@ -55,7 +55,8 @@ export default function BusinessSetup() {
         yours from day one. You can skip any step and change everything
         later.
       </p>
-      <BusinessWizard
+      {/* a link to another business's setup starts that one afresh */}
+      <BusinessWizard key={params.get("entity") ?? ""}
         resume={entity ? { id: entity.id, name: entity.name,
                            business_start_date: entity.business_start_date }
                        : undefined}

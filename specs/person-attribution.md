@@ -241,7 +241,7 @@ transaction_splits, household_members) → the settings row**.
 
 A person's door takes the people lock through `people.lock_for_request`:
 waited on at most the request bound (`reanchor.REQUEST_LOCK_WAIT_MS`), then
-409 "busy, try again" with `Retry-After`. A restore holds the lock from
+503 "busy, try again" with `Retry-After`. A restore holds the lock from
 the moment its people land to its end — minutes on a large archive — and
 a door queued behind it would otherwise pin a pooled connection that long.
 The restore, the conversion of old labels and the workers wait as long as
@@ -307,6 +307,10 @@ The same rule, case by case:
   merchant's person rule with the string: moved to the survivor when the
   merchant was retired into it, copied to the string's new merchant while
   the old one keeps rows of its own.
+  A feed that only renames a merchant goes through
+  `merchant_identity.resolve_again`, which takes the same lock and moves
+  the rule; a charge the feed gives to another payee leaves it where it is
+  (specs/merchant-identity.md).
 - **Undoing a merge** gives the store a string goes back to a copy of the
   person rule the store it left has today, following `merged_into` to
   wherever that store lives now (a later merge or a nightly fold
@@ -411,8 +415,13 @@ person").
   their own charge keeps the people of each line that survives unchanged
   (same category and amount); before it is saved, the split door's dry
   run names the lines whose people the new split would drop — the same
-  function the save uses — and the editors print that. A match run never
-  changes a hand edit.
+  function the save uses — and the editors print that. The dry run also
+  hands out `check`, a fingerprint of the stored lines it read; the save
+  ("Save anyway") sends it back and is refused (409, "this charge's split
+  changed since it was checked — check it again") when the lines changed
+  in between, so it saves only the split its dry run checked; the editors
+  say so and run the dry run again. A client from before `check` sends
+  none and saves as before. A match run never changes a hand edit.
 - **A machine never drops a line's people.** When a split the person made
   is removed by anything but the person — the stale sweep after the bank
   changed the amount, a category merge leaving one line — the lines'

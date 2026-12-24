@@ -17,6 +17,7 @@ from unittest import mock
 
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
 
 
 from .util import clear_totp_burn, _ensure_db
@@ -271,7 +272,7 @@ class ForwardedProtoTrustTests(unittest.TestCase):
         headers = {} if proto is None else {"x-forwarded-proto": proto}
         return types.SimpleNamespace(
             client=types.SimpleNamespace(host=peer),
-            headers=headers,
+            headers=Headers(headers),
             url=types.SimpleNamespace(scheme=scheme))
 
     def test_request_scheme_trust_matrix(self):

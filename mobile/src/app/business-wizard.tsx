@@ -30,7 +30,8 @@ import { CONFIRM_TO_CONNECT, VerifyEmailCard }
 import type { Account, Entity } from "../lib/api";
 import { patchList, patchQuery, SETTINGS_SAVES, saveSettings, bizKeys, personalKeys, invalidateAll } from "../lib/cache";
 import { plaidHostedLink } from "../lib/plaid";
-import { bankAwaitsConfirm, bizSetupEntity, bizWizardEntryStep }
+import { bankAwaitsConfirm, bizSetupAccounts, bizSetupEntity,
+         bizWizardEntryStep }
   from "../lib/pure";
 import { useSingleFlight } from "../lib/single-flight";
 import { useSession } from "../lib/session";
@@ -113,7 +114,8 @@ export default function BusinessWizardRoute() {
   const e = bizSetupEntity(summary.data.entities,
                            p.resume ? String(p.resume) : null);
   return (
-    <BusinessWizard owner={owner}
+    // a link to another business's setup starts that one afresh
+    <BusinessWizard key={p.resume ? String(p.resume) : ""} owner={owner}
       resume={e ? { id: e.id, name: e.name,
                     started: e.business_start_date ?? "" } : null}
       flagged={summary.data.flagged_unassigned} />
@@ -207,20 +209,24 @@ function BusinessWizard({ resume, owner, flagged }: {
   });
   // the assignments are independent writes — one round trip, not N
   const assign = useMutation({
-    mutationFn: () => {
+    mutationFn: (ids: string[]) => {
       const eid = needEntity();
-      return Promise.all([...picked].map(
+      return Promise.all(ids.map(
         (id) => client!.accountAssignEntity(id, eid)));
     },
-    onSuccess: () => {
+    onSuccess: (_r, ids) => {
       patchList<{ accounts: Account[] }, Account>(qc, ["accounts"],
-        "accounts", (a) => picked.has(a.id), { entity_id: entityId });
-      invalidateAll(qc, [["accounts"], ["biz-summary"],
-        ...(entityId ? bizKeys(entityId) : []), ...personalKeys]);
+        "accounts", (a) => ids.includes(a.id), { entity_id: entityId });
       setErr(null);
       go(3, "accounts");
     },
     onError: fail,
+    // after a refusal too: the others may have moved, and the one refused
+    // has another business by now, so the list drops it
+    onSettled: () => {
+      invalidateAll(qc, [["accounts"], ["biz-summary"],
+        ...(entityId ? bizKeys(entityId) : []), ...personalKeys]);
+    },
   });
   // create + assign in one go: an unassigned manual account would sit
   // in the personal budget, the opposite of why it was made
@@ -290,10 +296,11 @@ function BusinessWizard({ resume, owner, flagged }: {
 
   const busy = create.isPending || assign.isPending || importFlags.isPending
     || addAcct.isPending || connect.isPending;
-  const allEligible = (accounts.data?.accounts ?? [])
+  const allEligible = bizSetupAccounts(accounts.data?.accounts ?? [], entityId)
     .filter((a) => kindIs(a, "depository", "credit"));
   const live = allEligible.filter(
     (a) => a.status !== "archived" && a.balance_current != null);
+  const chosen = allEligible.filter((a) => picked.has(a.id)).map((a) => a.id);
   const q = acctQ.trim().toLowerCase();
   const eligible = (showAll ? allEligible : live)
     .filter((a) => !q
@@ -517,8 +524,8 @@ function BusinessWizard({ resume, owner, flagged }: {
         {step.key === "done" && (
           <Text style={s.mut}>
             {name || "Your business"} is set up
-            {picked.size ? ` with ${picked.size} account${
-              picked.size > 1 ? "s" : ""}` : ""}
+            {chosen.length ? ` with ${chosen.length} account${
+              chosen.length > 1 ? "s" : ""}` : ""}
             {imported ? `, and ${imported} flagged transaction${
               imported > 1 ? "s" : ""} imported` : ""}.
             Everything is editable on the Business page.
@@ -558,14 +565,14 @@ function BusinessWizard({ resume, owner, flagged }: {
           )}
           {step.key === "accounts" && (
             <>
-              <Pressable accessibilityRole="button" style={[s.btn, (busy || picked.size === 0)
+              <Pressable accessibilityRole="button" style={[s.btn, (busy || chosen.length === 0)
                            && { opacity: 0.5 }]}
-                         disabled={busy || picked.size === 0}
-                         onPress={() => assign.mutate()}>
+                         disabled={busy || chosen.length === 0}
+                         onPress={() => assign.mutate(chosen)}>
                 <Text style={s.btnText}>
                   {assign.isPending ? "assigning…"
-                    : `Assign ${picked.size || ""} account${
-                        picked.size === 1 ? "" : "s"}`}
+                    : `Assign ${chosen.length || ""} account${
+                        chosen.length === 1 ? "" : "s"}`}
                 </Text>
               </Pressable>
               <Text style={{ color: C.mut, fontSize: 13, padding: 6 }}

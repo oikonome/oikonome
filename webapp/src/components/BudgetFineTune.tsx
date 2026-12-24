@@ -1,17 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, errText, money, type BudgetSuggestions,
          type Settings as SettingsData, catLabel } from "../api/client";
 import { saveSettings, SETTINGS_SAVES } from "../api/cache";
 import { bucketRulesSaved, mergeBucketRules, savedAmount,
-         type BucketRuleDraft } from "../moneymath";
+         BUDGET_ADD, BUDGET_COUNTS_NONE, BUDGET_COUNTS_TITLE,
+         newBudgetRefusal, type BucketRuleDraft } from "../moneymath";
 import Note from "./Note";
 
 // editable row form of a config custom_bucket: numbers and the
 // merchant list are strings while being typed. `touched` marks rows the
 // user actually edited here — the save-time merge lets untouched rows
-// follow the server's live copy.
-type BucketRow = BucketRuleDraft;
+// follow the server's live copy. `orig` is the stored name a row was
+// seeded from (none on a row added here): a stored budget renamed here is
+// a rename, never a new budget.
+type BucketRow = BucketRuleDraft & { orig?: string };
+const seededRows = (rows: readonly BucketRuleDraft[]): BucketRow[] =>
+  rows.map((r) => ({ ...r, orig: r.name }));
 
 // the precision controls the planner deliberately doesn't carry.
 // The planner up-page owns the money model (income → bills → categories →
@@ -19,9 +24,13 @@ type BucketRow = BucketRuleDraft;
 // is the escape hatch for what that shape can't express: buckets that carve
 // out of FOOD, and per-bucket category/merchant matching. Collapsed by
 // default — reach for it only when the plan itself isn't enough.
-export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
+export default function BudgetFineTune({ data, onSaved, onDirtyChange,
+                                         open }: {
   data: SettingsData; onSaved: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+  /** the budget whose editor to open and bring into view (the planner's
+   *  ✎ beside a budget's "Counts:" line); `n` makes each ask a new one */
+  open?: { name: string; n: number } | null;
 }) {
   const qc = useQueryClient();
   const cats = useQuery({ queryKey: ["categories"], queryFn: api.categories });
@@ -38,7 +47,7 @@ export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
   // here would be posted back as false by the next bucket save
   const [dynamic, setDynamic] = useState(data.dynamic_variable_budget !== false);
   const [buckets, setBuckets] = useState<BucketRow[]>(
-    () => bucketRulesSaved(data.custom_buckets ?? []).rows);
+    () => seededRows(bucketRulesSaved(data.custom_buckets ?? []).rows));
   // the rows on screen now, for a save that lands after more typing
   const rowsNow = useRef(buckets);
   rowsNow.current = buckets;
@@ -48,6 +57,16 @@ export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
   const baseline = useRef<string[]>(
     bucketRulesSaved(data.custom_buckets ?? []).base);
   const touch = () => onDirtyChange?.(true);
+  const card = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const i = rowsNow.current.findIndex((b) => b.name === open.name);
+    if (i < 0) return;
+    setEditing(i);
+    card.current?.scrollIntoView({ block: "nearest" });
+  }, [open?.name, open?.n]); // eslint-disable-line react-hooks/exhaustive-deps
+  const purchasesOf = (b: BucketRow) => b.categories.length
+    + b.merchants.split(",").filter((m) => m.trim()).length;
 
   const save = useMutation({
     // every Budget-page list save reads the server fresh, merges and
@@ -69,6 +88,17 @@ export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
       // another tab may have saved since. mergeBucketRules lays them over
       // the server's CURRENT list.
       const cur = await api.settings();
+      // a budget added here must say which purchases it counts; one the
+      // server already holds by that name is kept as it is, and so is a
+      // stored one renamed here. Untouched rows are left to the merge
+      // below (deleted elsewhere → stays deleted), as the planner does
+      const storedNames = new Set((cur.custom_buckets ?? [])
+        .map((b) => b.name.trim().toLowerCase()));
+      const refusal = newBudgetRefusal(sent.map((b) => ({
+        name: b.name, purchases: purchasesOf(b),
+        isNew: !!b.touched && b.orig === undefined
+          && !storedNames.has(b.name.trim().toLowerCase()) })));
+      if (refusal) throw new Error(refusal);
       const out = mergeBucketRules(sent, cur.custom_buckets ?? [],
                                    baseline.current, savedAmount);
       // returns the full settings view and seeds the cache with it, so the
@@ -89,7 +119,7 @@ export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
                                     edited ? sent : undefined,
                                     baseline.current);
       baseline.current = next.base;
-      if (!edited) setBuckets(next.rows);
+      if (!edited) setBuckets(seededRows(next.rows));
       setErr(null); if (!edited) onDirtyChange?.(false); onSaved();
     },
     onError: (e, { dyn }) => {
@@ -127,15 +157,17 @@ export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
     ) : null;
 
   return (
-    <div className="card">
-      <h2 style={{ marginTop: 0 }}>Bucket rules
+    <div className="card" ref={card}>
+      <h2 style={{ marginTop: 0 }}>{BUDGET_COUNTS_TITLE}
         <span className="mut" style={{ fontSize: 13, fontWeight: 400 }}>
-          {" "}— what counts toward each bucket; a merchant match wins</span></h2>
+          {" "}— the purchases each budget of your own counts; a merchant
+          match wins</span></h2>
       {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}
 
       {buckets.length === 0 && (
-        <p className="sub">No buckets yet — a bucket carves named spend out of
-          Food or Everything else, and shows as its own bar on Today.</p>
+        <p className="sub">No budgets of your own yet — a budget takes named
+          spending out of Food or Everything else, and shows as its own bar
+          on Today.</p>
       )}
 
       {buckets.map((b, i) => (
@@ -152,7 +184,7 @@ export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
                           alignItems: "center" }}>
               <input value={b.name} placeholder="Coffee" size={12}
                      maxLength={40}
-                     aria-label="bucket name"
+                     aria-label="budget name"
                      onChange={(e) => setBucket(i, { name: e.target.value })} />
               <select value={b.parent} aria-label="carves out of"
                       onChange={(e) => setBucket(
@@ -236,12 +268,13 @@ export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
               {b.parent === "food" ? "Food" : "Everything else"}</span>
             <span className="sub" style={{ opacity: .85, minWidth: 0,
                   overflow: "hidden", textOverflow: "ellipsis",
-                  whiteSpace: "nowrap" }}>
+                  whiteSpace: "nowrap",
+                  ...(purchasesOf(b) ? {} : { color: "var(--amber)" }) }}>
               {[...b.categories.map(catLabel),
                 ...b.merchants.split(",").map((m) => m.trim()).filter(Boolean)]
-                .join(" · ") || "nothing matched yet"}</span>
+                .join(" · ") || BUDGET_COUNTS_NONE}</span>
             <button className="row-menu" style={{ marginLeft: "auto" }}
-                    aria-label={`edit ${b.name || "bucket"}`}
+                    aria-label={`edit ${b.name || "budget"}`}
                     onClick={() => setEditing(i)}>✎</button>
           </div>
         )
@@ -250,7 +283,7 @@ export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
       <div style={{ display: "flex", gap: ".8rem", alignItems: "center",
                     flexWrap: "wrap", marginTop: ".7rem" }}>
         <button onClick={() => { addBucket(); setEditing(buckets.length); }}>
-          + add bucket</button>
+          {BUDGET_ADD}</button>
         <button disabled={suggest.isPending}
                 onClick={() => suggest.mutate()}>
           {suggest.isPending ? "computing…" : "Suggest from history"}</button>
@@ -260,7 +293,7 @@ export default function BudgetFineTune({ data, onSaved, onDirtyChange }: {
                  onChange={(e) => { touch(); setDynamic(e.target.checked);
                                     save.mutate({ dyn: e.target.checked,
                                                  sent: buckets }); }} />
-          dynamic budget <span className="mut">— adapts to the month so far</span>
+          Shrink budgets when a month&apos;s income can&apos;t cover them
         </label>
       </div>
       {sugg && (

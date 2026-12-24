@@ -17,6 +17,7 @@ npm run lint
 
 # unit tests for src/lib/pure.ts and the pure helpers in src/lib/api.ts
 node --experimental-strip-types scripts/pure-logic-tests.mjs
+node --experimental-strip-types scripts/assistant-ask-tests.mjs
 ```
 
 There is no JS test framework: the money and merge logic that fails
@@ -74,6 +75,31 @@ OIKONOME_UPLOAD_KEY_PASSWORD=…
 release build is signed with the debug keystore, which is fine for trying
 it out but a store refuses it, and it will not install over a build signed
 with your upload key.
+
+A release build goes through R8 with all three of its steps on: unused
+code is removed, what remains is optimized, and names are shortened.
+`expo-build-properties` in `app.json` turns minification and resource
+shrinking on, and `plugins/with-android-r8-optimize.js` points the release
+build type at the Android Gradle plugin's optimizing default rules
+(`proguard-android-optimize.txt`) at every prebuild — the template's own
+choice, `proguard-android.txt`, switches optimization off. The app's keep
+rules are `plugins/r8-keep-rules.pro`, each with the reason it exists.
+
+If you build on an `android/` directory generated before that plugin was
+registered, run `npx expo prebuild --platform android` again, or make its
+two edits by hand: in `android/app/build.gradle` change
+`getDefaultProguardFile("proguard-android.txt")` to
+`getDefaultProguardFile("proguard-android-optimize.txt")`, and append
+`plugins/r8-keep-rules.pro` to `android/app/proguard-rules.pro`.
+
+What R8 breaks, it breaks only in the release variant, and differently
+from one R8 release to the next: code reached by reflection that it
+renamed, removed or assumed away. After adding a native dependency or
+moving to a new Android Gradle plugin, install the release build on a
+device and walk it before shipping; the device log shows the failure, and
+`android/app/build/outputs/mapping/release/mapping.txt` (with the SDK's
+`retrace`) turns its shortened frames back into names. Fix it with the
+narrowest rule that names the member involved, never a whole package.
 
 `src/ext/index.tsx` is the one slot an operator running the product for
 other people fills with their own client add-on — extra screens, a

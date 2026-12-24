@@ -226,7 +226,7 @@ class LensEmailTests(unittest.TestCase):
         subject, plain, html = lens_email.build_monthly(self.conn, TODAY)
         self.assertIn("report card", subject)
         self.assertNotIn("budget budget", subject.lower())
-        self.assertRegex(subject, r"report card: (ON|OVER|UNDER) budget \(")
+        self.assertRegex(subject, r"report card: (on|over|under) budget \(")
         self.assertIn("Spending by category", html)
         self.assertIn("$", plain)
 

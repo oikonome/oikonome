@@ -12,7 +12,7 @@ import re
 import unittest
 from unittest import mock
 
-from oikonome.web import report
+from oikonome.web import report, todayview
 
 from .util import (TODAY, add_bill, add_ledger_history, add_txn, make_db,
                    write_config)
@@ -128,8 +128,8 @@ class EmailRenderTests(unittest.TestCase):
         server-composed sentences on the page, the HTML and the plain
         text, so the mirrors cannot drift. Each tile carries its own
         plan-vs-now daily instead of a combined hold sentence."""
-        self.assertNotIn("Driving it", self.html)
-        self.assertNotIn("Driving it", self.plain)
+        self.assertNotIn("Biggest spends", self.html)
+        self.assertNotIn("Biggest spends", self.plain)
         # over-budget: chips + sentences on both mirrors
         add_txn(self.conn, TODAY, 4000.0, "YACHT SUPPLY",
                 primary="GENERAL_MERCHANDISE")
@@ -141,19 +141,24 @@ class EmailRenderTests(unittest.TestCase):
         over = next(e for e in w2["entries"] if e["tone"] == "over")
         self.assertIn("YACHT SUPPLY", over["text"])
         for surface in (html2, plain2):
-            self.assertIn("Driving it", surface)
+            self.assertIn("Biggest spends", surface)
             self.assertIn("YACHT SUPPLY", surface)
             self.assertIn(over["text"], surface)
         # Gmail Android keeps display:flex but STRIPS flex-wrap, so an
         # unwrappable chip row runs off the phone screen.
         # The chips must be inline-block — wrapping that works everywhere —
-        # and the verdict row floats its month context for the same reason.
-        chips_at = html2.index("Driving it")
+        # and the verdict is one sentence that wraps as text, the month's
+        # figure inside it, so no row has to hold two pieces side by side.
+        chips_at = html2.index("Biggest spends")
         self.assertIn("display:inline-block",
                       html2[chips_at:chips_at + 600])
         self.assertNotIn("display:flex",
                          html2[chips_at - 200:chips_at + 600])
-        self.assertIn("float:right", html2)
+        from oikonome.web import todayview
+        sentence = todayview.headline(d2)["text"].replace("'", "&#39;")
+        self.assertIn(sentence, html2)
+        sent_at = html2.index(sentence)
+        self.assertNotIn("display:flex", html2[sent_at - 400:sent_at])
 
     def test_over_budget_recovery_sentence_reaches_both_email_mirrors(self):
         """month_status composes a way back when over budget ("To get
@@ -213,10 +218,10 @@ class EmailRenderTests(unittest.TestCase):
             self.assertIn("daily raised from $32 to $58", surface)
 
     def test_note_and_pace_carry_their_polarity_color(self):
-        """The pace phrase beside the verdict word and each tile's daily
-        note are signals, not captions — they carry the same good/bad
-        colors as every sibling signal: pace tinted like the verdict, a
-        reduced daily red, a raised one green. Same tinting as the SPA."""
+        """The hero's sentence and each tile's daily note are signals,
+        not captions — they carry the same good/bad colors as every
+        sibling signal: the sentence tinted by its verdict, a reduced
+        daily red, a raised one green. Same tinting as the SPA."""
         add_txn(self.conn, TODAY, 1180.0, "GADGET BARN",
                 primary="GENERAL_MERCHANDISE")
         d = report.gather(self.conn, TODAY)
@@ -228,7 +233,8 @@ class EmailRenderTests(unittest.TestCase):
         self.assertRegex(
             html, rf'<div style="[^"]*color:{green}[^"]*">daily raised')
         self.assertRegex(
-            html, rf'<span style="[^"]*color:{red}[^"]*">\$[\d,]+ more than planned')
+            html, rf'<span style="[^"]*color:{red}[^"]*">Over (plan so far|budget) — '
+                  r"(\$[\d,]+ more than planned|this month's)")
 
     def test_carveout_child_note_uses_its_own_numbers(self):
         """A carve-out child's daily note speaks in the CHILD's plan and
@@ -301,7 +307,9 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(d["verdict"], "ON BUDGET")   # early-month guard
         self.assertNotIn("Under budget", html)
         self.assertNotIn("Under budget", plain)
-        self.assertIn(f"day {first.day} of {d['days_in_month']}", html)
+        self.assertNotIn("Under plan", html)
+        self.assertNotIn("Under plan", plain)
+        self.assertIn("On plan — $", html)
 
     def test_grid_cards_stack_single_column(self):
         """Mobile-first (Gmail on Android is the reference client): the
@@ -323,9 +331,9 @@ class EmailRenderTests(unittest.TestCase):
         self.assertRegex(self.html, r"margin:0 \d+(?:\.\d+)?px \d+(?:\.\d+)?px 0")
 
     def test_plain_mirror(self):
-        state = {"OVER BUDGET": "Over budget", "UNDER BUDGET": "Under budget",
-                 "ON BUDGET": "On budget"}[self.d["verdict"]]
-        self.assertIn(state, self.plain)
+        # the plain text leads with the verdict's own words
+        state = todayview.verdict_words(self.d)["label"]
+        self.assertIn(state + " — ", self.plain)
         self.assertIn("LEFT TO SPEND TODAY", self.plain)
         self.assertTrue(self.subject.startswith(("🔴", "🟡", "🟢")))
 

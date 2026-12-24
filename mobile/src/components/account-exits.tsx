@@ -1,16 +1,17 @@
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Alert, Pressable, StyleSheet, Text, TextInput,
          View } from "react-native";
 
 import { Card, Note } from "./ui";
 import { errText } from "../lib/api";
+import { patchQuery } from "../lib/cache";
 import { oneTimeCodeSentence } from "../lib/pure";
 import { useSession } from "../lib/session";
 import { C } from "../lib/theme";
 import { fieldA11y } from "./field";
 
-// The two ways out of an account, shared by Security & household and by
+// The two ways out of an account, shared by Your account and by
 // every screen that stands in front of the app (the second-factor lockout,
 // an add-on's lockout). The server keeps both doors open behind those
 // screens, so the screens have to offer them: a person who wants out must
@@ -58,15 +59,15 @@ export function LeaveCard({ onDeleted }: { onDeleted: () => void }) {
   return (
     <Card>
       <Text style={{ color: C.bad, fontSize: 16, fontWeight: "700" }}>
-        Delete my login
+        Leave household
       </Text>
       <Text style={s.mut}>
-        Removes your login from this household and signs you out. The
+        Removes your sign-in from this household and signs you out. The
         household's data and the owner's account are not affected — the
         owner can invite you again any time.
       </Text>
-      <TextInput {...fieldA11y("Type “delete my login” to confirm", msg)} style={s.input}
-                 placeholder="type “delete my login” to confirm"
+      <TextInput {...fieldA11y("Type “leave household” to confirm", msg)} style={s.input}
+                 placeholder="type “leave household” to confirm"
                  placeholderTextColor={C.mut} autoCapitalize="none"
                  value={confirm} onChangeText={setConfirm} />
       {msg && (
@@ -75,12 +76,13 @@ export function LeaveCard({ onDeleted }: { onDeleted: () => void }) {
       )}
       <Pressable accessibilityRole="button" style={[s.btn, { backgroundColor: C.danger,
                    alignSelf: "flex-start", marginTop: 6 },
-                   (confirm !== "delete my login" || run.isPending)
-                     && { opacity: 0.5 }]}
-                 disabled={confirm !== "delete my login" || run.isPending}
+                   (confirm.trim().toLowerCase() !== "leave household"
+                    || run.isPending) && { opacity: 0.5 }]}
+                 disabled={confirm.trim().toLowerCase() !== "leave household"
+                           || run.isPending}
                  onPress={() => run.mutate()}>
         <Text style={[s.btnText, { color: C.onDanger }]}>
-          {run.isPending ? "deleting…" : "Delete my login"}
+          {run.isPending ? "leaving…" : "Leave household"}
         </Text>
       </Pressable>
     </Card>
@@ -89,7 +91,8 @@ export function LeaveCard({ onDeleted }: { onDeleted: () => void }) {
 
 // ---- delete account ----
 // `exportHint` says where the copy is taken from on the screen showing the
-// card — Security sends you to Settings, a lockout has no Settings behind it
+// card — Your account sends you to Banks & data, a lockout has no Settings
+// behind it
 export function DeleteCard({ onDeleted, exportHint }: {
   onDeleted: () => void; exportHint?: string;
 }) {
@@ -99,7 +102,16 @@ export function DeleteCard({ onDeleted, exportHint }: {
   const run = useMutation({
     mutationFn: () => client!.accountDelete(),
     // the session is already dead server-side — drop the local one
-    onSuccess: onDeleted,
+    onSuccess: (r) => {
+      // recorded, not carried out yet: the sign-in screen alone would read
+      // as "deleted"
+      if (r.pending)
+        Alert.alert("Your account will be deleted",
+          "Your request is recorded and the account is locked. The "
+          + "deletion finishes by itself, usually within a day; you don't "
+          + "need to do anything. We'll email you when it's done.");
+      onDeleted();
+    },
     onError: (e) => setMsg(explain(e)),
   });
   // the typed phrase, then a native confirm, then the server's own fresh
@@ -118,8 +130,8 @@ export function DeleteCard({ onDeleted, exportHint }: {
       <Text style={s.mut}>
         Erases this household permanently: every account, transaction,
         budget, and setting — and signs everyone out. There is no undo.{" "}
-        {exportHint ?? "Export your data first (Settings → Your data) if "
-                       + "you want a copy."}
+        {exportHint ?? "Download a copy first (Settings → Banks & data → "
+                       + "Download all my data) if you want one."}
       </Text>
       <TextInput {...fieldA11y("Type “delete everything” to confirm", msg)} style={s.input}
                  placeholder="type “delete everything” to confirm"
@@ -140,6 +152,47 @@ export function DeleteCard({ onDeleted, exportHint }: {
         </Text>
       </Pressable>
     </Card>
+  );
+}
+
+/** Support access still running behind a lockout: the grant outlives the
+ *  screen that stands in front of Settings, so that screen says so and lets
+ *  whoever the server says may end it do so (the screen may not know the
+ *  caller's role). Nothing when no grant is live, and no way to make one
+ *  here. Same words as the web. */
+export function SupportAccessExit() {
+  const { client } = useSession();
+  const qc = useQueryClient();
+  const q = useQuery({ queryKey: ["support-access"],
+    queryFn: () => client!.supportAccess(), enabled: !!client });
+  const revoke = useMutation({
+    mutationFn: () => client!.supportAccessRevoke(),
+    onSuccess: () => patchQuery(qc, ["support-access"],
+      { granted: false, expires_at: null, reason: null }),
+  });
+  if (!q.data?.granted || !q.data.can_revoke) return null;
+  return (
+    <View style={{ gap: 6 }}>
+      <Text style={{ color: C.good, fontSize: 13 }}>
+        Support access is on{q.data.expires_at
+          ? ` until ${new Date(q.data.expires_at).toLocaleString()}` : ""}.
+        {q.data.reason ? `  Reason: ${q.data.reason}` : ""}
+      </Text>
+      <Pressable accessibilityRole="button"
+                 style={[s.btn, { backgroundColor: C.hover,
+                                  alignSelf: "flex-start" },
+                         revoke.isPending && { opacity: 0.5 }]}
+                 disabled={revoke.isPending}
+                 onPress={() => revoke.mutate()}>
+        <Text style={[s.btnText, { color: C.warn }]}>
+          {revoke.isPending ? "revoking…" : "revoke now"}
+        </Text>
+      </Pressable>
+      {revoke.error && (
+        <Note bad style={{ color: C.bad, fontSize: 12 }}
+              onPress={() => revoke.reset()}>{errText(revoke.error)}</Note>
+      )}
+    </View>
   );
 }
 

@@ -41,6 +41,24 @@ PUSH_VIA = contextvars.ContextVar("heartbeat_push_via", default="exec")
 PUSH_KIND = contextvars.ContextVar("heartbeat_push_kind", default=None)
 
 
+# The two senders of store orders. A push by order names which it is;
+# the ordinary push is always the first.
+STORE_ORDERS = ("amazon-orders", "Amazon orders")
+STORE_ORDERS_PLUGIN = ("amazon-orders-plugin", "Amazon orders (browser)")
+
+
+def stamp_unwatched(conn, source: str, rows: int | None = None,
+                    label: str | None = None) -> None:
+    """`stamp` for a sender a person runs by hand, whatever door or
+    credential it came through: sittings on following days are not a
+    schedule, and must not put the source on watch."""
+    token = AUTO_WATCH.set(False)
+    try:
+        stamp(conn, source, rows=rows, label=label)
+    finally:
+        AUTO_WATCH.reset(token)
+
+
 def stamp(conn, source: str, rows: int | None = None,
           label: str | None = None) -> None:
     """Record a successful push from `source`. Upsert: refreshes

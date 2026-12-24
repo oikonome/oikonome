@@ -35,6 +35,31 @@ double-count. The importer matches file rows against aggregator rows
 one-to-one (exact amount, a few days of posting-date drift tolerated,
 description-aware) and keeps the connected source's copy.
 
+A row is met on its own day first, then on a day up to three away. Where
+a file ends and the feed begins, only a charge that stands alone on both
+sides is met on another day; a fare you pay every day stays in, because
+past its last day the other side says nothing about it. The same holds
+the other way round, when a newly connected bank brings charges a file
+already holds. Right at such an edge a repeated charge the two sides date
+differently can show twice. That is on purpose: a double can be seen, a
+missing charge cannot.
+
+## What a file must say
+
+- A row with no description is imported, named by its merchant or "?".
+- A row with no date or no amount cannot be stored. The result says how
+  many were left out.
+- When the amounts carry no minus signs and a column named for it
+  (**Transaction Type**, **Debit/Credit**, **DR/CR**) says debit or credit
+  on every row, that column decides which way each row went. Otherwise the
+  sign option you picked decides. A Mint row that says neither is left
+  out and counted.
+- Every amount is shown with a dollar sign and nothing is converted. An
+  OFX or QFX file in another currency is imported as it stands, and the
+  result says which currency it is in: if your other accounts are in
+  dollars, undo it. In a file that mixes currencies, the result says which rows
+  are in the other one, so you can correct them.
+
 ## The usual fixes
 
 - **Spending imported as income** (or vice versa): the file's amount
@@ -50,8 +75,7 @@ description-aware) and keeps the connected source's copy.
 ## Describing imported rows with Plaid
 
 Rows that came from files (or a provider other than Plaid) carry only
-what the file said. If a Plaid connection is configured, Settings →
-Connections has **Describe imported history with Plaid**: it sends the
+what the file said. If a Plaid connection is configured, Settings → Banks & data has **Describe imported history with Plaid**: it sends the
 newest undescribed rows (100 at a time) and brings back the merchant,
 logo, location and category the way live Plaid rows have them. Plaid
 bills this per row, so it never runs on its own — a monthly cap

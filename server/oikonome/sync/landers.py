@@ -23,6 +23,7 @@ from typing import Callable, Mapping
 from ..engine import compliance as _compliance
 from ..engine import receipts as _receipts
 from ..engine import selfemploy as _selfemploy
+from . import mx
 from . import restore as R
 
 # Rows written per statement batch. A member is streamed row by row; this
@@ -204,6 +205,10 @@ class Ctx:
     # the businesses this restore wrote, whose tax reserve is judged once
     # their accounts have landed
     landed_entities: list | None = None
+    # the businesses that were here before this restore. No booking on a row
+    # also here is what the household has now, "personal" as much as "never
+    # said", so an older backup does not book such a row to one of them.
+    entities_here: set | None = None
     # the people here once the archive's own have landed (ids, as text),
     # and each archived person the destination held under another id (a
     # live person of the same name) -> that id
@@ -234,6 +239,11 @@ class Ctx:
     # archived transaction ids a movement of the archive is linked to
     # that are not here and that the archive itself holds as removed
     withdrawn_links: frozenset = frozenset()
+    # the (charge, business) pairs of archived movements whose charge the
+    # archive has in that business and this household does not, and how
+    # many such movements were left out
+    apart_links: frozenset = frozenset()
+    apart_left: int = 0
     # account ids the archive spells with a comma, and the name each
     # restores under
     renamed: dict | None = None
@@ -297,6 +307,10 @@ class Ctx:
     # each archived account's (person, answered at) under the id it lands
     # as, for an account here that was never answered
     account_pairs: dict | None = None
+    # each archived account's business under the id the account lands as,
+    # and the accounts already here that took theirs from it
+    account_entities: dict | None = None
+    joined_accounts: set | None = None
     # the card users a restore lands: those naming someone it did not land
     # (`again`, landed not named), those keyed under another copy's secret
     # (`foreign`), the household's own mark, and the letters before
@@ -312,11 +326,100 @@ class Ctx:
     # override)
     overridden: list | None = None
     landed_ofx: list | None = None
-    # every transaction id this restore wrote
+    # every transaction id this restore wrote, and each one already here
+    # whose old owner label came from the archive (_fill_held_charges)
     landed_txns: list | None = None
+    # how many charges already here took what the person said about them
+    held_filled: int = 0
+    # charges already here left in the books they are in (_books_kept_here)
+    held_shut: int = 0
     user_ids: list | None = None
     user_cats: list | None = None
     txn_pending: list | None = None
+    # what the household holds now wins (specs/restore-landers.md, "A parent
+    # already here"): every transaction and receipt this restore wrote, so
+    # any other was here; the charges here that left the ledger, and the
+    # live row each became, looked up once
+    wrote_txns: set | None = None
+    wrote_receipts: set | None = None
+    txns_off: frozenset | None = None
+    # every charge here off the ledger, a hold a person retired included
+    txns_hidden: frozenset = frozenset()
+    txns_now: dict = field(default_factory=dict)
+    # archived reimbursement pairs the household's own links leave no place
+    # for, and the rows whose category only such a pair wrote
+    pairs_left: frozenset = frozenset()
+    pair_pins_left: frozenset = frozenset()
+    # the charges and deposits a link here names that the archive does not
+    # hold as it is: the only links an archived row can be too old for
+    relinked: frozenset = frozenset()
+    # categories that followed a charge to its live row, by that row
+    pins_followed: dict = field(default_factory=dict)
+    # archived account links left out, and business members left out, each
+    # with the member here it is (None: none)
+    links_left: frozenset = frozenset()
+    members_left: dict | None = None
+    held_members: dict | None = None
+    archived_members: dict | None = None
+    # store orders on a charge here that the archive does not have them on
+    moved_orders: dict = field(default_factory=dict)
+    # table -> {live charge: what the archive itself has there}, for the
+    # live charges whose old row the archive has something on too
+    archived_own: dict = field(default_factory=dict)
+    # table -> {parent: the identities it holds here}, for a table whose
+    # rows are one set per parent (Lander.set_of), read as it starts
+    held_sets: dict = field(default_factory=dict)
+    # the parent the row being read landed on; per table, how many archived
+    # rows gave way to what is here, and how many came back onto a parent
+    # that was here without them
+    parent: object = None
+    kept: dict = field(default_factory=dict)
+    back: dict = field(default_factory=dict)
+    # the same, onto a charge that is off the ledger here with no one live
+    # row to follow it to
+    back_hidden: dict = field(default_factory=dict)
+
+    def was_here(self, table: str) -> bool:
+        """Whether the row being read hangs on a parent the household held
+        before this restore."""
+        v = self.parent
+        if not v:
+            return False
+        kind = _HANGS_ON[table][1]
+        if kind == "transaction":
+            return self.wrote_txns is not None and v not in self.wrote_txns
+        if kind == "account":
+            return (self.landed_accounts is not None
+                    and v not in self.landed_accounts)
+        if kind == "receipt":
+            return (self.wrote_receipts is not None
+                    and str(v).lower() not in self.wrote_receipts)
+        return str(v) in (self.entities_here or ())
+
+    def back_tally(self, table: str) -> dict | None:
+        """Where a row landing on the parent being read is counted."""
+        if not self.was_here(table):
+            return None
+        return (self.back_hidden if self.parent in self.txns_hidden
+                else self.back)
+
+    def live_charge(self, v):
+        """The live row a charge that left the ledger here became
+        (reanchor.find_twin, which the nightly pass moves by), or None:
+        what the archive hangs on it is that row's."""
+        if v not in (self.txns_off or ()):
+            return None
+        if v not in self.txns_now:
+            from . import reanchor
+            row = self.conn.execute(
+                """SELECT id, account_id, date, amount, name,
+                          COALESCE(merchant_name, name) AS mname,
+                          merchant_name_set_aside AS aside, pending,
+                          raw->>'transacted_at' AS transacted_at
+                     FROM transactions WHERE id = %s""", (v,)).fetchone()
+            self.txns_now[v] = (reanchor.find_twin(self.conn, row)[0]
+                                if row else None)
+        return self.txns_now[v]
 
     def prepare(self, conn, z, *, notes: list, cfg_in) -> None:
         """Read the archive against what the household held when the
@@ -475,6 +578,14 @@ class Lander:
     # (ctx, row): a row skipped, or refused as malformed, so a later
     # lander can say what it did with the rows that pointed at it
     on_unread: Callable | None = None
+    # The column naming the parent whose rows here are one set, written
+    # whole by what reads them (an account's positions, a receipt's lines):
+    # where the household holds any, the archive adds none to it.
+    set_of: str | None = None
+    # (r, ctx): asked once the row's parents are known to be here: None to
+    # go on, else the household holds something the row would contradict
+    # and it is counted present, True when the summary is to say so.
+    kept: Callable | None = None
 
     def __post_init__(self):
         if (isinstance(self.presence, Exact) and self.presence.any_key
@@ -602,7 +713,145 @@ def _parents(conn, ctx: Ctx, out, L: Lander, r: dict):
                 out.refuse(L.table, "orphaned")
                 return None
             r = {**r, col: None}
+        elif kind == "transaction" and L.table in _FOLLOWS:
+            r = _follow_charge(conn, ctx, L, r, col, v)
     return r
+
+
+# What a child table hangs on: (its parent column, the parent's kind, what
+# the summary calls one row and several).
+_HANGS_ON = {
+    "manual_categories": ("transaction_id", "transaction",
+                          "category", "categories"),
+    "transaction_notes": ("txn_id", "transaction", "note", "notes"),
+    "transaction_splits": ("txn_id", "transaction", "split", "splits"),
+    "receipts": ("txn_id", "transaction", "receipt", "receipts"),
+    "receipt_items": ("receipt_id", "receipt",
+                      "receipt line", "receipt lines"),
+    "reimbursements": ("expense_id", "transaction", "reimbursement match",
+                       "reimbursement matches"),
+    "reimburse_flags": ("txn_id", "transaction",
+                        "awaiting-reimbursement mark",
+                        "awaiting-reimbursement marks"),
+    "business_flags": ("txn_id", "transaction",
+                       "business mark", "business marks"),
+    "business_txn_class": ("txn_id", "transaction", "business expense line",
+                           "business expense lines"),
+    "payee_answers": ("txn_id", "transaction",
+                      "payee answer", "payee answers"),
+    "amazon_matches": ("transaction_id", "transaction",
+                       "store order match", "store order matches"),
+    "costco_matches": ("transaction_id", "transaction",
+                       "store order match", "store order matches"),
+    "account_links": ("account_id", "account",
+                      "account link", "account links"),
+    "holdings": ("account_id", "account", "holding", "holdings"),
+    "crypto_holdings": ("account_id", "account",
+                        "crypto holding", "crypto holdings"),
+    "entity_membership": ("entity_id", "business",
+                          "business member", "business members"),
+    "equity_movement": ("entity_id", "business",
+                        "business movement", "business movements"),
+    "compliance_obligation": ("entity_id", "business", "business deadline",
+                              "business deadlines"),
+    "mileage_log": ("entity_id", "business",
+                    "business trip", "business trips"),
+    "vendor_1099": ("entity_id", "business",
+                    "1099 contractor", "1099 contractors"),
+}
+
+# A person's work on a charge that has since left the ledger here (a hold
+# that posted, a re-numbered row) belongs to the row it became. Landed on
+# the old one the nightly pass would carry it over later, into whatever the
+# person has written there since. Each table, with the cell that says
+# whether two rows give the same answer (None: any row is the answer). Not
+# a business movement, whose amount the settlement re-books as it carries
+# it.
+_FOLLOWS = {"manual_categories": "category", "transaction_notes": "note",
+            "business_flags": None,
+            "business_txn_class": "bucket", "reimburse_flags": None,
+            "payee_answers": "verdict", "amazon_matches": "dedup_key",
+            "costco_matches": "dedup_key", "receipts": None,
+            "reimbursements": None, "transaction_splits": None}
+
+
+def _follow_charge(conn, ctx: Ctx, L: Lander, r: dict, col: str, v) -> dict:
+    """The row on the live charge `v` became, where `v` left the ledger
+    here; one still held on `v` itself stays the row it is."""
+    now = ctx.live_charge(v)
+    if now is None:
+        return r
+    if L.table == "reimbursements":
+        held = conn.execute(
+            "SELECT 1 FROM reimbursements WHERE expense_id = %s"
+            " AND reimburse_id = %s",
+            (r["expense_id"], r["reimburse_id"])).fetchone()
+    else:
+        held = L.table != "receipts" and conn.execute(
+            f"SELECT 1 FROM {L.table} WHERE {col} = %s", (v,)).fetchone()
+        own = ctx.archived_own.get(L.table, {}).get(now)
+        if not held and own is not None:
+            # the archive has one on each row, and the live one's is here as
+            # it was: nothing newer to give way to, so the old row keeps its
+            # own, as the household had it (the nightly pass joins them)
+            cell = _FOLLOWS[L.table]
+            here = conn.execute(f"SELECT {cell or col} AS v FROM {L.table}"
+                                f" WHERE {col} = %s", (now,)).fetchone()
+            held = here is not None and (
+                not cell or str(here["v"] or "") == own)
+    return r if held else {**r, col: now, "_was_on": v}
+
+
+def _gives_way(conn, ctx: Ctx, L: Lander, r: dict):
+    """None when the archived row may land, else whether the summary says
+    it was left out for what the household holds now."""
+    if L.set_of is not None:
+        held = ctx.held_sets.get(L.table, {}).get(str(r[L.set_of]))
+        if held:
+            rest = tuple(str(r.get(c) or "") for c in L.identity.columns
+                         if c != L.set_of)
+            return rest not in held
+    if (r.get("_was_on") and L.table not in (
+            "receipts", "reimbursements", "transaction_splits",
+            "manual_categories")):
+        col = _HANGS_ON[L.table][0]
+        cell = _FOLLOWS[L.table]
+        own = conn.execute(
+            f"SELECT {cell or col} AS v FROM {L.table} WHERE {col} = %s",
+            (r[col],)).fetchone()
+        if own is not None:
+            return bool(cell) and str(r.get(cell) or "") not in str(
+                own["v"] or "")
+    return L.kept(r, ctx) if L.kept is not None else None
+
+
+def _held_sets(conn, L: Lander) -> dict:
+    rest = [c for c in L.identity.columns if c != L.set_of]
+    out: dict = {}
+    for r in conn.execute(f"SELECT {L.set_of}, {', '.join(rest)}"
+                          f" FROM {L.table}").fetchall():
+        out.setdefault(str(r[L.set_of]), set()).add(
+            tuple(str(r[c]) for c in rest))
+    return out
+
+
+def _moved_last(ctx: Ctx, L: Lander, rows):
+    """`rows` with those on a charge that left the ledger here at the end:
+    the archive's own row for the live charge comes first."""
+    col, cell = _HANGS_ON[L.table][0], _FOLLOWS[L.table]
+    later = []
+    for line, r in rows:
+        if r.get(col) in ctx.txns_off:
+            later.append((line, r))
+        else:
+            yield line, r
+    lives = {ctx.live_charge(r[col]) for _line, r in later} - {None}
+    if lives and L.source is None:
+        ctx.archived_own[L.table] = {
+            r[col]: str(r.get(cell) or "") if cell else ""
+            for member in L.members for r in R._rows(ctx.z, member)
+            if r.get(col) in lives}
+    yield from later
 
 
 def _prepare(conn, ctx: Ctx, out, L: Lander, r: dict):
@@ -631,6 +880,8 @@ def _prepare(conn, ctx: Ctx, out, L: Lander, r: dict):
             r = _parents(conn, ctx, out, L, r)
             if r is None:
                 return None
+            if not _may_land(conn, ctx, out, L, r):
+                return None
         got = L.parse(r, ctx, out)
     except R._AmountOutOfRange as e:
         # a cell the row's own pass did not judge: that row, never the
@@ -643,13 +894,28 @@ def _prepare(conn, ctx: Ctx, out, L: Lander, r: dict):
     if isinstance(got, Refuse):
         _refused(out, L, got)
         return None
-    if L.parents_last and _parents(conn, ctx, out, L, r) is None:
+    if L.parents_last and (_parents(conn, ctx, out, L, r) is None
+                           or not _may_land(conn, ctx, out, L, r)):
         return None
     if L.write is not None:
         return got
     if L.spellings:
         return [_fitted_key(conn, L, L.params(v)) for v in got]
     return _fitted_key(conn, L, L.params(got))
+
+
+def _may_land(conn, ctx: Ctx, out, L: Lander, r: dict) -> bool:
+    """What the household holds now wins: a row it leaves no place for is
+    counted present, and told where it said something else."""
+    said = _gives_way(conn, ctx, L, r)
+    if L.table in _HANGS_ON:
+        ctx.parent = r.get(_HANGS_ON[L.table][0])
+    if said is None:
+        return True
+    out.refuse(L.table, "present")
+    if said:
+        ctx.kept[L.table] = ctx.kept.get(L.table, 0) + 1
+    return False
 
 
 def _fitted_key(conn, L: Lander, row: tuple) -> tuple:
@@ -708,13 +974,21 @@ def land_one(conn, z, ctx: Ctx, out, L: Lander) -> None:
         lock(conn)
     if L.plan is not None:
         L.plan(conn, z, ctx)
+    if L.set_of is not None:
+        ctx.held_sets[L.table] = _held_sets(conn, L)
     batch: list = []
+    # beside each row of the batch, the tally it is told in when its
+    # parent was here already
+    onto_held: list = []
 
     def write(rows, as_one=False):
         if L.write is not None:
             L.write(conn, ctx, out, L, rows)
             return
         got = out.land(conn, L.table, L.sql, rows, as_one=as_one)
+        for g, tally in zip(got, onto_held):
+            if tally is not None and g is not None:
+                tally[L.table] = tally.get(L.table, 0) + 1
         if L.landed is not None:
             L.landed(ctx, got)
 
@@ -722,13 +996,17 @@ def land_one(conn, z, ctx: Ctx, out, L: Lander) -> None:
         if batch:
             write(batch)
             batch.clear()
+            onto_held.clear()
 
     rows = (((n, r) for n, r in enumerate(L.source(conn, z, ctx, out), 1))
             if L.source is not None else
             ((n, r) for member in L.members
              for n, r in enumerate(R._rows(z, member), 1)))
+    if ctx.txns_off and L.table in _FOLLOWS:
+        rows = _moved_last(ctx, L, rows)
     read = skipped = 0
     for line, r in rows:
+        ctx.parent = None
         read += 1
         malformed = (out.refused.get((L.table, "malformed"), 0)
                      if L.on_unread is not None else 0)
@@ -761,6 +1039,8 @@ def land_one(conn, z, ctx: Ctx, out, L: Lander) -> None:
             write(values, as_one=True)
             continue
         batch.append(values)
+        if L.table in _HANGS_ON:
+            onto_held.append(ctx.back_tally(L.table))
         if len(batch) >= L.batch:
             flush()
     flush()
@@ -995,6 +1275,12 @@ def _amazon_order(r, ctx, out):
             "inserted_at": R._ts(r.get("inserted_at"))}
 
 
+# The longest item summary a live door stores (costco_receipts.import_receipts;
+# the model's Amazon ones are shorter). It is printed on the charge's line on
+# every page and in the daily mail.
+_SUMMARY_MAX = 300
+
+
 def _costco_receipt(r, ctx, out):
     day = _store_day(r)
     if isinstance(day, Refuse):
@@ -1005,7 +1291,7 @@ def _costco_receipt(r, ctx, out):
             "warehouse": r.get("warehouse") or "",
             "category": r.get("category") or "",
             "category_source": r.get("category_source") or "rules",
-            "summary": r.get("summary") or "",
+            "summary": (r.get("summary") or "")[:_SUMMARY_MAX],
             "is_refund": R._i(r.get("is_refund"), 0),
             "payment_method": r.get("payment_method") or "",
             "items_json": R.jsonb(R._json_list(R._j(r.get("items_json")))),
@@ -1013,7 +1299,7 @@ def _costco_receipt(r, ctx, out):
 
 
 def _amazon_summary(r, ctx, out):
-    return {"dedup_key": r["dedup_key"], "summary": r["summary"],
+    return {"dedup_key": r["dedup_key"], "summary": r["summary"][:_SUMMARY_MAX],
             "created_at": R._ts(r.get("created_at"))}
 
 
@@ -1023,7 +1309,7 @@ def _import_batch(r, ctx, out):
     # accounts but never checked against them
     return {"id": r["id"], "source": r["source"],
             "account_id": r.get("account_id") or None,
-            "filename": R.card_number.cut_as_slug_reads(
+            "filename": R.card_number.cut_file_name(
                 R._descriptor(r.get("filename"))) or None,
             "row_count": R._i(r.get("row_count"), 0) or 0,
             "created_at": R._ts(r.get("created_at"))}
@@ -1043,6 +1329,38 @@ def _reimburse_flag(r, ctx, out):
             "expected": expected, "flagged_at": R._ts(r.get("flagged_at"))}
 
 
+def _repaid_here(r, ctx):
+    """An archived "awaiting reimbursement" on a charge already here that
+    a link made since has answered: the flag door refuses one, and a link
+    clears it, once nothing is left to come back or what was expected has
+    (web.data.flag_reimbursement, _link_partial)."""
+    from ..web.data import _charge_room
+    x = r["txn_id"]
+    if x not in ctx.relinked or ctx.conn.execute(
+            "SELECT 1 FROM reimburse_flags WHERE txn_id = %s",
+            (x,)).fetchone():
+        return None
+    row = ctx.conn.execute(
+        """SELECT t.id, t.amount, EXISTS (
+                      SELECT 1 FROM reimbursements r
+                        JOIN transactions e ON e.id = r.expense_id
+                             AND e.removed = 0
+                       WHERE r.reimburse_id = t.id) AS spent
+             FROM transactions t WHERE t.id = %s""", (x,)).fetchone()
+    if float(row["amount"]) <= 0:
+        return True if row["spent"] else None
+    room, got = _charge_room(ctx.conn, row)
+    if got <= 0.005:
+        return None
+    try:
+        expected = R._money(r.get("expected"))
+    except R._BadValue:
+        return None                     # the parse refuses the row
+    charge = float(row["amount"])
+    done = room <= 0.005 or got >= min(expected or charge, charge) - 0.005
+    return True if done else None
+
+
 def _transaction_note(r, ctx, out):
     from ..web.data import NOTE_MAX
     note = r.get("note")
@@ -1057,6 +1375,23 @@ def _transaction_note(r, ctx, out):
         note = note[:NOTE_MAX]
         ctx.cut_notes += 1
     return {"txn_id": r["txn_id"], "note": note}
+
+
+def _payee_answer(r, ctx, out):
+    # The door writes one of two verdicts under one of two rules, with the
+    # key the server offered: a row saying anything else is one no door
+    # could have written, and it is refused rather than planted (the
+    # table's own checks would otherwise roll back the whole restore).
+    verdict = (r.get("verdict") or "").strip()
+    rule = (r.get("rule") or "").strip()
+    key = r.get("payee_key") or ""
+    if (verdict not in ("other", "bank") or rule not in ("hold", "repeat")
+            or not 1 <= len(key) <= 600):
+        return Refuse("malformed")
+    return {"txn_id": r["txn_id"], "verdict": verdict, "payee_key": key,
+            "bank_line": r.get("bank_line") or None,
+            "feed_name": r.get("feed_name") or None, "rule": rule,
+            "answered_at": R._ts(r.get("answered_at"))}
 
 
 def _tell_cut_notes(conn, ctx, out):
@@ -1079,7 +1414,23 @@ def _business_txn_class(r, ctx, out):
         return Refuse("malformed")
     return {"txn_id": r["txn_id"], "bucket": bucket,
             "sched_c_line": r.get("sched_c_line") or None,
-            "note": r.get("note") or None}
+            "note": r.get("note") or None,
+            "interest_amount": _interest(r, out)}
+
+
+def _interest(r, out):
+    """A loan payment's stated interest, or None: one the page would refuse
+    (negative, not a number, past its column) is left out and the row's
+    class lands, so the payment counts whole and says so."""
+    try:
+        v = R._f(r.get("interest_amount"))
+    except ValueError:
+        v = -1.0
+    if v is not None and (v < 0 or not R._fits_numeric(v, 14, 2)):
+        out.emptied("business_txn_class",
+                    "a loan payment's interest that is not a valid amount")
+        return None
+    return v
 
 
 def _compliance_obligation(r, ctx, out):
@@ -1162,11 +1513,14 @@ LANDERS: dict[str, Lander] = {L.table: L for L in (
            ("account_id", "symbol", "name", "quantity", "price", "value",
             "as_of", "raw"), _holding,
            columns("account_id", "symbol"),
+           # an account's positions are what its source last sent, together:
+           # one it no longer lists was sold
+           set_of="account_id",
            required=("account_id", "symbol"), **_ON_ACCOUNT),
     Lander("crypto_holdings", ("crypto_holdings.csv",),
            ("account_id", "currency", "quantity", "native_usd", "as_of",
             "raw"), _crypto_holding,
-           columns("account_id", "currency"),
+           columns("account_id", "currency"), set_of="account_id",
            required=("account_id", "currency"), **_ON_ACCOUNT),
     Lander("networth_recorded", ("networth_recorded.csv",),
            ("month", "total", "source"), _networth_month, columns("month"),
@@ -1218,14 +1572,26 @@ LANDERS: dict[str, Lander] = {L.table: L for L in (
     Lander("reimburse_flags", ("reimburse_flags.csv",),
            ("txn_id", "partial", "expected", "flagged_at"), _reimburse_flag,
            columns("txn_id"), defaults={"flagged_at": "now()"},
-           parents=_ON_TXN),
+           parents=_ON_TXN, kept=_repaid_here,
+           reads=("wrote_txns", "txns_off", "relinked")),
     Lander("transaction_notes", ("transaction_notes.csv",),
            ("txn_id", "note"), _transaction_note, columns("txn_id"),
            parents=_ON_TXN, writes=("cut_notes",),
            after_land=(_tell_cut_notes,)),
     Lander("business_txn_class", ("business_txn_class.csv",),
-           ("txn_id", "bucket", "sched_c_line", "note"), _business_txn_class,
+           ("txn_id", "bucket", "sched_c_line", "note", "interest_amount"),
+           _business_txn_class,
            columns("txn_id"), parents=_ON_TXN),
+    # What a person said about which payee a charge is
+    # (specs/payee-answers.md). The charge's own two name cells land with
+    # the transaction, so an answered charge arrives already pinned; an
+    # answer the destination holds for the same charge stays. The restore
+    # ends by making rows and answers agree (restore.after_commit).
+    Lander("payee_answers", ("payee_answers.csv",),
+           ("txn_id", "verdict", "payee_key", "bank_line", "feed_name",
+            "rule", "answered_at"), _payee_answer, columns("txn_id"),
+           required=("txn_id", "verdict", "payee_key", "rule"),
+           defaults={"answered_at": "now()"}, parents=_ON_TXN),
     Lander("compliance_obligation", ("compliance_obligation.csv",),
            ("id", "entity_id", "title", "due_date", "recurrence", "fee",
             "url", "note", "created_at"), _compliance_obligation,
@@ -1637,6 +2003,45 @@ def _pin_check(r, ctx):
     return None
 
 
+def _pin_kept(r, ctx):
+    """The transfer a link wrote whose pair this restore leaves out
+    (_judge_pairs) is not taken; nor is a category for a charge that left
+    the ledger here whose live row has one of its own, but for a bill's,
+    which gives way to a person's as it does on one row."""
+    was = r.get("_was_on")
+    x = was or r["transaction_id"]
+    if x in ctx.pair_pins_left and x not in ctx.wrote_txns:
+        return False
+    if not was:
+        return None
+    own = ctx.conn.execute(
+        "SELECT category, bill_id IS NOT NULL AND NOT link_made AS bills"
+        "  FROM manual_categories WHERE transaction_id = %s",
+        (r["transaction_id"],)).fetchone()
+    persons = not r.get("bill_id") and not R._b(r.get("link_made"))
+    if own is None or (own["bills"] and persons):
+        if not r.get("bill_id"):
+            ctx.pins_followed[r["transaction_id"]] = r.get("category")
+        return None
+    return persons and own["category"] != r.get("category")
+
+
+def _stamp_followed_pins(conn, ctx, out):
+    """A category that came back on the live row of a charge that left the
+    ledger is that row's override too, as the settlement carries the two
+    together; not over one a person has given it since."""
+    said = {i: c for i, c in ctx.pins_followed.items()
+            if i in ctx.restored_pins}
+    if said:
+        conn.execute(
+            """UPDATE transactions t
+                  SET category_override = v.cat, override_source = 'user'
+                 FROM unnest(%s::text[], %s::text[]) AS v(id, cat)
+                WHERE t.id = v.id AND t.removed = 0
+                  AND t.override_source IS DISTINCT FROM 'user'""",
+            (list(said), list(said.values())))
+
+
 def _pin(r, ctx, out):
     # link_prior's empty string (the person's "no category" pin the link
     # replaced) and NULL (no pin replaced) are one empty cell in a CSV; an
@@ -1672,7 +2077,23 @@ def _classify_pins(conn, ctx, out):
     stamp_unstamped_feed_withdrawals(conn)
 
 
+def _note_pair(r, ctx):
+    # named before either side follows its charge (_follow_charge)
+    r["_pair"] = (r.get("expense_id"), r.get("reimburse_id"))
+    return None
+
+
+def _pair_kept(r, ctx):
+    if (_pair_key(r) in ctx.pairs_left
+            and not R._i(r.get("partial"), 0)):
+        return True
+    return None
+
+
 def _reimbursement(r, ctx, out):
+    if _pair_key(r) in ctx.pairs_left:
+        # a partial one: the household's own links leave it no room
+        return Refuse("over_cap")
     try:
         amount = R._money(r.get("amount"))
     except R._AmountOutOfRange:
@@ -1685,6 +2106,147 @@ def _reimbursement(r, ctx, out):
     # pairs the notes with the write's results in order
     ctx.pending_links.append((r["expense_id"], r["reimburse_id"]))
     return row
+
+
+def _pair_key(r) -> tuple:
+    """An archived pair by the ids the archive names (a side that moved to
+    the live charge it became keeps the one it had)."""
+    return r.get("_pair") or (r.get("expense_id"), r.get("reimburse_id"))
+
+
+def _worth(partial, amount) -> tuple:
+    """What a link says came back: all of the charge, or an amount."""
+    return (bool(partial),
+            round(abs(float(amount or 0)), 2) if partial else None)
+
+
+def _judge_pairs(conn, ctx, out):
+    """Which archived reimbursement pairs the links made here since leave no
+    place for (specs/restore-landers.md, "A parent already here"), decided
+    before anything they wrote lands: a pair's categories travel apart from
+    it, and a deposit filed as a transfer for a pair that is not here drops
+    out of income.
+
+    A full pair says one deposit repaid the whole charge, so it has no
+    place on a charge the links here already repay any of, nor on a deposit
+    they leave less than the charge, but for the slack the link door itself
+    gives; a partial one none where either side has nothing left (the rest
+    is cut to the room, _trim_links). A link here the archive holds too, as
+    it is, stood beside its pairs when it was exported, so it rules none of
+    them out: a charge and a deposit only such links name, or none, take
+    the archive's pairs as they were."""
+    from ..web.data import (_FULL_LINK_SLACK_ABS, _charge_room,
+                            _deposit_left)
+    held = conn.execute("SELECT expense_id, reimburse_id, partial, amount"
+                        "  FROM reimbursements").fetchall()
+    if not held:
+        return
+    pairs = {(h["expense_id"], h["reimburse_id"]): _worth(
+        h["partial"], h["amount"]) for h in held}
+    newer = dict(pairs)
+    for r in R._rows(ctx.z, "reimbursements.csv"):
+        e, d = r.get("expense_id"), r.get("reimburse_id")
+        try:
+            worth = _worth(R._i(r.get("partial"), 0), R._money(
+                r.get("amount")))
+        except R._BadValue:
+            continue
+        for key in ((e, d), (ctx.live_charge(e) or e,
+                             ctx.live_charge(d) or d)):
+            if pairs.get(key) == worth:
+                newer.pop(key, None)
+    linked = {i for p in newer for i in p}
+    ctx.relinked = frozenset(linked)
+    rows = []
+    for r in R._rows(ctx.z, "reimbursements.csv"):
+        e, d = r.get("expense_id"), r.get("reimburse_id")
+        try:
+            partial, amount = R._i(r.get("partial"), 0), R._money(
+                r.get("amount"))
+        except R._BadValue:
+            continue                    # the lander refuses the row
+        if e and d:
+            now = (ctx.live_charge(e) or e, ctx.live_charge(d) or d)
+            here = (e, d) in pairs or now in pairs
+            if here or set(now) & linked:
+                rows.append((str(r.get("created_at") or ""), (e, d), now,
+                             bool(partial), abs(amount or 0.0), here))
+    live = {r["id"]: r for r in conn.execute(
+        "SELECT id, amount FROM transactions WHERE id = ANY(%s)"
+        " AND removed = 0 AND ABS(amount) > 0.005",
+        (list({i for row in rows for i in row[2]}),)).fetchall()}
+    room: dict = {}
+    got: dict = {}
+    for _at, _key, (e, d), *_r in rows:
+        if e in live and e in linked and e not in room:
+            room[e], got[e] = _charge_room(conn, live[e])
+        if d in live and d in linked and d not in room:
+            room[d] = _deposit_left(conn, live[d])
+    left, stay = set(), set()
+    for _at, key, (e, d), partial, amount, here in sorted(rows):
+        if here:
+            stay.add(key)
+            continue
+        need = amount if partial else abs(float(
+            live[e]["amount"])) if e in live else 0.0
+        if partial:
+            shut = min(room.get(e, 1.0), room.get(d, 1.0)) <= 0.005
+        else:
+            shut = (got.get(e, 0.0) > 0.005
+                    or round(need - room.get(d, need), 2)
+                    > _FULL_LINK_SLACK_ABS)
+        if shut:
+            left.add(key)
+            continue
+        stay.add(key)
+        take = min(need, room.get(e, need), room.get(d, need))
+        for side in (e, d):
+            if side in room:
+                room[side] = round(room[side] - take, 2)
+        if e in got:
+            got[e] += take
+    if not left:
+        return
+    ctx.pairs_left = frozenset(left)
+    # the transfer such a pair wrote on each side, where no other pair of
+    # the archive's that is here still says it
+    since: dict = {}
+    keep = {("TRANSFER_OUT", e) for e, _d in stay} | {
+        ("TRANSFER_IN", d) for _e, d in stay}
+    for at, (e, d), *_r in rows:
+        if (e, d) in left:
+            for side in (("TRANSFER_OUT", e), ("TRANSFER_IN", d)):
+                if side not in keep:
+                    since[side] = min(at, since.get(side, at))
+    pins = set()
+    for r in R._rows(ctx.z, "manual_categories.csv"):
+        side = (r.get("category"), r.get("transaction_id"))
+        if side in since and not r.get("bill_id"):
+            # an archive from before the mark: as web.data.
+            # classify_link_made_pins reads one
+            at, made = R._ts(r.get("set_at")), R._ts(since[side])
+            if (R._b(r.get("link_made")) if "link_made" in r
+                    else bool(at and made and at >= made)):
+                pins.add(side[1])
+    ctx.pair_pins_left = frozenset(pins)
+
+
+def _release_left_pairs(conn, ctx, out):
+    """What a pair left out had written on a row this restore brought back:
+    the row's own category returns, as an unlink gives it back, and a
+    deposit's other archived pairs become what they now are."""
+    from ..web.data import _recheck_pairs, _release_link_category
+    mine = sorted(ctx.pair_pins_left & ctx.wrote_txns)
+    if mine:
+        conn.execute("UPDATE manual_categories SET link_made = TRUE"
+                     " WHERE transaction_id = ANY(%s)", (mine,))
+        for x in mine:
+            for category in ("TRANSFER_OUT", "TRANSFER_IN"):
+                _release_link_category(conn, x, category)
+    short = {ctx.live_charge(d) or d for _e, d in ctx.pairs_left} & {
+        d for _e, d in ctx.restored_links}
+    if short:
+        _recheck_pairs(conn, sorted(short))
 
 
 def _start_reimbursements(conn, z, ctx):
@@ -1737,6 +2299,34 @@ def _classify_link_pins(conn, ctx, out):
         classify_link_made_pins(conn, ctx.restored_pins)
 
 
+def _start_matches(table: str):
+    def plan(conn, z, ctx):
+        held: dict = {}
+        for r in conn.execute(f"SELECT dedup_key, transaction_id FROM {table}"
+                              " WHERE dedup_key IS NOT NULL").fetchall():
+            held.setdefault(r["dedup_key"], set()).add(r["transaction_id"])
+        for r in R._rows(z, f"{table}.csv"):
+            on, x = held.get(r.get("dedup_key")), r.get("transaction_id")
+            if on is not None:
+                on -= {x, ctx.live_charge(x)}
+        ctx.moved_orders[table] = {k for k, on in held.items() if on}
+    return plan
+
+
+def _match_kept(table: str):
+    # an order this household has since put on another charge is that
+    # charge's. One the archive has on several (a payment posted in parts)
+    # is on all of them.
+    def kept(r, ctx):
+        if r.get("dedup_key") not in ctx.moved_orders.get(table, ()):
+            return None
+        held = ctx.conn.execute(
+            f"SELECT 1 FROM {table} WHERE transaction_id = %s",
+            (r["transaction_id"],)).fetchone()
+        return None if held else True
+    return kept
+
+
 def _match(r, ctx, out):
     return {"transaction_id": r["transaction_id"],
             "dedup_key": r.get("dedup_key") or None,
@@ -1751,6 +2341,71 @@ def _accounts_now(conn) -> set:
 def _start_links(conn, z, ctx):
     ctx.touched_groups, ctx.pending_groups = set(), []
     ctx.link_accounts = _accounts_now(conn)
+    ctx.links_left = frozenset(_links_apart(conn, z, ctx))
+
+
+def _links_apart(conn, z, ctx) -> set:
+    """The archived members whose link the accounts here rule out. A link
+    says several accounts are one, so it is judged group by group:
+
+    - a member is in a link here that is not the archive's: that one is the
+      household's word about it, and the rest of the archived group is not
+      joined to it, nor left as a link of one;
+    - two or more members are here, on the very connections the archive has
+      them on, and none is linked: the link was undone (nothing but Unlink
+      takes it off accounts that stay). An account that came back on a
+      connection made since says nothing of the kind, and is linked again."""
+    groups: dict = {}
+    for r in R._held_rows(z, "account_links.csv"):
+        aid, gid = R._account_id(r.get("account_id")), str(
+            r.get("group_id") or "").strip().lower()
+        if gid and aid in ctx.link_accounts:
+            groups.setdefault(gid, set()).add(aid)
+    if not groups:
+        return set()
+    now = {r["account_id"]: str(r["group_id"]) for r in conn.execute(
+        "SELECT account_id, group_id FROM account_links").fetchall()}
+    left: set = set()
+    unlinked = {}
+    for gid, members in groups.items():
+        in_link = {now[m] for m in members if m in now}
+        if in_link and gid not in in_link:
+            left |= members
+        elif not in_link:
+            here = members - (ctx.landed_accounts or set())
+            if len(here) > 1:
+                unlinked[gid] = here
+    if unlinked:
+        same = _same_connection(conn, z, set().union(*unlinked.values()))
+        for gid, here in unlinked.items():
+            if len(here & same) > 1:
+                left |= groups[gid]
+    return left
+
+
+def _same_connection(conn, z, ids: set) -> set:
+    """The accounts among `ids` on the connection the archive has them on:
+    the same one, linked at the same moment."""
+    linked = {(r["id"], r["linked_at"]) for r in conn.execute(
+        "SELECT id, linked_at FROM items").fetchall()}
+    was = {r.get("id"): R._ts(r.get("linked_at"))
+           for r in R._rows(z, "items.csv")}
+    item = {r["id"]: r["item_id"] for r in conn.execute(
+        "SELECT id, item_id FROM accounts WHERE id = ANY(%s)",
+        (list(ids),)).fetchall()}
+    out = set()
+    for r in R._rows(z, "accounts.csv"):
+        aid, i = R._account_id(r.get("id")), r.get("item_id")
+        if (aid in ids and i and item.get(aid) == i
+                and was.get(i) is not None and (i, was[i]) in linked):
+            out.add(aid)
+    return out
+
+
+def _link_kept(r, ctx):
+    if r["account_id"] not in ctx.links_left:
+        return None
+    return True
 
 
 def _start_sources(conn, z, ctx):
@@ -1833,6 +2488,14 @@ def _source(r, ctx, out):
     return {"door": door, "source_hmac": digest,
             "account_id": r["account_id"],
             "created_at": R._ts(r.get("created_at"))}
+
+
+def _start_receipts(conn, z, ctx):
+    ctx.wrote_receipts = set()
+
+
+def _receipt_landed(ctx, got):
+    ctx.wrote_receipts.update(str(g) for g in got if g is not None)
 
 
 def _receipt(r, ctx, out):
@@ -2180,8 +2843,12 @@ LANDERS.update({L.table: L for L in (
                     " AND NOT EXCLUDED.link_made")),
            defaults={"set_at": "now()"}, remap={"bill_id": "bill"},
            pre=_pin_check, parents=_ON_TXN_ID, plan=_start_pins,
-           landed=_pins_landed, after_land=(_classify_pins,),
-           reads=("bill_ids",), writes=("restored_pins", "link_marked")),
+           kept=_pin_kept,
+           landed=_pins_landed, # before the kinds are read off the pins: a pin with no override
+           # under it reads as a person's cleared category
+           after_land=(_stamp_followed_pins, _classify_pins),
+           reads=("bill_ids", "pair_pins_left", "wrote_txns", "txns_off"),
+           writes=("restored_pins", "link_marked")),
     # created_at is what an archive without the link mark is classified by.
     # Without it the pair gets clock_timestamp(), later than the now() any
     # undated pin was given: the tie breaks toward a pin looking hand-set,
@@ -2194,17 +2861,24 @@ LANDERS.update({L.table: L for L in (
            parents={"expense_id": ("transaction", "orphaned"),
                     "reimburse_id": ("transaction", "orphaned")},
            plan=_start_reimbursements, landed=_reimbursements_landed,
-           after_land=(_classify_link_pins, _trim_links),
-           reads=("restored_pins", "link_marked", "notes"),
+           pre=_note_pair, kept=_pair_kept,
+           after_land=(_classify_link_pins, _trim_links,
+                       _release_left_pairs),
+           reads=("restored_pins", "link_marked", "notes", "pairs_left",
+                  "pair_pins_left", "wrote_txns", "txns_off"),
            writes=("restored_links", "pending_links")),
     Lander("amazon_matches", ("amazon_matches.csv",),
            ("transaction_id", "dedup_key", "matched_at"), _match,
            columns("transaction_id"), defaults={"matched_at": "now()"},
-           parents=_ON_TXN_ID),
+           parents=_ON_TXN_ID,
+           plan=_start_matches("amazon_matches"),
+           kept=_match_kept("amazon_matches")),
     Lander("costco_matches", ("costco_matches.csv",),
            ("transaction_id", "dedup_key", "matched_at"), _match,
            columns("transaction_id"), defaults={"matched_at": "now()"},
-           parents=_ON_TXN_ID),
+           parents=_ON_TXN_ID,
+           plan=_start_matches("costco_matches"),
+           kept=_match_kept("costco_matches")),
     # account_links IS the shadow set — without it a round trip un-shadows
     # every duplicate source (Plaid + SimpleFIN of the same real account)
     # and every money aggregate double-counts. Guarded on the account
@@ -2215,9 +2889,10 @@ LANDERS.update({L.table: L for L in (
            columns("account_id"), required=("group_id", "account_id"),
            remap={"account_id": "account"},
            parents={"account_id": ("link_account", "orphaned")},
-           plan=_start_links, landed=_links_landed,
-           after_land=(_renumber_links,),
-           writes=("link_accounts", "touched_groups", "pending_groups")),
+           plan=_start_links, landed=_links_landed, kept=_link_kept,
+           after_land=(_renumber_links,), reads=("landed_accounts",),
+           writes=("link_accounts", "touched_groups", "pending_groups",
+                   "links_left")),
     # Which ids each account stood under before an adoption moved it. A
     # file row keeps the id it was hashed under, so a statement re-imported
     # after this restore finds its earlier rows only through this lineage;
@@ -2271,13 +2946,17 @@ LANDERS.update({L.table: L for L in (
            defaults={"created_at": "now()"},
            parents={"txn_id": ("transaction", "orphaned_if_set")},
            # the parse asks whether this receipt is here already
-           queried=("id",), batch=1, sequential=True, reads=("conn",)),
+           queried=("id",), batch=1, sequential=True, plan=_start_receipts,
+           landed=_receipt_landed, reads=("conn",),
+           writes=("wrote_receipts",)),
     Lander("receipt_items", ("receipt_items.csv",),
            ("receipt_id", "line", "description", "qty", "amount", "tag"),
            _receipt_item, columns("receipt_id", "line"),
            required=("receipt_id",),
            parents={"receipt_id": ("receipt", "orphaned")},
-           parents_last=True),
+           # a receipt's lines are one reading of it: a receipt read again
+           # since keeps the reading it has
+           set_of="receipt_id", parents_last=True),
     # the activity log travels whole: it is the household's own record of
     # who changed what, and nothing can regenerate it; a row already here
     # (same id) is left alone, so restoring the same archive twice does not
@@ -2498,6 +3177,69 @@ def _entities_landed(ctx, got):
                 f"proprietor — check it on the Business page")
 
 
+def _start_members(conn, z, ctx):
+    """The members made or changed here since the archive, per business:
+    one the archive has as it is says nothing against the archive's
+    others, whose names and shares stood beside it when it was exported."""
+    ctx.members_left, ctx.held_members, ctx.archived_members = {}, {}, {}
+    was: dict = {}
+    for r in R._rows(z, "entity_membership.csv"):
+        ent = str(ctx.remap("business", r.get("entity_id")) or "").lower()
+        share = _share(r.get("ownership_pct"))
+        was[_uuid_cell(r.get("id"))] = (
+            _member_name(r.get("member_name")), share)
+        ctx.archived_members[ent] = ctx.archived_members.get(ent, 0) + share
+    for m in conn.execute("SELECT id::text AS id, entity_id::text AS ent,"
+                          " member_name, ownership_pct"
+                          " FROM entity_membership").fetchall():
+        said = (_member_name(m["member_name"]), _share(m["ownership_pct"]))
+        if was.get(m["id"]) != said:
+            ctx.held_members.setdefault(m["ent"], {})[m["id"]] = (
+                said[0], m["id"] in was)
+
+
+def _share(v) -> float:
+    try:
+        return round(float(R._f(v) or 0), 4)
+    except R._BadValue:
+        return 0.0
+
+
+def _member_name(v) -> str:
+    return " ".join(str(v or "").casefold().split())
+
+
+def _member_kept(r, ctx):
+    """A member of a business already here that a member made or changed
+    since rules out: one of the same name was added again (it stands for
+    one archived member, not for two of one name), or the shares would pass
+    the whole, or what the archive's own came to where that is more. The
+    movements recorded for them follow the member of that name, or name
+    none, as removing a member leaves them."""
+    ent = str(r["entity_id"]).lower()
+    mid = _uuid_cell(r.get("id"))
+    newer = ctx.held_members.get(ent)
+    if ent not in ctx.entities_here or not newer or ctx.conn.execute(
+            "SELECT 1 FROM entity_membership WHERE id::text = %s",
+            (mid,)).fetchone():
+        return None
+    name = _member_name(r.get("member_name"))
+    taken = set(ctx.members_left.values())
+    same = next((i for i, (n, archived) in newer.items()
+                 if n == name and not archived and i not in taken), None)
+    if same is None:
+        share = _share(r.get("ownership_pct"))
+        total = float(ctx.conn.execute(
+            "SELECT COALESCE(SUM(ownership_pct), 0) AS s"
+            " FROM entity_membership WHERE entity_id = %s",
+            (ent,)).fetchone()["s"])
+        whole = max(100.0, ctx.archived_members.get(ent, 0))
+        if share <= 0 or total + share <= whole + 0.005:
+            return None
+    ctx.members_left[mid] = same
+    return True
+
+
 def _member(r, ctx, out):
     from ..engine import entities
     # optional: the member lands without it, and the movements recorded
@@ -2531,8 +3273,8 @@ def _movements_in_order(conn, z, ctx, out):
     the earliest recorded only when neither matches — as the upgrade keeps
     it, so the result does not depend on the archive's row order or on
     whether this install has the index yet."""
-    ctx.fronted_clash = 0
-    movements = list(R._rows(z, "equity_movement.csv"))
+    ctx.fronted_clash = ctx.apart_left = 0
+    movements = list(R._held_rows(z, "equity_movement.csv"))
     booked = {r["id"]: str(r["ent"]) if r["ent"] else None
               for r in conn.execute(
                   "SELECT t.id, COALESCE(t.entity_id, a.entity_id) AS ent"
@@ -2550,14 +3292,35 @@ def _movements_in_order(conn, z, ctx, out):
     missing = {m["txn_id"] for m in movements
                if m.get("txn_id") and m["txn_id"] not in booked}
     withdrawn = set()
-    if missing:
+
+    def business(r):
+        return Ctx.business_id(r.get("entity_id")) or None
+
+    # A charge already here can be in other books than the backup has it in
+    # (returned to personal since, or given to another business). A movement
+    # recorded for it is the other half of that cost, so one the household
+    # no longer has would land as capital from nothing. One the backup
+    # itself held apart from its charge is as the backup's books were.
+    apart = {}
+    for m in movements:
+        if m.get("txn_id") in booked and booked[m["txn_id"]] != business(m):
+            apart.setdefault(m["txn_id"], set()).add(business(m))
+    left_apart = set()
+    if missing or apart:
+        account_ent = ctx._ready("account_entities")
         for t in R._rows(z, "transactions.csv"):
+            if t.get("id") in apart:
+                was = business(t) or Ctx.business_id(account_ent.get(
+                    R._account_id(t.get("account_id")))) or None
+                if was in apart[t["id"]]:
+                    left_apart.add((t["id"], was))
             # a boolean spelling of "not removed" is live too
             if t.get("id") in missing and (
                     t.get("removed") or "").strip().lower() \
                     not in ("", "0", "0.0", "false", "f"):
                 withdrawn.add(t["id"])
     ctx.withdrawn_links = frozenset(withdrawn)
+    ctx.apart_links = frozenset(left_apart)
 
     def keep_first(r):
         ent = (r.get("entity_id") or "").strip().lower() or None
@@ -2594,12 +3357,19 @@ def _movement(r, ctx, out):
     if member is not None and not entities._valid_uuid(member):
         out.emptied("equity_movement", "a member that is no id")
         member = None
+    member = (ctx.members_left or {}).get(_uuid_cell(member), member)
     try:
         equity.check_movement(kind=r.get("kind"), amount=amount,
                               member_id=member)
     except ValueError:
         return Refuse("malformed")
     txn = r.get("txn_id")
+    if (txn, str(r["entity_id"])) in ctx.apart_links:
+        if not ctx.conn.execute(
+                "SELECT 1 FROM equity_movement WHERE id::text = %s",
+                (str(r["id"]),)).fetchone():
+            ctx.apart_left += 1
+        return Refuse("present")
     if (txn and r.get("kind") in _FRONTED and ctx.conn.execute(
             "SELECT 1 FROM equity_movement WHERE txn_id = %s"
             " AND kind = ANY(%s) AND id::text <> %s",
@@ -2624,6 +3394,12 @@ def _movement(r, ctx, out):
             # the column; and from now for one whose link is lost in
             # this restore to a row the archive held as removed
             "stopped_at": _landed_stopped_at(r, ctx, txn),
+            # its covered transfer was deleted: it waits for that transfer
+            # to come back rather than pairing as a repeat. Only on an
+            # unlinked record (a link clears it); none from an archive
+            # from before the column
+            "cover_lost_at": (R._ts(r.get("cover_lost_at"))
+                              if not txn and r.get("cover_lost_at") else None),
             # it decides which of two fronted movements is the earlier one,
             # here and on every upgrade
             "created_at": R._ts(r.get("created_at"))}
@@ -2651,6 +3427,14 @@ def _tell_fronted_clash(conn, ctx, out):
             "was a second contribution or reimbursement for a transaction "
             "that already has one (the one for the business the charge is "
             "booked to is kept, else the earliest)")
+    n = ctx.apart_left
+    if n:
+        ctx._ready("notes").append(
+            f"{n} business movement{'s' if n != 1 else ''} left out: "
+            f"{'its charge is' if n == 1 else 'their charges are'} not in "
+            "that business here. Record "
+            f"{'it' if n == 1 else 'them'} again if you assign the "
+            f"charge{'s' if n != 1 else ''} to it")
 
 
 def _vendor(r, ctx, out):
@@ -2665,13 +3449,22 @@ def _vendor(r, ctx, out):
                         ctx._ready("persons_names"))
     if merchant_id is None:
         merchant_id = R._mark_merchant(ctx.conn, r["entity_id"], name)
+    mapped = ctx._ready("merchant_map")
+
+    def here(i):
+        i = i.strip().lower()
+        return mapped.get(i, i)
+
+    said = {"reportable": R._b(r.get("reportable")),
+            "tin_last4": _selfemploy.tin_ending(r.get("tin_last4")),
+            "note": r.get("note") or None}
     return {"id": r["id"], "entity_id": r["entity_id"], "merchant": name,
-            "reportable": R._b(r.get("reportable")),
-            "tin_last4": r.get("tin_last4") or None,
-            "note": r.get("note") or None, "merchant_id": merchant_id,
-            # what undoing a merge puts back
-            "merged_from": R.jsonb([n for n in R._json_list(
-                R._j(r.get("merged_from"))) if isinstance(n, dict)]),
+            **said, "merchant_id": merchant_id,
+            # what undoing a merge puts back, and where a feed took the
+            # payments, by the ids those merchants have here
+            "merged_from": R.jsonb(_selfemploy.archived_notes(
+                R._json_list(R._j(r.get("merged_from"))), said, here,
+                ctx._ready("known_merchants"))),
             "created_at": R._ts(r.get("created_at"))}
 
 
@@ -2705,7 +3498,10 @@ LANDERS.update({L.table: L for L in (
                "%s AND NOT EXISTS (SELECT 1 FROM entity_membership"
                " WHERE entity_id = %s AND is_household)",
                ("is_household", "entity_id"))},
-           **{**_ON_BUSINESS, "reads": ("conn", "entities")}),
+           plan=_start_members, kept=_member_kept,
+           writes=("members_left", "held_members", "archived_members"),
+           **{**_ON_BUSINESS, "reads": ("conn", "entities",
+                                        "entities_here")}),
     # One fronted movement (a contribution or a reimbursement) per charge:
     # the database refuses a second on an install with the index, and the
     # engine everywhere. An archive from before the rule can carry two; the
@@ -2716,7 +3512,7 @@ LANDERS.update({L.table: L for L in (
     Lander("equity_movement", ("equity_movement.csv",),
            ("id", "entity_id", "kind", "amount", "date", "member_id",
             "txn_id", "form", "note", "created_at", "stands_alone",
-            "stopped_at"),
+            "stopped_at", "cover_lost_at"),
            _movement,
            columns("id"), presence=Exact(any_key=True), pre=_movement_link,
            required=("id", "entity_id", "date", "kind", "amount"),
@@ -2725,8 +3521,10 @@ LANDERS.update({L.table: L for L in (
            parents={**_ON_BUSINESS["parents"],
                     "txn_id": ("transaction", "null")},
            batch=1, sequential=True, after_land=(_tell_fronted_clash,),
-           reads=("conn", "entities", "notes"),
-           writes=("fronted_clash", "withdrawn_links")),
+           reads=("conn", "entities", "notes", "account_entities",
+                  "members_left"),
+           writes=("fronted_clash", "withdrawn_links", "apart_links",
+                   "apart_left")),
     # A destination that already marked this vendor under another id holds
     # it (the table is unique on the business and merchant too). Written
     # one at a time: a mark's name and merchant are chosen against the
@@ -2764,7 +3562,7 @@ def _bills_in_plan(conn, z, ctx, out):
     member = ("bills.csv" if "bills.csv" in z.namelist()
               else "recurring.csv")
     rows = []
-    for r in R._rows(z, member):
+    for r in R._held_rows(z, member):
         if not r.get("id"):
             out.refuse("bills", "malformed")
             continue
@@ -2973,7 +3771,7 @@ def _journal(conn, z, ctx, out):
     # A journal row's result is cut where it is what a machine's alias (cut
     # above) still reads; then a `from` no journal row names as somebody's
     # result is a machine's, and cut too. A person's stays.
-    journal = sorted((r for r in R._rows(z, "merchant_renames.csv")
+    journal = sorted((r for r in R._held_rows(z, "merchant_renames.csv")
                       if journalled(r)), key=order)
     cut_aliases = ctx._ready("cut_aliases")
     for r in journal:
@@ -3020,7 +3818,7 @@ def _split_groups(conn, z, ctx, out):
     groups: dict[str, list] = {}
     # each group's first line in the file, which names it if it is skipped
     lines: dict[str, int] = {}
-    for at, r in enumerate(R._rows(z, "transaction_splits.csv"), 1):
+    for at, r in enumerate(R._held_rows(z, "transaction_splits.csv"), 1):
         if not R._txn_exists(conn, r.get("txn_id")):
             out.refuse("transaction_splits", "orphaned")
             continue
@@ -3045,6 +3843,8 @@ def _split(g, ctx, out):
     from ..engine import splits
     txn_id, parts = g["txn_id"], g["_parts"]
     n = len(parts)
+    # a split of a charge that posted since is the posted row's
+    txn_id = ctx.live_charge(txn_id) or txn_id
     # a store's parts are regenerated by its matcher from the restored
     # records; only a person's are worth carrying
     if any(p[3] != "user" for p in parts):
@@ -3096,6 +3896,10 @@ def _write_split(conn, ctx, out, L, groups):
                      " AND source <> 'user'", (g["txn_id"],))
         for row in lines:
             conn.execute(L.sql, row)
+        ctx.parent = g["txn_id"]
+        tally = ctx.back_tally(L.table)
+        if tally is not None:
+            tally[L.table] = tally.get(L.table, 0) + 1
         # validate returns one line per part, or raises
         out.wrote("transaction_splits", len(g["lines"]))
 
@@ -3203,7 +4007,7 @@ def _documents(conn, z, ctx, out):
     from ..engine import taxdocs
     ctx.w2_years = set()
     docs: list[dict] = []
-    for line, r in enumerate(R._rows(z, "income_documents.csv"), 1):
+    for line, r in enumerate(R._held_rows(z, "income_documents.csv"), 1):
         if r.get("id") in (None, "") or r.get("year") in (None, ""):
             out.refuse("income_documents", "malformed")
             continue
@@ -3232,6 +4036,9 @@ def _documents(conn, z, ctx, out):
         # would drop the archive's different documents as present. Present
         # means the same document; one that is not lands under the next
         # free id, as the live write path allocates it.
+        if form == "W-2":
+            # before the identity, which is judged on what is stored
+            amounts = taxdocs.w2_without_ids(amounts)
         try:
             ident, key = R._income_document_identity(r, year, form, amounts)
         except R._NotANumber:
@@ -3369,7 +4176,7 @@ def _uploads(conn, z, ctx, out):
     ctx.upload_pending = None
     ctx.archive_has_uploads = "income_uploads.csv" in z.namelist()
     rows = []
-    for line, r in enumerate(R._rows(z, "income_uploads.csv"), 1):
+    for line, r in enumerate(R._held_rows(z, "income_uploads.csv"), 1):
         try:
             old = R._i(r.get("id"))
         except R._NotANumber:
@@ -3590,7 +4397,8 @@ LANDERS.update({L.table: L for L in (
            presence=Group(why="a split is its charge's parts together"),
            fixed={"source": "'user'"}, casts={"people": "jsonb"},
            source=_split_groups, write=_write_split,
-           reads=("conn", "people", "people_map")),
+           reads=("conn", "people", "people_map", "txns_off",
+                  "wrote_txns")),
     Lander("income_annual", ("income_annual.csv",),
            ("year", "total_income", "agi", "taxable_income", "tax_paid",
             "wages", "primary_wages", "investment_income", "capital_gain",
@@ -3757,6 +4565,7 @@ def _start_accounts(conn, z, ctx):
     ctx.landed_accounts, ctx.numbered_ids = set(), []
     ctx.personal_ids = set()
     ctx.account_pairs = {}
+    ctx.account_entities, ctx.joined_accounts = {}, set()
 
 
 def _account(r, ctx, out):
@@ -3770,7 +4579,13 @@ def _account(r, ctx, out):
     # rename door and `oikonome migrate` cut it
     display = names.stored_account_name(r.get("display_name") or None)
     official = r.get("official_name") or None
-    if r.get("item_id") == "manual":
+    raw = R.scrub_account_raw(mx.stored_kept(
+        "accounts", aid, R._raw_dict(R._j(r.get("raw")))))
+    if r.get("item_id") != "manual":
+        # a bank's own name for it, from before those were cut
+        name, official, raw = R._sync_base.cut_archived_feed_names(
+            name, official, raw)
+    else:
         # A folder import named the account after its file, and an archive
         # written before the import cut the number from that name brings
         # the full account number back with it — typed in groups too, in
@@ -3786,6 +4601,9 @@ def _account(r, ctx, out):
             ctx.numbered_ids.append(name or "an account")
     pair = _account_person(r, ctx)
     ctx.account_pairs[aid] = pair
+    entity = _account_entity(r, aid, ctx)
+    if entity is not None:
+        ctx.account_entities[aid] = entity
     return {"id": aid,
             "item_id": (r.get("item_id")
                         if r.get("item_id") in ctx.known_items else None),
@@ -3797,15 +4615,14 @@ def _account(r, ctx, out):
             "balance_current": R._balance(r.get("balance_current")),
             "balance_available": R._balance(r.get("balance_available")),
             "currency": r.get("currency") or None,
-            "entity_id": _account_entity(r, aid, ctx),
+            "entity_id": entity,
             # the account's default owner label ("yours/mine/ours"); an
             # archive without the column restores as unattributed
             "owner": r.get("owner") or None,
             # the account's default person and when it was answered, one
             # pair: a person not here leaves both blank (never answered)
             **pair,
-            "raw": R.jsonb(R.scrub_account_raw(R._raw_dict(R._j(
-                r.get("raw"))))),
+            "raw": R.jsonb(raw),
             # user_removed_at (the soft-hide): without it an export→restore
             # round trip UN-hides every account the user hid — back in the
             # lists, back in the money aggregates, with no indication
@@ -3835,7 +4652,49 @@ def _accounts_landed(ctx, got):
     ctx.landed_accounts.update(g for g in got if g is not None)
 
 
+def _fill_held_businesses(conn, ctx):
+    """An account held here keeps its row, so the business the archive
+    books it to would be lost, and that business's books with it. It is
+    taken where the held account has none, and the summary says so; a
+    business chosen here stays. A row this restore inserted holds its own
+    already. Only a business this restore brought fills one: where it was
+    here already, an account without it was returned to personal, or never
+    given to it, since the backup; and an archived one takes no account at
+    all (entities.assign_account). The summary names how many stayed."""
+    here = ctx._ready("entities_here")
+    asked = {a: e for a, e in ctx.account_entities.items()
+             if str(e) not in here}
+    shut = [a for a, e in ctx.account_entities.items() if str(e) in here]
+    if shut:
+        left = conn.execute(
+            "SELECT count(*) AS n FROM accounts WHERE id = ANY(%s::text[])"
+            " AND entity_id IS NULL", (shut,)).fetchone()["n"]
+        if left:
+            ctx._ready("notes").append(
+                f"{R._plural(left, 'account', 'accounts')} already here "
+                f"stayed personal, as {'it is' if left == 1 else 'they are'}"
+                " now: the backup books "
+                f"{'it' if left == 1 else 'them'} to a business that was "
+                f"here before the restore. If "
+                f"{'it belongs' if left == 1 else 'they belong'} to it, "
+                f"assign {'it' if left == 1 else 'them'} again under the "
+                "business")
+    if not asked:
+        return
+    ctx.joined_accounts.update(r["id"] for r in conn.execute(
+        "UPDATE accounts a SET entity_id = v.ent"
+        "  FROM unnest(%s::text[], %s::uuid[]) AS v(id, ent)"
+        " WHERE a.id = v.id AND a.entity_id IS NULL RETURNING a.id",
+        (list(asked), list(asked.values()))).fetchall())
+    n = len(ctx.joined_accounts)
+    if n:
+        ctx._ready("notes").append(
+            f"{R._plural(n, 'account', 'accounts')} already here took "
+            f"{'its' if n == 1 else 'their'} business from the backup")
+
+
 def _settle_accounts(conn, ctx, out):
+    _fill_held_businesses(conn, ctx)
     personal = len(ctx.personal_ids & ctx.landed_accounts)
     if personal:
         ctx._ready("notes").append(
@@ -3870,7 +4729,8 @@ def _start_ledger(conn, z, ctx):
     # the context that lets a bare "payment" read as a card settlement
     ctx.cards = R._sync_base.credit_account_ids(conn)
     ctx.overridden, ctx.landed_ofx, ctx.txn_pending = [], [], []
-    ctx.landed_txns = []
+    ctx.landed_txns, ctx.held_filled, ctx.held_shut = [], 0, 0
+    ctx.wrote_txns = set()
     ctx.user_ids, ctx.user_cats = [], []
     # whether the archive predates the column saying who decided a row's
     # category: only then is an empty source derived as 098 derived it
@@ -3887,7 +4747,14 @@ def _ledger_account_check(r, ctx):
 
 def _txn_raw(r, ctx, amount_missing=False):
     base = R._sync_base
-    raw = R.scrub_transaction_raw(R._raw_dict(R._j(r.get("raw"))))
+    raw = mx.stored_kept("transactions", r.get("id"),
+                         R._raw_dict(R._j(r.get("raw"))))
+    if base.is_file_import_id(r.get("id")):
+        # by the row's id, as an enrichment pass merges an aggregator's
+        # objects into a file row's raw and hides its shape
+        from .csvimport import scrub_identifiers
+        raw = scrub_identifiers(raw)
+    raw = R.scrub_transaction_raw(raw)
     if amount_missing:
         raw["_amount_missing"] = True
     # an archive written before file rows' raw was masked still carries
@@ -3911,12 +4778,17 @@ def _ledger_row(r, ctx, out):
         return Refuse("out_of_range")
     except R._Unreadable:
         return Refuse("malformed")
-    # beside the row: whether it lands at 0 for want of an amount, and
-    # whether it carries an override the rules are derived over
+    # beside the row: whether it lands at 0 for want of an amount,
+    # whether it carries an override the rules are derived over, and what a
+    # person said of it that a row already here would not have
+    said = ((r["id"], values["entity_id"], values["people_override"],
+             values["owner_override"])
+            if values["entity_id"] or values["people_override"]
+            or values["owner_override"] else None)
     user = ((r["id"], R._descriptor(r.get("category_override")) or None)
             if r.get("override_source") == "user" else None)
     ctx.txn_pending.append((R._f(r.get("amount")) is None,
-                            bool(values["category_override"]), user))
+                            bool(values["category_override"]), said, user))
     return values
 
 
@@ -3944,16 +4816,17 @@ def _txn_values(r, ctx):
         "merchant_outlet": d(r.get("merchant_outlet")) or None,
         "amount": 0.0 if amount_missing else amount,
         "removed": R._i(r.get("removed"), 0),
-        "category_primary": r.get("category_primary") or None,
-        "category_detailed": r.get("category_detailed") or None,
+        "category_primary": d(r.get("category_primary")) or None,
+        "category_detailed": d(r.get("category_detailed")) or None,
         # The aggregator's OWN verdict and its confidence. These are what
         # llm_categorize's low-confidence gate reads, so dropping them
         # would silently change which rows the model revisits. The
         # confidence is a TEXT tier ('VERY_HIGH'/'HIGH'/'LOW'/…), never a
         # number — float-coercing it would raise on any Plaid row and, the
         # restore being one transaction, abort all of it
-        "category_plaid": r.get("category_plaid") or None,
-        "category_plaid_detailed": r.get("category_plaid_detailed") or None,
+        "category_plaid": d(r.get("category_plaid")) or None,
+        "category_plaid_detailed":
+            d(r.get("category_plaid_detailed")) or None,
         "category_plaid_confidence":
             r.get("category_plaid_confidence") or None,
         "category_override": d(r.get("category_override")) or None,
@@ -4072,24 +4945,132 @@ def _ledger_landed(ctx, got):
         if user is not None and why is None:
             ctx.user_ids.append(user[0])
             ctx.user_cats.append(user[1])
+    _fill_held_charges(ctx, [
+        said for g, why, (_f, _o, said, _u) in zip(
+            got, ctx.out.last_misfits, pending)
+        if g is None and why is None and said is not None])
     # a repaired row counts only when ITS insert wrote it: one the
     # destination already held keeps whatever amount it has there, and of
     # an id the archive carries twice only the copy that landed says
     # whether the amount was missing
     ctx.out.repair("transactions", "amount_repaired", sum(
-        1 for g, (fixed, _o, _u) in zip(got, pending)
+        1 for g, (fixed, *_r) in zip(got, pending)
         if g is not None and fixed))
     # the rows this restore wrote carrying a category override, which the
     # rules derived from overrides are derived over
-    ctx.overridden.extend(g for g, (_f, over, _u) in zip(got, pending)
+    ctx.overridden.extend(g for g, (_f, over, *_r) in zip(got, pending)
                           if g is not None and over)
     ctx.landed_ofx.extend(g for g in got
                           if isinstance(g, str) and g.startswith("ofx:"))
     ctx.landed_txns.extend(g for g in got if g is not None)
+    ctx.wrote_txns.update(g for g in got if g is not None)
+
+
+def _books_kept_here(ctx, ids, entities) -> set:
+    """The charges among `ids`, already here with no business of their own,
+    that do not take the one the archive books them to:
+
+    - that business was here before this restore, so the charge was taken
+      out of it, or never put in, since the backup; an archived one takes
+      no charge at all (entities.assign_transaction);
+    - the charge's account was in a business here before this restore, so
+      the charge already has the one chosen here."""
+    asked = [(i, str(e)) for i, e in zip(ids, entities) if e is not None]
+    if not asked:
+        return set()
+    here = ctx._ready("entities_here")
+    want = dict(asked)
+    keep = set()
+    for r in ctx.conn.execute(
+            "SELECT t.id, a.entity_id::text AS ent"
+            "  FROM transactions t LEFT JOIN accounts a"
+            "    ON a.id = t.account_id"
+            " WHERE t.id = ANY(%s::text[]) AND t.removed = 0"
+            "   AND t.entity_id IS NULL", (list(want),)).fetchall():
+        new, now = want[r["id"]], r["ent"]
+        if new == now:
+            continue
+        if new in here or now in here:
+            keep.add(r["id"])
+    return keep
+
+
+def _fill_held_charges(ctx, said: list) -> None:
+    """What the archive's person said about charges already here (the file
+    was imported again before the restore): the business each is booked to,
+    and whose it is. The insert skips such a row whole while the rows
+    hanging off it land, so a cost would leave its business and the
+    contribution recorded for it would stay. Each is taken only where the
+    held row has none; whose it is counts as one answer in either of its
+    two columns, so one given here is never joined by the archive's.
+
+    Its business stays as it is where taking the archive's would change
+    books the household settled here (_books_kept_here).
+    A row that has left the ledger takes nothing: a settled hold let go of
+    its answers when the posted charge took them, and one written back onto
+    it would be carried over again by the nightly pass, undoing what the
+    person has cleared on the posted charge since."""
+    if not said:
+        return
+    ids, entities, people, owners = (list(c) for c in zip(*said))
+    keep = _books_kept_here(ctx, ids, entities)
+    if keep:
+        ctx.held_shut += len(keep)
+        entities = [None if i in keep else e for i, e in zip(ids, entities)]
+    took = ctx.conn.execute(
+        """UPDATE transactions t
+              SET entity_id = COALESCE(t.entity_id, v.ent),
+                  people_override = CASE WHEN v.free THEN v.people
+                                         ELSE t.people_override END,
+                  owner_override = CASE WHEN v.free THEN v.label
+                                        ELSE t.owner_override END
+             FROM (SELECT u.*, h.people_override IS NULL
+                               AND h.owner_override IS NULL AS free
+                     FROM unnest(%s::text[], %s::uuid[], %s::jsonb[],
+                                 %s::text[]) AS u(id, ent, people, label)
+                     JOIN transactions h ON h.id = u.id) v
+            WHERE t.id = v.id AND t.removed = 0
+              AND ((t.entity_id IS NULL AND v.ent IS NOT NULL)
+                   OR (v.free AND (v.people IS NOT NULL
+                                   OR v.label IS NOT NULL)))
+        RETURNING t.id, v.free AND v.label IS NOT NULL AS labelled""",
+        (ids, entities, people, owners)).fetchall()
+    ctx.held_filled += len(took)
+    # a label taken from an archive older than people becomes a person's
+    # hand edit with the ones on the rows that landed
+    ctx.landed_txns.extend(r["id"] for r in took if r["labelled"])
+
+
+def _charges_off_the_ledger(conn, ctx, out):
+    # the charges already here that have left the ledger. A hold a person
+    # retired by hand follows nothing (reanchor.stranded leaves it too: its
+    # charge names it when it posts); a posted row wears that stamp when it
+    # was retired as the second copy of a live one.
+    gone = [r for r in conn.execute(
+        "SELECT id, retired_at IS NOT NULL AND COALESCE(pending, 0) <> 0"
+        " AS by_hand FROM transactions WHERE removed <> 0").fetchall()
+        if r["id"] not in ctx.wrote_txns]
+    ctx.txns_hidden = frozenset(r["id"] for r in gone)
+    ctx.txns_off = frozenset(r["id"] for r in gone if not r["by_hand"])
 
 
 def _settle_ledger(conn, ctx, out):
     from . import feed_dates
+    if ctx.held_filled:
+        n = ctx.held_filled
+        ctx._ready("notes").append(
+            f"{R._plural(n, 'transaction', 'transactions')} already here "
+            f"took {'its' if n == 1 else 'their'} business or people from "
+            "the backup")
+    if ctx.held_shut:
+        n = ctx.held_shut
+        ctx._ready("notes").append(
+            f"{R._plural(n, 'transaction', 'transactions')} already here "
+            f"kept the books {'it is' if n == 1 else 'they are'} in now, "
+            "which are not the backup's. If "
+            f"{'it belongs' if n == 1 else 'they belong'} to the business "
+            f"the backup had {'it' if n == 1 else 'them'} in, assign "
+            f"{'it' if n == 1 else 'them'} again under the business")
     if ctx.landed_ofx and R._dated_by_the_utc_day(
             R._upgrades.archive_schema(ctx.z)):
         # A build older than printed-day dating dated every OFX row by its
@@ -4109,13 +5090,20 @@ def _settle_ledger(conn, ctx, out):
     # same id (a statement imported on both sides hashes to the same ids)
     # replaces a bill's, a store's or no override there; the insert skips
     # the row whole, so these are applied after it. Only the id and the
-    # category are held, a few strings per correction.
+    # category are held, a few strings per correction. A row off the ledger
+    # takes none, as in _fill_held_charges; nor does one whose category only
+    # a reimbursement pair left out wrote (_judge_pairs).
+    if ctx.pair_pins_left:
+        kept = [(i, c) for i, c in zip(ctx.user_ids, ctx.user_cats)
+                if i not in ctx.pair_pins_left]
+        ctx.user_ids = [i for i, _c in kept]
+        ctx.user_cats = [c for _i, c in kept]
     if ctx.user_ids:
         conn.execute(
             """UPDATE transactions t
                   SET category_override = v.cat, override_source = 'user'
                  FROM unnest(%s::text[], %s::text[]) AS v(id, cat)
-                WHERE t.id = v.id
+                WHERE t.id = v.id AND t.removed = 0
                   AND t.override_source IS DISTINCT FROM 'user'""",
             (ctx.user_ids, ctx.user_cats))
     ctx.user_ids = ctx.user_cats = None
@@ -4175,9 +5163,10 @@ LANDERS.update({L.table: L for L in (
            columns("id"), required=("id",), plan=_start_accounts,
            landed=_accounts_landed, after_land=(_settle_accounts,),
            reads=("entities", "renamed", "notes", "unread_entities",
-                  "people", "people_map"),
+                  "entities_here", "people", "people_map"),
            writes=("known_items", "landed_accounts", "numbered_ids",
-                   "personal_ids", "account_pairs")),
+                   "personal_ids", "account_pairs", "account_entities",
+                   "joined_accounts")),
     # Transactions are BATCHED. Every other member is bounded by what
     # people do — accounts, bills, notes — but this one is the ledger: a
     # restore can be tens of thousands of rows, and a per-row execute()
@@ -4189,13 +5178,17 @@ LANDERS.update({L.table: L for L in (
     Lander("transactions", ("transactions.csv",), _LEDGER_COLUMNS,
            _ledger_row, columns("id"), required=("id", "date"),
            pre=_ledger_account_check, batch=1000, plan=_start_ledger,
-           landed=_ledger_landed, after_land=(_settle_ledger,),
+           landed=_ledger_landed,
+           after_land=(_charges_off_the_ledger, _judge_pairs,
+                       _settle_ledger),
            reads=("carried", "known_merchants", "merchant_map", "entities",
-                  "z", "people", "people_map"),
+                  "entities_here", "z", "people", "people_map", "notes"),
            writes=("ledger_accounts", "noted_accounts", "cards",
                    "overridden", "pre_098",
-                   "landed_ofx", "landed_txns", "user_ids", "user_cats",
-                   "txn_pending")),
+                   "landed_ofx", "landed_txns", "held_filled", "held_shut",
+                   "user_ids", "user_cats", "wrote_txns", "txns_off",
+                   "pairs_left", "pair_pins_left", "relinked",
+                   "txns_hidden", "txn_pending")),
 )})
 
 
@@ -4310,6 +5303,7 @@ def _known_entities(conn, ctx, out):
     # is skipped.
     ctx.entities = {str(r["id"]) for r in conn.execute(
         "SELECT id FROM business_entity").fetchall()}
+    ctx.entities_here = ctx.entities - set(ctx._ready("landed_entities"))
 
 
 def _start_renames(conn, ctx, out):
@@ -4386,9 +5380,38 @@ def _alias_lookup(conn, ctx, out):
     ctx.alias_where = where
 
 
+def _named_rows(counts: dict) -> str:
+    """'2 notes, 1 receipt': rows by table, one name counted once."""
+    n: dict = {}
+    for table, k in counts.items():
+        names = _HANGS_ON[table][2:]
+        n[names] = n.get(names, 0) + k
+    return ", ".join(R._plural(k, *names) for names, k in n.items())
+
+
+def _tell_held_parents(ctx: Ctx) -> None:
+    # said whichever way it went: the archive cannot tell what was removed on
+    # purpose from what was lost, so what came back is named to be undone
+    if ctx.kept:
+        ctx._ready("notes").append(
+            f"left out of the backup: {_named_rows(ctx.kept)} that "
+            "did not fit with what is here now, which was kept")
+    if ctx.back:
+        ctx._ready("notes").append(
+            "put back on accounts, transactions, receipts and businesses "
+            f"that were already here: {_named_rows(ctx.back)}. If you had "
+            "removed any of them on purpose, remove it again")
+    if ctx.back_hidden:
+        ctx._ready("notes").append(
+            "kept for transactions that are no longer in the ledger here: "
+            f"{_named_rows(ctx.back_hidden)}. They show again when the "
+            "transaction does")
+
+
 ORDER: tuple = (
     "items", "merchants", "business_entity",
-    Step("entities", _known_entities, writes=("entities",)),
+    Step("entities", _known_entities, reads=("landed_entities",),
+         writes=("entities", "entities_here")),
     Step("renames", _start_renames, writes=("renamed",)),
     "household_members",
     Step("people", _known_people, reads=("z",),
@@ -4413,8 +5436,8 @@ ORDER: tuple = (
     Step("tax_reserves", _judge_tax_reserves, reads=("landed_entities",)),
     "entity_membership", "equity_movement", "business_txn_class",
     "compliance_obligation", "mileage_log", "vendor_1099",
-    "transaction_notes", "transaction_splits", "activity_log",
-    "alerts_log",
+    "transaction_notes", "payee_answers", "transaction_splits",
+    "activity_log", "alerts_log",
     # history and reference tables
     Step("balance_accounts", _balance_accounts, writes=("accounts",)),
     "liabilities", "holdings", "crypto_holdings", "card_users",
@@ -4443,6 +5466,7 @@ def land_all(conn, z, ctx: Ctx, out) -> None:
             run_step(entry, conn, ctx, out)
         else:
             land_one(conn, z, ctx, out, LANDERS[entry])
+    _tell_held_parents(ctx)
 
 
 # The restore's last steps in its transaction, and its steps once it has
@@ -4452,7 +5476,7 @@ def land_all(conn, z, ctx: Ctx, out) -> None:
 FINALIZE = Step(
     "finalize", lambda conn, ctx, out: R.finalize(conn, ctx, out),
     reads=("z", "cfg_in", "notes", "renamed", "bill_payees", "overridden",
-           "landed_ofx", "landed_accounts"),
+           "landed_ofx", "landed_accounts", "joined_accounts"),
     writes=("route_moved", "left_behind", "archived_recipients",
             "settled_accounts"))
 AFTER_COMMIT = Step(

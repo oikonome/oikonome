@@ -1,3 +1,4 @@
+import { alertSettingsLink } from "../settingsIndex";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router";
@@ -105,14 +106,14 @@ export default function Alerts() {
         </Note>
       )}
       {/* a two-factor recovery pending on this account — the notice
-          can still be undone, and only Settings > Security cancels it */}
+          can still be undone, and only Settings → Your account cancels it */}
       {me.data?.factor_reset_pending && (
         <Note tone="bad" style={{ margin: "0 0 1rem" }}>
           <span style={{ flex: 1 }}>
             Someone asked for a recovery that removes this account's
             two-factor methods. It lands {mmdd(localDayOf(me.data.factor_reset_pending))}.
             {" "}Not you?{" "}
-            <Link to="/settings/security">Cancel it in Security</Link>
+            <Link to="/settings/security">Cancel it under Your account</Link>
           </span>
         </Note>
       )}
@@ -149,7 +150,8 @@ export default function Alerts() {
                     a link that means reading the message and guessing the
                     page. */}
                 {a.link && (
-                  <Link className="btn" to={a.link}
+                  <Link className="btn"
+                        to={alertSettingsLink(a.kind, a.link)!}
                         style={{ textDecoration: "none", fontSize: 12.5,
                                  borderColor: "var(--blue)",
                                  color: "var(--blue)" }}>
@@ -217,7 +219,8 @@ export default function Alerts() {
                       {r.kind_label ?? r.kind}</span>
                     {!r.active && <>{" "}<span className="pill g">resolved</span></>}
                     {/* where the subject is acted on (the server's link) */}
-                    {r.link && <>{" · "}<Link to={r.link}>open</Link></>}
+                    {r.link && <>{" · "}<Link
+                      to={alertSettingsLink(r.kind, r.link)!}>open</Link></>}
                     {r.active && r.dismissed ? (
                       <>
                         {" "}<span className="pill m">dismissed</span>{" "}

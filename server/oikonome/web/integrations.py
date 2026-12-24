@@ -35,6 +35,7 @@ import math
 import os
 import re
 import uuid
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 
@@ -204,6 +205,9 @@ def summary(conn, today: dt.date | None = None, *, st: dict | None = None) -> di
         "date": today.isoformat(),
         "version": os.environ.get("OIKONOME_VERSION") or "dev",
         "verdict": st["verdict"],
+        # the same verdict in the words Today prints (the enum above
+        # keeps its three values)
+        "verdict_label": todayview.verdict_fields(st)["verdict_label"],
         # how the month is budgeted: "categories" or "one_number" (then
         # `pace` is the one-number sentence and by_bucket has one entry)
         "budget_mode": st.get("budget_mode") or "categories",
@@ -290,11 +294,11 @@ def metrics_text(s: dict) -> str:
       [({}, m["budget"])])
     g("month_spent_dollars", "Variable spend month to date.", [({}, m["spent"])])
     g("month_expected_dollars",
-      "Variable spend expected by today at plan pace; the whole number "
+      "Variable spend the plan expects by today; the whole number "
       "under a one-number budget.",
       [({}, m["expected"])])
     g("month_variance_dollars",
-      "Spent minus expected; positive is over pace, or over the number "
+      "Spent minus expected; positive is over plan so far, or over the number "
       "under a one-number budget.",
       [({}, m["variance"])])
     g("month_fixed_spent_dollars", "Bills paid month to date.", [({}, m["fixed_spent"])])
@@ -597,6 +601,38 @@ def _owner_session(user: dict) -> None:
         raise HTTPException(403, "owner only")
 
 
+def _address_of(url: str) -> str:
+    """A receiver URL's scheme, host and port, with nothing that lets
+    anyone post to it (a login, the path, the query)."""
+    p = urlsplit(url)
+    return f"{p.scheme}://{p.netloc.rpartition('@')[2]}"
+
+
+def _outcome_only(error: str | None) -> str | None:
+    """A failed attempt's stored error without the receiver's own words: a
+    receiver's refusal often repeats the path it was asked for."""
+    if not error:
+        return error
+    m = re.match(r"HTTP \d{3}\b", error)
+    return m.group(0) if m else "not delivered"
+
+
+def _hook_as_shown(user: dict, hook: dict) -> dict:
+    """A webhook's row as this caller may see it in the list. Whoever holds a receiver's URL can post to it, and
+    every visitor holds the shared demonstration login: that one reads the
+    receiver's address alone, and no text that could spell the rest."""
+    # created_by is the address of the member who added the hook
+    h = {**hook, "created_by": demoguard.own_address_only(
+        user, hook.get("created_by"))}
+    if demoguard.is_shared_login(user):
+        h["url"] = _address_of(h["url"])
+        h["last_error"] = _outcome_only(h.get("last_error"))
+        if h.get("disabled_reason"):
+            # the switch-off after repeated failures quotes the last one
+            h["disabled_reason"] = h["disabled_reason"].split(" (last: ")[0]
+    return h
+
+
 def _hook_id(raw) -> str:
     try:
         return str(uuid.UUID(str(raw or "")))
@@ -610,11 +646,7 @@ def webhooks_list_api(user: dict = Depends(_user())):
     _owner_session(user)
     conn = _conn(user)
     try:
-        hooks = webhooks.list_hooks(conn)
-        # created_by is the address of the member who added the hook
-        for h in hooks:
-            h["created_by"] = demoguard.own_address_only(
-                user, h.get("created_by"))
+        hooks = [_hook_as_shown(user, h) for h in webhooks.list_hooks(conn)]
         return {"webhooks": hooks,
                 "events": [{"name": k, "description": v}
                            for k, v in webhooks.EVENTS.items()]}
@@ -828,6 +860,10 @@ def webhooks_deliveries_api(hook_id: str, user: dict = Depends(_user()),
     hid = _hook_id(hook_id)
     conn = _conn(user)
     try:
-        return {"deliveries": webhooks.deliveries(conn, hid, limit_)}
+        rows = webhooks.deliveries(conn, hid, limit_)
+        if demoguard.is_shared_login(user):
+            for d in rows:
+                d["last_error"] = _outcome_only(d["last_error"])
+        return {"deliveries": rows}
     finally:
         conn.close()

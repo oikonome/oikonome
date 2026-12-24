@@ -134,9 +134,10 @@ export default function Reimburse() {
     && (sel.error.status === 404 || sel.error.status === 405);
   // pairing or unflagging takes the charge out of (or nets it in) spend,
   // so the ledger and the verdict really move
-  const done = () => {
-    setPairing(null);
-    setChosen(new Map());
+  // — and closes that charge's sheet, never one opened for another since
+  const done = (id: string) => {
+    setPairing((cur) => cur?.id === id ? null : cur);
+    if (pairing?.id === id) setChosen(new Map());
     qc.invalidateQueries({ queryKey: ["reimburse"] });
     qc.invalidateQueries({ queryKey: ["transactions"], refetchType: "none" });
     qc.invalidateQueries({ queryKey: ["today"], refetchType: "none" });
@@ -144,9 +145,13 @@ export default function Reimburse() {
   const link = useMutation({
     // a partial-flagged expense must PARTIAL-pair — a full link would
     // net the whole expense out of spend instead of only the received
-    mutationFn: () => client!.reimbLink(pairing!.id, [...chosen.keys()],
-                                        partialPick),
-    onSuccess: (r) => {
+    // Cancel and the back button stay live while this runs, so the charge
+    // and its deposits are the request's own, never the sheet's as it is
+    // when the answer lands
+    mutationFn: (v: { charge: PendingReimb; ids: string[];
+                      partial: boolean }) =>
+      client!.reimbLink(v.charge.id, v.ids, v.partial),
+    onSuccess: (r, v) => {
       // A clean full match leaves the list now; the refetch in done()
       // settles the rest. A partial link (asked for, or downgraded by the
       // server because the deposit is bigger than the charge) is not
@@ -158,16 +163,16 @@ export default function Reimburse() {
       const errs: string[] = (r as { errors?: string[] }).errors ?? [];
       // notes are outcomes, not refusals (the web shows them the same way)
       const notes: string[] = r.notes ?? [];
-      const p = pairing!;
-      if (!partialPick && errs.length === 0 && notes.length === 0)
+      const p = v.charge;
+      if (!v.partial && errs.length === 0 && notes.length === 0)
         removeFromList<{ pending: PendingReimb[] }, PendingReimb>(
           qc, ["reimburse"], "pending", (x) => x.id === p.id);
-      done();
+      done(p.id);
       // the new pair belongs in the Matched card, the undo surface
       qc.invalidateQueries({ queryKey: ["reimb-pairs"] });
       // a partly-failed pairing must not read as success — and a clean
       // one says so (the web's sentence), not silence
-      const linked = (r as { linked?: number }).linked ?? chosen.size;
+      const linked = (r as { linked?: number }).linked ?? v.ids.length;
       const noteText = notes.length ? `\n\n${notes.join("\n")}` : "";
       if (errs.length)
         Alert.alert("Some deposits didn't pair",
@@ -179,6 +184,11 @@ export default function Reimburse() {
           `Linked ${p.payee} to ${linked} deposit${
             linked === 1 ? "" : "s"}.` + noteText);
     },
+    // the open sheet prints its own refusal; one closed since says it here
+    onError: (e, v) => {
+      if (pairing?.id !== v.charge.id)
+        Alert.alert(`Couldn't pair ${v.charge.payee}`, errText(e));
+    },
   });
   const unflag = useMutation({
     mutationFn: (id: string) => client!.reimbUnflag(id),
@@ -187,7 +197,7 @@ export default function Reimburse() {
       // spend, so the ledger and verdict refetch too
       removeFromList<{ pending: PendingReimb[] }, PendingReimb>(
         qc, ["reimburse"], "pending", (x) => x.id === id);
-      done();
+      done(id);
     },
     // a refused unflag must not read as done — the row stays
     onError: (e) => Alert.alert("Couldn't remove it from the list",
@@ -604,7 +614,9 @@ export default function Reimburse() {
               <Pressable accessibilityRole="button"
                          style={[s.btn, chosen.size === 0 && { opacity: 0.5 }, offlineGrey(offline)]}
                          disabled={chosen.size === 0 || link.isPending || offline}
-                         onPress={() => link.mutate()}>
+                         onPress={() => pairing && link.mutate({
+                           charge: pairing, ids: [...chosen.keys()],
+                           partial: partialPick })}>
                 <Text style={s.btnText}>
                   Pair {chosen.size > 0 ? `(${chosen.size})` : ""}
                 </Text>

@@ -1,7 +1,8 @@
 # Concepts: the rules the numbers follow
 
 A handful of conventions explain almost every "why does it say that?"
-moment.
+moment. For what each word on a page means, see
+[What the words mean](words.md).
 
 ## Sign convention
 
@@ -87,7 +88,7 @@ still a card payment.
 
 Fixed bills never make you "over": they're obligations with their own
 schedule, recognized at payment, tracked against the plan. The daily
-verdict compares **variable spending** (Food + Everything else) to its
+verdict compares **everyday spending** (Food + Everything else) to its
 prorated budget with a tolerance of max($50, 5% of expected-so-far).
 The proration counts the days that have elapsed — today is not one of
 them — and a closed month expects the full budget. Early in the month
@@ -105,15 +106,16 @@ happened. The plan always carries pool ÷ months, so an annual pool budgets even
 recognizing each lump in full when it lands. Details in the Budget
 guide.
 
-## Excess cash
+## Spare
 
-Excess cash = income − average monthly bills − variable budgets −
-fixed savings plans (sweep-mode goals draw *from* the excess, so they
-don't subtract). "Average monthly bills" evens yearly bills out (an
+Spare = income − average monthly bills − your budgets −
+every-month savings plans (goals paid from what's spare at month end
+draw *from* it, so they don't subtract). A plan that assigns more than
+comes in is **short** by the difference. "Average monthly bills" evens yearly bills out (an
 annual premium counts as one-twelfth each month), which is why a
-balanced plan shows roughly $0 excess everywhere while individual
+balanced plan shows roughly $0 spare everywhere while individual
 months still swing — the swing shows up in the irregular-bills list
-and the forecast instead. Excess cash stays in checking and is **not**
+and the forecast instead. Spare money stays in checking and is **not**
 extra verdict headroom; if you want it working, give it a name as a
 savings plan.
 

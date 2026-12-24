@@ -1,4 +1,4 @@
-// Settings → Connections → Manage accounts: an accordion whose
+// Settings → Banks & data → Manage accounts: an accordion whose
 // rows are quiet and scannable — name · mask · type
 // · state pills · balance — and exactly ONE editor opens at a time.
 // Connection actions live on the institution header: ↻ sync
@@ -10,11 +10,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router";
 import { api, errText, money, type Account, type Connection,
-         type Settings } from "../api/client";
+         type KeptOutBank, type Settings } from "../api/client";
 import { patchList, removeFromList } from "../api/cache";
 import { parseMoneyDraft } from "../moneymath";
-import { openPlaidHostedLink, plaidLinkOutcome } from "./ConnectHub";
-import { KINDS, RemoveAccountPanel, type DoneFn,
+import { connectionPill } from "../connstate";
+import { openPlaidHostedLink, plaidLinkOutcome, StopWaiting, useLinkWait }
+  from "./ConnectHub";
+import { KINDS, RemoveAccountPanel, secondCopyQuestion, type DoneFn,
          type Moved } from "./RemoveAccountPanel";
 import { isOwner } from "../role";
 import { sharedLock } from "../sharedlogin";
@@ -115,6 +117,8 @@ export default function ManageAccounts() {
       )}
       <ReplacedConnections conns={conns.data.connections} lock={credLock}
                            onDone={done} />
+      <KeptOutBanks banks={conns.data.kept_out} lock={credLock}
+                    onDone={done} />
       {credLock && ordered.some((g) => g.conn !== null) && (
         <p className="sub" style={{ color: "var(--amber)" }}>{credLock}</p>
       )}
@@ -152,7 +156,11 @@ function GroupPanel({ g, primary, anchor, pinUnused, credLock, excluded,
   const qc = useQueryClient();
   const c = g.conn;
   const live = c !== null && c.status !== "archived" && c.status !== "reaped";
-  const broken = live && c!.status !== "ok" && c!.status !== null;
+  // no credential to sync or to edit with (a bank an export brought back)
+  const gone = c?.status_kind === "gone";
+  // the server's reading of the state: a bank's own outage is not broken,
+  // and signing in again could not repair it
+  const pill = c && live ? connectionPill(c) : null;
   const plaid = c?.aggregator === "plaid";
   const disc = useMutation({
     mutationFn: () => api.connectionDisconnect(g.itemId),
@@ -169,7 +177,7 @@ function GroupPanel({ g, primary, anchor, pinUnused, credLock, excluded,
     onError: (e) => onDone(errText(e)),
   });
   // one Link session per click — the bank tab is slow to come back
-  const [linking, setLinking] = useState(false);
+  const wait = useLinkWait();
   const closeMenu = (e: React.MouseEvent) =>
     (e.currentTarget as HTMLElement).closest("details")
       ?.removeAttribute("open");
@@ -179,49 +187,50 @@ function GroupPanel({ g, primary, anchor, pinUnused, credLock, excluded,
         <b>{g.institution}</b>
         {c === null
           ? <span className="pill m">manual / import</span>
-          : broken
-            ? <span className="pill r">{c!.status === "login_required"
-                ? "sign-in expired" : "needs attention"}</span>
-            : live ? <span className="pill g">connected</span>
-                   : <span className="pill m">{c!.status}</span>}
+          : pill
+            ? <span className={`pill ${pill.tone}`}>{pill.text}</span>
+            : <span className="pill m">{c.status}</span>}
         <span className="macct-headact">
-          {live && (
+          {live && !gone && (
             <button type="button" className="macct-quiet" disabled={syncing}
                     onClick={onSync} title="pull from this institution now">
               {syncing ? "syncing…" : "↻ sync"}</button>
           )}
-          {broken && plaid && (
+          {pill?.fix && plaid && (
             <button type="button" className="pri"
-                    disabled={linking || !!credLock}
+                    disabled={wait.waiting || !!credLock}
                     title={credLock ?? "re-authenticate this connection"}
                     onClick={() => {
-                      setLinking(true);
+                      wait.begin();
                       // new accounts at the bank are offered only with
                       // Link's account checklist switched on
                       void openPlaidHostedLink(g.itemId,
-                          { manageAccounts: c!.status === "new_accounts" })
-                      .then((s) => onDone(plaidLinkOutcome(s, "fix").text))
+                          { manageAccounts: c!.status === "new_accounts",
+                            cancelled: wait.cancelled })
+                      .then((s) => onDone(plaidLinkOutcome(s,
+                        c!.status === "new_accounts" ? "manage" : "fix").text))
                       .catch((e) => onDone(errText(e)))
-                      .finally(() => setLinking(false));
+                      .finally(wait.end);
                     }}>
-              fix ↗</button>
+              {c!.status === "new_accounts" ? "share ↗" : "fix ↗"}</button>
           )}
+          <StopWaiting wait={wait} />
           {live && (plaid || c !== null) && (
             <details className="usermenu macct-menu">
               <summary title="more connection actions"
                        aria-label="More connection actions">⋯</summary>
               <div className="usermenu-panel">
-                {plaid && (
-                  <button type="button" disabled={linking || !!credLock}
+                {plaid && !gone && (
+                  <button type="button" disabled={wait.waiting || !!credLock}
                     onClick={(e) => {
                       closeMenu(e);
-                      setLinking(true);
+                      wait.begin();
                       void openPlaidHostedLink(g.itemId,
-                          { manageAccounts: true })
+                          { manageAccounts: true, cancelled: wait.cancelled })
                         .then((s) => onDone(
                           plaidLinkOutcome(s, "manage").text))
                         .catch((err) => onDone(errText(err)))
-                        .finally(() => setLinking(false));
+                        .finally(wait.end);
                     }}
                     title={credLock ?? "choose what " + g.institution
                            + " shares — "
@@ -245,6 +254,9 @@ function GroupPanel({ g, primary, anchor, pinUnused, credLock, excluded,
           )}
         </span>
       </div>
+      {c?.repair_text && (
+        <p className="sub" style={{ margin: "0 0 .4rem" }}>
+          {c.repair_text}</p>)}
       {g.accounts.map((a) => (
         <AccountRow key={a.id} a={a} isPrimary={a.id === primary}
                     isAnchor={a.id === anchor}
@@ -527,7 +539,7 @@ export function ReplacedConnections({ conns, lock, onDone }: {
         qc, ["connections"], "connections", (c) => c.id === id);
       onDone("Forgotten — its history stays.", ["connections"]);
     },
-    onError: (e) => onDone(errText(e), []),
+    onError: (e) => onDone(errText(e), [], true),
   });
   const gone = conns.filter((c) => c.replaced);
   if (!gone.length) return null;
@@ -540,6 +552,47 @@ export function ReplacedConnections({ conns, lock, onDone }: {
           <span className="sub" style={{ flex: 1 }}>{c.removed_text}</span>
           <button disabled={forget.isPending || !!lock} title={lock ?? undefined}
                   onClick={() => forget.mutate(c.id)}>forget</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Banks the owner deleted here that SimpleFIN still sends: they stay out,
+ *  and this line is what says so and brings one back. */
+function KeptOutBanks({ banks, lock, onDone }: {
+  banks: KeptOutBank[]; lock: string | null; onDone: DoneFn;
+}) {
+  const addBack = useMutation({
+    mutationFn: async (b: KeptOutBank) => {
+      try {
+        return await api.connectionAddBack(b.id);
+      } catch (e) {
+        // also connected another way: the server asks before a second copy
+        const q = secondCopyQuestion(e);
+        if (!q) throw e;
+        if (!window.confirm(`${q}\n\nAdd it back anyway?`)) return null;
+        return api.connectionAddBack(b.id, true);
+      }
+    },
+    onSuccess: (r, b) => r && onDone(
+      `${b.institution_name || "The bank"} comes back as a new connection `
+      + "with the next sync.", ["connections"]),
+    onError: (e) => onDone(errText(e), [], true),
+  });
+  if (!banks.length) return null;
+  return (
+    <div className="card" style={{ marginTop: 0 }}>
+      {banks.map((b) => (
+        <div key={b.id} style={{ display: "flex", gap: ".6rem",
+                                 alignItems: "baseline", flexWrap: "wrap" }}>
+          <b>{b.institution_name || b.id}</b>
+          <span className="sub" style={{ flex: 1 }}>
+            still sent by SimpleFIN — you deleted it here
+            {b.already_connected && <><br />{b.already_connected}</>}</span>
+          <button disabled={addBack.isPending || !!lock}
+                  title={lock ?? undefined}
+                  onClick={() => addBack.mutate(b)}>Add it back</button>
         </div>
       ))}
     </div>

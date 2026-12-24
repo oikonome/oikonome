@@ -103,6 +103,42 @@ if (failed.length) { console.error(failed.join("\\n")); process.exit(1); }
         self.assertIn("restartingText(res.retryAfter)",
                       flow[branch:branch + 200])
 
+    def test_a_locked_account_reads_the_real_wait_and_the_way_out(self):
+        """The lock's own sentence names its wait, which grows to hours,
+        and the reset that ends it. "A few minutes" would send the owner
+        back too early, to be refused again."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        src = _PAGES_JS.read_text()
+        lock = ("too many failed attempts on this account — try again in "
+                "about 3 hours, or reset your password from the sign-in page")
+        cases = [
+            # own words?, detail, retry-after -> sentence
+            (True, lock, "10800", lock[0].upper() + lock[1:] + "."),
+            (True, "Slow down.", None, "Slow down."),
+            (False, "<html>limit</html>", "10800",
+             "Too many attempts — try again in about 3 hours."),
+            (True, "", "40",
+             "Too many attempts — try again in about 1 minute."),
+            (True, '{"error": "x"}', "600",
+             "Too many attempts — try again in about 10 minutes."),
+            (True, "", None, "Too many attempts — try again later."),
+        ]
+        script = _function(src, "tooManyText") + """
+for (const [own, detail, ra, text] of %s) {
+  const said = tooManyText(own, detail, ra);
+  if (said !== text) { console.error(said); process.exitCode = 1; }
+}
+""" % json.dumps(cases)
+        r = subprocess.run([node, "-e", script], capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
+        flow = src[src.index('fetch("/api/login", {'):]
+        branch = flow.index("if (res.status === 429)")
+        self.assertIn("tooManyText(res.own, res.detail, res.retryAfter)",
+                      flow[branch:branch + 200])
+
 
 if __name__ == "__main__":
     unittest.main()

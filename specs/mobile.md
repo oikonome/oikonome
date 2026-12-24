@@ -139,7 +139,12 @@ Implementation (server `notify/push_native.py`, relay `relay/`):
   may push: `OIKONOME_RELAY_KEYS` (comma-separated instance keys; when
   set, `POST /v1/push` requires a matching `X-Relay-Key`, which the
   instance sends from its `OIKONOME_PUSH_RELAY_KEY`; unset = open, and
-  the relay says so once at startup) and `OIKONOME_TRUSTED_PROXIES` (the
+  the relay says so once at startup; `OIKONOME_RELAY_KEYS_FILE` names a
+  file holding the same keys, separated by commas or newlines, and once
+  set is the only source — a missing, unreadable or blank file, or the
+  variable set to an empty value, refuses every sender, never the inline
+  value and never open) and
+  `OIKONOME_TRUSTED_PROXIES` (the
   relay's own TLS proxy — without it the source address is the socket
   peer, so every instance behind that proxy shares one rate bucket).
   `/healthz` is liveness only; it does not disclose which legs are

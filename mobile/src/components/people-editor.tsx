@@ -114,11 +114,15 @@ export default function PeopleEditor({ txn, viewer, offline, onDone }:
            (e) => setErr(errText(e)))
       .finally(() => setBusy(false));
   };
-  const save = () => run(client!.txnPeopleSet(txn.id, mode === "one"
-    ? { member: who(one), ...(line ? { line } : {}) }
-    : { people: parts.map((p) => ({ member: who(p.member),
-                                    pct: Number(p.pct) })),
-        ...(line ? { line } : {}) }));
+  const save = () => {
+    // said here in the rule form's words; an unreadable percent is never
+    // sent as nothing
+    const problem = mode === "split" ? splitProblem(parts) : null;
+    if (problem) { setErr(problem); return; }
+    run(client!.txnPeopleSet(txn.id, mode === "one"
+      ? { member: who(one), ...(line ? { line } : {}) }
+      : { people: partsForServer(parts), ...(line ? { line } : {}) }));
+  };
   const chips = (value: string, onChange: (v: string) => void) => (
     <View style={s.row}>
       {[{ id: SHARED, name: "Shared" }, ...live].map((p) => (

@@ -18,6 +18,11 @@ set -euo pipefail
 # made is left alone — the 0600 files inside it are protected either way.
 umask 077
 INSTALL=${1:?install dir}; DEST=${2:?backup dir}; KEEP=${3:-30}
+# `find -mtime` takes digits alone; anything else would leave a backup that
+# reports success and never prunes
+case $KEEP in *[!0-9]*)
+  echo "backup FAILED: keep-days must be a whole number of days, not '$KEEP'" >&2; exit 1 ;;
+esac
 # absolute: the lock's holder file is cleared on exit, after the cd below
 INSTALL=$(cd "$INSTALL" && pwd)
 # Same lock ./oikonome.sh takes around restore / reset / uninstall, so a
@@ -29,13 +34,18 @@ INSTALL=$(cd "$INSTALL" && pwd)
 # calls the lock stale only when the process that took it no longer
 # holds it (scripts/maint-lock.sh has the rules).
 . "$(dirname "$0")/maint-lock.sh"
-# the shared docker/.env reader (dotenv_get): the dump path below follows
-# COMPOSE_FILE, and it must be read the way compose reads it
+maint_engine_wrappers
+# the shared docker/.env reader (dotenv_get) and db_state: the dump path
+# below follows the database really in use
 . "$(dirname "$0")/env-file.sh"
 if command -v flock >/dev/null 2>&1; then
-  exec 9>"$INSTALL/.maintenance.lock"
-  if ! flock -w "${OIKONOME_MAINT_LOCK_WAIT:-600}" 9; then
-    maint_skip_message "$INSTALL" "${OIKONOME_MAINT_LOCK_STALE_HOURS:-6}" >&2
+  if ! maint_acquire "$INSTALL" "${OIKONOME_MAINT_LOCK_WAIT:-600}"; then
+    SKIP=$(maint_skip_message "$INSTALL" "${OIKONOME_MAINT_LOCK_STALE_HOURS:-6}")
+    printf '%s\n' "$SKIP" >&2
+    # nobody may be reading a schedule's output: `./oikonome.sh status` says
+    # it too, until a backup succeeds
+    printf '%s: %s\n' "$(date '+%Y-%m-%d %H:%M')" "$SKIP" \
+      > "$INSTALL/.backup-skipped" 2>/dev/null || true
     exit 1
   fi
   maint_holder_write "$INSTALL" backup
@@ -49,6 +59,8 @@ elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1
 else
   C="podman-compose"
 fi
+case $C in docker*) ENGINE=docker ;; *) ENGINE=podman ;; esac
+DB_STATE=$(db_state . "$C" "$ENGINE")
 # The folder, unlike the dumps, must be listable by the app container: when
 # OIKONOME_BACKUP_DIR points the console's backup card here, compose binds
 # it read-only into a container running under another uid, and a 0700
@@ -79,14 +91,29 @@ fail() { rm -f "$TMP"; echo "backup FAILED: $*" >&2; exit 1; }
 dump_to() {  # dump_to <path> — returns PG_DUMP's status, never gzip's.
              # gzip happily reports success on a stream that stopped
              # halfway, which is the whole failure this guards.
-  local rc files
-  # COMPOSE_FILE as compose resolves it: the environment first, then the
-  # last assignment in .env, `export`, quotes and comments handled. A
-  # literal `grep ^COMPOSE_FILE=` misses `export COMPOSE_FILE=…` and dumps
-  # from a bundled postgres container an external-database install never
-  # runs, failing every night.
-  files=${COMPOSE_FILE:-$(dotenv_get .env COMPOSE_FILE)}
-  if case $files in *external-db*) true ;; *) false ;; esac; then
+  local rc pgc overlay
+  # What compose really uses, not what docker/.env asks for: with the
+  # overlay named but left out, the household's data is in the bundled
+  # database (db_state in env-file.sh).
+  if [ "$DB_STATE" = mismatch ]; then
+    # started with COMPOSE_FILE exported, which a schedule does not have:
+    # give it to this one read-only command
+    overlay=$(dotenv_get .env COMPOSE_FILE)
+    COMPOSE_FILE=$overlay $C run --rm --no-deps -T migrate \
+        sh -c 'exec pg_dump --no-owner "$OIKONOME_ADMIN_DSN"' \
+      | gzip > "$1"
+    rc=${PIPESTATUS[0]}
+  elif [ "$DB_STATE" = pending ]; then
+    # compose already renders the overlay, which has no postgres service to
+    # exec into; the container the app still uses is reached by its label
+    pgc=$(dotenv_get .env COMPOSE_PROJECT_NAME)
+    pgc=$($ENGINE ps --filter "label=com.docker.compose.project=${pgc:-oikonome}" \
+            --filter "label=com.docker.compose.service=postgres" \
+            --format '{{.Names}}' 2>/dev/null | head -1) || pgc=""
+    $ENGINE exec "$pgc" pg_dump --no-owner -U postgres oikonome \
+      | gzip > "$1"
+    rc=${PIPESTATUS[0]}
+  elif [ "$DB_STATE" = external ]; then
     $C run --rm --no-deps -T migrate sh -c 'exec pg_dump --no-owner "$OIKONOME_ADMIN_DSN"' \
       | gzip > "$1"
     rc=${PIPESTATUS[0]}
@@ -119,7 +146,7 @@ esac
 # operator running under a permissive default (or a future writer using a
 # tool that ignores umask) must not silently publish the dump. Older dumps
 # in DEST predate this and may still be 0644 — tighten the ones we own
-# (our own oikonome-*.sql.gz naming, the same set retention deletes), and
+# (our own oikonome-*.sql.gz naming), and
 # never let a chmod failure on a file owned by someone else fail a backup
 # that otherwise succeeded.
 # Warn rather than abort: a destination on a filesystem with no unix
@@ -134,10 +161,31 @@ chmod 600 "$TMP" 2>/dev/null || \
 # picker never sees a name it cannot restore.
 mv -f "$TMP" "$OUT" || fail "could not move the finished dump into place"
 trap 'maint_holder_clear "$INSTALL"' EXIT
-find "$DEST" -name 'oikonome-*.sql.gz' -type f ! -perm 600 \
+rm -f "$INSTALL/.backup-skipped" 2>/dev/null || true
+# Everything below stays in DEST itself: a folder inside it is somebody
+# else's (dumps set aside, another install's backups).
+# The trailing slash makes find enter a DEST that is a link to another disk.
+find "$DEST/" -maxdepth 1 -name 'oikonome-*.sql.gz' -type f ! -perm 600 \
   -exec chmod 600 {} + 2>/dev/null || true
-find "$DEST" -name 'oikonome-*.sql.gz' -mtime +"$KEEP" -delete
+# Retention takes only the dumps this script names, oikonome-<date>-<time>:
+# a pre-upgrade or pre-restore snapshot is the way back from that change
+# (oikonome.sh thins those by its own, slower rule), and a renamed dump was kept on purpose. The newest KEEP_NEWEST stay
+# whatever their age, so taking one backup after a long gap never deletes
+# all the earlier ones. The stamp in the name sorts by time.
+KEEP_NEWEST=3
+D='[0-9][0-9]'
+seen=0; pruned=0
+while IFS= read -r f; do
+  seen=$((seen + 1))
+  [ "$seen" -gt "$KEEP_NEWEST" ] || continue
+  [ -n "$(find "$f" -mtime +"$KEEP")" ] || continue
+  if rm -f -- "$f"; then pruned=$((pruned + 1)); fi
+done < <(find "$DEST/" -maxdepth 1 -type f \
+           -name "oikonome-$D$D$D$D-$D$D$D.sql.gz" | sort -r)
 # Leftovers from a run that was killed outright (SIGKILL, host reboot)
 # never get their trap; they are invisible to the picker but not free.
-find "$DEST" -name '.oikonome-*.sql.gz.partial' -mmin +720 -delete 2>/dev/null || true
+find "$DEST/" -maxdepth 1 -name '.oikonome-*.sql.gz.partial' -mmin +720 -delete 2>/dev/null || true
+[ "$pruned" -eq 0 ] || echo "pruned $pruned backup(s) older than $KEEP days"
+DB_SAID=$(db_state_say "$DB_STATE" "$(data_dir_resolve . ../data/postgres)")
+[ -z "$DB_SAID" ] || echo "note: $DB_SAID; that is the database this backup holds"
 echo "ok: $OUT"

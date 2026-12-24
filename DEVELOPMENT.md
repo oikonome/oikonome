@@ -86,6 +86,26 @@ server/.venv/bin/python -m oikonome.db.migrate
 | Fresh-install test | `make install-test` |
 | Bring the venv to the committed dependency file (after a pull that moved it) | `make sync` |
 | Re-resolve dependencies to the newest `pyproject.toml` allows (needs `uv`; commit the file with a green suite) | `make lock` |
+| Make the image re-take Debian's security updates (a cached build reuses the upgraded layer until this moves) | change `ARG os_refresh` in `docker/Dockerfile` to any new value |
+
+**Repeatable image builds.** `docker/Dockerfile` builds from the
+`node:22-slim` and `python:3.14-slim` tags and the newest
+`postgresql-client-18`, all of which move upstream, so the same commit built
+on two days can differ. Three build arguments fix them: `node_image` and
+`python_image` take a full image reference (for example
+`docker.io/library/python:3.14-slim@sha256:<digest>`), and
+`pg_client_version` takes an exact package version as
+`apt-cache madison postgresql-client-18` prints it. A named client version
+holds only while the PostgreSQL repository still lists it — it keeps the
+most recent few builds — after which the build stops with "Version … was
+not found" rather than changing the client, and you name the new one; the
+client's own libraries (`libpq5`, `postgresql-client-common`) are not held
+and stay the newest. Pass them with
+`--build-arg name=value`, or under `build.args` in a compose override. With
+none given the build follows the tags and takes the newest client. pip,
+setuptools and wheel are already fixed, by `pip_version`,
+`setuptools_version` and `wheel_version` in the same file; the build backend
+that packages `server/` (hatchling) is not.
 
 The dev server runs with `OIKONOME_DEV=1` (relaxed cookie flags for
 `http://localhost`). Point a browser at the port it prints; the SPA is at

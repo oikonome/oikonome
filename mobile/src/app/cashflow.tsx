@@ -23,9 +23,9 @@ import { ApiError, errText } from "../lib/api";
 import { byPersonChanged, usePeople } from "../lib/people";
 import { WithheldPay } from "./business";
 import { useViewer } from "../lib/viewer";
-import { TREND_RANGES, changeLook, fillMonthKeyGaps, graphWindow,
+import { changeLook, fillMonthKeyGaps, graphWindow,
          fillMonthLabelGaps, RANGE_MONTHS, rangeCaption,
-         savedFigure, type TrendRange, windowLabel, windowSoFar,
+         type TrendRange, windowLabel, windowSoFar,
          DEFAULT_TREND_RANGE, changeWords, monthWithYear,
          EMPTY_LINES, netSign, signedMoney, signedPct }
   from "../lib/pure";
@@ -753,11 +753,9 @@ function IncomeByPerson({ years }: { years: number[] }) {
         {(v.role_unset ?? []).map((role) => (
           <View key={role} style={{ marginTop: 8 }}>
             <Text style={{ color: C.text, fontSize: 13 }}>
-              {role === "spouse"
-                ? "Pay marked the spouse's has nobody set as the spouse — "
-                  + "pick the spouse"
-                : "Pay marked the primary earner's has nobody set as the "
-                  + "primary earner — pick the primary earner"}</Text>
+              {/* a viewer has no picker under it, so is not asked to pick */}
+              {ROLE_UNSET[role] + (viewer ? "." : ROLE_UNSET_PICK[role])}
+            </Text>
             {viewer ? null : (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6,
                            marginTop: 4 }}>
@@ -777,6 +775,18 @@ function IncomeByPerson({ years }: { years: number[] }) {
     </Card>
   );
 }
+
+// a role whose pay is marked but nobody holds, in the web's words
+// (ROLE_UNSET in webapp/src/pages/CashFlow.tsx); the ask is an editor's
+const ROLE_UNSET = {
+  primary: "Pay marked the primary earner's has nobody set as the primary "
+    + "earner",
+  spouse: "Pay marked the spouse's has nobody set as the spouse",
+} as const;
+const ROLE_UNSET_PICK = {
+  primary: " — pick the primary earner",
+  spouse: " — pick the spouse",
+} as const;
 
 const mmdd = (iso: string) => `${iso.slice(5, 7)}/${iso.slice(8, 10)}`;
 // '2026-11-03' → 'Nov 2026' (the web's monYear)
@@ -820,7 +830,9 @@ function CashCosts({ r }: { r: CashCostsReport }) {
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14,
                      marginTop: 6 }}>
         {net != null && (
-          <Kpi k={ytd ? `${ytd.year} so far` : r.by_year[0].year}
+          <Kpi // older-server path: `year` missing, the charged year or "this
+               // year"
+               k={`${r.year ?? ytd?.year ?? "this year"} so far`}
                v={signedMoney(net, m$)} color={tone(net, true)}
                sub={ytd
                  ? `${m$(cells(ytd).interest)} interest · ${m$(cells(ytd).fees)} fees`

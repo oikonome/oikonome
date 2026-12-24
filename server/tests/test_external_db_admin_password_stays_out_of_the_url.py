@@ -85,18 +85,28 @@ class ExternalDbAdminPasswordTests(unittest.TestCase):
                 self.assertEqual(parts.get("user"), "dbadmin")
                 self.assertEqual(parts.get("sslmode"), "require")
 
-    def test_runtime_urls_parse_with_the_installer_generated_passwords(self):
-        # install.sh mints these as hex (URL-safe); the runtime DSNs splice
-        # them, so the parse must hand them back intact
+    def test_runtime_urls_carry_no_password_and_resolve_to_the_provider(self):
+        # the role passwords travel beside the URLs (compose.yaml) and the
+        # app encodes each into its URL, so they may hold any character
+        from unittest import mock
+
+        from oikonome.envurls import postgres_dsn
+        env = dict(_ENV, OIKONOME_APP_PASSWORD="app/pw@x%y#z",
+                   OIKONOME_ADMIN_PASSWORD="adm?pw:x/y")
         for service in ("app", "worker"):
-            senv = _service_env(service, _ENV)
-            for key, pw in (("OIKONOME_DSN", _ENV["OIKONOME_APP_PASSWORD"]),
+            senv = _service_env(service, env)
+            for key, pw in (("OIKONOME_DSN", env["OIKONOME_APP_PASSWORD"]),
                             ("OIKONOME_ADMIN_DSN",
-                             _ENV["OIKONOME_ADMIN_PASSWORD"])):
+                             env["OIKONOME_ADMIN_PASSWORD"])):
                 with self.subTest(service=service, key=key):
-                    parts = conninfo_to_dict(senv[key])
+                    self.assertNotIn("password", conninfo_to_dict(senv[key]))
+                    with mock.patch.dict(os.environ, dict(env, **senv),
+                                         clear=True):
+                        parts = conninfo_to_dict(postgres_dsn(key, ""))
                     self.assertEqual(parts.get("password"), pw)
                     self.assertEqual(parts.get("host"), "db.example.internal")
+                    self.assertEqual(parts.get("port"), "6543")
+                    self.assertEqual(parts.get("dbname"), "ledger_db")
 
     def test_installer_mints_url_safe_database_passwords(self):
         text = (_ROOT / "install.sh").read_text()

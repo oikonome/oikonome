@@ -18,9 +18,10 @@ import { Alert, Platform, Pressable, StyleSheet, Text, TextInput, View }
 import { errText, type WaitingReceipt, type WaitingReceipts as Waiting }
   from "../lib/api";
 import { patchList, removeFromList } from "../lib/cache";
+import { cameraAllowed } from "../lib/camera";
 import { ymd } from "../lib/dates";
-import { pickedImagePart, RECEIPT_PHOTO_QUALITY, receiptDetailsDraft }
-  from "../lib/pure";
+import { pickedImagePart, RECEIPT_PHOTO_QUALITY, receiptDetailsDraft,
+         snapSavedText } from "../lib/pure";
 import { useSession } from "../lib/session";
 import { C, mmddyy, money } from "../lib/theme";
 import { useDemo, useViewer } from "../lib/viewer";
@@ -28,6 +29,7 @@ import { WAITING_KEY, moreWaiting, receiptDateBounds, useMatchReceipt,
          useMoreWaiting, useReceiptDetails, useSnapReceipt,
          useUnmatchReceipt, useWaitingReceipts, parseStalled,
          forgetParseStart } from "../lib/waiting";
+import { alreadyTold } from "../lib/send-picked";
 import DatePicker, { DateField } from "./date-picker";
 import SlipNote from "./slip-note";
 import { Card, H, Note } from "./ui";
@@ -45,10 +47,7 @@ export async function pickReceipt(source: "camera" | "library" | "pdf")
     return { uri: res.assets[0].uri, name: res.assets[0].name || "receipt.pdf",
              type: "application/pdf", size: res.assets[0].size };
   }
-  if (source === "camera") {
-    const perm = await ImagePicker.requestCameraPermissionsAsync();
-    if (!perm.granted) return null;
-  }
+  if (source === "camera" && !(await cameraAllowed())) return null;
   const fn = source === "camera" ? ImagePicker.launchCameraAsync
                                  : ImagePicker.launchImageLibraryAsync;
   // Compatible: iOS hands a library HEIC over as a JPEG, a type the
@@ -89,20 +88,15 @@ export function SnapReceiptButton({ label = "📷 Receipt" }: { label?: string }
                  const source = await chooseReceiptSource();
                  if (!source) return;
                  const f = await pickReceipt(source);
-                 if (!f) {
-                   if (source === "camera")
-                     Alert.alert("No photo taken",
-                       "Allow the camera in your phone's settings, or pick the receipt from your photo library.");
-                   return;
-                 }
+                 if (!f) return;
                  try {
-                   await snap.mutateAsync(f);
-                   Alert.alert("Receipt saved",
-                     "It's being read now and waits under More → Receipts until its charge reaches the ledger.",
+                   const { txn_id } = await snap.mutateAsync(f);
+                   Alert.alert("Receipt saved", snapSavedText(txn_id),
                      [{ text: "View receipts", onPress: () => router.push("/items") },
                       { text: "OK" }]);
                  } catch (e) {
-                   Alert.alert("Couldn't save the receipt", errText(e));
+                   if (!alreadyTold(e))
+                     Alert.alert("Couldn't save the receipt", errText(e));
                  }
                }}>
       <Text style={s.btnText}>{snap.isPending ? "Uploading…" : label}</Text>
@@ -177,10 +171,13 @@ function DetailsForm({ r, onDone }: { r: WaitingReceipt; onDone?: () => void }) 
   };
   return (
     <View style={{ gap: 6, marginTop: 4 }}>
-      <Text style={s.mut}>Enter the total and date</Text>
+      <Text style={s.mut}>Enter the total and date (a return slip: a minus
+        before the total)</Text>
       <View style={{ flexDirection: "row", gap: 6 }}>
         <TextInput style={[s.input, { width: 96 }]} placeholder="total"
-                   placeholderTextColor={C.mut} keyboardType="decimal-pad"
+                   placeholderTextColor={C.mut}
+                   // the decimal pad has no minus key on an iPhone
+                   keyboardType="numbers-and-punctuation"
                    accessibilityLabel="total"
                    value={total} onChangeText={setTotal} />
         <View style={{ flex: 1 }}>
@@ -257,7 +254,11 @@ export default function WaitingReceiptsCard() {
   });
   const take = async (source: "camera" | "library" | "pdf") => {
     const f = await pickReceipt(source);
-    if (f) snap.mutate(f);
+    // a waiting one shows in the list below; one already on its charge
+    // does not, so that is said
+    if (f) snap.mutate(f, { onSuccess: ({ txn_id }) => {
+      if (txn_id) Alert.alert("Receipt saved", snapSavedText(txn_id));
+    } });
   };
   const d = q.data;
   const err = snap.error ?? match.error ?? unmatch.error ?? del.error
@@ -279,8 +280,10 @@ export default function WaitingReceiptsCard() {
         <Text style={[s.mut, { marginTop: 4 }]}>
           This instance has no AI endpoint to read receipts — enter the total
           and date yourself, or add one in{" "}
-          <Text style={s.link} onPress={() => router.push("/settings")}>
-            Settings → AI</Text>.</Text>)}
+          <Text style={s.link}
+                onPress={() => router.push(
+                  "/settings-advanced?card=ai" as never)}>
+            Settings → Advanced → AI</Text>.</Text>)}
       {!viewer && !demo && (
         <View style={{ flexDirection: "row", gap: 8, marginTop: 8,
                        flexWrap: "wrap" }}>

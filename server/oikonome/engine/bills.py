@@ -501,6 +501,10 @@ def save_bill(conn, *, payee: str, amount: float, bill_type: str = "occurrence",
         amount = abs(float(amount)) * (1 if income else -1)
         interval = max(1, int(interval or 1))
         next_due_d = as_date(next_due)
+        # whether this save moves the due date: one left out, or the stored
+        # one sent back, does not
+        moved = (next_due_d is not None
+                 and next_due_d != stored_date(prev_raw.get("dueOn")))
         # No due date supplied → the bill KEEPS the one it has. An amount-only
         # edit (the attention queue's Accept) must not null due_on: that drops
         # the bill out of the monthly plan and the Today card, and nothing
@@ -524,17 +528,18 @@ def save_bill(conn, *, payee: str, amount: float, bill_type: str = "occurrence",
             recurrence = {"frequency": (frequency or "MONTHLY").upper(),
                           "interval": interval}
             if recurrence["frequency"] == "MONTHLY":
-                # no new due date → keep the anchor the bill already has (an
-                # amount-only edit must not re-anchor a bill to the 1st and
-                # flip it to misdated)
-                bmd = (prev_raw.get("recurrence") or {}).get("byMonthDay")
-                # raw can arrive verbatim from a restore ZIP — a malformed
-                # anchor is treated as absent, never a crash
-                prev_day = (bmd[0] if isinstance(bmd, list) and bmd
-                            and isinstance(bmd[0], int) else None)
+                # no new due date → keep the day the bill already has: its
+                # stored date is that day clamped into its month (a bill due
+                # on the 31st reads the 30th in November), so an amount-only
+                # edit that took the day from the date would move the bill
+                # for good. raw can arrive verbatim from a restore ZIP — a
+                # malformed anchor is treated as absent, never a crash
+                kept = _recurrence.month_days(prev_raw.get("recurrence"))
                 day = None if isinstance(by_month_day, list) else (
-                    by_month_day or (next_due_d.day if next_due_d
-                                     else prev_day or 1))
+                    by_month_day or (_kept_day(kept, next_due_d)
+                                     if kept and not moved
+                                     else next_due_d.day if next_due_d
+                                     else kept[0] if kept else 1))
                 recurrence["byMonthDay"] = _monthly_rule_days(
                     by_month_day, day, interval, prev_raw.get("recurrence"))
                 # the one definition of a rule (recurrence.clean): a day an
@@ -1977,6 +1982,153 @@ def reconcile_bill_merchants(conn, today: dt.date | None = None) -> dict:
 
 _MERGE_NOTES = 20
 
+# A note is one payee the bill was given and the bank strings that were his:
+# {"from": his name, "into": where those strings are filed now, "raws",
+# "had_into": the bill pays that merchant in its own right too}. Every rename
+# moves the strings in the notes and every undo moves one back, so what the
+# bill pays is always where the strings of its payees are filed, in whatever
+# order the renames are undone. `via` marks a part of a split merchant the
+# bill only paid because another payee had been merged into it. `own` says the
+# strings are his alone; an older release left it out, and named in each note
+# every string of the merchant renamed (`_notes_of` reads those).
+
+
+def _move_notes(notes: list, display: str, into: str, raws, had: bool,
+                split: bool = False, own=None) -> list:
+    """The notes once the strings `raws` of `display` are filed as `into`:
+    the payees already noted there go along, and `display` itself is noted
+    when the bill paid it in its own right, by its `own` strings (all of
+    them, unless given). `had` says the bill has a ref to
+    `into`, which is its own unless a note put it there."""
+    raws, low, to_low = set(raws), display.lower(), into.lower()
+    at = [n for n in notes if n["into"].lower() == to_low]
+    if at and to_low != low:
+        had = at[0]["had_into"]
+    out, known, guest = [], set(), False
+    for n in notes:
+        known.update(n["raws"])
+        mine = [r for r in n["raws"] if r in raws]
+        if n["into"].lower() != low or not mine:
+            out.append(n)
+            continue
+        guest = guest or not n["had_into"]
+        rest = [r for r in n["raws"] if r not in raws]
+        if rest:
+            out.append({**n, "raws": rest})
+        out.append({**n, "into": into, "raws": mine, "had_into": had})
+    rest = sorted((raws if own is None else raws & set(own)) - known)
+    if rest and (split or not guest):
+        out.append({"from": display, "into": into, "raws": rest,
+                    "had_into": had, "own": True,
+                    **({"via": True} if guest else {})})
+    return out
+
+
+def _own_strings(conn, display: str, raws: list, before=None,
+                 some: bool = True) -> list:
+    """Of the strings a merchant is made of, the ones that were its own when
+    its bills were given to it: not those an older merge that can still be
+    undone brought in. Of a merchant made by renames only, the first's.
+    `before` is the journal id of the rename that is asked about, when it is
+    not the one being made; with `some` false none may be left."""
+    came: dict = {}
+    for r in conn.execute(
+            "SELECT raw_merchant AS raw, min(at) AS at FROM merchant_renames "
+            "WHERE raw_merchant = ANY(%s) AND to_canonical = %s "
+            "  AND from_canonical IS DISTINCT FROM to_canonical "
+            "  AND (%s::bigint IS NULL OR id < %s) "
+            "GROUP BY 1", (list(raws), display, before, before)).fetchall():
+        came[r["raw"]] = r["at"]
+    own = [r for r in raws if r not in came]
+    first = min(came.values(), default=None)
+    return own or [r for r in raws if some and came[r] == first]
+
+
+def _valid_notes(raw: dict) -> list:
+    out = []
+    for n in raw.get("merchant_merges") or []:
+        if isinstance(n, dict) and isinstance(n.get("raws"), list) and all(
+                isinstance(n.get(k), str) for k in ("from", "into")):
+            out.append({**n, "had_into": bool(n.get("had_into")),
+                        "raws": [r for r in n["raws"] if isinstance(r, str)]})
+    return out
+
+
+def _notes_of(conn, raw: dict) -> tuple:
+    """(a bill's notes, whether they are sure, when the first rename an older
+    release noted on it was made).
+
+    A note without `own` was written by an older release: one per rename the
+    bill followed, naming every string of the merchant renamed. Whose each
+    string was is read back from the rename journal, by making the same moves
+    again: a string an older merge had brought in was not the renamed payee's,
+    nor was one that already stood for the target. A note whose rename the
+    journal no longer has leaves it open, and the notes are not sure."""
+    notes = _valid_notes(raw)
+    old = [n for n in notes if not n.get("own")]
+    if not old:
+        return notes, True, None
+    steps: dict = {}
+    for r in conn.execute(
+            "SELECT id, raw_merchant AS raw, from_canonical AS was, "
+            "       to_canonical AS now, at FROM merchant_renames "
+            "WHERE raw_merchant = ANY(%s) ORDER BY id",
+            (sorted({r for n in old for r in n["raws"]}),)).fetchall():
+        steps.setdefault((r["at"], r["now"]), []).append(r)
+    order = sorted(steps.values(), key=lambda rows: rows[0]["id"])
+    # the latest note is of the latest rename that fits it, and so on back
+    found, end = {}, len(order)
+    for i in range(len(old) - 1, -1, -1):
+        n = old[i]
+        for j in range(end - 1, -1, -1):
+            rows = [r for r in order[j] if r["raw"] in n["raws"]]
+            if rows and rows[0]["now"].lower() == n["into"].lower() and any(
+                    r["was"] is None or r["was"].lower() == n["from"].lower()
+                    for r in rows):
+                found[i], end = rows, j
+                break
+    # every rename of a noted string from its first note on left a note too, or
+    # the older release lost one while undoing in another order
+    sure = len(found) == len(old) and len(notes) < _MERGE_NOTES
+    noted = {r["id"] for rows in found.values() for r in rows}
+    since = set()
+    for rows in order:
+        for r in rows:
+            if r["id"] in noted:
+                since.add(r["raw"])
+            elif r["raw"] in since and r["was"] != r["now"]:
+                sure = False
+    paid = {r["name"].lower() for r in budget.bill_refs(raw)}
+    back = set()
+    out: list = []
+    for i, n in enumerate(old):
+        if i not in found:
+            out = _move_notes(out, n["from"], n["into"], n["raws"],
+                              n["had_into"])
+            continue
+        first = min(r["id"] for r in found[i])
+        raws = [r for r in n["raws"] if r not in {
+            x["raw"] for x in found[i] if x["was"] == x["now"]}]
+        # the merchant renamed was itself on the bill only for a payee
+        # merged into it earlier: its other strings are nobody's here
+        guest = any(o["into"].lower() == n["from"].lower()
+                    and not o["had_into"] for o in out)
+        # a payee on the bill beside the note of his own rename had it undone
+        # for his own strings: those the note still names were others'
+        names = {n["from"].lower()} | {
+            (r["was"] or "").lower() for rows in order for r in rows
+            if r["id"] < first and r["raw"] in raws}
+        own = [] if guest else _own_strings(
+            conn, n["from"], raws, before=first, some=not names & paid)
+        if not own and not guest:
+            back |= names & paid
+        out = _move_notes(out, n["from"], n["into"], raws, n["had_into"],
+                          own=own)
+    out = [{**n, "had_into": True} if n["into"].lower() in back else n
+           for n in out]
+    return [*out, *(n for n in notes if n.get("own"))], sure, min(
+        (r["at"] for rows in found.values() for r in rows), default=None)
+
 
 def _merchant_of_raw(conn, raw_key: str):
     """The live merchant (id, name) a raw string's rows now belong to."""
@@ -2055,11 +2207,12 @@ def lock_merchant_rename(conn, display: str, old_ids) -> None:
     _rename_locks(conn, display, old_ids)
 
 
-def lock_bills_paying(conn, merchant_ids) -> list:
+def lock_bills_paying(conn, merchant_ids, wait: bool = True) -> list:
     """Lock, in id order, every bill whose identity names one of these
     merchants by id, and return them as (id, raw). A caller that will move
     those merchants' rows takes this BEFORE the rows, for the reason
-    `_rename_locks` gives."""
+    `_rename_locks` gives. Without `wait`, one somebody else holds is left
+    out."""
     ids = sorted({str(i) for i in merchant_ids if i})
     if not ids:
         return []
@@ -2067,12 +2220,14 @@ def lock_bills_paying(conn, merchant_ids) -> list:
         "SELECT id, raw FROM bills "
         " WHERE raw -> 'merchant_refs' @> ANY(ARRAY(SELECT jsonb_build_array("
         "       jsonb_build_object('id', x)) FROM unnest(%s::text[]) x)) "
-        " ORDER BY id FOR UPDATE", (ids,)).fetchall()
+        " ORDER BY id FOR UPDATE" + ("" if wait else " SKIP LOCKED"),
+        (ids,)).fetchall()
 
 
-def _offers_naming(conn, names) -> list:
+def _offers_naming(conn, names, wait: bool = True) -> list:
     """The pending offers to add one of these merchant names to a bill,
-    locked in id order — the same rows `_rename_locks` takes for a rename."""
+    locked in id order — the same rows `_rename_locks` takes for a rename.
+    Without `wait`, one somebody is deciding is left out."""
     low = sorted({(n or "").lower() for n in names if n})
     if not low:
         return []
@@ -2080,7 +2235,7 @@ def _offers_naming(conn, names) -> list:
         "SELECT id, payee, amount, evidence FROM bill_proposals "
         "WHERE status='pending' AND kind='merchant' "
         "AND lower(COALESCE(evidence->>'merchant_name', payee)) = ANY(%s) "
-        "ORDER BY id FOR UPDATE", (low,)).fetchall()
+        "ORDER BY id FOR UPDATE" + ("" if wait else " SKIP LOCKED"), (low,)).fetchall()
 
 
 def lock_merchant_split(conn, merchant_ids) -> None:
@@ -2098,30 +2253,41 @@ def lock_merchant_split(conn, merchant_ids) -> None:
 
 
 def follow_merchant_split(conn, old_id, old_name: str, parts: list,
-                          keep_old: bool) -> int:
+                          keep_old: bool, wait: bool = True) -> int:
     """A string clean split one merchant into several (or moved part of it
     away): every bill that paid the old merchant pays EVERY part from now
     on, because a recompute must never change which charges a bill covers.
     `parts` is [(survivor id, survivor name, raw strings it took)]. The old
     ref stays while the old merchant still has rows (`keep_old`). Each part
     is noted the way a rename notes its merge, so undoing one string of it
-    gives that part's chip back. Returns how many bills changed."""
+    gives that part's chip back. Returns how many bills changed.
+
+    The caller locked what this rewrites before the rows moved
+    (`lock_merchant_split`). A caller that has written rows since passes
+    `wait` false: an offer or bill that came to name the merchant in between
+    and is being approved now is left as it is, for the approval waits for
+    those rows."""
     old_id = str(old_id)
     changed = 0
-    for b in lock_bills_paying(conn, [old_id]):
+    for b in lock_bills_paying(conn, [old_id], wait):
         raw = as_dict(b["raw"])
         refs = budget.bill_refs(raw)
         if not any(r["id"] == old_id for r in refs):
             continue
         rest = refs if keep_old else [r for r in refs if r["id"] != old_id]
         have = {r["id"] for r in budget.resolve_refs(conn, rest)}
-        notes = [n for n in (raw.get("merchant_merges") or [])
-                 if isinstance(n, dict)]
+        notes, sure, _since = _notes_of(conn, raw)
+        if not sure:
+            notes = _valid_notes(raw)
         add = []
         for sid, sname, raws in parts:
             sid = str(sid)
-            notes.append({"from": old_name, "into": sname,
-                          "had_into": sid in have, "raws": sorted(raws)})
+            if sure:
+                notes = _move_notes(notes, old_name, sname, raws, sid in have,
+                                    split=True)
+            else:
+                notes.append({"from": old_name, "into": sname,
+                              "had_into": sid in have, "raws": sorted(raws)})
             if sid not in have:
                 add.append({"id": sid, "name": sname})
                 have.add(sid)
@@ -2134,7 +2300,7 @@ def follow_merchant_split(conn, old_id, old_name: str, parts: list,
     # answer (the insert never overwrites). The original stays pending
     # while the old merchant keeps rows and is superseded once its every
     # string has moved: nothing would answer to its name.
-    for p in _offers_naming(conn, [old_name]):
+    for p in _offers_naming(conn, [old_name], wait):
         ev = as_dict(p["evidence"])
         bill_payee = ev.get("bill_payee") or ""
         bill = conn.execute("SELECT raw FROM bills WHERE payee=%s",
@@ -2154,21 +2320,22 @@ def follow_merchant_split(conn, old_id, old_name: str, parts: list,
     return changed
 
 
-def follow_merchant_rename(conn, display: str, old_ids, raws: list[str]) -> int:
+def follow_merchant_rename(conn, display: str, old_ids, raws: list[str],
+                           survivor: tuple) -> int:
     """Re-point every bill that pays `display` at the merchant its rows were
     just filed under. Called by merchant_dedup.rename after the rows moved,
     inside its transaction. `old_ids` are the merchants that displayed the
-    name before the move. Returns how many bills changed.
+    name before the move; `raws` are the strings that were its own and moved
+    to `survivor`, (id, name): what an undo can put back. Returns how many
+    bills changed.
 
     A ref is the old merchant's when it carries one of those ids, or when
     it carries only the old name (no id, or an id nothing here answers
     to). The survivor joins the list once, never as a second chip beside
     one the bill already had."""
-    survivor = _merchant_of_raw(conn, raws[0]) if raws else None
-    if survivor is None:
-        return 0
     old_ids = {str(i) for i in old_ids if i}
     low = display.lower()
+    own = _own_strings(conn, display, raws)
     changed = 0
     offers, locked = _rename_locks(conn, display, old_ids)
     for b in locked:
@@ -2178,9 +2345,15 @@ def follow_merchant_rename(conn, display: str, old_ids, raws: list[str]) -> int:
             continue
         rest = [r for r in refs if r not in hit]
         had_into = any(r["id"] == survivor[0] for r in budget.resolve_refs(conn, rest))
-        notes = [n for n in (raw.get("merchant_merges") or []) if isinstance(n, dict)]
-        notes.append({"from": display, "into": survivor[1],
-                      "had_into": had_into, "raws": sorted(raws)})
+        notes, sure, _since = _notes_of(conn, raw)
+        if sure:
+            notes = _move_notes(notes, display, survivor[1], raws, had_into,
+                                own=own)
+        else:
+            # noted as the unread ones are, so an undo still says to look
+            notes = [*_valid_notes(raw), {
+                "from": display, "into": survivor[1], "had_into": had_into,
+                "raws": sorted(raws)}]
         _write_identity(conn, b["id"],
                         rest + [{"id": survivor[0], "name": survivor[1]}], notes)
         changed += 1
@@ -2202,41 +2375,133 @@ def follow_merchant_rename(conn, display: str, old_ids, raws: list[str]) -> int:
     return changed
 
 
-def unfollow_merchant_rename(conn, raw_key: str, into: str) -> int:
+def _journal_whole(conn, since) -> bool:
+    """Has nothing been undone since the rename made at `since`? The activity
+    log says so where it reaches back that far; it is kept for a while only.
+    Else a rename's journal rows are numbered in a row, and a number that is
+    missing is one undone, or another household's."""
+    r = conn.execute(
+        "SELECT min(at) <= %(since)s::timestamptz + interval '1 minute' "
+        "         AS reaches, "
+        "       count(*) FILTER (WHERE kind = 'merchant' "
+        "         AND action = 'undone' AND at >= %(since)s) AS undone "
+        "  FROM activity_log", {"since": since}).fetchone()
+    if r["undone"] or r["reaches"]:
+        return not r["undone"]
+    r = conn.execute(
+        "SELECT count(*) AS n, min(id) AS first, "
+        "       (SELECT last_value FROM merchant_renames_id_seq) AS last "
+        "  FROM merchant_renames WHERE at >= %s", (since,)).fetchone()
+    return bool(r["n"]) and r["n"] == r["last"] - r["first"] + 1
+
+
+def settle_merge_notes(conn, raw_key: str) -> list[str]:
+    """Called by an undo of `raw_key` before its rename leaves the journal:
+    the bills with a note an older release wrote about that string get it
+    rewritten as `_notes_of` reads it, for the journal says less with every
+    undo. The older note may have brought a merchant to the bill only because
+    another payee's strings were counted as its own; it goes now. Returns the
+    bills for a person to look at: those where the journal no longer tells,
+    which stay as they are, and those the older release may have undone a
+    change of in another order, which can have lost or gained a merchant
+    then."""
+    ask = []
+    for b in conn.execute(
+            "SELECT id, payee, raw FROM bills WHERE raw ? 'merchant_merges' "
+            "ORDER BY id FOR UPDATE").fetchall():
+        raw = as_dict(b["raw"])
+        old = [n for n in _valid_notes(raw) if not n.get("own")]
+        if not old:
+            continue
+        notes, sure, since = _notes_of(conn, raw)
+        # asked once, at the first undo since the update: later ones leave
+        # holes in the journal themselves
+        whole = old[0].get("whole")
+        if whole is None:
+            whole = since is not None and _journal_whole(conn, since)
+            stored = [n if n.get("own") else {**n, "whole": whole}
+                      for n in _valid_notes(raw)]
+            conn.execute(
+                "UPDATE bills SET raw = raw || %s::jsonb WHERE id = %s",
+                (jsonb({"merchant_merges": stored}), b["id"]))
+        if not any(raw_key in n["raws"] for n in old):
+            continue
+        if not (sure and whole):
+            ask.append(b["payee"])
+        if not sure:
+            continue
+        kept = {n["into"].lower() for n in notes}
+        first: dict = {}
+        for n in old:
+            first.setdefault(n["into"].lower(), n["had_into"])
+        gone = {into for into, had in first.items()
+                if not had and into not in kept}
+        refs = budget.bill_refs(raw)
+        _write_identity(conn, b["id"], [
+            r for r in refs if r["name"].lower() not in gone] or refs, notes)
+    return ask
+
+
+def unfollow_merchant_rename(conn, raw_key: str) -> int:
     """The undo of follow_merchant_rename for one raw string whose rename
-    to `into` was just reversed: every bill that rename re-pointed pays the
-    name the string displays under again. The survivor's chip leaves only
-    when the bill did not pay it before the merge and no other string of
-    that merge still files there (an undo runs one string at a time). A
-    bill whose list was edited since carries no note and is left as the
-    person set it. Returns how many bills changed."""
+    was just reversed: every bill with a note of that string pays the
+    merchant it is filed under again. The merchant it left leaves the bill
+    unless the bill pays it in its own right or a string of another noted
+    payee is still filed there (an undo runs one string at a time). A bill
+    whose list was edited since carries no note and is left as the person
+    set it, as is one with a note `settle_merge_notes` could not read.
+    Returns how many bills changed."""
     back = _merchant_of_raw(conn, raw_key)
     if back is None:
         return 0
-    into_low = into.lower()
+    low = back[1].lower()
+    # home for good only when no older rename of the string can be undone:
+    # until then the note stays, to take the bill along again
+    done = conn.execute("SELECT 1 FROM merchant_renames "
+                        "WHERE raw_merchant = %s LIMIT 1",
+                        (raw_key,)).fetchone() is None
     changed = 0
     for b in conn.execute(
             "SELECT id, raw FROM bills WHERE raw ? 'merchant_merges' "
-            "FOR UPDATE").fetchall():
+            "ORDER BY id FOR UPDATE").fetchall():
         raw = as_dict(b["raw"])
-        notes = [n for n in (raw.get("merchant_merges") or []) if isinstance(n, dict)]
-        mine = [n for n in notes
-                if str(n.get("into") or "").lower() == into_low
-                and raw_key in (n.get("raws") or [])]
-        if not mine:
+        notes = _valid_notes(raw)
+        mine = next((n for n in notes
+                     if n.get("own") and raw_key in n["raws"]), None)
+        if mine is None:
             continue
-        refs = budget.bill_refs(raw) + [{"id": back[0], "name": back[1]}]
+        was = mine["into"].lower()
         keep = []
         for n in notes:
-            if n not in mine:
-                keep.append(n)
-                continue
-            left = [r for r in (n.get("raws") or []) if r != raw_key
-                    and (_merchant_of_raw(conn, r) or ("", ""))[1].lower() == into_low]
-            if left:
-                keep.append({**n, "raws": left})
-            elif not n.get("had_into"):
-                refs = [r for r in refs if r["name"].lower() != into_low]
+            rest = [r for r in n["raws"] if r != raw_key]
+            if rest:
+                keep.append({**n, "raws": rest})
+        refs = [r for r in budget.bill_refs(raw) if r["name"].lower() != was]
+        # looked up again: the merchant itself may be the one the string is
+        # back with, and the strings that stay then have another
+        stay = next((m for m in (_merchant_of_raw(conn, r) for n in keep
+                                 if n["into"].lower() == was
+                                 for r in n["raws"]) if m), None)
+        if stay is None and mine["had_into"]:
+            stay = next(((r["id"], r["name"]) for r in budget.bill_refs(raw)
+                         if r["name"].lower() == was), None)
+        if stay is not None and stay[0] != back[0]:
+            refs.append({"id": stay[0], "name": stay[1]})
+        there = [n for n in keep if n["into"].lower() == low]
+        own = (there[0]["had_into"] if there else
+               any(r["id"] == back[0]
+                   for r in budget.resolve_refs(conn, refs)))
+        if low == mine["from"].lower() and done:
+            if not mine.get("via"):
+                own = True
+                keep = [{**n, "had_into": True} if n in there else n
+                        for n in keep]
+        else:
+            keep.append({**mine, "into": back[1], "raws": [raw_key],
+                         "had_into": own})
+            own = True
+        if own or there:
+            refs.append({"id": back[0], "name": back[1]})
         _write_identity(conn, b["id"], refs, keep)
         changed += 1
     return changed
@@ -2413,6 +2678,27 @@ _TAG_WORDS = {"subscription": "looks like a subscription",
               "one-off streak": "looks like a few one-off charges, not a bill"}
 
 
+# an envelope offered for a shop where the household buys everyday things
+EVERYDAY_SHOPPING_WORDS = "Everyday shopping — usually not a bill"
+
+
+def everyday_shopping_offer(p, ev: dict) -> bool:
+    """Is this offer an envelope for everyday shopping rather than a bill?
+
+    The finder offers an envelope for any merchant charged steadily month
+    after month, and a general store is charged steadily because a
+    household shops there — approving it would move that spending out of
+    the budgets and into the bills. Decided here, from the evidence's
+    `category` (the merchant's most common one), so every pending offer
+    is read the same way however long ago it was filed. A food envelope
+    is offered only on refill-like amounts, on purpose, and is not one of
+    these."""
+    return (p["kind"] == "add" and p["bill_type"] == "envelope"
+            and not ev.get("income")
+            and budget._cat_norm(str(ev.get("category") or ""))
+            == "general merchandise")
+
+
 def offer_words(p, ev: dict) -> dict:
     """An offer's words, written once for the web and the phone:
 
@@ -2439,9 +2725,14 @@ def offer_words(p, ev: dict) -> dict:
         cadence = _cadence_words(p["frequency"], p["interval"], offer_days(p))
     else:
         cadence = None
+    everyday = everyday_shopping_offer(p, ev)
     return {"change_text": change,
             "tag_text": _TAG_WORDS.get((p["llm_tag"] or "").strip().lower()),
-            "cadence_text": cadence}
+            "cadence_text": cadence,
+            # left out of a bulk approve (the approve-all door); the row
+            # says why in these words
+            "everyday_shopping": everyday,
+            "everyday_text": EVERYDAY_SHOPPING_WORDS if everyday else None}
 
 
 def offer_upcoming_due(p, today: dt.date) -> dt.date | None:
@@ -2876,6 +3167,18 @@ def apply_proposal(conn, pid: str, action: str, roll: bool = True) -> dict:
         # approval of one of them must commit before the reject reads
         # which twins are still pending, or it would overwrite that answer
         hold_bill_claims(conn)
+        # An offer to add a merchant to a bill is rewritten by a rename of
+        # that merchant, which holds identity, then the offers, bills and
+        # rows. Holding the offer alone, this would wait on a bill the
+        # rename holds while the rename waits on the offer: so it takes its
+        # turn on identity first, and then reads the offer as renamed.
+        kind = conn.execute("SELECT kind FROM bill_proposals WHERE id = %s",
+                            (pid,)).fetchone()
+        if kind and kind["kind"] == "merchant":
+            from ..sync.reanchor import bounded_lock_wait
+            from .merchant_identity import _lock_identity
+            with bounded_lock_wait(conn):
+                _lock_identity(conn)
         p = conn.execute(
             "SELECT * FROM bill_proposals WHERE id = %s FOR UPDATE",
             (pid,)).fetchone()
@@ -2958,6 +3261,18 @@ def _offered_days(ev: dict) -> list[int] | None:
     is one of the days the bill is on now."""
     days = ev.get("by_month_day")
     return [days] if isinstance(days, int) and days else (days or None)
+
+
+def _kept_day(days: list[int], due: dt.date | None) -> int:
+    """The one day a rule on `days` keeps when its bill stays due on `due`:
+    its only day, whatever date a short month cut it to; of several (a rule
+    leaving them for a longer cadence), the one `due` stands for."""
+    if len(days) == 1 or due is None:
+        return days[0]
+    last = calendar.monthrange(due.year, due.month)[1]
+    return next((d for d in days
+                 if (min(d, last) if d > 0 else last + 1 + d) == due.day),
+                due.day)
 
 
 def _monthly_rule_days(given, day, interval, prev_rec) -> list[int]:
@@ -3571,9 +3886,16 @@ def _cycle_to_proposal(cyc, run, med, events):
             {"frequency": freq, "interval": iv, "byMonthDay": by_month_day},
             last, last + dt.timedelta(days=TWICE_MONTHLY_DAY_TOL + 1))
     elif freq == "MONTHLY":
-        by_month_day = int(statistics.median(d.day for d in run))
+        # a bill on the 31st posts on the last day of a shorter month: where
+        # every date is one day cut to its month's length, that is the day
+        by_month_day = max(d.day for d in run)
+        if any(d.day != min(by_month_day,
+                            calendar.monthrange(d.year, d.month)[1])
+               for d in run):
+            by_month_day = int(statistics.median(d.day for d in run))
         nxt = (last.replace(day=1) + dt.timedelta(days=32 * iv)).replace(day=1)
-        nxt = nxt.replace(day=min(by_month_day, 28))
+        nxt = nxt.replace(day=min(
+            by_month_day, calendar.monthrange(nxt.year, nxt.month)[1]))
     else:
         nxt = last + dt.timedelta(days=days)
     return {"cycle_days": days, "frequency": freq, "interval": iv,
@@ -5073,8 +5395,12 @@ def ledger_fit(events: list[dict], today: dt.date) -> dict | None:
         # only offer "accept this amount" when they agree (a median of
         # 120/150/400 is not a price, it is noise)
         spread = round(max(recent) - min(recent), 2) if len(recent) > 1 else 0.0
-        days = p["by_month_day"] if cyc == TWICE_MONTHLY else None
-        how = (f"twice a month on the {budget.month_days_words(days)}" if days
+        # the rule's days, always as a list. next_due is one of them cut to
+        # its month's length, so a form that copied the date alone would
+        # move a bill due on the 31st to a short month's last day for good
+        days = _offered_days(p)
+        how = (f"twice a month on the {budget.month_days_words(days)}"
+               if cyc == TWICE_MONTHLY
                else f"about every {cyc[0]} days")
         return {"kind": "occurrence", "amount": amt,
                 "cycle_days": cyc[0], "hits": len(run),
@@ -5137,6 +5463,14 @@ def _fit_suggests_change(raw: dict, fit: dict | None, bill_amt: float) -> bool:
     return False
 
 
+def _several(fit: dict) -> list | None:
+    """The days of a fit on several days of the month, None for any other.
+    A single day is not part of what a dismissal covers: the charge's usual
+    day drifts by one, and older dismissals stored none."""
+    days = fit.get("by_month_day")
+    return days if isinstance(days, list) and len(days) >= 2 else None
+
+
 def fit_matches_dismissal(fit: dict | None, stored: dict | None) -> bool:
     """True when a stored 💡-hint dismissal still covers the current ledger
     fit — same kind + cadence, amount within the surface tolerance. A
@@ -5147,7 +5481,7 @@ def fit_matches_dismissal(fit: dict | None, stored: dict | None) -> bool:
         return False
     if (fit.get("cadence") or "") != (stored.get("cadence") or ""):
         return False
-    if fit.get("by_month_day") != stored.get("by_month_day"):
+    if _several(fit) != _several(stored):
         return False
     try:
         a = float(fit.get("amount") or 0)
@@ -5708,6 +6042,7 @@ def merchant_history(conn, payee: str, today: dt.date | None = None,
                       {budget.MATCH_PAYEE_SQL} AS raw_payee, t.name,
                       mc.canonical AS canon, mm.logo_url AS merchant_logo,
                       REPLACE(COALESCE(t.category_override, t.category_primary,'?'),'_',' ') AS category,
+                      t.category_detailed,
                       tn.note AS note,
                       TRIM(COALESCE(i.institution_name,'') || ' ' ||
                            COALESCE(a.display_name, a.name, '')) ||
@@ -5767,16 +6102,23 @@ def merchant_history(conn, payee: str, today: dt.date | None = None,
                   and sum(1 for r in counted if _real_inflow(r))
                   > sum(1 for r in counted
                         if r["amount"] > 0 and not r["pending"])))
-    disp_events = (_events([{"date": as_date(r["date"]),
-                             "amount": -r["amount"], "payee": r["payee"] or "?",
-                             "category": r["category"], "is_food": False}
-                            for r in counted if _real_inflow(r)])
-                   if inflow else events)
+    # The monthly table's rows: one per charge (`events` merges a day's
+    # charges to read a cadence), and only what the lifetime aggregate below
+    # counts, so the months and the all-time figure beside them agree.
+    def _real_outflow(r):
+        return (r["amount"] > 0 and not r["pending"]
+                and r["category"] not in ("TRANSFER IN", "TRANSFER OUT")
+                and (r["category_detailed"] or "")
+                != "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT")
+
+    shown = [{"date": as_date(r["date"]), "amount": abs(r["amount"])}
+             for r in counted
+             if (_real_inflow(r) if inflow else _real_outflow(r))]
     # The CURRENT month belongs in the table too — otherwise a bill already
     # paid this month is invisible in the monthly totals while the txn list
     # and lifetime total both show the charge
     months12 = _complete_months(today, 12) + [_month_key(today.replace(day=1))]
-    totals, counts = _monthly_totals(disp_events, months12)
+    totals, counts = _monthly_totals(shown, months12)
     monthly = [{"month": m, "total": round(t, 2), "count": c}
                for m, t, c in zip(months12, totals, counts) if c or t]
     # lifetime aggregate — ALL history, project spend definition (without it,

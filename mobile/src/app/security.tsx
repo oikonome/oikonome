@@ -1,38 +1,47 @@
-// Security & household — the web Settings' security and Users
-// sections, native: change password/email, two-factor with recovery
-// codes, sessions + devices with real revocation, family members and
-// one-time invite links, and account deletion. No card carries a
-// password box: a posture change is refused once with elevation_required
-// and the api client raises the one "confirm it's you" sheet (passkey /
-// biometric where the account has one, else password + code), after
-// which the session stays elevated for ten minutes. Deleting the account
-// asks again every time.
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+// Your account — everything that is about the person signed in on this
+// phone: the address and password they sign in with, two-step sign-in,
+// this phone's own locks, everywhere else they are signed in, the way
+// out. The household's roster lives on the Household screen. No card
+// carries a password box: a posture change is refused once with
+// elevation_required and the api client raises the one "confirm it's you"
+// sheet (passkey / biometric where the account has one, else password +
+// code), after which the session stays elevated for ten minutes. Deleting
+// the account asks again every time.
+import { type QueryClient, useMutation, useQuery, useQueryClient }
+  from "@tanstack/react-query";
 import { useState } from "react";
-import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text,
+import { Alert, Pressable, StyleSheet, Switch, Text,
          TextInput, View } from "react-native";
 import { SvgXml } from "react-native-svg";
 import { DeleteCard, explain, LeaveCard } from "../components/account-exits";
 import PullRefresh from "../components/pull-refresh";
 import { SecretCopyButtons } from "../components/secret-copy";
+import { At, confirmThen, DemoHold, SettingsScreen }
+  from "../components/settings-kit";
 
 import { FailedLine, StaleLine } from "../components/loaded";
 import { Card, H, Pill, SharedLock, Note } from "../components/ui";
-import { errText, Me, NextCodeNeeded, type EmailSchedule,
-         type MemberNotify } from "../lib/api";
-import { invalidateAfterRotation, patchList, patchQuery, removeFromList,
+import { Me, NextCodeNeeded } from "../lib/api";
+import { invalidateAfterRotation, patchQuery, removeFromList,
          smsPauseNote }
   from "../lib/cache";
-import { EMAIL_KIND_LABEL, EMAIL_KINDS, inviteOutcome, kindOffNote, localDayOf,
-         membersRemovedNote, oneTimeCodeDigits, prefOn,
-         signedOutOthers, svgFromDataUri, type InviteOutcome }
+import { answerLost, holdsSheet, localDayOf, membersRemovedNote, oneTimeCodeDigits,
+         SHEET_ANSWER_LOST, sheetAnswerLost, signedOutOthers, signOutAction, svgFromDataUri }
   from "../lib/pure";
-import { useSingleFlight } from "../lib/single-flight";
-import { CADENCES, cadenceOf } from "../lib/schedule";
 import { useSession } from "../lib/session";
+import { browserFacts } from "../lib/settings-index";
 import { C, mmddyy } from "../lib/theme";
 import { useOwner, useSharedLock, useViewer } from "../lib/viewer";
 import { fieldA11y } from "../components/field";
+import { AboutCard, SupportAccessCard } from "./settings";
+
+/** After a lost answer to a change that replaces the recovery codes: the
+ *  cards show what the server holds now, not what they held when the
+ *  button was pressed. */
+function lostSheetRefetch(qc: QueryClient) {
+  for (const k of ["me", "sessions", "devices"])
+    qc.invalidateQueries({ queryKey: [k] });
+}
 
 function browserLabel(ua: string): string {
   if (!ua) return "Unknown device";
@@ -58,12 +67,11 @@ export default function Security() {
   const qc = useQueryClient();
   const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
     enabled: !!client });
-  // Two questions on this screen. The household roster is hidden from a
-  // view-only login; which of Delete-account / Leave-household you are
-  // offered keys on being the OWNER. Your own login (password, address,
-  // second factor) is every role's to change.
-  const mayEdit = !useViewer();
+  // Your own login (password, address, second step) is every role's to
+  // change; which of Delete account / Leave household you are offered
+  // keys on being the OWNER.
   const owner = useOwner();
+  const viewer = useViewer();
   const demo = !!me.data?.demo;
   // the shared demonstration login is refused every change to itself and
   // every grant that would outlive it, so those cards stay visible but
@@ -71,7 +79,7 @@ export default function Security() {
   const lockLogin = useSharedLock("login");
   const lockGrant = useSharedLock("grant");
   return (
-    <ScrollView style={s.wrap} contentContainerStyle={{ paddingBottom: 24 }}
+    <SettingsScreen
       refreshControl={<PullRefresh tintColor={C.accent} colors={[C.accent]}
                                       progressBackgroundColor={C.card}
                                       onRefresh={() => {
@@ -79,59 +87,83 @@ export default function Security() {
                                         // a bare invalidate would refetch
                                         // every mounted tab behind it
                                         return Promise.all(
-                                          ["me", "sessions", "devices",
-                                           "members", "invites"].map((k) =>
-                                            qc.invalidateQueries(
+                                          ["me", "sessions", "devices"]
+                                            .map((k) => qc.invalidateQueries(
                                               { queryKey: [k] })));
                                       }} />}>
-      {demo && (
-        <Text style={{ color: C.warn, fontSize: 12, textAlign: "center",
-                       padding: 8 }}>
-          Demo instance — settings are read-only. Everything here is
-          shown exactly as the real app renders it, but nothing can be
-          changed: the login is shared, so a change would follow the
-          next visitor. Explore freely; the data is synthetic.
-        </Text>
-      )}
-      {/* the confirm-your-email card lives on Email & Push alone (as on
+      {/* the confirm-your-email card lives on Notifications alone (as on
           the web): one card in two places read as two things to do */}
-      {/* reached from the forced-2FA lockout: say where the way out is,
-          since the authenticator card sits below the password and email
-          ones (web: TwoFactorGate) */}
+      {/* reached from the forced two-step lockout: say where the way out
+          is, since its card sits below the address and password ones
+          (web: TwoFactorGate) */}
       {me.data?.needs_2fa && !demo && (
         <Card>
           <Text style={{ color: C.warn, fontSize: 13 }}>
-            This server requires two-factor authentication. Set up an
-            authenticator app under Two-factor authentication below —
-            this phone stays signed in.
+            This server requires two-step sign-in. Set up an authenticator
+            app under Two-step sign-in below — this phone stays signed in.
           </Text>
         </Card>
       )}
-      {/* This device's own locks live here with the rest of security,
-          not in Settings, where nobody looks for them. Outside the demo
-          fieldset on purpose: both are stored on
-          the phone, never on the server, so a demo visitor's choice
-          follows nobody. */}
+      {/* demo shows everything the real app shows, untouchable — the
+          web renders the same cards inside a disabled fieldset */}
+      <DemoHold>
+        <SharedLock note={lockLogin}>
+          {/* every role changes its own address, a view-only login
+              included: the server keeps that door open, and the "email
+              isn't arriving" banner sends them here to fix it */}
+          <At card="email">
+            <EmailCard email={me.data?.email ?? ""}
+                       pending={me.data?.pending_email ?? null}
+                       pendingUntil={
+                         me.data?.pending_email_expires_at ?? null} />
+          </At>
+          <At card="password"><PasswordCard /></At>
+          {me.data?.factor_reset_pending ? (
+            <PendingRecoveryCard lands={me.data.factor_reset_pending} />
+          ) : null}
+          <At card="totp">
+            <TwoFactorCard enabled={!!me.data?.totp_enabled}
+                           left={me.data?.recovery_codes_left} />
+          </At>
+        </SharedLock>
+        {/* passkeys exist on a hosted instance only; a self-hosted web
+            app has no passkey card to send anyone to */}
+        {!!me.data?.hosted && (
+          <At card="passkeys">
+            <Card>
+              <H>Passkeys</H>
+              <Text style={s.mut}>
+                Passkey enrollment is managed on the web app.
+              </Text>
+            </Card>
+          </At>
+        )}
+      </DemoHold>
+      {/* This phone's own locks. Outside the demo hold on purpose: both
+          are stored on the phone, never on the server, so a demo
+          visitor's choice follows nobody. */}
+      <At card="device">
       <Card>
-        <H>This device</H>
+        <H>This phone</H>
         <View style={{ flexDirection: "row", alignItems: "center",
                        gap: 10 }}>
           <Text style={{ color: C.text, fontSize: 14, flex: 1 }}>
-            Require biometric unlock when opening the app
+            Unlock with fingerprint or face
           </Text>
           <Switch value={!gateOff}
-                  accessibilityLabel="Require biometric unlock when opening the app"
+                  accessibilityLabel="Unlock with fingerprint or face"
                   onValueChange={(on) => setGateOff(!on)}
                   trackColor={{ true: C.accent, false: C.hover }}
                   thumbColor={C.text} />
         </View>
         <Text style={s.mut}>
-          Off means anyone holding the unlocked phone can open the app.
+          Asked each time the app opens. Off means anyone holding the
+          unlocked phone can open it.
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center",
                        gap: 10, marginTop: 12 }}>
           <Text style={{ color: C.text, fontSize: 14, flex: 1 }}>
-            Block screenshots and screen recording
+            Block screenshots
           </Text>
           <Switch value={!captureAllowed}
                   accessibilityLabel="Block screenshots and screen recording"
@@ -140,47 +172,107 @@ export default function Security() {
                   thumbColor={C.text} />
         </View>
         <Text style={s.mut}>
-          On, every signed-in screen refuses captures and the app switcher
-          shows a blank card. Turn it off to record a walkthrough or share
-          your screen with support — this device only.
+          On, every signed-in screen refuses screenshots and screen
+          recording, and the app switcher shows a blank card. Turn it off
+          to record a walkthrough or share your screen with support — this
+          phone only.
         </Text>
       </Card>
-      {/* demo shows everything the real app shows, untouchable — the
-          web renders the same cards inside a disabled fieldset */}
-      <View pointerEvents={demo ? "none" : "auto"}
-            style={demo ? { opacity: 0.55 } : undefined}>
-        <SharedLock note={lockLogin}>
-          <PasswordCard />
-          {/* every role changes its own address, a view-only login
-              included: the server keeps that door open, and the "email
-              isn't arriving" banner sends them here to fix it */}
-          <EmailCard email={me.data?.email ?? ""}
-                     pending={me.data?.pending_email ?? null}
-                     pendingUntil={
-                       me.data?.pending_email_expires_at ?? null} />
-          {me.data?.factor_reset_pending ? (
-            <PendingRecoveryCard lands={me.data.factor_reset_pending} />
-          ) : null}
-          <TwoFactorCard enabled={!!me.data?.totp_enabled}
-                         left={me.data?.recovery_codes_left} />
-        </SharedLock>
+      </At>
+      <DemoHold>
         {/* the shared login's roster is withheld, so this renders
             nothing for it — no sign-out buttons to switch off */}
-        <SessionsCard />
-        {/* the roster is the owner's to read (and a member's); a viewer
-            manages their own notices and login, nothing else — the web
-            shows them Email & Push + Security only */}
-        {mayEdit && (
-          <SharedLock note={lockGrant}>
-            <FamilyCard owner={owner} />
-          </SharedLock>
+        <At card="sessions"><SessionsCard /></At>
+      </DemoHold>
+      <At card="signout"><SignOutCard /></At>
+      <DemoHold>
+        {/* the owner grants it; a member is told when it is open */}
+        {!!me.data?.hosted && !viewer && (
+          <At card="support">
+            <SharedLock note={lockGrant}>
+              <SupportAccessCard owner={owner} />
+            </SharedLock>
+          </At>
         )}
-        <SharedLock note={lockLogin}>
-          {owner ? <DeleteCard onDeleted={signOut} />
-                 : <LeaveCard onDeleted={signOut} />}
-        </SharedLock>
-      </View>
-    </ScrollView>
+      </DemoHold>
+      <At card="about"><AboutCard /></At>
+      <DemoHold>
+        <At card="exit">
+          <SharedLock note={lockLogin}>
+            {owner ? <DeleteCard onDeleted={signOut} />
+                   : <LeaveCard onDeleted={signOut} />}
+          </SharedLock>
+        </At>
+      </DemoHold>
+    </SettingsScreen>
+  );
+}
+
+// ---- sign out of this phone ----
+function SignOutCard() {
+  const { client, signOut } = useSession();
+  const qc = useQueryClient();
+  const devices = useQuery({
+    queryKey: ["devices"],
+    queryFn: () => client!.devices(),
+    enabled: !!client, staleTime: 5 * 60_000,
+  });
+  // the sign-out dialog promised a revoked token; when that can't be
+  // delivered, the broken promise is said out loud instead of papered over
+  const offerLocalSignOut = () => {
+    Alert.alert("Couldn't sign this phone out on the server",
+      "The server couldn't confirm it. Signing out here anyway leaves "
+      + "this phone's sign-in valid until it expires or you sign it out "
+      + "from another device (Your account → Where you're signed in).",
+      [{ text: "Cancel", style: "cancel" },
+       { text: "Sign out here anyway", style: "destructive",
+         onPress: () => signOut() }]);
+  };
+  const revoke = useMutation({
+    mutationFn: (id: string) => client!.revokeSelf(id),
+    onSuccess: (_d, id) => {
+      const current = devices.data?.devices.find((d) => d.id === id)?.current;
+      if (current) signOut();
+      else removeFromList(qc, ["devices"], "devices",
+                          (d: { id: string }) => d.id === id);
+    },
+    // a failed revoke must not strand the user with no way out — but
+    // signing out locally over it has to be a stated choice, because
+    // the token it leaves behind stays valid
+    onError: offerLocalSignOut,
+  });
+  // The dialog promises this phone is signed out on the server too, so
+  // the decision can't ride whatever the devices query happens to hold at
+  // tap time — a fast tap or a failed fetch would silently take the
+  // local-only path and leave the 90-day bearer valid server-side.
+  // signOutAction (pure, tested) names the three honest outcomes; an
+  // unloaded list gets one refetch before anything is decided.
+  const doSignOut = async () => {
+    let plan = signOutAction(devices.isSuccess, devices.data?.devices);
+    if (plan.kind === "ask") {
+      const r = await devices.refetch();
+      plan = signOutAction(!!r.data, r.data?.devices);
+    }
+    if (plan.kind === "revoke") revoke.mutate(plan.id);
+    else if (plan.kind === "local") signOut();
+    else offerLocalSignOut();
+  };
+  const confirmSignOut = () => {
+    Alert.alert("Sign out of this phone?", "This phone is signed out on "
+      + "the server and the app returns to the sign-in screen.", [
+      { text: "Cancel", style: "cancel" },
+      { text: "Sign out", style: "destructive",
+        onPress: () => { void doSignOut(); } },
+    ]);
+  };
+  return (
+    <Pressable accessibilityRole="button"
+               style={[s.signOut, revoke.isPending && { opacity: 0.5 }]}
+               disabled={revoke.isPending} onPress={confirmSignOut}>
+      <Text style={s.signOutText}>
+        {revoke.isPending ? "Signing out…" : "Sign out of this phone"}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -188,6 +280,9 @@ export default function Security() {
 function PasswordCard() {
   const { client } = useSession();
   const qc = useQueryClient();
+  // the question before the change names its cost for this role
+  const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
+    enabled: !!client });
   const [cur, setCur] = useState("");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -214,7 +309,7 @@ function PasswordCard() {
         r.devices_revoked ? `${r.devices_revoked} device(s) signed out` : "",
         r.tokens_revoked ? `${r.tokens_revoked} script token(s) revoked` : "",
       ].filter(Boolean).join(", ");
-      setMsg({ text: "Password changed — every other session was signed out"
+      setMsg({ text: "Password changed — you were signed out everywhere else"
                      + (cost ? `; ${cost}.` : ".") + smsPauseNote(qc, r)
                      + membersRemovedNote(r),
                bad: false });
@@ -232,16 +327,20 @@ function PasswordCard() {
         qc.invalidateQueries({ queryKey: [k] });
       invalidateAfterRotation(qc);
     },
-    onError: (e) => setMsg({ text: explain(e), bad: true }),
+    onError: (e) => {
+      // an account with a second factor has its recovery codes replaced
+      if (answerLost(e) && holdsSheet(me.data)) {
+        setCodes(null);
+        lostSheetRefetch(qc);
+        setMsg({ text: SHEET_ANSWER_LOST, bad: true });
+      } else setMsg({ text: explain(e), bad: true });
+    },
   });
   return (
     <Card>
-      <H>Change password</H>
+      <H>Password</H>
       <Text style={s.mut}>
-        Changing it is a full credential rotation: every other session is
-        signed out, and every passkey, signed-in phone, script token and
-        pending family invite is removed — re-add them after. That is
-        deliberate: nothing enrolled by a thief survives.
+        Changing it signs you out everywhere else.
       </Text>
       <TextInput {...fieldA11y("Current password")} style={s.input} placeholder="current password"
                  placeholderTextColor={C.mut} secureTextEntry
@@ -265,7 +364,9 @@ function PasswordCard() {
                    (!cur || !next || !confirm || run.isPending)
                      && { opacity: 0.5 }]}
                  disabled={!cur || !next || !confirm || run.isPending}
-                 onPress={() => run.mutate()}>
+                 onPress={() => confirmThen("changePassword",
+                   { role: me.data?.role, hosted: me.data?.hosted },
+                   () => run.mutate())}>
         <Text style={s.btnText}>
           {run.isPending ? "changing…" : "Change password"}
         </Text>
@@ -275,7 +376,7 @@ function PasswordCard() {
 }
 
 // ---- change email ----
-// (web: Settings → Security "Email / username") On hosted the address moves
+// (web: Settings → Your account "Email address") On hosted the address moves
 // only when the new mailbox presses the button in its confirm mail; until
 // then it is shown as pending, with a way to withdraw it.
 function EmailCard({ email, pending, pendingUntil }: {
@@ -283,6 +384,9 @@ function EmailCard({ email, pending, pendingUntil }: {
 }) {
   const { client } = useSession();
   const qc = useQueryClient();
+  // the question before the change names its cost for this role
+  const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
+    enabled: !!client });
   const [next, setNext] = useState("");
   const [msg, setMsg] = useState<{ text: string; bad: boolean } | null>(null);
   // the change voided the recovery sheet; the new one is shown once
@@ -331,7 +435,14 @@ function EmailCard({ email, pending, pendingUntil }: {
         qc.invalidateQueries({ queryKey: [k] });
       invalidateAfterRotation(qc);
     },
-    onError: (e) => setMsg({ text: explain(e), bad: true }),
+    onError: (e) => {
+      // the same rotation a password change is
+      if (answerLost(e) && holdsSheet(me.data)) {
+        setCodes(null);
+        lostSheetRefetch(qc);
+        setMsg({ text: SHEET_ANSWER_LOST, bad: true });
+      } else setMsg({ text: explain(e), bad: true });
+    },
   });
   // only takes something away, so no step-up
   const withdraw = useMutation({
@@ -346,14 +457,11 @@ function EmailCard({ email, pending, pendingUntil }: {
   });
   return (
     <Card>
-      <H>Email / username</H>
+      <H>Email address</H>
       <Text style={s.mut}>
-        Your login email is{" "}
+        You sign in as{" "}
         <Text style={{ color: C.text, fontWeight: "700" }}>{email}</Text>.
-        The email is your login identifier, so changing it is a credential
-        rotation: every other session is signed out, and every passkey,
-        signed-in phone, script token and pending family invite is removed
-        — re-add them after.
+        Changing it signs you out everywhere else.
       </Text>
       {pending && (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8,
@@ -389,9 +497,12 @@ function EmailCard({ email, pending, pendingUntil }: {
                  style={[s.btn, { alignSelf: "flex-start", marginTop: 6 },
                    (!next.trim() || run.isPending) && { opacity: 0.5 }]}
                  disabled={!next.trim() || run.isPending}
-                 onPress={() => run.mutate()}>
+                 onPress={() => confirmThen("changeEmail",
+                   { role: me.data?.role, hosted: me.data?.hosted,
+                     name: next.trim() },
+                   () => run.mutate())}>
         <Text style={s.btnText}>
-          {run.isPending ? "saving…" : "Change email"}
+          {run.isPending ? "saving…" : "Change email address"}
         </Text>
       </Pressable>
     </Card>
@@ -474,12 +585,24 @@ function TwoFactorCard({ enabled, left }: {
   const [code, setCode] = useState("");
   const [enroll, setEnroll] =
     useState<{ secret: string; qr: string } | null>(null);
+  // whether that enrollment is for a first authenticator: once one is on,
+  // the form is finished, even when the answer that said so was lost
+  const [first, setFirst] = useState(false);
   const [codes, setCodes] = useState<string[] | null>(null);
   const [msg, setMsg] = useState<{ text: string; bad: boolean } | null>(null);
   const fail = (e: unknown) => setMsg({ text: explain(e), bad: true });
+  // confirm, turn off and regenerate each replace the recovery codes
+  const failSheet = (e: unknown) => {
+    if (!answerLost(e)) { fail(e); return; }
+    setCode("");
+    setCodes(null);
+    lostSheetRefetch(qc);
+    setMsg({ text: sheetAnswerLost({ totp_enabled: enabled,
+                                    recovery_codes_left: left }), bad: true });
+  };
   const start = useMutation({
     mutationFn: () => client!.totpEnroll(),
-    onSuccess: (r) => { setMsg(null); setEnroll(r); },
+    onSuccess: (r) => { setMsg(null); setEnroll(r); setFirst(!enabled); },
     onError: (e) => {
       // "current one-time code required to re-enroll" means 2FA is
       // already ON server-side and this card's cached state is stale
@@ -489,7 +612,7 @@ function TwoFactorCard({ enabled, left }: {
       // happened instead of explain()'s clock-skew reading.
       if (String(e).includes("re-enroll")) {
         qc.invalidateQueries({ queryKey: ["me"] });
-        setMsg({ text: "Two-factor is already on for this account — "
+        setMsg({ text: "Two-step sign-in is already on for this account — "
                        + "it was turned on elsewhere. Showing the "
                        + "current state.", bad: false });
         return;
@@ -504,8 +627,8 @@ function TwoFactorCard({ enabled, left }: {
       if (r.recovery_codes?.length) setCodes(r.recovery_codes);
       setMsg({ text: (enabled ? "Your new authenticator is set up — the "
                        + "old one no longer works"
-                     : "Two-factor is on") + " — every other session was "
-                     + "signed out." + smsPauseNote(qc, r)
+                     : "Two-step sign-in is on") + " — you were signed out "
+                     + "everywhere else." + smsPauseNote(qc, r)
                      + membersRemovedNote(r), bad: false });
       // setEnroll(null) above already re-rendered the card; without this
       // it shows the "off" form under the "on" message until ["me"] lands
@@ -521,7 +644,7 @@ function TwoFactorCard({ enabled, left }: {
         qc.invalidateQueries({ queryKey: [k] });
       invalidateAfterRotation(qc);
     },
-    onError: fail,
+    onError: failSheet,
   });
   const disable = useMutation({
     mutationFn: () => client!.totpDisable(code),
@@ -531,7 +654,7 @@ function TwoFactorCard({ enabled, left }: {
       // the one that stands — shown like the replace flow's
       if (r.recovery_codes?.length) setCodes(r.recovery_codes);
       // the server signs every other session and device out with it
-      setMsg({ text: signedOutOthers("Two-factor is off") + smsPauseNote(qc, r)
+      setMsg({ text: signedOutOthers("Two-step sign-in is off") + smsPauseNote(qc, r)
                      + membersRemovedNote(r), bad: false });
       patchQuery<Me>(qc, ["me"], { totp_enabled: false,
         ...(r.recovery_codes?.length
@@ -550,11 +673,11 @@ function TwoFactorCard({ enabled, left }: {
         // the sheet may have spent the step the typed code belongs to
         setCode("");
         setMsg({ text: "Confirmed. Enter the next code from your app to "
-                       + "turn 2FA off.", bad: false });
+                       + "turn two-step sign-in off.", bad: false });
         return;
       }
       if (/code_used|already (been )?used/i.test(String(e))) setCode("");
-      fail(e);
+      failSheet(e);
     },
   });
   const regen = useMutation({
@@ -573,12 +696,12 @@ function TwoFactorCard({ enabled, left }: {
       for (const k of ["sessions", "devices"])
         qc.invalidateQueries({ queryKey: [k] });
     },
-    onError: fail,
+    onError: failSheet,
   });
   return (
     <Card>
-      <H>Two-factor authentication</H>
-      {enroll ? (
+      <H>Two-step sign-in</H>
+      {enroll && !(first && enabled) ? (
         <>
           <Text style={s.mut}>
             Scan this QR with your authenticator app (or type the secret
@@ -641,7 +764,8 @@ function TwoFactorCard({ enabled, left }: {
                      disabled={!code || disable.isPending}
                      onPress={() => disable.mutate()}>
             <Text style={[s.btnText, { color: C.warn }]}>
-              {disable.isPending ? "turning off…" : "Turn off 2FA"}
+              {disable.isPending ? "turning off…"
+                                  : "Turn off two-step sign-in"}
             </Text>
           </Pressable>
           {/* Turning off needs a code from the authenticator, so someone
@@ -663,9 +787,9 @@ function TwoFactorCard({ enabled, left }: {
       ) : (
         <>
           <Text style={s.mut}>
-            Add a second factor: after your password, sign-in asks for a
-            6-digit code from an authenticator app. Confirming
-            enrollment signs out every other session.
+            After your password, sign-in asks for a 6-digit code from an
+            authenticator app. Turning it on signs you out everywhere
+            else.
           </Text>
           <Pressable accessibilityRole="button" style={[s.btn, { alignSelf: "flex-start",
                        marginTop: 6 },
@@ -673,7 +797,8 @@ function TwoFactorCard({ enabled, left }: {
                      disabled={start.isPending}
                      onPress={() => start.mutate()}>
             <Text style={s.btnText}>
-              {start.isPending ? "starting…" : "Enable 2FA"}
+              {start.isPending ? "starting…"
+                                : "Turn on two-step sign-in"}
             </Text>
           </Pressable>
         </>
@@ -722,7 +847,7 @@ function TwoFactorCard({ enabled, left }: {
   );
 }
 
-// ---- sessions + this app's devices ----
+// ---- where you're signed in: browsers and phones, one list ----
 function SessionsCard() {
   const { client } = useSession();
   const qc = useQueryClient();
@@ -777,90 +902,75 @@ function SessionsCard() {
   const anyOther = rows.some((r) => !r.current)
     || devs.some((d) => !d.current);
   // a shared login's roster is other visitors' — the server withholds it,
-  // and an empty "everywhere you're signed in" card would be untrue
+  // and an empty "where you're signed in" card would be untrue
   if (sessions.data?.hidden) return null;
+  // One list: a browser and a phone are both "somewhere I am signed in".
+  // Each row carries a plain name, when it was last used, and its own
+  // sign-out, which asks first. A browser's row also says where it
+  // connects from and when it expires (settings-index browserFacts): two
+  // sign-ins from the same kind of browser are told apart by nothing else.
+  type Row = { key: string; name: string; current: boolean; when: string;
+               busy: boolean; out: () => void };
+  const list: Row[] = [
+    ...devs.map((d) => ({
+      key: `d${d.id}`, current: !!d.current,
+      name: d.device_name || (d.platform === "ios" ? "iPhone"
+        : d.platform === "android" ? "Android phone" : "Phone"),
+      when: d.last_seen ? `last used ${mmddyy(localDayOf(d.last_seen))}`
+                        : `added ${mmddyy(localDayOf(d.created_at))}`,
+      busy: revokeDevice.isPending && revokeDevice.variables === d.id,
+      out: () => revokeDevice.mutate(d.id) })),
+    ...rows.map((r) => ({
+      key: `s${r.id}`, current: !!r.current,
+      name: browserLabel(r.user_agent),
+      when: browserFacts(r, mmddyy).join(" · "),
+      busy: revokeSession.isPending && revokeSession.variables === r.id,
+      out: () => revokeSession.mutate(r.id) })),
+  ].sort((a, b) => Number(b.current) - Number(a.current));
+  const anyBusy = revokeSession.isPending || revokeDevice.isPending;
   return (
     <Card>
-      <H>Sessions</H>
+      <H>Where you&apos;re signed in</H>
       <Text style={s.mut}>
-        Everywhere you&apos;re signed in. Changing your password signs
-        out every other session automatically.
+        Every browser and phone signed in as you. Sign out one you
+        don&apos;t recognise or no longer have.
       </Text>
       {/* a failed read is not "signed in nowhere else": it says so here */}
       <StaleLine query={sessions} />
+      <StaleLine query={devices} />
       {sessions.data === undefined && sessions.isError && (
-        <FailedLine q={sessions} what="the sessions" />)}
-      {rows.map((r) => (
-        <View key={r.id} style={s.row}>
+        <FailedLine q={sessions} what="the browsers you are signed in on" />)}
+      {devices.data === undefined && devices.isError && (
+        <FailedLine q={devices} what="the phones you are signed in on" />)}
+      {list.map((r) => (
+        <View key={r.key} style={s.row}>
           <View style={{ flex: 1 }}>
             <Text style={{ color: C.text, fontSize: 13,
                            fontWeight: "600" }}>
-              {browserLabel(r.user_agent)}
-              {r.ip ? <Text style={s.mut}> · {r.ip}</Text> : null}
+              {r.name}
               {r.current ? <Text style={{ color: C.good }}>
-                {"  this device"}</Text> : null}
+                {"  this phone"}</Text> : null}
             </Text>
-            <Text style={s.mut}>
-              signed in {mmddyy(r.created_at)}
-              {r.last_seen ? ` · active ${mmddyy(r.last_seen)}` : ""}
-              {" · expires "}{mmddyy(r.expires_at)}
-            </Text>
+            <Text style={s.mut}>{r.when}</Text>
           </View>
           {!r.current && (
-            <Text style={[{ color: C.accent, fontSize: 12, padding: 4 },
-                          revokeSession.isPending && { opacity: 0.5 }]}
-                  onPress={() => (revokeSession.isPending ? undefined
-                    : revokeSession.mutate(r.id))}>
-              {revokeSession.isPending && revokeSession.variables === r.id
-                ? "signing out…" : "sign out"}
+            <Text accessibilityRole="button"
+                  style={[{ color: C.accent, fontSize: 12, padding: 4 },
+                          anyBusy && { opacity: 0.5 }]}
+                  onPress={() => (anyBusy ? undefined
+                    : confirmThen("signOutOne", { name: r.name }, r.out))}>
+              {r.busy ? "signing out…" : "sign out"}
             </Text>
           )}
         </View>
       ))}
-      {devices.data === undefined && devices.isError && (
-        <FailedLine q={devices} what="the mobile devices" />)}
-      {devs.length > 0 && (
-        <>
-          <Text style={[s.mut, { fontWeight: "700", marginTop: 8,
-                                 color: C.text }]}>
-            Mobile devices
-          </Text>
-          {devs.map((d) => (
-            <View key={d.id} style={s.row}>
-              <View style={{ flex: 1 }}>
-                <Text style={{ color: C.text, fontSize: 13,
-                               fontWeight: "600" }}>
-                  {d.device_name || "Mobile device"}
-                  {d.platform ? <Text style={s.mut}>
-                    {" · "}{d.platform}</Text> : null}
-                  {d.current ? <Text style={{ color: C.good }}>
-                    {"  this device"}</Text> : null}
-                </Text>
-                <Text style={s.mut}>
-                  added {mmddyy(d.created_at)}
-                  {d.last_seen ? ` · active ${mmddyy(d.last_seen)}` : ""}
-                </Text>
-              </View>
-              {!d.current && (
-                <Text style={[{ color: C.accent, fontSize: 12,
-                                padding: 4 },
-                              revokeDevice.isPending && { opacity: 0.5 }]}
-                      onPress={() => (revokeDevice.isPending ? undefined
-                        : revokeDevice.mutate(d.id))}>
-                  {revokeDevice.isPending && revokeDevice.variables === d.id
-                    ? "signing out…" : "sign out"}
-                </Text>
-              )}
-            </View>
-          ))}
-        </>
-      )}
       {anyOther && (
         <Pressable accessibilityRole="button" style={[s.btn, s.btnQuiet,
                      { alignSelf: "flex-start", marginTop: 8 },
                      revokeAll.isPending && { opacity: 0.5 }]}
                    disabled={revokeAll.isPending}
-                   onPress={() => revokeAll.mutate()}>
+                   onPress={() => confirmThen("signOutOthers", {},
+                     () => revokeAll.mutate())}>
           <Text style={[s.btnText, { color: C.warn }]}>
             {revokeAll.isPending ? "signing out…"
                                  : "Sign out everywhere else"}
@@ -870,340 +980,6 @@ function SessionsCard() {
       {msg && (
         <Note bad style={{ color: C.bad, fontSize: 12, marginTop: 4 }}
               onPress={() => setMsg(null)}>{msg}</Note>
-      )}
-    </Card>
-  );
-}
-
-// ---- family + invites ----
-// What each role is called on screen — the same three words the web uses,
-// so a household reading one and then the other is told the same thing.
-const ROLE_LABEL: Record<string, string> = {
-  owner: "owner", member: "member · can edit", viewer: "view-only",
-};
-
-/** One member's notices on the roster (the web's MemberNotifyRow): email —
- *  on the household's mail, receiving, which kinds — and push, with the
- *  devices the switch governs. */
-function MemberNotifyRow({ n, busy, sending, onChange }: {
-  n: MemberNotify; busy: boolean;
-  // which kinds the household sends at all; one it does not send reads
-  // as off here, whatever this person chose for it
-  sending?: Partial<Record<string, boolean>>;
-  onChange: (body: { push_muted?: boolean; email_muted?: boolean;
-                     email_pref?: { kind: string; on: boolean } }) => void;
-}) {
-  const devices = [
-    n.push_browsers
-      ? `${n.push_browsers} browser${n.push_browsers === 1 ? "" : "s"}` : null,
-    n.push_phones
-      ? `${n.push_phones} phone${n.push_phones === 1 ? "" : "s"}` : null,
-  ].filter(Boolean).join(", ") || "no device registered";
-  return (
-    <View style={{ paddingLeft: 8, paddingBottom: 8, gap: 6,
-                   opacity: busy ? 0.6 : 1 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Text style={[s.mut, { width: 40 }]}>email</Text>
-        {!n.on_mail && !n.mail_listed ? (
-          <Text style={s.mut}>not on the mail list — add them under
-            Email &amp; Push</Text>
-        ) : (<>
-          {!n.on_mail && (
-            <Text style={s.mut}>listed, not receiving yet</Text>
-          )}
-          <Switch value={!n.email_muted} disabled={busy}
-                  accessibilityLabel="household email to this person"
-                  onValueChange={(on) => onChange({ email_muted: !on })} />
-          {!n.email_muted && (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6,
-                           flex: 1 }}>
-              {EMAIL_KINDS.map((k) => {
-                const off = sending ? kindOffNote(k, sending) : null;
-                const on = !off && prefOn(n.email_prefs, k);
-                return (
-                  <Pressable key={k} disabled={busy || !!off}
-                    accessibilityRole="checkbox"
-                    accessibilityLabel={`${EMAIL_KIND_LABEL[k]} email`}
-                    accessibilityState={{ checked: on, disabled: !!off }}
-                    onPress={() => onChange({ email_pref: { kind: k, on: !on } })}>
-                    <Text style={{ color: on ? C.text : C.mut, fontSize: 12 }}>
-                      {on ? "☑" : "☐"} {EMAIL_KIND_LABEL[k]}
-                      {off ? " (off)" : ""}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          )}
-        </>)}
-      </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Text style={[s.mut, { width: 40 }]}>push</Text>
-        <Switch value={!n.push_muted} disabled={busy}
-                accessibilityLabel="household push to this person's devices"
-                onValueChange={(on) => onChange({ push_muted: !on })} />
-        <Text style={s.mut}>{devices}</Text>
-      </View>
-    </View>
-  );
-}
-
-function FamilyCard({ owner }: { owner: boolean }) {
-  const { client } = useSession();
-  const qc = useQueryClient();
-  const members = useQuery({ queryKey: ["members"],
-    queryFn: () => client!.members(), enabled: !!client });
-  const invites = useQuery({ queryKey: ["invites"],
-    queryFn: () => client!.invites(), enabled: !!client && owner });
-  // Hosted mints must NAME an address — the link is mailed there and
-  // nowhere else. Say so on the field instead of letting the owner find
-  // out by typing a first name and being refused.
-  const me = useQuery({ queryKey: ["me"], queryFn: () => client!.me(),
-                        enabled: !!client });
-  const hosted = !!me.data?.hosted;
-  // which kinds the household sends at all (the owner's schedule), so a
-  // report that is off reads as off on every member's row
-  const settings = useQuery({ queryKey: ["settings"],
-    queryFn: () => client!.settingsFull(), enabled: !!client && owner });
-  const schedule = settings.data?.email_schedule as EmailSchedule | null
-    | undefined;
-  const sending = settings.data ? Object.fromEntries(CADENCES.map(
-    (c) => [c, !!cadenceOf(schedule, c).on])) : undefined;
-  const [label, setLabel] = useState("");
-  // What the invite creates. View-only is the default: an owner who does
-  // not read the choice hands out the smaller grant.
-  const [invRole, setInvRole] = useState("viewer");
-  const [minted, setMinted] = useState<InviteOutcome | null>(null);
-  const [msg, setMsg] = useState<string | null>(null);
-  const stepFail = (e: unknown) => setMsg(explain(e));
-  const mint = useMutation({
-    mutationFn: () => client!.inviteCreate(label.trim(), invRole),
-    onSuccess: (r) => {
-      setMinted(inviteOutcome(r)); setLabel(""); setMsg(null);
-      // the reply has no token_hash, so the new row can't be seeded —
-      // but only the invite list changed
-      qc.invalidateQueries({ queryKey: ["invites"] });
-    },
-    onError: stepFail,
-  });
-  const mintOnce = useSingleFlight(mint);
-  const revoke = useMutation({
-    mutationFn: (hash: string) => client!.inviteRevoke(hash),
-    onSuccess: (_r, hash) => {
-      removeFromList(qc, ["invites"], "invites",
-                     (iv: { token_hash: string }) => iv.token_hash === hash);
-      qc.invalidateQueries({ queryKey: ["invites"] });
-    },
-    onError: (e) => setMsg(explain(e)),
-  });
-  type MemberRow = { id: string; role: string };
-  const roleChange = useMutation({
-    mutationFn: (v: { id: string; role: string }) =>
-      client!.memberSetRole(v.id, v.role),
-    onSuccess: (r, v) => {
-      patchList(qc, ["members"], "users",
-                (u: MemberRow) => u.id === v.id, { role: r.role });
-      qc.invalidateQueries({ queryKey: ["members"] });
-    },
-    onError: stepFail,
-  });
-  const memberDrop = useMutation({
-    mutationFn: (id: string) => client!.memberRemove(id),
-    onSuccess: (_r, id) => {
-      removeFromList(qc, ["members"], "users",
-                     (u: MemberRow) => u.id === id);
-      qc.invalidateQueries({ queryKey: ["members"] });
-      // the server also took them off the mail lists; a cached list
-      // saved from Notifications would otherwise carry them back
-      qc.invalidateQueries({ queryKey: ["settings"] });
-    },
-    onError: stepFail,
-  });
-  // Changing what somebody may do asks for the same proof removing them
-  // does — it is the same kind of durable grant, in the other direction.
-  const setRole = (id: string, email: string, role: string) => {
-    Alert.alert(
-      role === "member" ? `Let ${email} make changes?`
-                        : `Make ${email} view-only?`,
-      role === "member"
-        ? "They can edit transactions, bills and budgets. Connections, "
-          + "exports and the household stay yours."
-        : "They keep seeing everything and stop being able to change it.",
-      [{ text: role === "member" ? "Allow edits" : "Make view-only",
-         onPress: () => roleChange.mutate({ id, role }) },
-       { text: "Cancel", style: "cancel" }]);
-  };
-  // one member's switches, written where the member's own doors write;
-  // the reply is the row as the roster now shows it (web: FamilyCard.notify)
-  const notify = useMutation({
-    mutationFn: (v: { id: string } & Parameters<
-      NonNullable<typeof client>["memberNotify"]>[1]) =>
-      client!.memberNotify(v.id, v),
-    onSuccess: (r, v) => {
-      patchList(qc, ["members"], "users",
-                (u: { id: string }) => u.id === v.id,
-                (u) => ({ ...u, notify: r.notify }));
-      if (members.data?.users.find((u) => u.id === v.id)?.me)
-        qc.invalidateQueries({ queryKey: ["me"] });
-      qc.invalidateQueries({ queryKey: ["settings"] });
-    },
-    onError: (e) => Alert.alert("Couldn't save", errText(e)),
-  });
-  const showNotify = owner && !!members.data?.users.some((u) => u.notify);
-  const removeMember = (id: string, email: string) => {
-    Alert.alert(`Remove ${email}?`,
-      "They lose access immediately.",
-      [{ text: "Remove", style: "destructive",
-         onPress: () => memberDrop.mutate(id) },
-       { text: "Cancel", style: "cancel" }]);
-  };
-  return (
-    <Card>
-      <H>Household</H>
-      <Text style={s.mut}>
-        Everyone signed into this household. Everyone here sees
-        everything; what differs is what they can change.
-        {owner ? " A member can edit the money — transactions, bills, "
-          + "budgets, rules. Connections, exports, who is in the "
-          + "household and deleting the account stay yours. Invitations "
-          + "are one-time and expire in 7 days"
-          + (hosted ? " — we email the link to the address you enter, "
-                    + "and only that address can use it." : ".")
-          : ""}
-      </Text>
-      {/* a failed roster is not "nobody": it says so where the list sits */}
-      <StaleLine query={members} />
-      {members.data === undefined && members.isError && (
-        <FailedLine q={members} what="the household's people" />)}
-      {(members.data?.users ?? []).map((u) => (<View key={u.id}>
-        <View style={s.row}>
-          <View style={{ flex: 1 }}>
-            <Text style={{ color: C.text, fontSize: 13,
-                           fontWeight: "600" }}>
-              {u.email}
-              {u.me ? <Text style={{ color: C.good }}>  you</Text> : null}
-            </Text>
-            <Text style={s.mut}>
-              {ROLE_LABEL[u.role] ?? u.role} · joined{" "}
-              {mmddyy(u.created_at)}
-            </Text>
-          </View>
-          {owner && !u.me && (
-            <Text style={[{ color: C.accent, fontSize: 12, padding: 4 },
-                          roleChange.isPending && { opacity: 0.5 }]}
-                  onPress={() => roleChange.isPending ? undefined
-                    : setRole(u.id, u.email,
-                      u.role === "member" ? "viewer" : "member")}>
-              {roleChange.isPending && roleChange.variables?.id === u.id
-                ? "saving…"
-                : u.role === "member" ? "make view-only" : "allow edits"}
-            </Text>
-          )}
-          {owner && !u.me && (
-            <Text style={[{ color: C.bad, fontSize: 12, padding: 4 },
-                          memberDrop.isPending && { opacity: 0.5 }]}
-                  onPress={() => memberDrop.isPending ? undefined
-                    : removeMember(u.id, u.email)}>
-              {memberDrop.isPending && memberDrop.variables === u.id
-                ? "removing…" : "remove"}
-            </Text>
-          )}
-        </View>
-        {/* what this person receives — every switch here is the one their
-            own Settings flips, so the two views agree */}
-        {showNotify && u.notify && (
-          <MemberNotifyRow n={u.notify} sending={sending}
-            busy={notify.isPending && notify.variables?.id === u.id}
-            onChange={(body) => notify.mutate({ id: u.id, ...body })} />
-        )}
-      </View>))}
-      {owner && invites.data === undefined && invites.isError && (
-        <FailedLine q={invites} what="the invitations" />)}
-      {owner && (invites.data?.invites ?? []).map((iv) => (
-        <View key={iv.token_hash} style={s.row}>
-          <View style={{ flex: 1 }}>
-            <Text style={{ color: C.text, fontSize: 13 }}>
-              {iv.label || "pending invite"}
-            </Text>
-            <Text style={s.mut}>
-              invite · {ROLE_LABEL[iv.role] ?? iv.role} · expires{" "}
-              {mmddyy(iv.expires_at)}
-            </Text>
-          </View>
-          <Text style={[{ color: C.mut, fontSize: 12, padding: 4 },
-                        revoke.isPending && { opacity: 0.5 }]}
-                onPress={() => revoke.isPending ? undefined
-                  : revoke.mutate(iv.token_hash)}>
-            {revoke.isPending && revoke.variables === iv.token_hash
-              ? "revoking…" : "revoke"}
-          </Text>
-        </View>
-      ))}
-      {minted && (
-        <View style={{ backgroundColor: C.bg, borderColor: C.good,
-                       borderWidth: 1, borderRadius: 8, padding: 10,
-                       marginTop: 8, gap: 4 }}>
-          {minted.kind === "link" ? (<>
-            <Text style={s.mut}>
-              Share this one-time link (shown once)
-              {minted.emailed ? `. We also emailed it to ${minted.label}.`
-                              : ":"}
-            </Text>
-            <Text style={{ color: C.text, fontSize: 12 }} selectable>
-              {minted.url}
-            </Text>
-            <SecretCopyButtons text={minted.url} what="link"
-                               onDone={() => setMinted(null)} />
-          </>) : (<>
-            <Text style={s.mut}>
-              Invitation emailed to{" "}
-              <Text style={{ color: C.text }}>{minted.label}</Text>. The
-              link works once, expires in 7 days, and only that address
-              can use it.
-            </Text>
-            <Pressable accessibilityRole="button" style={[s.btn, { alignSelf: "flex-start" }]}
-                       onPress={() => setMinted(null)}>
-              <Text style={s.btnText}>Done</Text>
-            </Pressable>
-          </>)}
-        </View>
-      )}
-      {owner && (
-        <>
-          <TextInput {...fieldA11y("Their email address")} style={[s.input, { marginTop: 8 }]}
-                     placeholder={hosted ? "their email address"
-                                         : "who's it for? (name or email)"}
-                     placeholderTextColor={C.mut}
-                     autoCapitalize="none" autoCorrect={false}
-                     keyboardType={hosted ? "email-address" : "default"}
-                     value={label} onChangeText={setLabel} />
-          {/* two words, one tap — a phone has no select, and the choice
-              is binary */}
-          <View style={{ flexDirection: "row", gap: 8, marginTop: 4 }}>
-            {["viewer", "member"].map((r) => (
-              <Pressable accessibilityRole="button" key={r}
-                         style={[s.btn, invRole === r
-                           ? { borderColor: C.good } : { opacity: 0.6 }]}
-                         onPress={() => setInvRole(r)}>
-                <Text style={s.btnText}>{ROLE_LABEL[r]}</Text>
-              </Pressable>
-            ))}
-          </View>
-          {msg && (
-            <Note bad style={{ color: C.bad, fontSize: 12 }}
-                  onPress={() => setMsg(null)}>{msg}</Note>
-          )}
-          <Pressable accessibilityRole="button" style={[s.btn, { alignSelf: "flex-start",
-                       marginTop: 6 },
-                       mint.isPending && { opacity: 0.5 }]}
-                     disabled={mint.isPending}
-                     onPress={() => mintOnce()}>
-            <Text style={s.btnText}>
-              {mint.isPending ? (hosted ? "sending…" : "creating…")
-                : hosted ? "Send invitation" : "Create invite link"}
-            </Text>
-          </Pressable>
-        </>
       )}
     </Card>
   );
@@ -1223,4 +999,8 @@ const s = StyleSheet.create({
          borderTopColor: C.border,
          borderTopWidth: StyleSheet.hairlineWidth,
          paddingVertical: 7 },
+  signOut: { marginHorizontal: 12, marginTop: 14, borderRadius: 10,
+             backgroundColor: C.card, borderColor: C.border, borderWidth: 1,
+             paddingVertical: 12, alignItems: "center" },
+  signOutText: { color: C.bad, fontSize: 15, fontWeight: "600" },
 });

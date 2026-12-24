@@ -21,6 +21,7 @@ import re
 from urllib.parse import quote
 
 from . import links
+from ..envnum import env_flag
 from ..settings_sections import settings_link
 
 
@@ -105,13 +106,13 @@ def freshness(conn, jobs: list[tuple[str, str, int]] | None = None,
         from ..sync import heartbeat as _hb
         for source, when in _hb.revoked_tokens(conn).items():
             out.append({"kind": "collector-token-revoked", "severity": "warn",
-                        "link": settings_link("connections"),
+                        "link": settings_link("advanced", "tokens"),
                         # the source is a slug ("mybank"): said as a name
                         "message": f"The {source[:1].upper()}{source[1:]} "
                                    f"collector's script token "
                                    f"was revoked {_mmdd(when.date().isoformat())}"
-                                   f" — mint a new one under Settings → "
-                                   f"Connections → Script tokens and update "
+                                   f" — make a new one under Settings → "
+                                   f"Advanced → Script tokens and update "
                                    f"the host."})
     except Exception:                                    # noqa: BLE001
         pass
@@ -130,6 +131,14 @@ def freshness(conn, jobs: list[tuple[str, str, int]] | None = None,
 # ---- the model backend --------------------------------------------------
 
 
+def _llm_link() -> str:
+    """Where a failing model backend is acted on. System health names the
+    failure on a server its household runs; a hosted household has no
+    health checks, so its alert opens the card the endpoint is set on."""
+    return (settings_link("advanced", "ai") if env_flag("OIKONOME_HOSTED")
+            else KIND_LINK["llm-backend"])
+
+
 def llm_failing(conn) -> dict | None:
     """One alert while the last nightly LLM run failed outright — the
     model backend answering 404 (model gone), unreachable, or timing out
@@ -145,10 +154,12 @@ def llm_failing(conn) -> dict | None:
     pending = last.get("pending") or 0
     waiting = (f" — {pending} merchants and Amazon orders are waiting"
                if pending else "")
-    return {"kind": "llm-backend", "severity": "warn", "link": "/doctor",
+    return {"kind": "llm-backend", "severity": "warn", "link": _llm_link(),
             "message": f"Smart categorization failed on its last run "
                        f"({when_s}): {last.get('error')}{waiting}. "
-                       f"Check the Doctor page."}
+                       + ("Check the AI settings."
+                          if env_flag("OIKONOME_HOSTED")
+                          else "Check the Doctor page.")}
 
 
 # ---- awaiting reimbursements -------------------------------------------
@@ -254,6 +265,44 @@ def reaped_connections(conn) -> list[dict]:
     return out
 
 
+def payee_line(q: dict) -> str:
+    """The alert for one open "which payee is this?" (an item of
+    payee_check.asks): the charge, where the bank filed it, and what says
+    otherwise."""
+    day = q["date"]
+    said = (f"While pending it said {q['offered_payee']}."
+            if q["rule"] == "hold"
+            else f"An earlier charge like it was {q['offered_payee']}.")
+    return (f"A ${q['amount']:,.2f} charge on {day:%m/%d} is filed under "
+            f"{q['bank_payee']}. {said} Which is it?")
+
+
+def payee_link(q: dict) -> str:
+    """Transactions searched for the charge, on its own day."""
+    day = q["date"].isoformat()
+    return (f"/transactions?q={quote(q['bank_payee'])}"
+            f"&date_from={day}&date_to={day}")
+
+
+def vendor_mark_line(v: dict) -> str:
+    """The alert for one contractor whose payments were told apart."""
+    names, more = v["now"][:3], len(v["now"]) - 3
+    now = (" and ".join([", ".join(names[:-1]), names[-1]])
+           if len(names) > 1 and more <= 0 else ", ".join(names))
+    if more > 0:
+        now += f" and {more} more"
+    return (f"Payments once listed under {v['payee']} are now under {now}. "
+            f"Your 1099 mark for {v['payee']} was not moved — mark the right "
+            f"payee on the Business page.")
+
+
+# a payee line, as a logged row holds it: the day and the payee the bank
+# filed the charge under are enough to open it again
+_PAYEE_LINE = re.compile(
+    r"^A \$[\d,.]+ charge on (?P<day>\d\d/\d\d) is filed under "
+    r"(?P<q>.+?)\. (?:While pending it said|An earlier charge like it was) ")
+
+
 def build(status: dict) -> list[dict]:
     """Fold the gathered status fields into one ordered alert list
     (worst first). Messages are plain text — they live in the log too."""
@@ -288,6 +337,12 @@ def build(status: dict) -> list[dict]:
         # opens Transactions on the charge the line names
         add("anomaly", "warn", a,
             link=anomalies.link_for(a, on=status.get("today")))
+    # a charge the bank files under one payee while something says another
+    # (engine.payee_check.asks, newest first): one line per open question,
+    # the newest few, each opening Transactions on its charge
+    from . import payee_check
+    for q in (status.get("payee_asks") or [])[:payee_check.ALERT_CAP]:
+        add("payee", "info", payee_line(q), link=payee_link(q))
     rp = status.get("reimb_pending")
     if rp:
         oldest = rp.get("oldest") or ""
@@ -312,6 +367,10 @@ def build(status: dict) -> list[dict]:
             f"{n} proposed recurring change{'s' if n > 1 else ''} awaiting "
             f"review on the Bills page.",
             link="/bills")
+    # a contractor's mark a cleaner bank string left without its payments
+    # (selfemploy.marks_to_place); no tax number in the words
+    for v in status.get("vendor_marks") or []:
+        add("vendor-mark", "warn", vendor_mark_line(v))
     mo = status.get("merge_offers")
     if mo:
         # worded from the batch, not the live queue, so working through the
@@ -597,11 +656,12 @@ def log(conn, alerts: list[dict], today: dt.date, *, partial: bool = False,
 KIND_LINK = {
     "stale-pull": "/accounts", "connection-removed": "/accounts",
     "source-failover": "/accounts",
-    "collector-token-revoked": settings_link("connections"),
+    "collector-token-revoked": settings_link("advanced", "tokens"),
     "setup": "/bills", "proposals": "/bills", "drift": "/bills",
     "merges": "/merchants", "reimb": "/reimburse", "funding": "/networth",
     "transfer": "/transactions", "anomaly": "/transactions",
     "bonus": "/transactions", "llm-backend": "/doctor",
+    "payee": "/transactions", "vendor-mark": "/business",
 }
 KIND_LABEL = {
     "stale-pull": "sync", "connection-removed": "connection",
@@ -611,6 +671,7 @@ KIND_LABEL = {
     "merges": "merchant pairs", "reimb": "reimbursement",
     "funding": "investment funding", "transfer": "large transfer",
     "anomaly": "charge", "bonus": "bonus", "llm-backend": "AI model",
+    "payee": "payee", "vendor-mark": "1099 mark",
 }
 KIND_GROUP = {
     "stale-pull": "connection", "connection-removed": "connection",
@@ -618,6 +679,7 @@ KIND_GROUP = {
     "llm-backend": "connection", "setup": "bills", "proposals": "bills",
     "drift": "bills", "merges": "merchants", "funding": "cash",
     "transfer": "cash", "bonus": "cash", "anomaly": "cash", "reimb": "cash",
+    "payee": "merchants", "vendor-mark": "merchants",
 }
 # Kinds the household has at most one of at a time — a count or a total
 # that is re-worded as it moves ("19 proposed changes", "18 …"). Every
@@ -640,7 +702,9 @@ _MONEY = re.compile(r"\$[\d,]+(?:\.\d+)?")
 # kinds whose amount IS what the line is about: a double charge of $30.00
 # and one of $45.00 at the same merchant are two charges, however alike
 # their words; only their days and their count move as one grows
-_AMOUNT_IS_SUBJECT = frozenset({"anomaly"})
+# and a question about one charge's payee is about that charge: two charges
+# of different amounts under the same two payees are two questions
+_AMOUNT_IS_SUBJECT = frozenset({"anomaly", "payee"})
 
 
 def subject(kind: str, message: str) -> str:
@@ -666,10 +730,23 @@ def link_for(kind: str, message: str,
     if kind == "anomaly":
         from . import anomalies
         return anomalies.link_for(message, on=on)
+    if kind == "payee":
+        m = _PAYEE_LINE.match(message or "")
+        if m:
+            from . import anomalies
+            link = "/transactions?q=" + quote(m.group("q"))
+            day = (anomalies._day_before(m.group("day"), on)
+                   if isinstance(on, dt.date) else None)
+            if day:
+                link += (f"&date_from={day.isoformat()}"
+                         f"&date_to={day.isoformat()}")
+            return link
     if kind == "drift":
         payee = (message or "").split(" plan updated ", 1)[0]
         if payee and payee != message:
             return "/bills/history?payee=" + quote(payee)
+    if kind == "llm-backend":
+        return _llm_link()
     return KIND_LINK.get(kind)
 
 
@@ -783,6 +860,28 @@ def retire(conn, kind: str) -> int:
             "seen_at=GREATEST(COALESCE(seen_at, clock_timestamp()), "
             "clock_timestamp()) WHERE kind=%s AND active=1",
             (kind,)).rowcount
+
+
+def retire_line(conn, kind: str, message: str) -> int:
+    """Mark the ONE active alert these words name resolved, now, because
+    the thing it pointed at was just done on another page: the row
+    `find_row` gives, by its id, and no other line of its kind. Ordered
+    exactly as `retire` is: the same lock, and `seen_at` stamped with the
+    moment it cleared, so a build that began reading before then and still
+    carries the line cannot light it back up, while a build that reads
+    afterwards and carries it again raises it as a recurrence. The
+    dismissal bit is kept. 0 when no active row carries the words (the
+    line was never logged, or a snapshot already cleared it)."""
+    with conn.transaction():
+        _lock(conn)
+        row = find_row(conn, kind, message)
+        if row is None:
+            return 0
+        return conn.execute(
+            "UPDATE alerts_log SET active=0, "
+            "seen_at=GREATEST(COALESCE(seen_at, clock_timestamp()), "
+            "clock_timestamp()) WHERE id=%s AND active=1",
+            (row["id"],)).rowcount
 
 
 # what a moving line's words share before their first day or dash: the

@@ -185,6 +185,28 @@ class AnalyzeCommitTests(unittest.TestCase):
         # primary_wages filled because the year had none
         self.assertEqual(self._annual(2024)["primary_wages"], 50000.0)
 
+    def test_a_w2_keeps_only_its_money_boxes(self):
+        """Box a of a W-2 is the employee's SSN and box b the employer's
+        EIN: a model that answers them as numbers must not land them."""
+        payload = {"year": 2024, "employer": "ACME STAFFING",
+                   "boxes": {"a": 900001234, "b": 121234567,
+                             "1": 50000.0, "2": 7000}}
+        with mock.patch("oikonome.engine.llm_categorize._chat",
+                        return_value=json.dumps(payload)), \
+             mock.patch("oikonome.engine.llm_categorize._backend",
+                        return_value={"url": "http://localhost:11434",
+                                      "model": "vl", "api_key": "",
+                                      "extra_body": ""}):
+            out = taxdocs.analyze(self.conn, "w2.png", W2_PNG, "image/png")
+            self.assertEqual(out["rows"][0]["boxes"],
+                             {"1": 50000.0, "2": 7000})
+            # nor from the client that sends the row back
+            rows = [{**out["rows"][0], "boxes": payload["boxes"]}]
+            taxdocs.commit(self.conn, out["token"], rows)
+        doc = self.conn.execute(
+            "SELECT amounts FROM income_documents WHERE year=2024").fetchone()
+        self.assertEqual(doc["amounts"], {"1": 50000.0, "2": 7000})
+
     def test_1040_via_mocked_llm(self):
         payload = {"year": 2023, "total_income": 190000, "agi": 185000,
                    "taxable_income": 158000, "tax_paid": 28000,
@@ -638,6 +660,18 @@ class CommitRefusesOutOfRangeInputTests(unittest.TestCase):
         self.assertEqual(out["documents"], 1)
 
 
+class XmlUploadIsBoundedTests(unittest.TestCase):
+    def test_an_oversized_xml_is_refused_before_it_is_parsed(self):
+        """A parsed element takes many times its size on disk, so a large
+        upload of tiny elements would hold gigabytes in the server."""
+        data = b"<a>" + b"<b/>" * 600_000 + b"</a>"
+        with mock.patch.object(taxdocs, "parse_ssa_xml") as parse:
+            with self.assertRaises(ValueError) as cm:
+                taxdocs.parse({}, "earnings.xml", data, "text/xml")
+        self.assertFalse(parse.called)
+        self.assertIn("far larger than any tax document", str(cm.exception))
+
+
 class W2ImageDecodeIsBoundedTests(unittest.TestCase):
     """The W-2 image path decodes with the receipt decoder, so it keeps the
     receipt decoder's bounds: the byte cap, the pixel ceiling (an image
@@ -671,10 +705,9 @@ class W2ImageDecodeIsBoundedTests(unittest.TestCase):
         side = int(receipts.MAX_DECODE_PX ** 0.5) + 10
         bomb = _png((side, side), mode="1")    # a few KB, ~40 MP declared
         self.assertLess(len(bomb), receipts.MAX_IMAGE)
-        with mock.patch("oikonome.engine.receipts._shrink_image") as shrink:
-            with self.assertRaises(ValueError):
-                self._parse(bomb)
-            self.assertFalse(shrink.called)
+        with self.assertRaises(ValueError) as cm:
+            self._parse(bomb)
+        self.assertIn("too large to read", str(cm.exception))
 
     def test_unreadable_bytes_are_refused_not_passed_through(self):
         with self.assertRaises(ValueError):
@@ -703,7 +736,7 @@ class W2ImageDecodeIsBoundedTests(unittest.TestCase):
         self.assertEqual(rows[0]["year"], 2024)
 
     def test_no_model_means_no_decode(self):
-        with mock.patch("oikonome.engine.receipts._shrink_image") as shrink:
+        with mock.patch("oikonome.sync.pdf_sandbox.scaled_image") as decode:
             with self.assertRaises(ValueError):
                 self._parse(W2_PNG, backend={**self.LOCAL, "url": ""})
-            self.assertFalse(shrink.called)
+            self.assertFalse(decode.called)

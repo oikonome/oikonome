@@ -65,6 +65,39 @@ export function getThemeMode(): ThemeMode {
 export function setThemeMode(mode: ThemeMode) {
   store.set("mode", mode);
 }
+/** Whether the theme on this phone is one its holder picked for this
+ *  phone alone (a member's or a view-only person's pick), so the
+ *  household's theme no longer replaces it at launch. */
+export function themeOwnChoice(): boolean {
+  return store.getBoolean("own") === true;
+}
+export function setThemeOwnChoice(own: boolean) {
+  store.set("own", own);
+}
+/** A theme picked before this phone knew whose pick it was (the account
+ *  read had not answered). Kept on the device so it outlives the screen
+ *  and the launch, and settled the next time the role is known. */
+export function themePendingPick(): ThemeMode | null {
+  const v = store.getString("pending");
+  return v === "light" || v === "dark" || v === "auto" ? v : null;
+}
+export function setThemePendingPick(mode: ThemeMode | null) {
+  if (mode === null) store.delete("pending"); else store.set("pending", mode);
+}
+/** Settles a pick that was waiting for the role: the owner's is written
+ *  to the household (`write`), anyone else's marks this phone as having
+ *  its own theme, the demonstration login's is dropped. Returns the pick
+ *  it settled, or null when there was none or the role is still unknown. */
+export function settlePendingTheme(
+    who: "wait" | "household" | "device" | "none",
+    write: (mode: ThemeMode) => void): ThemeMode | null {
+  const m = themePendingPick();
+  if (m === null || who === "wait") return null;
+  setThemePendingPick(null);
+  if (who === "device") setThemeOwnChoice(true);
+  if (who === "household") write(m);
+  return m;
+}
 /** true when the palette in use differs from what the current setting
  *  + OS scheme would resolve to — i.e. a restart is pending */
 export function themeRestartPending(): boolean {

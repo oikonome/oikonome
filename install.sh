@@ -50,6 +50,9 @@ spin() {
 # — also sourced by oikonome.sh, uninstall.sh and pg-major-migrate.sh, so
 # every script resolves the database folder the way compose does
 . "$(dirname "$0")/scripts/env-file.sh"
+# run by oikonome.sh this holds its maintenance lock, which the containers
+# started below must not inherit (maint_engine_wrappers says why)
+. "$(dirname "$0")/scripts/maint-lock.sh"
 
 cd "$(dirname "$0")/docker"
 
@@ -57,7 +60,7 @@ cd "$(dirname "$0")/docker"
 # stack (last assignment, `export`, quotes and comments handled). A literal
 # `grep ^KEY=` misses `export KEY=…`, and reading the master key as absent
 # is how an upgrade would mint a second one that compose then prefers.
-env_read() { dotenv_get .env "$1"; }
+env_read() { dotenv_get "${ENV_FILE:-.env}" "$1"; }
 
 echo
 echo "  Oikonome — self-hosted installer"
@@ -70,6 +73,7 @@ echo "  ────────────────────────
 # Sets COMPOSE + ENGINE (docker | podman).
 step 1 "Container engine"
 require_prereqs
+maint_engine_wrappers
 # the compose client answers `version` with no daemon behind it, so check
 # the engine itself: otherwise the first container probe below fails with
 # its output thrown away and the installer stops without a word
@@ -80,21 +84,13 @@ ok "Using $COMPOSE"
 
 # port_busy comes from scripts/check-prereqs.sh (shared with oikonome.sh)
 
-# rewrite KEY=VALUE in .env without sed — values may contain any characters.
-# Every spelling of KEY goes (`export KEY=`, `KEY = …`), not just `KEY=`:
-# a left-over line that compose reads after ours would win.
-# The temp copy holds every secret in .env (database passwords, master key),
-# and this installer runs at the folder's 022 umask, so it is made by mktemp
-# (owner-only from its first byte) in the same directory, and the rename
-# over .env is atomic. chmod after: belt and braces on filesystems that
-# ignore the mode mktemp asks for.
+# set KEY=VALUE in .env (env_file_set in scripts/env-file.sh: whole, or not
+# at all). A first install fills ENV_FILE, a copy beside .env that takes its
+# name only once it is complete.
+ENV_FILE=.env
 set_env() {
-  local tmp
-  tmp=$(mktemp .env.XXXXXX) || die "Can't write a temporary file in docker/ — is the disk full or the folder read-only?"
-  grep -Ev "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" .env > "$tmp" 2>/dev/null || true
-  printf '%s=%s\n' "$1" "$2" >> "$tmp"
-  mv "$tmp" .env
-  chmod 600 .env
+  env_file_set "${ENV_FILE:-.env}" "$1" "$2" \
+    || die "Can't write $1 to docker/.env — is the disk full or the folder read-only? The file is unchanged."
 }
 
 # 2. configuration -----------------------------------------------------------
@@ -268,8 +264,14 @@ else
     MASTER_KEY=$(openssl rand -base64 32 | tr '+/' '-_')
   fi
   unset OIKONOME_KEEP_MASTER_KEY
-  cp .env.example .env
-  chmod 600 .env    # secrets land in here next — owner-only from the start
+  # built beside .env and renamed when every setting is in: a half-written
+  # .env would be taken for an existing configuration by the next run, which
+  # would fill its gaps with secrets of its own
+  # (mktemp: secrets land in here next — owner-only from the start)
+  ENV_FILE=$(mktemp .env.XXXXXX) || die "Can't write a file in docker/ — is the disk full or the folder read-only?"
+  trap '[ "$ENV_FILE" = .env ] || rm -f "$ENV_FILE"' EXIT
+  { cat .env.example > "$ENV_FILE"; } 2>/dev/null && cmp -s .env.example "$ENV_FILE" \
+    || die "Can't write docker/.env — is the disk full? Nothing was installed."
   rand() { openssl rand -hex 16; }
   # `oikonome.sh reset` hands over the operator's own settings (HTTPS,
   # bind address, external database, console, SMTP, LLM, data folder,
@@ -319,7 +321,7 @@ else
   # carries this token) can create the first account
   set_env OIKONOME_SETUP_TOKEN "$(openssl rand -hex 8)"
   ok "Secrets generated (db passwords + bank-token encryption key → docker/.env)"
-  ok "Port ${PORT} → http://localhost:${PORT}"
+  ok "Port ${PORT} → http://$(probe_host "${OIKONOME_BIND_ADDRESS:-$(env_read OIKONOME_BIND_ADDRESS)}"):${PORT}"
   # daily-email delivery (SMTP) is configured in docker/.env when wanted;
   # recipients and schedule live in the web UI under Settings
 
@@ -357,7 +359,27 @@ else
         ;;
     esac
   fi
+  mv "$ENV_FILE" .env
+  ENV_FILE=.env
 fi
+
+# the bundled model's memory cap — sized to the model whenever none is set,
+# on a new install and on an upgrade alike: compose's default fits only the
+# smallest model, and a bigger one is killed while it loads its weights. A
+# cap already in .env is the operator's and is kept, all but 3600m: older
+# versions of `llm on` wrote that one for every model they had no size for.
+case ",$(env_read COMPOSE_PROFILES)," in *,llm,*)
+  LLM_NAMED=$(env_read OIKONOME_LLM_MODEL)
+  LLM_CUR=$(env_read OLLAMA_MEM_LIMIT)
+  if [ -n "$LLM_NAMED" ] && { [ -z "$LLM_CUR" ] || [ "$LLM_CUR" = 3600m ]; }; then
+    if LLM_CAP=$(llm_mem_limit "$LLM_NAMED"); then
+      [ "$LLM_CAP" = "$LLM_CUR" ] || set_env OLLAMA_MEM_LIMIT "$LLM_CAP"
+      [ "$LLM_CAP" = "$LLM_CUR" ] || ok "Local model memory cap: $LLM_CAP (OLLAMA_MEM_LIMIT in docker/.env)"
+    else
+      warn "Can't tell how much memory $LLM_NAMED needs from its name, so the model server keeps the smallest cap, 3600m. If the model is killed while it loads, set OLLAMA_MEM_LIMIT in docker/.env (its size on disk plus about 3 GB) and run this again."
+    fi
+  fi ;;
+esac
 
 # 2a. version stamp — refreshed on EVERY install/upgrade so the running
 # containers (GUI footer, doctor bundle) report what's actually deployed
@@ -379,8 +401,10 @@ ok "Version ${VER}"
 # the version it was captured with: migrate only trusts the note when the
 # marker matches, so a deploy path that bumps OIKONOME_VERSION without
 # re-running install.sh can never re-serve a stale note.
+# The subject is free text, so it is written as a literal: one that opens
+# with a quotation mark would otherwise make compose refuse the whole file.
 VER_NOTE=$(git log -1 --format=%s 2>/dev/null || true)
-set_env OIKONOME_VERSION_NOTE "$VER_NOTE"
+set_env OIKONOME_VERSION_NOTE "${VER_NOTE:+$(dotenv_literal "$VER_NOTE")}"
 set_env OIKONOME_VERSION_NOTE_FOR "$VER"
 
 # build the baked manifest the admin console's version-history panel reads:
@@ -403,6 +427,26 @@ if ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?OIKONOME_TZ[[:space:]]*=" .env 
     ok "Timezone $HOST_TZ (from the host; change OIKONOME_TZ in docker/.env)"
   fi
 fi
+
+# docker/.env can name the external-database overlay while this host's
+# compose leaves it out (db_state in scripts/env-file.sh). An instance that
+# already runs on the bundled database keeps running on it; a new one is not
+# started on a database its operator did not ask for, and one on the external
+# database is never moved off it.
+DB_STATE=$(db_state "$PWD" "$COMPOSE" "$ENGINE")
+DB_SAID=$(db_state_say "$DB_STATE" "$(data_dir_resolve "$PWD" ../data/postgres)")
+case $DB_STATE in
+  mismatch)
+    die "Stopped, nothing was started: $DB_SAID. Run this the way the instance was started, with COMPOSE_FILE set in the environment (docs/quickstart.md → External database)." ;;
+  pending)
+    warn "Note: $DB_SAID. This install starts it on the external one; what is in the bundled database is neither copied there nor deleted." ;;
+  ignored)
+    DB_AT=$(bundled_db_present "$PWD") || DB_AT=""
+    if [ -z "$DB_AT" ] && [ -z "$(db_container_on "$PWD" "$ENGINE")" ]; then
+      die "Stopped, nothing was started: docker/.env names an external database (COMPOSE_FILE), but this host's compose does not read that setting from docker/.env, so everything would be stored in the bundled database instead. Use Docker's compose, which reads it, or take the COMPOSE_FILE line out of docker/.env to use the bundled database (docs/quickstart.md → External database)."
+    fi
+    warn "Note: $DB_SAID. It keeps running there. Your data is in that folder and nowhere else (docs/quickstart.md → External database)." ;;
+esac
 
 # 3. data folder + engine quirks ---------------------------------------------
 # Everything lives inside the install folder: code, docker/.env, and the
@@ -452,13 +496,19 @@ fi
 # would be owned by a subuid and need 'podman unshare' to touch.
 OVERRIDE_MARK="# generated by install.sh — do not edit (regenerated on every run)"
 if [ "$ENGINE" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = "true" ]; then
-  {
-    echo "$OVERRIDE_MARK"
-    echo "services:"
-    echo "  postgres:"
-    echo "    userns_mode: keep-id:uid=999,gid=999"
-  } > compose.override.yaml
-  ok "Rootless Podman: data files stay owned by you (plain rm -rf works)"
+  if [ -s compose.override.yaml ] && ! head -1 compose.override.yaml | grep -qF "$OVERRIDE_MARK"; then
+    # the operator's own file stays as written
+    grep -q 'keep-id:uid=999,gid=999' compose.override.yaml \
+      || warn "Keeping your docker/compose.override.yaml. For data files you own, its postgres service needs: userns_mode: keep-id:uid=999,gid=999"
+  else
+    {
+      echo "$OVERRIDE_MARK"
+      echo "services:"
+      echo "  postgres:"
+      echo "    userns_mode: keep-id:uid=999,gid=999"
+    } > compose.override.yaml
+    ok "Rootless Podman: data files stay owned by you (plain rm -rf works)"
+  fi
 elif [ -f compose.override.yaml ] && head -1 compose.override.yaml | grep -qF "$OVERRIDE_MARK"; then
   rm -f compose.override.yaml   # engine changed; stale generated override
 fi
@@ -469,9 +519,9 @@ step 4 "Build + start"
 # opened by the newer server image — scripts/pg-major-migrate.sh dumps with
 # the old image, keeps the old folder aside, and reloads into the new one
 # (no-op when the majors already match or the database is external).
-# After the rootless-podman override above, so the one-off container and
-# the stack map the data folder to the same uid.
-"$(cd .. && pwd)/scripts/pg-major-migrate.sh" "$(cd .. && pwd)" || die "Postgres major-version migration failed — see above; your data folder was not changed or was kept aside"
+# After the override above: the script reads the old folder as the user
+# compose gives the postgres service, whatever that file says.
+"$(cd .. && pwd)/scripts/pg-major-migrate.sh" "$(cd .. && pwd)" 9>&- || die "Postgres major-version migration failed — see above; your data folder was not changed or was kept aside"
 
 echo "  Building the app image and starting 4 services (app, worker,"
 echo "  postgres, redis). First build downloads base images — a few minutes;"
@@ -540,9 +590,13 @@ for i in $(seq 1 $TRIES); do
     fi
     SETUP_TOKEN=$(env_read OIKONOME_SETUP_TOKEN)
     # first LAN address of this machine — the localhost link is useless
-    # when the browser is on another machine
-    HOST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-    [ -n "$HOST_IP" ] || HOST_IP=$(ipconfig getifaddr en0 2>/dev/null || true)
+    # when the browser is on another machine. Only when the port answers on
+    # every interface: published on one address, that one is the only link.
+    HOST_IP=""
+    if [ "$PROBE_HOST" = localhost ]; then
+      HOST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+      [ -n "$HOST_IP" ] || HOST_IP=$(ipconfig getifaddr en0 2>/dev/null || true)
+    fi
     # open-right box: no right border and no padding, so lines of any
     # length (long URLs, wide tokens) can never overflow the frame
     B() { printf "  │  %s\n" "$1"; }
@@ -569,13 +623,13 @@ for i in $(seq 1 $TRIES); do
         # unclaimed instance: the ONLY way in is this one-time setup link
         B "Create your account with this one-time link:"
         B ""
-        B "  http://localhost:${PORT}/setup?token=${SETUP_TOKEN}"
+        B "  http://${PROBE_HOST}:${PORT}/setup?token=${SETUP_TOKEN}"
         [ -n "$HOST_IP" ] \
           && B "  http://${HOST_IP}:${PORT}/setup?token=${SETUP_TOKEN}" \
           && B "  (use this one from another machine)"
       fi
     else
-      B "Open:   http://localhost:${PORT}"
+      B "Open:   http://${PROBE_HOST}:${PORT}"
       [ -n "$HOST_IP" ] && B "        http://${HOST_IP}:${PORT}  (from another machine)"
     fi
     B ""

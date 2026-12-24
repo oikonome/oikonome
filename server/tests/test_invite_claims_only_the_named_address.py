@@ -72,6 +72,37 @@ class _Household(unittest.TestCase):
 
 
 class NamedInviteBindsToItsAddress(_Household):
+    def _pending(self):
+        return self.cc.execute("SELECT count(*) AS n FROM invites WHERE "
+                               "tenant_id = %s", (self.tid,)).fetchone()["n"]
+
+    def test_a_long_address_is_kept_whole(self):
+        """Cut short it is another address, in another domain perhaps: the
+        link would be mailed to a stranger, and only they could join."""
+        address = "a" * 50 + "@accounts.long-subdomain.example.com.au"
+        self.assertGreater(len(address), 80)
+        r = self.owner.post("/api/invites", json={
+            "label": address, "role": "member", "password": PW})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["label"], address)
+
+    def test_an_address_no_mail_can_reach_is_refused_not_cut(self):
+        too_long = "a" * 50 + "@" + "b" * 60 + "." + "c" * 200 + ".example.dev"
+        hidden = "kid@example.dev" + "x" * 70 + " and the rest"
+        before = self._pending()
+        for label in (too_long, "a" * 65 + "@example.dev", hidden):
+            r = self.owner.post("/api/invites", json={
+                "label": label, "role": "member", "password": PW})
+            self.assertEqual(r.status_code, 400, r.text)
+            self.assertEqual(r.json()["detail"], invites.ADDRESS_NOT_MAILABLE)
+        self.assertEqual(self._pending(), before)
+
+    def test_a_long_name_is_still_only_a_name(self):
+        r = self.owner.post("/api/invites", json={
+            "label": "the sitter " * 12, "role": "viewer", "password": PW})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertLessEqual(len(r.json()["label"]), 80)
+
     def test_a_named_invite_refuses_every_other_address(self):
         alice = f"alice-{uuid.uuid4().hex[:8]}@example.dev"
         mallory = f"mallory-{uuid.uuid4().hex[:8]}@example.dev"

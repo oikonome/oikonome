@@ -71,6 +71,7 @@ DATA_MAP = {
     "mileage_log": "business mileage entries",
     "vendor_1099": "1099 vendor records",
     "transaction_notes": "your notes on transactions",
+    "payee_answers": "your answers about which payee a charge belongs to",
     "person_rules": "your rules saying whose a merchant's, a category's "
                     "or an Amazon account's charges are (each person's "
                     "share in percent; a blank person is Shared)",

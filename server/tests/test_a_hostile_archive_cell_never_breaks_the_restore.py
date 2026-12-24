@@ -62,6 +62,10 @@ CELLS = (
     ("huge-text", lambda v: "x" * 200_000),
     ("impossible-date", lambda v: "2026-02-30"),
     ("far-date", lambda v: "99999-12-31T25:61:00"),
+    # moments the database stores and its driver cannot read back: past
+    # year 9999, or before year 1, once turned to UTC
+    ("moment-past-the-calendar", lambda v: "9999-12-31T23:59:59-12:00"),
+    ("moment-before-the-calendar", lambda v: "0001-01-01T00:00:00+14:00"),
     ("nul", lambda v: (v or "a") + "\x00b"),
     ("lone-surrogate", lambda v: "a\ud800b"),
     ("bidi-emoji", lambda v: "‮́\U0001f4a5 שלום"),

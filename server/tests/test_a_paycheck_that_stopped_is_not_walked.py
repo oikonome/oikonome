@@ -318,10 +318,12 @@ class NeverDropsALivePaycheck(_Base):
 
     def _spend(self, rng, until=1, since=400):
         k = since
-        while k >= until:
-            add_txn(self.conn, D(k), round(rng.uniform(5, 90), 2),
-                    "CORNER GROCER", account="chk", primary="FOOD_AND_DRINK")
-            k -= rng.choice((1, 2))
+        with self.conn.transaction():       # one disk write, not hundreds
+            while k >= until:
+                add_txn(self.conn, D(k), round(rng.uniform(5, 90), 2),
+                        "CORNER GROCER", account="chk",
+                        primary="FOOD_AND_DRINK")
+                k -= rng.choice((1, 2))
 
     def test_a_live_paycheck_is_never_dropped(self):
         dropped = []

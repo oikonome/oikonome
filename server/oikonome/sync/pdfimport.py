@@ -31,10 +31,11 @@ card's balance is what is owed and is not read). Then the column: when
 the PDF draws its cells as separate runs under a header naming a
 withdrawals/debits and a deposits/credits column (or one of them beside
 a balance column), an unsigned amount takes the sign of the column it
-sits under. Then the section heading the line sits under (Withdrawals,
+sits under, unless a balance shows any of the columns to be misread. Then the section heading the line sits under (Withdrawals,
 Checks paid, Deposits and additions, …). Only where all of these are
 silent do the keyword heuristics apply, and the warnings count those
-lines:
+lines (not on a card's statement that marks its credits: there a bare
+figure is a charge):
 
 Sign heuristics (kind="bank" | "statement" | "card" | "investment"):
   * bank / statement: explicit CR marker → money in; DR → money out; else
@@ -46,6 +47,8 @@ Sign heuristics (kind="bank" | "statement" | "card" | "investment"):
     ``statement`` is the PDF label; same heuristic as bank.
   * card: printed minus/parens/CR → money in (payments & credits);
     payment/credit/refund keywords → money in; else a charge (money out).
+    An amount under a "Payments" column is money the card received
+    (_CARD_COL_RE), where a bank account's is money out.
     Payment rows carry a "credit card payment" flow hint → flowmap maps
     them to LOAN_PAYMENTS_CREDIT_CARD_PAYMENT (spend-excluded).
   * investment: brokerage / IRA / 401(k) activity PDFs — bank-like base
@@ -71,11 +74,12 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import re
+from collections import Counter, defaultdict, deque
 
 from ..engine.compat import as_date
 from . import flowmap, reimport
-from .base import (FileRowCount, FileImportIds, Transaction, mask_account_name,
-                   mask_long_digits,
+from .base import (FileRowCount, FileImportIds, Transaction, held_forms,
+                   line_shape, mask_account_name, mask_long_digits,
                    drop_before_history, upsert_transactions)
 from .dedup import WINDOW_DAYS as DEDUP_WINDOW_DAYS  # noqa: F401 (re-export)
 from .dedup import Deduper
@@ -92,8 +96,7 @@ from .pdf_sandbox import (DECODER_LIMITS, LAYOUT_NEWLINE_LIMIT,  # noqa: F401
                           LAYOUT_TEXT_BYTES, LAYOUT_TEXT_OPS,
                           MAX_FONTS_PER_PAGE, MAX_PAGES, MAX_TEXT_BYTES,
                           PAGE_CONTENT_LIMIT, STREAM_LIMIT, PdfReader,
-                          _charge_font_names, _page_content_bytes,
-                          first_page_within_budget)
+                          _charge_font_names, _page_content_bytes)
 from .pdf_sandbox import run as _run_extraction
 
 # A statement line is a date, a description and a few amounts — well under
@@ -117,7 +120,7 @@ def extract_text(data: bytes) -> str:
 UNKNOWN_SIGN = "unknown"
 
 
-def extract_statement(data: bytes) -> tuple[str, list[str | None] | None]:
+def extract_statement(data: bytes) -> tuple[str, list[Hint] | None]:
     """The text a statement parse reads, plus — when the statement prints
     its figures under a column header — a sign hint per line: 'in' or
     'out' for a line whose amount sits under a deposits/credits or
@@ -130,6 +133,9 @@ def extract_statement(data: bytes) -> tuple[str, list[str | None] | None]:
     (fixed-width, every run at the character column its position on the
     page maps to) and carried onto the plain line holding the same
     characters — compared with all whitespace removed, on the same page.
+    A line whose column says one thing on a bank account's statement and
+    another on a card's, or said something else to an earlier reading,
+    carries all of them (see Hint).
     A layout line with no plain twin (a sidebar drawn on the same row, a
     line the two modes split differently) gives no hint, so the keywords
     decide that line, as they do for a PDF with no layout at all."""
@@ -138,23 +144,29 @@ def extract_statement(data: bytes) -> tuple[str, list[str | None] | None]:
         return text, None
     # each page's hinted layout lines, keyed by their characters; a page
     # the time budget skipped (False) marks every line on it UNKNOWN_SIGN
-    twins: list[dict[str, list[str]] | None] = []
+    twins: list[dict[str, deque[Hint]] | None] = []
     for laid in laid_parts:
         if laid is False:
             twins.append(None)
             continue
-        page: dict[str, list[str]] = {}
+        page: dict[str, deque[Hint]] = {}
         laid_lines = (laid or "").splitlines()
-        for ln, h in zip(laid_lines, _column_hints(laid_lines)):
-            if h is not None:
-                page.setdefault(_squeeze(ln), []).append(h)
+        for ln, *read in zip(
+                laid_lines,
+                _column_hints(laid_lines, _bank_columns),
+                _column_hints(laid_lines, _card_columns),
+                _column_hints(laid_lines, _bank_columns, endless=True),
+                _column_hints(laid_lines, _card_columns_was, endless=True)):
+            if any(h is not None for h in read):
+                page.setdefault(_squeeze(ln), deque()).append(
+                    read[0] if len(set(read)) == 1 else tuple(read))
         twins.append(page)
     # walk the joined text's own lines, knowing which page each starts on
     starts, off = [], 0
     for chunk in plain_parts:
         starts.append(off)
         off += len(chunk) + 1
-    hints: list[str | None] = []
+    hints: list[Hint] = []
     page_no = pos = 0
     for ln in text.splitlines(keepends=True):
         while page_no + 1 < len(starts) and pos >= starts[page_no + 1]:
@@ -166,7 +178,7 @@ def extract_statement(data: bytes) -> tuple[str, list[str | None] | None]:
             continue
         queue = (page_twins.get(_squeeze(ln))
                  if len(ln) <= MAX_LINE_CHARS else None)
-        hints.append(queue.pop(0) if queue else None)
+        hints.append(queue.popleft() if queue else None)
     return text, hints
 
 
@@ -181,53 +193,274 @@ _COL_RE = re.compile(
     r"|(?P<in>\b(?:deposits?|credits?|additions|money in|paid in"
     r"|amount credited)\b)"
     r"|(?P<bal>\bbalance\b)", re.I)
+# The same on a card's statement, where a payment is money the card
+# received: its "Payments" column is the household paying the card off, not
+# spending on it.
+# Two headings drawn against each other come out as one word
+# ("ForeignPurchases"): a capital after a small letter starts the next one.
+_EDGE = r"(?:\b|(?-i:(?<=[a-z])(?=[A-Z])))"
+_CARD_COLS = (rf"(?P<out>{_EDGE}(?:withdrawals?|debits?|charges%s|subtractions"
+              rf"|purchases%s|money out|paid out|amount debited){_EDGE})"
+              rf"|(?P<in>{_EDGE}(?:payments%s|deposits?|credits?|additions"
+              rf"|money in|paid in|amount credited){_EDGE})"
+              rf"|(?P<bal>{_EDGE}balance{_EDGE})")
+_CARD_COL_RE = re.compile(_CARD_COLS % ("?", "?", "?"), re.I)
+# as it was read when only the plural headed a column (see _card_columns_was)
+_CARD_COL_WAS_RE = re.compile(_CARD_COLS % ("", "", ""), re.I)
+
+# A line's column hint: 'in', 'out', UNKNOWN_SIGN or None, or where the
+# readings differ all four: (as a bank account's statement, as a card's), then
+# the same two as they were read when a summary box's columns stayed in force.
+Hint = str | None | tuple[str | None, ...]
 
 
-def _column_hints(lines: list[str]) -> list[str | None]:
+def _hint_for(hint: Hint, kind: str, earlier: bool = False) -> str | None:
+    return (hint[(kind == "card") + 2 * earlier] if isinstance(hint, tuple)
+            else hint)
+
+
+# One column of a header line: where it starts and ends, and what it holds
+# ('out', 'in', 'bal', or None for a heading that says none of them).
+_Column = tuple[float, float, str | None]
+
+
+def _bank_columns(ln: str) -> tuple[list[_Column], int]:
+    """A bank statement's money columns: the centre of the first word of
+    each kind, and how far from one an amount may sit."""
+    words: dict[str, float] = {}
+    for m in _COL_RE.finditer(ln):
+        if m.lastgroup and m.lastgroup not in words:
+            words[m.lastgroup] = (m.start() + m.end()) / 2
+    return [(x, x, kind) for kind, x in words.items()], 12
+
+
+# a header line's headings stand two or more blanks apart, or touch
+_HEADING_RE = re.compile(r"\S(?:(?!(?<=[a-z])[A-Z])\S|\s(?=\S))*")
+# two words joined into one heading: "Payments and Purchases", "Debits/Credits"
+_JOINED_RE = re.compile(r"(?:\band|&|/|\+)\s*(?:other\s+)?$", re.I)
+# half an amount's width, either side of where two headings touch
+_JOINT = 4
+# a longer run of words is a sentence, or headings drawn a blank apart
+_HEADING_CHARS = 40
+# More headings than any statement prints on one line. Every amount below a
+# header is held against each of its columns, so their number is bounded.
+_MAX_HEADINGS = 16
+
+
+def _card_columns(ln: str,
+                  words: re.Pattern = _CARD_COL_RE
+                  ) -> tuple[list[_Column], int]:
+    """A card statement's columns, each as wide as its whole heading. Card
+    headings are phrases ("Payments and Credits", "Purchases and Cash
+    Advances") with the amounts under their far end, so one word's place
+    would hand an amount to the column beside it. A heading that names no
+    direction, or both, is a column too: an amount under it has no hint and
+    the wording decides."""
+    cols: list[_Column] = []
+    was = words is _CARD_COL_WAS_RE
+    before = touches = 0
+    for h in _HEADING_RE.finditer(ln):
+        if h.start() and not ln[h.start() - 1].isspace():
+            # Headings that touch were pushed out of place by each other, the
+            # second to the right of its own amounts: one from the first's
+            # middle to the joint may be either's, and the wording decides.
+            joint = h.start()
+            if was:
+                cols.append((joint - _JOINT, joint + _JOINT, None))
+            else:
+                middle = (before + joint) / 2
+                # they stand left to right, so only the last ones can start
+                # past it
+                while cols and cols[-1][0] > middle:
+                    cols.pop()
+                touches += 1
+                # A line past the bound heads no columns, and only which
+                # kinds it names is read: where they end is not worked out.
+                if touches <= _MAX_HEADINGS:
+                    cols = [(a, min(b, middle), k) for a, b, k in cols]
+                cols.append((middle, joint + _JOINT, None))
+        before = h.start()
+        groups: list[list] = []         # [start, end, kind]
+        joined = False
+        for m in words.finditer(ln, h.start(), h.end()):
+            if groups and groups[-1][2] == m.lastgroup:
+                groups[-1][1] = m.end()
+                continue
+            if groups:
+                joined = joined or bool(
+                    _JOINED_RE.search(ln[groups[-1][1]:m.start()]))
+            groups.append([m.start(), m.end(), m.lastgroup])
+        if h.end() - h.start() <= _HEADING_CHARS:
+            if not groups or joined:
+                groups = [[h.start(), h.end(), None]]
+            # the words around the ones that name a direction belong to them
+            groups[0][0] = h.start()
+            for g, after in zip(groups, groups[1:]):
+                g[1] = after[0] - 1
+            groups[-1][1] = h.end()
+        cols += [(g[0], g[1], g[2]) for g in groups]
+    return cols, 8
+
+
+def _card_columns_was(ln: str) -> tuple[list[_Column], int]:
+    return _card_columns(ln, _CARD_COL_WAS_RE)
+
+
+# the headings that make a line a transaction table's, whatever money columns
+# stand beside them
+_TABLE_WORDS = {"date", "description", "posted", "merchant", "payee",
+                "transaction", "transactions", "details", "activity"}
+# "Payment Due Date", "Closing Date": a summary box's own dates
+_BOX_DATE_WORDS = {"due", "closing", "statement", "billing"}
+# What only a summary box heads: the balance at either end of the cycle, what
+# must be paid by when, and the card's limit. A table's running balance is a
+# bare "Balance".
+_BOX_RE = re.compile(
+    r"\b(?:(?P<opening>(?:previous|prior|last|beginning|opening|starting)"
+    r"\s(?:\S+\s)?balance)"
+    r"|(?P<closing>(?:new|ending|closing|current)\s(?:\S+\s)?balance)"
+    r"|(?P<minimum>minimum\s(?:\S+\s)?(?:payment|due)|amount\sdue)"
+    r"|(?P<due>(?:payment\s)?due\sdate|past\sdue)"
+    r"|(?P<limit>credit\s(?:limit|line)|(?:total|cash)\slimit)"
+    r"|(?P<available>available\s(?:credit|cash|balance)"
+    r"|credit\savailable))\b", re.I)
+# a card's limit and what is left of it are no money coming in
+_CREDIT_LINE_RE = re.compile(
+    r"\bcredit\s+(?:limit|line|available)\b"
+    r"|\bavailable\s+(?:\S+\s+)?credit\b", re.I)
+
+
+def _headings(ln: str) -> list[set[str]]:
+    """The words of each heading on a line, headings standing two or more
+    blanks apart."""
+    return [set(re.findall(r"[a-z]+", h.group().lower()))
+            for h in _HEADING_RE.finditer(ln)]
+
+
+def _heads_a_table(heads: list[set[str]]) -> bool:
+    return any(h & _TABLE_WORDS and not h & _BOX_DATE_WORDS
+               and "amount" not in h for h in heads)
+
+
+def _starts_a_table(ln: str) -> bool:
+    """A line of a transaction table's header: a heading only a table has,
+    before any money column. The second line of a wrapped summary box may
+    say "Date" too, after its balance ("Balance  Due  Date  Limit")."""
+    m = _COL_RE.search(ln)
+    return (_heads_a_table(_headings(ln[:m.start()] if m else ln))
+            and not _AMOUNT_RE.search(ln))
+
+
+def _heads_a_box(ln: str) -> bool:
+    """A summary box's headings ("Previous Balance  Payments  Purchases  New
+    Balance", "New Balance  Minimum Payment  Credit Limit"): two different
+    things only a box heads, and before the first of them no heading a
+    transaction table starts with. Its columns hold the cycle's totals."""
+    marks = list(_BOX_RE.finditer(ln))
+    return (len({m.lastgroup for m in marks}) > 1
+            and not _heads_a_table(_headings(ln[:marks[0].start()])))
+
+
+def _transaction_next(lines: list[str]) -> list[bool]:
+    """For each line, whether the first figures printed below it stand on a
+    transaction's line, one that starts with a date and has words. Under a
+    summary box's headings they are its totals, bare or beside a label."""
+    out = [False] * len(lines)
+    below = False
+    for i in range(len(lines) - 1, -1, -1):
+        out[i] = below
+        ln = lines[i]
+        if len(ln) <= MAX_LINE_CHARS and (m := _AMOUNT_RE.search(ln)):
+            dm = _DATE_RE.match(ln.strip())
+            below = bool(dm and re.search(
+                r"[^\W\d_]", _DATE_RE.sub(" ", ln[:m.start()])))
+    return out
+
+
+def _is_table_header(ln: str) -> bool:
+    """A transaction table's header line, whatever its money columns: it
+    starts with the date's heading ("Date  Description  Payment/Credit"),
+    and prints no figure."""
+    heads = _headings(ln)
+    return (len(heads) > 1 and any("date" in h or "posted" in h
+                                   for h in heads[:2])
+            and _heads_a_table(heads) and not _AMOUNT_RE.search(ln))
+
+
+def _column_hints(lines: list[str], columns=_bank_columns,
+                  endless: bool = False) -> list[str | None]:
     """A sign hint per line of ONE page's layout rendering, from the column
     its amount sits under.
 
     A header line names at least one money-out and one money-in column
     (or one of them beside a balance column) and carries no money token;
-    the centre character of each word becomes a column, and the columns
-    carry on until the next header. A later line's chosen amount — the
-    first of its trailing money tokens, as the parser picks it — is read
-    by the nearest column centre, when that is within a dozen characters
-    and is not the balance column. A statement that prints one Amount
-    column names no direction and gets no hint. The layout rendering
-    scales each page on its own, so a page that prints no header of its
-    own gets no hints, and the keywords decide. A line longer than any
-    statement line is not read at all (the parser skips it too)."""
+    `columns` reads where they stand, and they carry on until the next
+    header; one with more than _MAX_HEADINGS is no statement's, and the
+    lines under it get no hint. The words alone do not make a header: a
+    summary box prints the same ones over the cycle's totals. A line with a
+    box's own headings (_heads_a_box) starts no columns, and any other must
+    show it is a table's: a table's headings on it or on the line beside it,
+    or a transaction as the first figures below it. Any table header
+    (_is_table_header) ends the columns above it, once a figure has been
+    printed under them: before that it is the second line of their own
+    wrapped header. `endless` is the reading before these rules, by which
+    earlier imports signed their rows. A later line's chosen amount — the
+    first of its trailing money tokens, as the parser picks it — is read by
+    the nearest column, when that is within reach and is not the balance
+    column. A statement that prints one Amount column names no direction
+    and gets no hint. The layout rendering scales each page on its own, so
+    a page that prints no header of its own gets no hints, and the keywords
+    decide. A line longer than any statement line is not read at all (the
+    parser skips it too)."""
     hints: list[str | None] = []
-    cols: dict[str, float] | None = None
-    for ln in lines:
+    cols: list[_Column] = []
+    reach = 0
+    used = False                # a figure was printed under the columns
+    over_rows = [] if endless else _transaction_next(lines)
+    beside = [] if endless else [
+        len(ln) <= MAX_LINE_CHARS and _starts_a_table(ln)
+        for ln in lines] + [False]
+
+    def is_box(i: int) -> bool:
+        if _heads_a_box(lines[i]):
+            return True
+        return not (beside[i] or beside[i - 1] or beside[i + 1]
+                    or over_rows[i])
+
+    for i, ln in enumerate(lines):
         if len(ln) > MAX_LINE_CHARS:
             hints.append(None)
             continue
-        words: dict[str, float] = {}
-        for m in _COL_RE.finditer(ln):
-            kind = m.lastgroup
-            if kind and kind not in words:
-                words[kind] = (m.start() + m.end()) / 2
-        if words and not _AMOUNT_RE.search(ln) and (
-                ("out" in words and "in" in words)
-                or ("bal" in words and ("out" in words or "in" in words))):
-            cols = words
+        # (the same length, so every heading stays where it stands)
+        found, within = columns(ln if endless else _CREDIT_LINE_RE.sub(
+            lambda m: "x" * len(m.group()), ln))
+        kinds = {kind for _, _, kind in found}
+        if len(kinds & {"out", "in", "bal"}) > 1 \
+                and not _AMOUNT_RE.search(ln):
+            cols = (found if len(found) <= _MAX_HEADINGS
+                    and (endless or not is_box(i)) else [])
+            reach = within
+            used = False
             hints.append(None)
             continue
+        if cols and used and not endless and _is_table_header(ln):
+            cols = []
         if not cols:
             hints.append(None)
             continue
         tail = _trailing_amounts(ln)
         if not tail:
+            used = used or bool(_AMOUNT_RE.search(ln))
             hints.append(None)
             continue
+        used = True
         amt = _chosen_amount(tail)
         centre = (amt.start() + amt.end()) / 2
-        dist, kind = min((abs(centre - x), k) for k, x in cols.items())
-        hints.append(None if dist > 12 or kind == "bal" else kind)
+        dist, kind = min((max(a - centre, centre - b, 0), k or "")
+                         for a, b, k in cols)
+        hints.append(kind if dist <= reach and kind in ("in", "out")
+                     else None)
     return hints
-
 
 
 # ---- heuristic statement parser --------------------------------------------
@@ -247,11 +480,13 @@ def _mask_line(line: str) -> str:
 _MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
            "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
 
-# leading transaction date: MM/DD[/YY[YY]] or "Jan 05[, 2026]"
+# leading transaction date: MM/DD[/YY[YY]] or "Jan 05[, 2026]". A month's
+# name ends at the longest tail one has ("sep" + "tember"): left open, a
+# line of nothing but month names is rescanned to its end from each of them.
 _DATE_RE = re.compile(
     r"""(?:
           (?P<m>\d{1,2})/(?P<d>\d{1,2})(?:/(?P<y>\d{4}|\d{2}))?
-        | (?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?
+        | (?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.?
           \s+(?P<d2>\d{1,2})(?:,?\s+(?P<y2>\d{4}))?
         )\b""", re.I | re.X)
 
@@ -259,7 +494,7 @@ _DATE_RE = re.compile(
 _FULL_DATE_RE = re.compile(
     r"""(?:
           (?P<m>\d{1,2})/(?P<d>\d{1,2})/(?P<y>\d{4}|\d{2})
-        | (?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?
+        | (?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.?
           \s+(?P<d2>\d{1,2}),?\s+(?P<y2>\d{4})
         )\b""", re.I | re.X)
 
@@ -268,11 +503,13 @@ _FULL_DATE_RE = re.compile(
 # comma before it). Without that, a long digit run with no decimal point
 # is tried from every position inside it, and each try scans to the end
 # of the run before failing — quadratic in the run's length.
+# A minus a blank after the number is its own only when no digits follow it:
+# in "500.00 -120.00" it is the sign of the overdrawn balance.
 _AMOUNT_RE = re.compile(
     r"""(?P<neg>-)?\$?(?P<open>\()?\s?\$?(?P<neg2>-)?
         (?<![\d,])
         (?P<num>\d{1,3}(?:,\d{3})+\.\d{2}|\d{1,15}\.\d{2})
-        \s?(?P<close>\))?(?P<neg3>-)?
+        \s?(?P<close>\))?(?P<neg3>-(?!(?<=\s-)\$?\(?\$?\d))?
         (?:\s*(?P<mark>cr|dr)\b)?""", re.I | re.X)
 
 # summary / non-transaction lines — skipped, never counted as failures
@@ -515,6 +752,38 @@ def _amount_parts(m: re.Match) -> tuple[float, str | None]:
     return mag, None
 
 
+def _took_next_minus(s: str, m: re.Match) -> bool:
+    """Whether an earlier reading gave `m` the minus that opens the next
+    amount, one blank after it."""
+    return (not m["mark"] and not m["neg3"]
+            and re.match(r"-\$?\(?\$?\d" if s[m.end() - 1].isspace()
+                         else r"\s-\$?\(?\$?\d", s[m.end():]) is not None)
+
+
+def _line_amounts(s: str, tail: list[re.Match], chosen: re.Match,
+                  borrow: bool) -> tuple[float, str | None, int | None]:
+    """(magnitude, printed sign, running balance in cents or None) of a
+    line's trailing amounts. `borrow` reads them as they were read when an
+    amount took the minus of the figure one blank after it."""
+    def parts(m):
+        mag, sign = _amount_parts(m)
+        if borrow and sign != "neg" and _took_next_minus(s, m):
+            return mag, "neg"
+        i = tail.index(m)
+        if (borrow and i and m["neg"] and not m["mark"]
+                and _took_next_minus(s, tail[i - 1])
+                and not (m["neg2"] or m["neg3"] or m["open"] and m["close"]
+                         or _took_next_minus(s, m))):
+            return mag, None
+        return mag, sign
+    mag, explicit = parts(chosen)
+    if len(tail) < 2 or tail[-1] is chosen:
+        return mag, explicit, None
+    bmag, bsign = parts(tail[-1])
+    return mag, explicit, round(
+        (-bmag if bsign in ("neg", "dr") else bmag) * 100)
+
+
 def _resolve_sign(kind: str, desc: str, mag: float,
                   explicit: str | None,
                   column: str | None = None) -> tuple[float, str | None]:
@@ -657,7 +926,8 @@ def _legacy_amount(kind: str, desc: str, mag: float, explicit: str | None,
     return mag
 
 
-# the readings _legacy_amount knows, newest first (see import_pdf)
+# the readings _legacy_amount knows, newest first (see import_pdf); the one
+# before the current is worked out beside it, in parse_statement
 _PRIOR_ERAS = ("column", "keywords", "minus_in", "pre_minus")
 
 
@@ -680,10 +950,14 @@ def _chosen_amount(tail: list[re.Match]) -> re.Match:
 
 def _scan_line(s: str, dm: re.Match, start: dt.date | None,
                end: dt.date | None,
-               prior: tuple[dt.date | None, dt.date | None] | None
-               ) -> dict | None:
+               prior: tuple[dt.date | None, dt.date | None] | None,
+               kind: str) -> dict | None:
     """One dated statement line, read up to its sign: date, description,
-    magnitude, printed sign and — when it prints one — running balance."""
+    magnitude, printed sign and — when it prints one — running balance.
+    "was" holds the last two as an earlier reading took them, an amount
+    having the minus of the figure after it. A card's line keeps that
+    reading: its second figure is what a foreign charge was billed at, whose
+    minus marks the credit, more often than a running balance."""
     parts = _date_from_match(dm)
     if parts is None:
         return None
@@ -711,13 +985,11 @@ def _scan_line(s: str, dm: re.Match, start: dt.date | None,
     desc = s[offset:amt_match.start()].strip(" \t.*:")
     if not re.search(r"[a-zA-Z]", desc):
         return None
-    mag, explicit = _amount_parts(amt_match)
-    balance = None
-    if len(tail) >= 2 and tail[-1] is not amt_match:
-        bmag, bsign = _amount_parts(tail[-1])
-        balance = round((-bmag if bsign in ("neg", "dr") else bmag) * 100)
+    mag, *was = _line_amounts(s, tail, amt_match, borrow=True)
+    _, explicit, balance = _line_amounts(s, tail, amt_match,
+                                         borrow=kind == "card")
     out = {"date": date, "name": desc, "mag": mag, "explicit": explicit,
-           "balance": balance, "line": s, "had_year": year is not None}
+           "balance": balance, "was": was, "line": s, "had_year": year is not None}
     if prior_date is not None and prior_date != date:
         out["prior_date"] = prior_date
     return out
@@ -797,6 +1069,33 @@ def _balance_hints(events: list[tuple], kind: str) -> dict[int, str]:
     return {}
 
 
+def _never_adds_up(events: list[tuple]) -> bool:
+    """Whether the figures read as running balances are shown not to be:
+    at least one pair of them could be checked against the amounts between,
+    and none agreed, in either order of the lines."""
+    checked = False
+    for order in (events, events[::-1]):
+        prev, sums = None, {0}
+        for ev in order:
+            if ev[0] == "seed":
+                prev, sums = ev[1], {0}
+                continue
+            _, _, mag, delta, bal = ev
+            if sums is not None:
+                sums = {s + d for s in sums
+                        for d in ((mag, -mag) if delta is None else (delta,))}
+                if len(sums) > 2 ** _MAX_UNKNOWN:
+                    sums = None             # too many to say
+            if bal is None:
+                continue
+            if prev is not None and sums is not None:
+                if bal - prev in sums:
+                    return False
+                checked = True
+            prev, sums = bal, {0}
+    return checked
+
+
 # an optional "(continued)" / "- continued" and ":" after a heading. Each
 # blank run is followed by a mark that cannot be blank, so no two of them
 # meet and a long run of blanks is read once, not split every way
@@ -855,13 +1154,16 @@ def _finish_row(p: dict, kind: str, hint: str | None,
     balance, column, section), `column` the layout's own hint, which an
     earlier reading signed by."""
     mag, explicit, desc = p["mag"], p["explicit"], p["name"]
+    printed = p["was"][0]                   # the sign every earlier one saw
     amount, flow = _resolve_sign(kind, desc, mag, explicit, hint)
     row = {"date": p["date"], "name": desc, "amount": round(amount, 2),
            "flow": flow, "line": p["line"], "had_year": p["had_year"],
            # the amounts earlier readings gave this line, newest first —
            # what an earlier import stored it as (see import_pdf)
-           "prior_amounts": [
-               round(_legacy_amount(kind, desc, mag, explicit, column, era),
+           # (the first, the reading before this one, is parse_statement's
+           # to correct where a column was read differently)
+           "prior_amounts": [round(amount, 2)] + [
+               round(_legacy_amount(kind, desc, mag, printed, column, era),
                      2) for era in _PRIOR_ERAS],
            "sign_unknown": explicit is None and hint == UNKNOWN_SIGN}
     if "prior_date" in p:
@@ -906,15 +1208,36 @@ def _latest_full_date(lines: list[str]) -> dt.date | None:
     return max(full) if full else None
 
 
+# A card line whose words may mean money back, whichever way it was read.
+_MAYBE_CREDIT_RE = re.compile(
+    r"payment|\bpmt\b|thank\s*you|credit|refund|return|revers|rebate|reward"
+    r"|cash ?back|adjust|\bauto-?pay|deposit|transfer|dispute", re.I)
+_CHARGES_TOTAL_RE = re.compile(r"\b(purchases?|charges|transactions)\b", re.I)
+
+
+def _charges_alone(lines: list[str], rows: list[dict]) -> bool:
+    """Whether a card's lines are charges and nothing else: no line's words
+    could mean a credit, and the statement prints their sum as its purchases
+    or charges."""
+    if any(r["amount"] < 0 or _MAYBE_CREDIT_RE.search(r["name"])
+           for r in rows):
+        return False
+    total = sum(round(r["amount"] * 100) for r in rows)
+    return any(round(_amount_parts(m)[0] * 100) == total
+               for ln in lines
+               if _CHARGES_TOTAL_RE.search(ln) and not _DATE_RE.match(ln.strip())
+               for m in _AMOUNT_RE.finditer(ln))
+
+
 def parse_statement(text: str, *, kind: str = "bank",
-                    hints: list[str | None] | None = None) -> dict:
+                    hints: list[Hint] | None = None) -> dict:
     """Heuristic parse of extracted statement text (no bank templates).
 
     kind: 'bank'/'statement' (checking/savings), 'card' (credit), or
     'investment' (brokerage/IRA activity) — drives the sign heuristic;
     see module docstring. `hints`, one per line of `text` as
     extract_statement built them, names the column an unsigned amount
-    was drawn under.
+    was drawn under, read as this kind of statement prints it.
 
     An unsigned amount's sign comes from the statement's own signals
     first: the running balance (exact, and only when one assignment adds
@@ -956,8 +1279,9 @@ def parse_statement(text: str, *, kind: str = "bank",
     if prior[1] is None:
         prior = (prior[0], _latest_full_date(lines))
     prior = None if prior == (start, end) else prior
-    scanned: list[tuple[dict, str | None, str | None]] = []
+    scanned: list[tuple[dict, Hint, str | None]] = []
     events: list[tuple] = []
+    events_was: list[tuple] = []        # as the reading before this one had it
     candidates = 0
     dated_summaries = 0
     section: str | None = None
@@ -971,8 +1295,10 @@ def parse_statement(text: str, *, kind: str = "bank",
                 tail = _trailing_amounts(s)
                 if tail:
                     bmag, bsign = _amount_parts(tail[-1])
-                    events.append(("seed", round(
-                        (-bmag if bsign in ("neg", "dr") else bmag) * 100)))
+                    seed = ("seed", round(
+                        (-bmag if bsign in ("neg", "dr") else bmag) * 100))
+                    events.append(seed)
+                    events_was.append(seed)
             if not _DATE_RE.match(s):
                 section = _section_after(s, kind, section)
         if _SKIP_RE.search(s) and not _BALANCE_XFER_RE.search(s):
@@ -987,40 +1313,72 @@ def parse_statement(text: str, *, kind: str = "bank",
         if not dm:
             continue
         candidates += 1
-        p = _scan_line(s, dm, start, end, prior)
+        p = _scan_line(s, dm, start, end, prior, kind)
         if p is None:
             continue
-        explicit = p["explicit"]
-        delta = (None if explicit is None
-                 else round(p["mag"] * 100) * (1 if explicit == "cr" else -1))
-        events.append(("row", len(scanned), round(p["mag"] * 100), delta,
-                       p["balance"]))
+        cents = round(p["mag"] * 100)
+        for into, (explicit, balance) in (
+                (events, (p["explicit"], p["balance"])),
+                (events_was, p["was"])):
+            delta = (None if explicit is None
+                     else cents * (1 if explicit == "cr" else -1))
+            into.append(("row", len(scanned), cents, delta, balance))
         sec = section
         if (sec == "out" and kind == "investment"
                 and _INV_INCOME_RE.search(p["name"])):
             sec = None                      # income is never paid out
         scanned.append((p, column, sec))
+        # refused here, before the running balance is solved over them
+        check_len(scanned, what="transactions")
     by_balance = _balance_hints(events, kind)
+    balance_was = (by_balance if events_was == events
+                   else _balance_hints(events_was, kind))
+    # a second figure that is no balance is what a foreign amount was billed
+    # at, and its minus is the line's own
+    billed = events_was != events and _never_adds_up(events)
+    if billed:
+        by_balance = balance_was
     rows: list[dict] = []
     yearless = False
-    disagreed = worded = 0
-    for i, (p, column, sec) in enumerate(scanned):
+    worded = 0
+    # Columns a proven balance contradicts are not where the header seemed to
+    # put them, so the lines no balance settles take nothing from them either.
+    disagreed = sum(_hint_for(drawn, kind) in ("in", "out")
+                    and by_balance.get(i, _hint_for(drawn, kind))
+                    != _hint_for(drawn, kind)
+                    for i, (_, drawn, _) in enumerate(scanned))
+    for i, (p, drawn, sec) in enumerate(scanned):
+        column = _hint_for(drawn, kind)
+        if disagreed and column in ("in", "out"):
+            column = None
+        if billed and column not in ("in", "out") and sec is None:
+            p["explicit"] = p["was"][0]
         hint = by_balance.get(i)
-        if hint is not None:
-            if column in ("in", "out") and column != hint:
-                disagreed += 1
-        elif column in ("in", "out"):
-            hint = column
-        elif sec is not None:
-            hint = sec
-        else:
-            hint = column
-        if (signals and p["explicit"] is None
-                and hint not in ("in", "out")):
+        if hint is None:
+            hint = (column if column in ("in", "out") or sec is None else sec)
+        if p["explicit"] is None and hint not in ("in", "out"):
             worded += 1
-        row = _finish_row(p, kind, hint, column)
+        # an earlier reading knew only the bank account's columns
+        row = _finish_row(p, kind, hint, _hint_for(drawn, "bank", True))
+        # and the one before this knew a card's too, but took a summary box's
+        was = _hint_for(drawn, kind, True)
+        if was not in ("in", "out") and sec is not None:
+            was = sec
+        row["prior_amounts"][0] = round(_resolve_sign(
+            kind, p["name"], p["mag"], p["was"][0],
+            balance_was.get(i) or was)[0], 2)
         yearless = yearless or not row.pop("had_year")
         rows.append(row)
+    unmarked = False
+    if worded and not signals and not any(
+            _hint_for(h, kind) in ("in", "out") for _, h, _ in scanned):
+        # a card's statement that marks its credits says by that what a bare
+        # figure is: a charge. One that marks none is asked about once, and
+        # not at all when it can hold none.
+        worded = 0
+        unmarked = not (any(p["explicit"] for p, _, _ in scanned)
+                        or (len(rows) == candidates
+                            and _charges_alone(lines, rows)))
     warnings: list[str] = []
     if candidates == 0:
         warnings.append("no transaction-like lines found — this may not be "
@@ -1046,6 +1404,10 @@ def parse_statement(text: str, *, kind: str = "bank",
         warnings.append(f"{worded} line(s) printed no sign, column or "
                         "running balance; their direction was read from "
                         "the wording — check them")
+    if unmarked:
+        warnings.append("this statement marks no payments or refunds; which "
+                        "lines are one was read from the wording — check "
+                        "them")
     base = len(rows) / candidates if candidates else 0.0
     bonus = 0.0
     if len(rows) >= 2:
@@ -1063,6 +1425,125 @@ def parse_statement(text: str, *, kind: str = "bank",
 
 def _cents(x) -> int:
     return round(float(x) * 100)
+
+
+def _squished(text) -> str:
+    """`text` as the row id reads it (lower case), without its whitespace:
+    what two readings of one printed line share when only the PDF library's
+    idea of a word gap differs."""
+    return "".join((text or "").lower().split())
+
+
+def _adopt_respelled(conn, account_id: str, txns: list[Transaction],
+                     out: list[Transaction], left: list[int],
+                     spoken_for: set[str],
+                     sign_unknown: list) -> list[tuple[str, str]]:
+    """Give each row of `left` (indexes into `txns` no stored row has
+    answered for) the stored row of the same date and amount whose name
+    differs only in whitespace, in `out`; the re-keys (old id, new id)
+    still to land for those whose sign changes with it.
+
+    Whether a gap between two pieces of text is a space is the PDF
+    library's judgement, and it changes between versions: a name once read
+    "SPRING FIELD MART" can now read "SPRINGFIELD MART". The name is part
+    of the id, so without this the row would be stored a second time. The
+    digits must still fall into the same groups: "CHECK 12 34" and
+    "CHECK 1 234" are two cheques.
+
+    The stored row stays under its own id AND its own name, which hash to
+    each other. Taking the new spelling would file the charge under another
+    merchant key, and drop the rename, merge or payee a person gave the old
+    one. `spoken_for` holds the ids that already answer for a line of this
+    file. Each stored row answers for one line, so two real charges stay
+    two; the row whose whole printed line (its balance too) agrees goes
+    first, then a live row before a retired one.
+
+    A sign read from the wording can turn on a space too: a deposit stored
+    from "DEPOSITEMPLOYER", which holds no word for money arriving, was read
+    as money out. Once every line has had its pick of the rows of its own
+    sign, so that a charge and its reversal each keep theirs, a row of the
+    opposite sign is taken when its whole printed line agrees. It is moved
+    to the id its own name hashes to at the new sign, so id and name still
+    agree, and a line whose sign this reading could not tell
+    (`sign_unknown`) never moves one."""
+    def shape(date, amount, name):
+        # read as the row is stored, so a line and its stored row agree
+        got = line_shape(date, amount, name)
+        return got and (*got[:2], _squished(got[2]),
+                        tuple(re.findall(r"\d+", got[2])))
+
+    # each stored row is read once; identical lines share one queue
+    by_name: dict[tuple, deque] = defaultdict(deque)
+    by_line: dict[tuple, deque] = defaultdict(deque)
+    standing: Counter = Counter()
+    for row in reimport.file_rows_on(conn, account_id, "pdf",
+                                     {txns[i].date for i in left}):
+        standing[line_shape(row["date"], row["amount"], row["name"])] += 1
+        key = shape(row["date"], row["amount"], row["name"])
+        if key is None or row["id"] in spoken_for:
+            continue
+        by_name[key].append(row)
+        by_line[key, _squished(_mask_line(row["line"]))].append(row)
+    if not by_name:
+        return []
+    used: set[str] = set()
+
+    def take(queue) -> dict | None:
+        while queue:
+            row = queue.popleft()
+            if row["id"] not in used:
+                used.add(row["id"])
+                return row
+        return None
+
+    keys, lines = {}, {}
+    for i in left:
+        key = shape(txns[i].date, txns[i].amount, txns[i].name)
+        if key is not None:
+            keys[i] = key
+            lines[i] = _squished(txns[i].raw.get("line"))
+    rest = list(keys)
+    for queue_of in (lambda i: by_line.get((keys[i], lines[i])),
+                     lambda i: by_name.get(keys[i])):
+        missed = []
+        for i in rest:
+            row = take(queue_of(i))
+            if row is None:
+                missed.append(i)
+            else:
+                out[i] = dataclasses.replace(txns[i], id=row["id"],
+                                             name=row["name"])
+        rest = missed
+    flips: list[tuple[dict, int]] = []
+    for i in rest:
+        if sign_unknown[i]:
+            continue
+        date, cents, *name = keys[i]
+        row = take(by_line.get(((date, -cents, *name), lines[i])))
+        if row is not None:
+            flips.append((row, i))
+    ids = FileImportIds("pdf", account_id)
+    # the occurrences the rows already of that name and amount stand under
+    for date, amount, name in {(txns[i].date, txns[i].amount, row["name"])
+                               for row, i in flips}:
+        for _ in range(standing[line_shape(date, amount, name)]):
+            ids.id_for(date, amount, name)
+    mine = {t.id for t in txns}
+    moves: list[tuple[str, str]] = []
+    while flips:
+        # an occurrence another row stands under, or another line of this
+        # file is about to, is passed over
+        tries = [(row, i, ids.id_for(txns[i].date, txns[i].amount,
+                                     row["name"])) for row, i in flips]
+        held = held_forms(conn, [new for *_, new in tries])
+        flips = []
+        for row, i, new in tries:
+            if new in held or new in mine:
+                flips.append((row, i))
+                continue
+            out[i] = dataclasses.replace(txns[i], id=new, name=row["name"])
+            moves.append((row["id"], new))
+    return moves
 
 
 def _adopt_earlier_ids(conn, account_id: str, txns: list[Transaction],
@@ -1114,20 +1595,26 @@ def _adopt_earlier_ids(conn, account_id: str, txns: list[Transaction],
     year's real row of the same printed line, so a year-early row moves
     only when every batch that owns it imported THIS statement — proved
     by owning this file's rows whose ids did not move — and never when it
-    carries no batch at all."""
+    carries no batch at all.
+
+    A row none of these found, and whose own id is not stored, may still be
+    one whose name an earlier version of the PDF library spaced differently
+    (_adopt_respelled). It is asked last, of the stored rows no other line
+    of this file answers to, and counts as corrected only when its sign
+    changed."""
     probe = {t.id for t in txns}
     for gen in prior_of:
         probe |= {c for cands in gen for c, _ in cands}
     probe |= {c for cands in flipped_of for c, _ in cands}
     probe |= {c for cands in kept_of for c, _ in cands}
     probe |= {c for cands in redated_of for c, _, _ in cands}
-    if len(probe) == len(txns):
-        return txns, 0
     have = reimport.stored(conn, account_id, probe)
 
     def same(r, t):
-        # the stored line may predate a form the new line is now cut for
-        return r is not None and _mask_line(r["line"]) == t.raw.get("line")
+        # the stored line may predate a form the new line is now cut for,
+        # and an earlier PDF library may have spaced it differently
+        return r is not None and (_squished(_mask_line(r["line"]))
+                                  == _squished(t.raw.get("line")))
 
     def standing(cands, t):
         return next((c for c, amt in cands
@@ -1172,10 +1659,11 @@ def _adopt_earlier_ids(conn, account_id: str, txns: list[Transaction],
             break
     vacated = {o for o, _ in moves}
     if any(redated_of):
+        moving = {j for _, j in moves}
         unchanged = [t.id for i, t in enumerate(txns)
                      if not redated_of[i] and here[i] and t.id == minted[i]
                      and t.id not in vacated
-                     and not any(j == i for _, j in moves)]
+                     and i not in moving]
         owners = reimport.same_file_batches(conn, account_id, "pdf",
                                             unchanged)
         for i, t in enumerate(out if owners else ()):
@@ -1213,6 +1701,15 @@ def _adopt_earlier_ids(conn, account_id: str, txns: list[Transaction],
             continue
         seen.add(n)
         final.append((o, n))
+    moved = {i for _, i in moves}
+    left = [i for i, t in enumerate(txns)
+            if t.id not in have and i not in moved and out[i].id == t.id]
+    if left:
+        # what a line above took, by the id it is stored under
+        held = {have[c]["held_id"] for c in claimed}
+        final += _adopt_respelled(conn, account_id, txns, out, left,
+                                  {t.id for t in out} | held,
+                                  kept_of)
     return out, reimport.land(conn, final, retires)
 
 
@@ -1252,7 +1749,7 @@ def _retire_absorbed(conn, account_id: str, txns: list[Transaction],
     absorbed = []
     for i in gone:
         r = scanned[i][0]
-        line = _mask_line(r["line"])
+        line = _squished(_mask_line(r["line"]))
         then = {}
         for c, _, pd in redated_of[i]:
             then.setdefault(c, pd)
@@ -1262,7 +1759,7 @@ def _retire_absorbed(conn, account_id: str, txns: list[Transaction],
         cands = list(dict.fromkeys(cands))
 
         def accept(row, line=line, then=then):
-            if _mask_line(row["line"]) != line:
+            if _squished(_mask_line(row["line"])) != line:
                 return False
             pd = then.get(row["id"])
             if pd is None:
@@ -1317,9 +1814,11 @@ def import_pdf(conn, account_id: str, data: bytes, *,
     kept_ids = FileImportIds("pdf", account_id)
     kept_of: list[list[tuple[str, float]]] = []
     skipped_dupes = 0
-    for r in rows:
+    covered = deduper.covered(
+        [(r["date"], r["amount"], r["name"]) for r in rows])
+    for r, held in zip(rows, covered):
         prior_date = r.pop("prior_date", None)
-        if deduper.claim(r["date"], r["amount"], r["name"]):
+        if held:
             skipped_dupes += 1
             scanned.append((r, prior_date, True))
             continue
@@ -1374,8 +1873,9 @@ def import_pdf(conn, account_id: str, data: bytes, *,
         "   AND left(id, 4) = 'pdf:' AND id <> ALL(%s) LIMIT 1",
         (account_id, [t.id for t in txns])).fetchone() is not None
     readings: list[list[float]] = []
-    for g in range(len(_PRIOR_ERAS) if earlier else 0):
-        vec = [(r.get("prior_amounts") or [r["amount"]] * len(_PRIOR_ERAS))[g]
+    eras = 1 + len(_PRIOR_ERAS)
+    for g in range(eras if earlier else 0):
+        vec = [(r.get("prior_amounts") or [r["amount"]] * eras)[g]
                for r, _, _ in scanned]
         if vec != now and vec not in readings:
             readings.append(vec)

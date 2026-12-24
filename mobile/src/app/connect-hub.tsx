@@ -18,17 +18,18 @@ import { Card, H, Pill, SharedLock, Note } from "../components/ui";
 import { patchQuery } from "../lib/cache";
 import { ago } from "../lib/dates";
 import { BankLinkLine, PendingLinkRows } from "../components/pending-links";
-import { isPendingCancelled, markPendingResumed, PLAID_LINK_WAIT_MS,
+import { isPendingCancelled, linkOutcomeLine, markPendingResumed,
+         PLAID_LINK_WAIT_MS, plaidHostedLink,
          type PlaidLinkOutcome, resolvePending, setPlaidLinkAside,
          startPlaidLink,
          useFirstSyncLanding } from "../lib/plaid";
-import { bankAwaitsConfirm, bankLinkHoldNote, FIRST_SYNC_RUNNING,
+import { bankAwaitsConfirm, bankFix, bankLinkHoldNote, lastPullWords,
          institutionAllowance, addedLine, linkPollMayRetry, showsProviderDoor, type BankLinkHoldView } from "../lib/pure";
 import { useSession } from "../lib/session";
 import { ext } from "../ext";
 import { C } from "../lib/theme";
 import { useOwner, useSharedLock } from "../lib/viewer";
-import { errText, type Me } from "../lib/api";
+import { type Connection, errText, type Me } from "../lib/api";
 import { CONFIRM_TO_CONNECT, VerifyEmailCard }
   from "../components/verify-email-card";
 import { fieldA11y } from "../components/field";
@@ -116,7 +117,6 @@ const ROWS: { key: string; name: string; cost: string; effort: string;
 export default function ConnectHub() {
   const { client } = useSession();
   const router = useRouter();
-  const qc = useQueryClient();
   // while the bank door waits on the emailed link, ask again: the link
   // is opened in the mail app or on another device, and a door that stays
   // shut after "Email confirmed" reads as broken (the web's ConnectHub)
@@ -215,8 +215,8 @@ export default function ConnectHub() {
             : r.key === "scripts" ? (
               <Text style={s.mut}>
                 Host-side collector scripts push data in over the API
-                with per-script tokens — mint them under Settings →
-                Script tokens; examples live in the repo&apos;s
+                with per-script tokens — make them under Settings →
+                Advanced → Script tokens; examples live in the repo&apos;s
                 community-scripts folder.
               </Text>
             ) : (
@@ -281,9 +281,26 @@ function HostedHub({ bankLink, me, cap, used }: {
   // busy only while the bank's browser opens: the session is then a
   // pending row under the button, and the button is free for the next
   const link = useMutation({
-    mutationFn: () => startPlaidLink(client!, qc, { kind: "add" },
+    mutationFn: (againFor: string) => startPlaidLink(client!, qc,
+                                     { kind: "add", againFor },
                                      (r) => { if (r.kind !== "cancelled") onLinked(r); }),
     onMutate: () => setMsg(null),
+    onError: (e) => setMsg(errText(e)),
+  });
+  // a linked bank that needs its sign-in again (or has new accounts to
+  // share), waited for in place; a removed one is linked afresh, above
+  const fix = useMutation({
+    mutationFn: (c: Connection) =>
+      plaidHostedLink(client!, c.id, bankFix(c) === "share"),
+    onMutate: () => setMsg(null),
+    onSuccess: (r, c) => {
+      const out = linkOutcomeLine(r, "fix");
+      setMsg(out.ok && bankFix(c) === "share"
+        ? "Connected accounts updated." : out.text);
+      if (out.ok)
+        for (const k of ["connections", "me", "accounts"])
+          qc.invalidateQueries({ queryKey: [k] });
+    },
     onError: (e) => setMsg(errText(e)),
   });
   const disc = useMutation({
@@ -351,7 +368,7 @@ function HostedHub({ bankLink, me, cap, used }: {
                                  || !!credentialLock}
                        accessibilityHint={confirmFirst ? CONFIRM_TO_CONNECT
                                                        : undefined}
-                       onPress={() => { setMsg(null); link.mutate(); }}>
+                       onPress={() => { setMsg(null); link.mutate(""); }}>
               {/* "account", not "bank" — a card, a brokerage and a bank
                   are all accounts; once one is in, the button invites
                   the next */}
@@ -396,6 +413,12 @@ function HostedHub({ bankLink, me, cap, used }: {
               // the server's test; a removed link linked again since
               // (replaced) says so in its own words and is only forgotten
               const bad = c.needs_attention;
+              const todo = bad ? bankFix(c) : null;
+              const fixShut = fix.isPending || link.isPending
+                || !!credentialLock
+                // a fresh link is a new connection, closed to a trial
+                // still waiting on confirmation; fixing a live one is not
+                || (todo === "reconnect" && confirmFirst);
               return (
                 <View key={c.id}
                       style={{ flexDirection: "row", alignItems: "center",
@@ -410,8 +433,7 @@ function HostedHub({ bankLink, me, cap, used }: {
                         : ""}
                       {c.replaced ? c.removed_text
                         : bad ? "needs attention"
-                        : c.last_ok ? `synced ${ago(c.last_ok)}`
-                                    : FIRST_SYNC_RUNNING}
+                        : lastPullWords(c, ago)}
                       {/* the bank's own clock: sync reads Plaid's copy,
                           and the bank refreshes that copy on its own
                           schedule — this is the number that explains a
@@ -419,7 +441,19 @@ function HostedHub({ bankLink, me, cap, used }: {
                       {!bad && !c.replaced && c.bank_updated_at
                         ? ` · bank sent data ${ago(c.bank_updated_at)}` : ""}
                     </Text>
+                    {c.repair_text
+                      ? <Text style={s.mut}>{c.repair_text}</Text> : null}
                   </View>
+                  {todo && (
+                    <Text accessibilityRole="button"
+                          style={{ color: C.accent, fontSize: 12,
+                                   opacity: fixShut ? 0.55 : 1 }}
+                          disabled={fixShut}
+                          onPress={() => todo === "reconnect"
+                            ? link.mutate(c.id) : fix.mutate(c)}>
+                      {fix.isPending && fix.variables.id === c.id
+                        ? "waiting…" : `${todo} ↗`}</Text>
+                  )}
                   {/* refused to the shared demonstration login, whose
                       reason already stands at the connect button above */}
                   <Text style={{ color: C.bad, fontSize: 12,
@@ -630,12 +664,14 @@ function MxFlow({ d }: { d?: Record<string, unknown> }) {
   const [clientId, setClientId] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [env, setEnv] = useState("sandbox");
-  const [saved, setSaved] = useState(!!d?.mx_api_key_set);
+  // the server's word, however late it loads; a save or a clear patches it
+  const saved = !!d?.mx_api_key_set;
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const save = useMutation({
     mutationFn: () => client!.mxKeys(clientId.trim(), apiKey.trim(), env),
-    onSuccess: () => { setErr(null); setSaved(true);
+    onSuccess: () => { setErr(null);
+      patchQuery(qc, ["settings"], { mx_api_key_set: true });
       qc.invalidateQueries({ queryKey: ["settings"] }); },
     onError: (e) => setErr(errText(e)),
   });
@@ -660,7 +696,8 @@ function MxFlow({ d }: { d?: Record<string, unknown> }) {
   const held = bankLinkHoldNote(d as BankLinkHoldView, "mx");
   const clear = useMutation({
     mutationFn: () => client!.mxKeysClear(),
-    onSuccess: () => { setErr(null); setSaved(false);
+    onSuccess: () => { setErr(null);
+      patchQuery(qc, ["settings"], { mx_api_key_set: false });
       setMsg("Stored MX keys cleared.");
       qc.invalidateQueries({ queryKey: ["settings"] }); },
     onError: (e) => setErr(errText(e)),

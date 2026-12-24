@@ -11,10 +11,12 @@ in schema_migrations, (5) re-grant on all tables (new tables need grants).
 
 import os
 import re
+import secrets
 import sys
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
 
 from ..envnum import env_int
 # when this install first dated OFX lines by their printed day: kept beside
@@ -77,8 +79,8 @@ DO $$ BEGIN
     ELSE
         -- re-assert on every run: create-if-absent alone meant a rotated
         -- OIKONOME_APP_PASSWORD in .env never took effect on an existing
-        -- database. Inside the DO block the password also stays out
-        -- of statement logs.
+        -- database. Sent through _set_role, never as is: a password may
+        -- hold any character, and must not reach a server log.
         ALTER ROLE oikonome_app WITH LOGIN PASSWORD '{pw}';
     END IF;
 END $$;
@@ -104,6 +106,52 @@ DO $$ BEGIN
     END IF;
 END $$;
 """
+
+
+
+def _role_sql(conn, template: str, pw: str, **kw) -> str:
+    """A role statement above with `pw` as a quoted SQL literal and its
+    DO block quoted by a dollar tag the password does not hold: a
+    password is any text ('$$', a quote, a backslash) and never SQL."""
+    tag = "$role$"
+    while tag in pw:
+        tag = f"$role{secrets.token_hex(4)}$"
+    lit = sql.Literal(pw).as_string(conn)
+    return (template.replace("$$", tag).replace("'{pw}'", "{pw}")
+            .format(pw=lit, **kw))
+
+
+def _set_role(conn, template: str, pw: str, **kw) -> None:
+    """Create or re-assert the role `template` names, with the password
+    `pw`, keeping the clear text out of the server's log.
+
+    A server logs the text of every statement that fails, a DO block and
+    its inner statement included, and one step here is expected to fail on
+    a managed server (the attributes only a superuser may name). So the
+    role and its attributes go first, with no password in the statement,
+    and the password follows as the verifier the server would have stored,
+    worked out on this side. A provider that insists on hashing it itself
+    refuses that; only then, once everything else about the statement is
+    known to be allowed, is the clear text sent."""
+    conn.execute(_role_sql(conn, template.replace(" PASSWORD '{pw}'", ""),
+                           "", **kw))
+    role = re.search(r"rolname = '(\w+)'", template).group(1)
+    verifier = conn.pgconn.encrypt_password(
+        pw.encode(), role.encode()).decode()
+    try:
+        conn.execute(_role_sql(conn, template, verifier, **kw))
+        return
+    except (psycopg.errors.InsufficientPrivilege, psycopg.OperationalError):
+        raise
+    except psycopg.DatabaseError:
+        pass
+    try:
+        conn.execute(_role_sql(conn, template, pw, **kw))
+    except psycopg.Error as e:
+        # the error's own text quotes the statement
+        raise RuntimeError(f"could not set the password of {role}: "
+                           f"{e.diag.message_primary}") from None
+
 
 # Managed-PG fallback: granting the BYPASSRLS attribute needs a
 # real superuser, which managed providers don't give you.
@@ -263,12 +311,16 @@ def _cut_bill_keys_and_log_names(conn) -> None:
 def _cut_import_file_names(conn) -> None:
     """Migration 209's step: the card numbers an import's file name still
     spells where an underscore or a comma separates the groups, cut the
-    way batches.create now cuts a name (card_number.cut_as_slug_reads),
+    way an account id's slug reads them (card_number.cut_as_slug_reads),
     over every household. Only names holding two groups of four digits or
     a run of eight are read; each is written only if it still reads as
     read. See the migration file for why. The migrate tail runs it again
     on every migrate, for names an old container stored after it read;
-    idempotent, a cut name is "…" and four digits."""
+    idempotent, a cut name is "…" and four digits.
+
+    An SSN or EIN is cut from a name as it is stored (batches.create) and
+    never here: the cut keeps no copy, a tax id is told from a bank's own
+    numbering by shape alone, and few stored names can hold one."""
     import logging
 
     from ..sync import card_number
@@ -639,7 +691,7 @@ def run(admin_dsn: str | None = None) -> list[str]:
                       "OIKONOME_APP_PASSWORD and re-run.", file=sys.stderr)
                 raise SystemExit(1)
             pw = "apppass"
-        conn.execute(APP_ROLE_SQL.format(pw=pw.replace("'", "''")))
+        _set_role(conn, APP_ROLE_SQL, pw)
         apw = os.environ.get("OIKONOME_ADMIN_PASSWORD")
         if apw is None:
             # same doctrine as the app role above: 'adminpass' is a LOCAL
@@ -653,14 +705,13 @@ def run(admin_dsn: str | None = None) -> list[str]:
             apw = "adminpass"
         admin_owns = False
         try:
-            conn.execute(ADMIN_ROLE_SQL.format(
-                pw=apw.replace("'", "''"),
-                attrs="BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE"))
+            _set_role(
+                conn, ADMIN_ROLE_SQL, apw,
+                attrs="BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE")
         except psycopg.errors.InsufficientPrivilege:
             # managed PG: no superuser to grant BYPASSRLS — fall back to
             # table ownership (see ADMIN_OWNERSHIP_SQL)
-            conn.execute(ADMIN_ROLE_SQL.format(
-                pw=apw.replace("'", "''"), attrs=""))
+            _set_role(conn, ADMIN_ROLE_SQL, apw, attrs="")
             admin_owns = True
         _apply_schema(conn, (HERE / "schema.sql").read_text())
         conn.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -997,7 +1048,7 @@ def key_numbered_file_rows(conn, app_password: str) -> int:
 
     from psycopg.conninfo import make_conninfo
 
-    from ..sync import account_sources, base
+    from ..sync import account_sources, base, mx
     from . import tenancy
     log = logging.getLogger("oikonome.db")
     try:
@@ -1019,6 +1070,14 @@ def key_numbered_file_rows(conn, app_password: str) -> int:
             "SELECT DISTINCT tenant_id FROM accounts WHERE "
             + base.NUMBERED_NAMES_WHERE,
             {"p": base.NUMBERED_NAME_PATTERN}).fetchall()}
+        # a bank feed's account names stored before they were cut
+        feed_names = {str(r["tenant_id"]) for r in conn.execute(
+            "SELECT DISTINCT tenant_id FROM accounts WHERE "
+            + base.FEED_NAMES_WHERE,
+            {"p": base.FEED_NAME_PATTERN}).fetchall()}
+        # records MX sent, stored before only listed fields were kept
+        mx_raws = {str(r["tenant_id"]) for r in conn.execute(
+            mx.UNLISTED_TENANTS_SQL, mx.STORED_RAW_ARGS).fetchall()}
         mentions = {str(r["tenant_id"]) for r in conn.execute(
             base.STALE_MENTION_TENANTS_SQL, base.MENTION_ARGS).fetchall()}
         # a stored-name row to drop or to write: made true in the
@@ -1031,7 +1090,7 @@ def key_numbered_file_rows(conn, app_password: str) -> int:
     except Exception:                                       # noqa: BLE001
         log.warning("could not look for file rows to re-id", exc_info=True)
         return 0
-    if not rows and not mentions and not name_rows:
+    if not (rows or mentions or name_rows or feed_names or mx_raws):
         return 0
     dsn = make_conninfo(
         conn.info.dsn, user="oikonome_app", password=app_password)
@@ -1064,6 +1123,10 @@ def key_numbered_file_rows(conn, app_password: str) -> int:
                     moved += base.key_file_import_ids(tconn)
                 elif tid in mentions:
                     base.carry_stale_mentions(tconn)
+                if tid in feed_names:
+                    base.cut_feed_account_names(tconn)
+                if tid in mx_raws:
+                    mx.cut_stored_raws(tconn)
                 account_sources.backfill(tconn)
         except Exception:                                   # noqa: BLE001
             log.warning("re-id of file rows failed for household %s", tid,
@@ -1075,7 +1138,8 @@ def key_numbered_file_rows(conn, app_password: str) -> int:
     # a household whose sync or restore held the lock at its turn is
     # usually free by the end of the pass, so it is tried once more then
     # rather than left until the next deploy
-    busy = [tid for tid in sorted(rows | mentions | name_rows)
+    busy = [tid for tid in sorted(rows | mentions | name_rows | feed_names
+                               | mx_raws)
             if not visit(tid, last=False)]
     for tid in busy:
         visit(tid, last=True)

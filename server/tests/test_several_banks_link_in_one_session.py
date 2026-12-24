@@ -1054,7 +1054,7 @@ class SeveralBanksTests(unittest.TestCase):
         self.assertEqual(_ledger(c["item_id"])["removed_reason"],
                          plaid.OVERSHOOT_LEDGER_REASON)
         # past the day's allowance an overshoot holds its place again
-        with mock.patch.object(plaid, "OVERSHOOT_FREE_PER_DAY", 1):
+        with mock.patch.object(plaid, "OVERSHOOT_FREE_LIMIT", 1):
             conn = tenancy.tenant_connect(self.tid)
             try:
                 self.assertFalse(plaid._overshoot_free(conn, str(self.tid)))
@@ -1091,8 +1091,8 @@ class SeveralBanksTests(unittest.TestCase):
         # the repeat was exchanged, so it could be handed back
         self.assertEqual(self.state["exchanges"][again["public_token"]], 1)
         self.assertIn(f"access-{again['item_id']}", self.state["removed"])
-        self.assertIn("too many repeated bank links were made today, so "
-                      "linking it again today will not help", s["summary"])
+        self.assertIn("too many repeated bank links were made this month, so "
+                      "linking it again will not help", s["summary"])
 
     # -- odds and ends --------------------------------------------------
 

@@ -29,12 +29,14 @@ class SelfHostSettings(unittest.TestCase):
             self.assertRegex(r, r"enabled: !!(meQ|me)\.data\?\.hosted", r)
 
     def test_a_missing_section_is_named_on_the_owners_page_too(self):
-        self.assertEqual(self.src.count("{missingNote}"), 2)
+        # one page for every role, so one place says it
+        self.assertEqual(self.src.count("{missingNote}"), 1)
         self.assertIn("const missingNote = missingSec && (", self.src)
 
     def test_the_security_line_on_self_host_speaks_of_2fa_alone(self):
         self.assertIn('meQ.data && !meQ.data.hosted\n      ? (twoFA ? '
-                      '{ text: "2FA on" } : { text: "2FA off", warn: true })',
+                      '{ text: "two-step sign-in on" }\n               '
+                      ': { text: "two-step sign-in off", warn: true })',
                       self.src)
 
 

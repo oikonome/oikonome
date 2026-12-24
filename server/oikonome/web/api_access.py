@@ -120,7 +120,8 @@ def support_access_status_api(user: dict = Depends(_user())):
         st = _exp.consent_status(cc, user["tenant_id"])
     return {"granted": st is not None,
             "expires_at": st["expires_at"].isoformat() if st else None,
-            "reason": (st or {}).get("reason")}
+            "reason": (st or {}).get("reason"),
+            "can_revoke": user["role"] == "owner"}
 
 
 @router.post("/support-access",

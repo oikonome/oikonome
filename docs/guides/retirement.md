@@ -10,7 +10,7 @@ The defaults come from your own data, not placeholders:
 
 - **Current age** is computed from your birthdate. The first-run
   **Retirement wizard** (it opens by itself on your first visit; later,
-  **re-run wizard** on the page hero or Settings → wizards brings it
+  **re-run wizard** on the page hero or Settings → App & display → Setup wizards brings it
   back) is where the birthdate is set and saved — even **Skip** keeps
   one you have already typed. No birthdate set, age defaults to 45.
 - **Target spend $/yr** is the spend you saved in the wizard; without
@@ -26,8 +26,12 @@ The defaults come from your own data, not placeholders:
   $50 and marked **from your last 12 months**. Money moved from one of
   your retirement accounts into another (a Roth conversion, a rollover)
   is not counted as saving; money moved in from checking, savings or a
-  brokerage is. Accounts with less than a year of history are averaged
-  over the time they cover. With neither, the projection counts no new
+  brokerage is. A rollover from an account that isn't linked can only be
+  told by its bank line, so one that says just "deposit" or "transfer"
+  counts as saving: type your own monthly figure if that makes it too
+  high. Accounts with less than a year of history are averaged over the
+  time they cover.
+  With neither, the projection counts no new
   saving and the hero says **saving not set — add it**, which opens a
   box that saves the answer.
 - Saving is split by how it is taxed: **tax-deferred** (the employer

@@ -26,7 +26,7 @@ class WizardReadsTheServerTests(unittest.TestCase):
         self.assertIn("data.budgets_saved_by_user ?? data.budgets_set",
                       _read("webapp/src/checklist.ts"))
         phone = _read("mobile/src/app/welcome.tsx")
-        self.assertIn("wizard={{ saved: plannerSaved || planSaved(ob.data) }}",
+        self.assertIn("wizard={{ saved: plannerSaved || planSaved(ob.data),",
                       phone)
         self.assertIn("ob.budgets_saved_by_user ?? ob.budgets_set",
                       _read("mobile/src/components/wizard-logic.ts"))

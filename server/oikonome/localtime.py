@@ -17,8 +17,12 @@ the hour the page promises is the hour the sweep keeps.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import zoneinfo
+
+_log = logging.getLogger(__name__)
+_unloadable: set[str] = set()     # zones already reported, once per process
 
 
 def valid_zone(name) -> bool:
@@ -44,7 +48,10 @@ def instance_tz():
         try:
             return zoneinfo.ZoneInfo(name)
         except Exception:                            # noqa: BLE001
-            pass
+            if name not in _unloadable:
+                _unloadable.add(name)
+                _log.warning("OIKONOME_TZ=%r is not a time zone this host "
+                             "knows — using the process's own clock", name)
     return dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
 
 

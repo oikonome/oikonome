@@ -46,8 +46,9 @@ from .base import (FileRowCount, FileImportIds, Transaction, check_split_account
                    drop_before_history, ensure_split_account, held_forms,
                    split_former, tally_split,
                    upsert_transactions)
-from .csvimport import date_order, parse_money_text, scrub_identifiers
-from .rowcap import MAX_IMPORT_ROWS, check_len
+from .csvimport import (date_order, left_out_warnings, parse_money_text,
+                        scrub_identifiers)
+from .rowcap import MAX_IMPORT_ROWS, StoredWeight, check_len
 from .dedup import Deduper
 
 
@@ -145,14 +146,29 @@ _LIST_SECTIONS = {"cat", "class", "security", "memorized", "prices",
 _LINE = re.compile("[^\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]+")
 
 
-def parse_qif(text: str) -> list[dict]:
+# Quicken's transfer marker: an L line naming an account in brackets, with
+# the record's class after a slash when it has one ("[Savings]/Vacation").
+_TRANSFER_MARK = re.compile(r"\[.+\](?:/.*)?", re.S)
+
+
+def parse_qif(text: str, left_out: list | None = None) -> list[dict]:
+    """The file's records with a date and an amount. A cash record with
+    only one of the two is added to `left_out`, for the import to count (an
+    investment record without an amount moves shares, not money)."""
     out: list[dict] = []
+
+    def short(rec):
+        if left_out is not None and section.lower() != "invst" and (
+                rec.get("date") or rec.get("amount") is not None):
+            left_out.append(rec)
+
     rec: dict = {}
     in_account = False          # inside a !Account block (N=name, T=type)
     current_account = ""        # the account subsequent !Type sections belong to
     current_type = ""           # that account's declared Quicken type
     section = ""                # the !Type: of the records being read
     types: dict[str, str] = {}  # account name → its declared type
+    weight = StoredWeight()     # each record carries its account's name too
     # one line at a time: splitlines() built every line of the file as its
     # own string up front — about eight times the text for a file of short
     # lines, none of which reaches the row cap (only finished records
@@ -200,7 +216,10 @@ def parse_qif(text: str) -> list[dict]:
                 # thing the cap exists to prevent
                 if len(out) >= MAX_IMPORT_ROWS:
                     check_len(out + [rec], what="transactions")
+                weight.add(rec.values())
                 out.append(rec)
+            else:
+                short(rec)
             rec = {}
             continue
         if tag == "D":
@@ -237,7 +256,10 @@ def parse_qif(text: str) -> list[dict]:
         # the unterminated last record counts against the cap too
         if len(out) >= MAX_IMPORT_ROWS:
             check_len(out + [rec], what="transactions")
+        weight.add(rec.values())
         out.append(rec)
+    else:
+        short(rec)
     order = date_order(r["date"] for r in out)
     for r in out:
         r["date"] = _date(r["date"], order)
@@ -246,7 +268,9 @@ def parse_qif(text: str) -> list[dict]:
 
 def import_qif(conn, account_id: str, text: str,
                batch_id: str | None = None) -> dict:
-    rows = check_len(parse_qif(text), what="transactions")
+    left_out: list[dict] = []
+    rows = check_len(parse_qif(text, left_out), what="transactions")
+    warnings = left_out_warnings(len(left_out))
     # several distinct !Account headers → split per account
     # (mint doctrine: a single named account still honors the user's pick)
     qif_accounts = {r["account"] for r in rows if r.get("account")}
@@ -255,7 +279,7 @@ def import_qif(conn, account_id: str, text: str,
         for r in rows:
             by_acct.setdefault(r.get("account") or "?", []).append(r)
         total = {"imported": 0, "matched": 0, "rows": 0, "skipped_duplicates": 0,
-                 "split_accounts": {}}
+                 "split_accounts": {}, "warnings": warnings}
         check_split_accounts(by_acct)
         run_ids: dict = {}          # one FileImportIds per target across the run
         for qif_name in sorted(by_acct):
@@ -282,7 +306,8 @@ def import_qif(conn, account_id: str, text: str,
                          f"into one account per Quicken account (the "
                          f"selected account was not used)")
         return total
-    return _import_into(conn, account_id, rows, batch_id=batch_id)
+    return {**_import_into(conn, account_id, rows, batch_id=batch_id),
+            "warnings": warnings}
 
 
 def _lines(rows: list[dict]):
@@ -316,6 +341,9 @@ def _import_into(conn, account_id: str, rows: list[dict], *,
     legacy_of: dict[str, list[tuple[str, str]]] = {}
     no_cash_legacy: list[tuple[str, str]] = []
     skipped_dupes = 0
+    # every cash record of the file, matched at once; the loop below meets
+    # them in the same order
+    covered = iter(deduper.covered(_lines(rows)))
     for r in rows:
         amount, invest_cat, invest_detail = _signed(r)
         invst = (r.get("section") or "").lower() == "invst"
@@ -336,16 +364,16 @@ def _import_into(conn, account_id: str, rows: list[dict], *,
         name = (r.get("payee") or r.get("memo") or r.get("security")
                 or r.get("action") or "?").strip()
         date = r["date"]
-        if deduper.claim(date, amount, name):
+        if next(covered):
             skipped_dupes += 1
             continue
         tid = ids.id_for(date, amount, name)
         if old_ids and tid not in {x for x, _ in old_ids}:
             legacy_of[tid] = old_ids
-        # Quicken transfer marker: L[AccountName] → TRANSFER_* by sign
+        # a transfer marker → TRANSFER_* by sign
         cat = (r.get("category") or "").strip()
         primary = (flowmap.transfer_category(amount)
-                   if len(cat) > 2 and cat.startswith("[") and cat.endswith("]")
+                   if _TRANSFER_MARK.fullmatch(cat)
                    else invest_cat)
         txns.append(Transaction(
             id=tid, account_id=account_id, date=date, amount=amount,

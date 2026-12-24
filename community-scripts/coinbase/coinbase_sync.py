@@ -28,7 +28,7 @@ Environment (all machine-specific config comes from env, nothing hardcoded):
                            for the PREFERRED push path — over HTTP with a
                            scoped script token, no container access, from
                            any machine that can reach the app. Mint one
-                           under Settings → Connections → Script tokens.
+                           under Settings → Advanced → Script tokens.
                            Default: credentials.json beside this script.
                            The container-exec knobs below are the fallback
                            for when this file is absent.
@@ -43,8 +43,15 @@ Environment (all machine-specific config comes from env, nothing hardcoded):
   OIKONOME_COINBASE_STATE  payload file written by pull, read by push.
                            Default: ~/.local/state/oikonome-scripts/
                            coinbase/payload.json
-  OIKONOME_APP_CONTAINER   app container name (default oikonome-app-1;
-                           podman-compose names it oikonome_app_1).
+  OIKONOME_APP_CONTAINER   app container name. Default: the one a first
+                           install gets, oikonome-8042_app_1 under podman
+                           and oikonome-8042-app-1 under docker, or the one
+                           of a stack started by hand (oikonome-app-1) when
+                           that is what runs. Names joined with "-" and
+                           with "_" are both found, whatever the engine.
+                           An install
+                           on another port has its own: the first part is
+                           COMPOSE_PROJECT_NAME in its docker/.env.
   OIKONOME_CONTAINER_ENGINE  podman (default) or docker.
   OIKONOME_TENANT_ID       optional; required only if the instance has
                            more than one active tenant.
@@ -81,8 +88,10 @@ import argparse
 import datetime as dt
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -98,8 +107,27 @@ STATE_FILE = Path(os.environ.get(
     "OIKONOME_COINBASE_STATE",
     Path.home() / ".local" / "state" / "oikonome-scripts" / "coinbase"
     / "payload.json"))
-CONTAINER = os.environ.get("OIKONOME_APP_CONTAINER", "oikonome-app-1")
 ENGINE = os.environ.get("OIKONOME_CONTAINER_ENGINE", "podman")
+CONTAINER = os.environ.get("OIKONOME_APP_CONTAINER", "")
+
+
+def default_container(engine: str) -> str:
+    """The app container of an install on the default port: install.sh names
+    the compose project oikonome-<port>, one started by hand is plain
+    oikonome, and podman-compose joins the parts with "_" where docker
+    compose uses "-". `podman compose` may run either, so both are looked
+    for. The one that is running, else the installer's under the engine's
+    own compose."""
+    seps = "_-" if engine == "podman" else "-_"
+    names = [f"{p}{sep}app{sep}1" for p in ("oikonome-8042", "oikonome")
+             for sep in seps]
+    for name in names if shutil.which(engine) else ():
+        r = subprocess.run([engine, "container", "inspect", "-f",
+                            "{{.State.Running}}", name],
+                           capture_output=True, text=True)
+        if r.stdout.strip() == "true":
+            return name
+    return names[0]
 
 
 # -- auth / client (live mode; imports deferred so stdlib-only paths work) --
@@ -161,7 +189,11 @@ def _make_client(key_name: str, priv_pem: str):
         def paginate(self, path: str):
             while path:
                 body = self.get(path)
-                yield from body.get("data", [])
+                if not isinstance(body.get("data"), list):
+                    # read as an empty list, it would say nothing is held
+                    raise RuntimeError(
+                        f"Coinbase {path}: an answer with no data")
+                yield from body["data"]
                 path = (body.get("pagination") or {}).get("next_uri") or None
 
         def spot(self, code: str, cache: dict):
@@ -220,6 +252,10 @@ def collect_label(client, label: str) -> tuple[dict, dict, list[dict]]:
     iid = aid = f"coinbase-{label}"
     spot_cache: dict = {}
     wallets = list(client.paginate("/v2/accounts?limit=100"))
+    if not wallets:
+        # the push replaces the whole account: publishing this would zero
+        # its balance and retire every row
+        raise RuntimeError(f"coinbase {label}: Coinbase listed no wallets")
 
     # Balance = sum of holdings × spot. Compute FIRST, all-or-nothing: a
     # missing spot price must abort rather than write a partial total.
@@ -230,8 +266,8 @@ def collect_label(client, label: str) -> tuple[dict, dict, list[dict]]:
         qty = float(w["balance"]["amount"])
         if qty == 0:
             continue
-        is_crypto = (w.get("currency") or {}).get("type") == "crypto"
-        px = client.spot(code, spot_cache) if is_crypto else 1.0  # fiat = USD
+        # only a dollar is worth a dollar: other cash has a price too
+        px = 1.0 if code == "USD" else client.spot(code, spot_cache)
         if px is None:
             missing.append(code)
             continue
@@ -422,6 +458,21 @@ def push(payload: dict, container: str, engine: str) -> dict:
 
 # -- cli ---------------------------------------------------------------------
 
+def write_private(path: Path, text: str) -> None:
+    """The payload is a whole transaction history: only its owner may read
+    it. Written beside the target and moved over it, so a file an earlier
+    version left readable by others is replaced, not refilled."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name)  # 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
 def cmd_pull(args) -> int:
     if args.fixture:
         data = json.loads(Path(args.fixture).read_text())
@@ -443,8 +494,7 @@ def cmd_pull(args) -> int:
 
     payload = build_payload(clients)
     out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload))
+    write_private(out, json.dumps(payload))
     print(json.dumps({"state": str(out),
                       "accounts": len(payload["accounts"]),
                       "transactions": len(payload["transactions"])}))
@@ -456,11 +506,12 @@ def cmd_push(args) -> int:
     if args.tenant_id:
         payload["tenant_id"] = args.tenant_id
     creds = _creds()
+    container = args.container or default_container(args.engine)
     if args.dry_run:
         print(json.dumps({
             "dry_run": True,
             "door": (creds["url"] + "/api/import/coinbase (token)"
-                     if creds else f"exec {args.container}"),
+                     if creds else f"exec {container}"),
             "mirrors": [t["name"] for t in _extra_targets(creds or {})],
             "items": [i["id"] for i in payload["items"]],
             "accounts": {a["id"]: a["balance_current"]
@@ -471,7 +522,7 @@ def cmd_push(args) -> int:
         print(json.dumps(push_http(payload, creds)))
         _push_mirrors(payload, creds)
         return 0
-    print(json.dumps(push(payload, args.container, args.engine)))
+    print(json.dumps(push(payload, container, args.engine)))
     return 0
 
 
@@ -497,13 +548,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--in", default=str(STATE_FILE),
                    help="payload path ($OIKONOME_COINBASE_STATE)")
     p.add_argument("--container", default=CONTAINER,
-                   help="app container name ($OIKONOME_APP_CONTAINER)")
+                   help="app container name ($OIKONOME_APP_CONTAINER; "
+                        "default: an install on port 8042)")
     p.add_argument("--engine", default=ENGINE, choices=("podman", "docker"),
                    help="container engine ($OIKONOME_CONTAINER_ENGINE)")
     p.add_argument("--tenant-id", default=os.environ.get("OIKONOME_TENANT_ID"),
                    help="required only with >1 active tenant")
     p.add_argument("--dry-run", action="store_true",
-                   help="print what would be pushed; no container call")
+                   help="print what would be pushed, and push nothing")
     p.set_defaults(fn=cmd_push)
 
     args = ap.parse_args(argv)

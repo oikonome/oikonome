@@ -10,7 +10,7 @@ import { bankAwaitsConfirm, CONFIRM_TO_CONNECT, VerifyEmailCard }
 import { HISTORY_SAVING, historyRowNote, useHistorySaving, windowNarrower }
   from "./HistoryChoice";
 import { cancelPending, finishPending, isCancelled, isPending, markPending,
-         pendingLine, pollWait, setPendingProgress, sleepOrWake,
+         nudgePolls, pendingLine, pollWait, setPendingProgress, sleepOrWake,
          usePlaidLinks, type PendingLinkKind } from "./plaidlinks";
 // The file importer is a page of its own and opens only behind the
 // "Import files" button, so its code arrives on that click rather than
@@ -94,6 +94,15 @@ export function firstSyncPending(c: Connection): boolean {
     && c.status !== "reaped";
 }
 
+/** When a listed bank was last read: its first pull is only "running" for
+ *  one freshly linked, never for one with nothing on the way. Mobile:
+ *  lastPullWords in mobile/src/lib/pure.ts. */
+export function lastPullWords(c: Connection,
+                              ago: (iso: string) => string): string {
+  return c.last_ok ? `synced ${ago(c.last_ok)}`
+    : firstSyncPending(c) ? FIRST_SYNC_RUNNING : "not synced yet";
+}
+
 /** Keep the connection list fresh while a first sync is running, and when
  *  one lands refresh what it fills (accounts, the verdict, the wizard).
  *  Returns the refetch interval for the caller's ["connections"] query. */
@@ -111,6 +120,12 @@ export function useFirstSyncLanding(conns: Connection[] | undefined
   }, [key, qc]);
   return pending.length ? 5000 : false;
 }
+
+/** A bank disconnected (from another tab, say) while its sign-in window
+ *  was open: signing in brought nothing back. Mobile: the same words in
+ *  mobile/src/lib/plaid.ts. */
+const DISCONNECTED_MEANWHILE = "This bank was disconnected while its "
+  + "sign-in was open — connect it again to bring it back.";
 
 /** The sentence a finished Plaid session earns, and whether it changed
  *  anything. The session resolves normally for a close or a failure too
@@ -134,6 +149,8 @@ export function plaidLinkOutcome(s: PlaidLinkResult,
       if (s.summary) return { ok: false, text: s.summary };
       return { ok: false, text: `The bank link didn't complete${detail}.` };
     case "update_failed":
+      if (s.error === "archived")
+        return { ok: false, text: DISCONNECTED_MEANWHILE };
       return { ok: false, text: (mode === "fix" ? "Reconnect" : "That")
         + ` didn't complete — the connection still reports an error${detail}.` };
     default:
@@ -221,13 +238,18 @@ export async function openPlaidHostedLink(itemId = "", opts?: {
  *  same bank is in, then is released). */
 export async function startPlaidLink(qc: ReturnType<typeof useQueryClient>,
                                      opts: { mode: PendingLinkKind;
-                                             relinkItemId?: string }
+                                             relinkItemId?: string;
+                                             /** the removed bank this new
+                                              *  link replaces: its reconnect
+                                              *  button waits on the row */
+                                             againFor?: string }
 ): Promise<string> {
   const started = await openTabAt(
-    () => api.plaidLinkStart("", false, opts.relinkItemId ?? ""),
+    () => api.plaidLinkStart("", false, opts.relinkItemId ?? "",
+                             opts.againFor ?? ""),
     (r) => r.hosted_link_url, "Plaid");
   const token = started.link_token;
-  markPending(token, opts.mode, opts.relinkItemId);
+  markPending(token, opts.mode, opts.relinkItemId ?? opts.againFor);
   void pollPlaidLink(token, () => isCancelled(token))
     .then((s) => {
       // the person said they closed the bank window: tell the server, or
@@ -271,6 +293,31 @@ export function PendingLinkRows() {
           {o.text}</p>
       ))}
     </div>
+  );
+}
+
+/** One button's wait on a bank tab opened with openPlaidHostedLink: pass
+ *  `cancelled` to it and render StopWaiting beside the button. A closed TAB
+ *  reports nothing to anyone, so without a way to say so the button stayed
+ *  disabled until the wait timed out. */
+export function useLinkWait() {
+  const [waiting, setWaiting] = useState(false);
+  const stopped = useRef(false);
+  return {
+    waiting,
+    begin: () => { stopped.current = false; setWaiting(true); },
+    end: () => setWaiting(false),
+    cancelled: () => stopped.current,
+    stop: () => { stopped.current = true; nudgePolls(); },
+  };
+}
+
+export function StopWaiting({ wait }: { wait: ReturnType<typeof useLinkWait> }) {
+  if (!wait.waiting) return null;
+  return (
+    <button type="button" className="linklike mut"
+      style={{ marginLeft: ".5rem", fontSize: 13 }} onClick={wait.stop}>
+      cancel — I closed the bank window</button>
   );
 }
 
@@ -616,6 +663,14 @@ export function useRelinkPending(itemId: string | undefined): boolean {
     && pending.some((p) => p.kind === "relink" && p.itemId === itemId);
 }
 
+/** True while a new link of this removed bank, started from its reconnect
+ *  button, is still open in this tab. */
+export function useReconnectPending(itemId: string | undefined): boolean {
+  const { pending } = usePlaidLinks();
+  return !!itemId
+    && pending.some((p) => p.kind === "add" && p.itemId === itemId);
+}
+
 /** "pull more history ↗" on a hosted-hub row whose bank was linked with a
  *  narrower window than the household's choice. Plaid fixes the window
  *  when an Item is created, so widening it means a fresh Item: the same
@@ -679,13 +734,20 @@ function HubFixButton({ c }: { c: Connection }) {
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
   // linking a gone bank afresh mints a new token from the stored window
   const saving = useHistorySaving();
-  const [busy, setBusy] = useState(false);
+  // a removed bank is linked afresh: busy only while its tab opens, then
+  // the session is a pending row under the Connect button
+  const [opening, setOpening] = useState(false);
+  const reconnecting = useReconnectPending(c.id);
+  const wait = useLinkWait();
+  const busy = opening || reconnecting || wait.waiting;
   const [note, setNote] = useState<string | null>(null);
   if (c.aggregator !== "plaid") return null;
   const kind = c.status_kind
     ?? (c.status === "reaped" ? "gone"
         : (c.status || "").startsWith("error") ? "attention" : "ok");
   const gone = kind === "gone" || c.status === "reaped";
+  // the bank holds accounts it has not been told to share: nothing broke
+  const share = !gone && c.status === "new_accounts";
   if (!gone && kind !== "reauth" && kind !== "attention") return null;
   // linking a gone bank afresh is a new connection, which the allowance of
   // a trial still waiting on confirmation refuses; signing in again to a
@@ -694,28 +756,39 @@ function HubFixButton({ c }: { c: Connection }) {
                                                      : null;
   const why = held ?? closed ?? (gone && saving ? HISTORY_SAVING : null);
   const run = () => {
-    setBusy(true); setNote(null);
+    setNote(null);
+    if (gone) {
+      setOpening(true);
+      void startPlaidLink(qc, { mode: "add", againFor: c.id })
+        .catch((e) => setNote(errText(e)))
+        .finally(() => setOpening(false));
+      return;
+    }
+    wait.begin();
     // new accounts at the bank are offered only with Link's account
     // checklist switched on
-    void openPlaidHostedLink(gone ? "" : c.id,
-      { manageAccounts: !gone && c.status === "new_accounts" })
+    void openPlaidHostedLink(c.id,
+      { manageAccounts: share, cancelled: wait.cancelled })
       .then((s) => {
-        const out = plaidLinkOutcome(s, gone ? "add" : "fix");
+        const out = plaidLinkOutcome(s, share ? "manage" : "fix");
         setNote(out.text);
         if (out.ok)
           for (const k of ["connections", "accounts", "me"])
             qc.invalidateQueries({ queryKey: [k] });
       })
       .catch((e) => setNote(errText(e)))
-      .finally(() => setBusy(false));
+      .finally(wait.end);
   };
   return (
     <>
       <button className="linked-x" disabled={busy || !!why}
         title={why ?? (gone ? "link this bank again"
-                             : "sign in to the bank again")}
+          : share ? "choose which new accounts to share with Oikonome"
+          : "sign in to the bank again")}
         onClick={run}>
-        {busy ? "waiting…" : gone ? "reconnect ↗" : "fix ↗"}</button>
+        {busy ? "waiting…" : gone ? "reconnect ↗"
+          : share ? "share ↗" : "fix ↗"}</button>
+      <StopWaiting wait={wait} />
       {(note ?? why) && <small className="sub">{note ?? why}</small>}
     </>
   );
@@ -998,6 +1071,9 @@ export default function ConnectHub({ onDone, inWizard }: {
                 // the server's test; a removed link linked again since
                 // (replaced) says so in its own words and is only forgotten
                 const bad = c.needs_attention;
+                // a removed link has no window left to widen: the server
+                // relinks only a live bank for more history
+                const gone = c.replaced || c.status_kind === "gone";
                 return (
                   <div key={c.id} className="linked-row">
                     <span className={"linked-dot" + (bad ? " bad" : "")} />
@@ -1010,9 +1086,7 @@ export default function ConnectHub({ onDone, inWizard }: {
                           ? <> · {c.removed_text}</>
                           : bad
                           ? <> · <span style={{ color: "var(--red)" }}>needs attention</span></>
-                          : c.last_ok
-                            ? <> · synced {ago(c.last_ok)}</>
-                            : <> · {FIRST_SYNC_RUNNING}</>}
+                          : <> · {lastPullWords(c, ago)}</>}
                         {/* the bank's own clock. Sync reads Plaid's copy;
                             the bank refreshes that copy on its own
                             schedule, so this is the number that explains a
@@ -1022,12 +1096,13 @@ export default function ConnectHub({ onDone, inWizard }: {
                         {/* the window this bank was linked with, when it
                             is less than everything: a choice widened
                             later does not reach it by itself */}
-                        {c.history_months != null && (
+                        {!gone && c.history_months != null && (
                           <> · {historyRowNote(c.history_months)}</>)}
                       </small>
+                      {c.repair_text && <small>{c.repair_text}</small>}
                     </span>
                     {bad && <HubFixButton c={c} />}
-                    {!bad && windowNarrower(c.history_months,
+                    {!bad && !gone && windowNarrower(c.history_months,
                                             hubSettings.data?.history_months) && (
                       <HubMoreHistory c={c} />)}
                     {c.replaced ? (
@@ -1130,6 +1205,12 @@ export default function ConnectHub({ onDone, inWizard }: {
                         <span style={{ color: "var(--red)" }}>
                           {" "}({broken} need{broken === 1 ? "s" : ""} attention)</span>)}
                     </div>)}
+                  {/* one token or key feeds many banks: its repair is
+                      said once, not per bank */}
+                  {[...new Set(linked.map((c) => c.repair_text)
+                    .filter(Boolean))].map((t) => (
+                    <div key={t} className="mut" style={{ fontSize: 12 }}>
+                      {t}</div>))}
                   {gone.map((c) => (
                     <div key={c.id} className="mut" style={{ fontSize: 12 }}>
                       {c.institution_name || c.id} · {c.removed_text}

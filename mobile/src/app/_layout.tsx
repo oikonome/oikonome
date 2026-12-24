@@ -13,12 +13,25 @@ import { PINNED_SERVER_URL, type Me } from "../lib/api";
 import { useAppUpdateCheck } from "../lib/app-updates";
 import { markLaunchConsumed, settleLaunch } from "../lib/launch";
 import { pushSupported } from "../lib/push";
-import { pushRoute, pushSentAt, pushTapRoute } from "../lib/pure";
+import { pushRoute, pushSentAt, pushTapRoute,
+         TODAY_SCREEN_TITLES } from "../lib/pure";
 import { persistOptions, queryClient } from "../lib/query";
+import { ENTRIES, SCREENS } from "../lib/settings-index";
 import { SessionProvider, useSession } from "../lib/session";
 import { C, isDarkTheme } from "../lib/theme";
 import Unlock from "./unlock";
+
+// Every Settings screen and its title, from the table that names them: a
+// route with no entry here would show its file name as its title.
+const SETTINGS_STACK = [
+  ...SCREENS.map((sc) => ({
+    name: sc.route.slice(1),
+    title: sc.addon && ext.account ? ext.account.label : sc.label })),
+  ...ENTRIES.filter((e) => e.sub).map((e) => ({
+    name: e.sub!.slice(1), title: e.label })),
+];
 import { ConnectionWatch } from "../components/offline";
+import { UnsentPhotos } from "../components/unsent-photos";
 
 /** Warm the tabs someone taps next while they read Today — a first tap
  *  on Bills/Accounts then paints from cache instead of a spinner. Once per
@@ -66,7 +79,7 @@ function Gate({ children }: { children: React.ReactNode }) {
   // blanks the recents thumbnail; iOS blocks capture) and iOS blurs the
   // app-switcher snapshot. Released outside "ready" so the connect /
   // login screens stay shareable for support.
-  // The person can turn the block off (Settings → Security) — to record a
+  // The person can turn the block off (Settings → App & display) — to record a
   // walkthrough, share a screen with support, or because it is their
   // phone. Default stays on.
   useEffect(() => {
@@ -131,6 +144,90 @@ function Gate({ children }: { children: React.ReactNode }) {
         <Unlock />
       </Modal>
     </View>
+  );
+}
+
+// The navigator and its screens. Every screen but the two that sign
+// someone in exists only while there is a session: when it ends the guard
+// falls, and the router drops those routes with everything they hold. A
+// replace alone would leave the routes under the top one mounted, and a
+// screen keeps rows in its own state that no cache wipe reaches, so the
+// next person's Back would open the last household's ledger. A lock is not
+// the end of a session: the screen under it stays as it was.
+function Screens() {
+  const signedIn = useSession().phase !== "setup";
+  return (
+    <Stack screenOptions={{
+      headerStyle: { backgroundColor: C.bg },
+      headerTintColor: C.text,
+      headerShadowVisible: false,
+      contentStyle: { backgroundColor: C.bg },
+      // instant swaps: any transition reads as
+      // latency; tab switches are already instant, pushes now match
+      animation: "none",
+    }}>
+      <Stack.Protected guard={signedIn}>
+        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        {/* the web's names for these three (its wizard step, its
+            Merchants page, its business setup page) */}
+        <Stack.Screen name="connect-hub"
+                      options={{ title: "Connect your accounts" }} />
+        <Stack.Screen name="merchants" options={{ title: "Merchants" }} />
+        <Stack.Screen name="business-wizard"
+                      options={{ title: "Set up a business" }} />
+        <Stack.Screen name="unlock" options={{ headerShown: false }} />
+        <Stack.Screen name="txn" options={{ title: "Transaction" }} />
+        <Stack.Screen name="bill" options={{ title: "Bill" }} />
+        <Stack.Screen name="bill-history"
+                      options={{ title: "Bill history" }} />
+        <Stack.Screen name="budget" options={{ title: "Budget" }} />
+        <Stack.Screen name="month" options={{ title: "Month" }} />
+        <Stack.Screen name="year" options={{ title: "Year" }} />
+        <Stack.Screen name="spending" options={{ title: "Spending" }} />
+        <Stack.Screen name="networth" options={{ title: "Net Worth" }} />
+        <Stack.Screen name="cashflow" options={{ title: "Cash Flow" }} />
+        <Stack.Screen name="alerts" options={{ title: "Alerts" }} />
+        {/* the screens Today opens, titled as on the web */}
+        <Stack.Screen name="needs-you"
+                      options={{ title: TODAY_SCREEN_TITLES.needs }} />
+        <Stack.Screen name="today-goals"
+                      options={{ title: TODAY_SCREEN_TITLES.goals }} />
+        <Stack.Screen name="today-budget"
+                      options={{ title: TODAY_SCREEN_TITLES.budget }} />
+        <Stack.Screen name="today-cash"
+                      options={{ title: TODAY_SCREEN_TITLES.cash }} />
+        <Stack.Screen name="activity" options={{ title: "Activity" }} />
+        <Stack.Screen name="items" options={{ title: "Receipts" }} />
+        <Stack.Screen name="doctor" options={{ title: "System health" }} />
+        <Stack.Screen name="retire" options={{ title: "Retirement" }} />
+        <Stack.Screen name="debt" options={{ title: "Debt" }} />
+        <Stack.Screen name="reimburse" options={{ title: "Reimbursements" }} />
+        <Stack.Screen name="rules" options={{ title: "Rules" }} />
+        <Stack.Screen name="business" options={{ title: "Business" }} />
+        <Stack.Screen name="merchant" options={{ title: "Merchant" }} />
+        <Stack.Screen name="imports"
+                      options={{ title: "Import & sync" }} />
+        <Stack.Screen name="assistant" options={{ title: "Assistant" }} />
+        <Stack.Screen name="settings" options={{ title: "Settings" }} />
+        {SETTINGS_STACK.map((sc) => (
+          <Stack.Screen key={sc.name} name={sc.name}
+                        options={{ title: sc.title }} />
+        ))}
+        {/* an installed add-on's screens — every screen needs its own
+            entry, since an unregistered route falls back to its FILENAME
+            as the title */}
+        {ext.screens.map((sc) => (
+          <Stack.Screen key={sc.name} name={sc.name}
+                        options={{ title: sc.title }} />
+        ))}
+        <Stack.Screen name="welcome" options={{ title: "Welcome" }} />
+        <Stack.Screen name="help" options={{ title: "Help" }} />
+        <Stack.Screen name="feedback"
+                      options={{ title: "Feedback & bug reports" }} />
+      </Stack.Protected>
+      <Stack.Screen name="connect" options={{ title: "Connect" }} />
+      <Stack.Screen name="login" options={{ title: "Sign in" }} />
+    </Stack>
   );
 }
 
@@ -221,6 +318,7 @@ export default function RootLayout() {
       <SessionProvider>
         <Prefetcher />
         <ConnectionWatch />
+        <UnsentPhotos />
         <LogosProvider>
         <Gate>
           {/* Android draws edge-to-edge, so the window no longer shrinks
@@ -230,59 +328,7 @@ export default function RootLayout() {
               per-sheet avoidance; a second layer there would double-pad */}
           <KeyboardAvoidingView style={{ flex: 1 }}
                                 behavior={Platform.OS === "android" ? "padding" : undefined}>
-          <Stack screenOptions={{
-            headerStyle: { backgroundColor: C.bg },
-            headerTintColor: C.text,
-            headerShadowVisible: false,
-            contentStyle: { backgroundColor: C.bg },
-            // instant swaps: any transition reads as
-            // latency; tab switches are already instant, pushes now match
-            animation: "none",
-          }}>
-            <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-            <Stack.Screen name="connect" options={{ title: "Connect" }} />
-            <Stack.Screen name="login" options={{ title: "Sign in" }} />
-            <Stack.Screen name="unlock" options={{ headerShown: false }} />
-            <Stack.Screen name="txn" options={{ title: "Transaction" }} />
-            <Stack.Screen name="bill" options={{ title: "Bill" }} />
-            <Stack.Screen name="bill-history"
-                          options={{ title: "History" }} />
-            <Stack.Screen name="budget" options={{ title: "Budget" }} />
-            <Stack.Screen name="month" options={{ title: "Month" }} />
-            <Stack.Screen name="year" options={{ title: "Year" }} />
-            <Stack.Screen name="spending" options={{ title: "Spending" }} />
-            <Stack.Screen name="networth" options={{ title: "Net worth" }} />
-            <Stack.Screen name="cashflow" options={{ title: "Cash flow" }} />
-            <Stack.Screen name="alerts" options={{ title: "Alerts" }} />
-            <Stack.Screen name="activity" options={{ title: "Activity" }} />
-            <Stack.Screen name="items" options={{ title: "Receipts" }} />
-            <Stack.Screen name="doctor" options={{ title: "System health" }} />
-            <Stack.Screen name="retire" options={{ title: "Retire" }} />
-            <Stack.Screen name="debt" options={{ title: "Debt" }} />
-            <Stack.Screen name="reimburse" options={{ title: "Reimburse" }} />
-            <Stack.Screen name="rules" options={{ title: "Rules" }} />
-            <Stack.Screen name="business" options={{ title: "Business" }} />
-            <Stack.Screen name="merchant" options={{ title: "Merchant" }} />
-            <Stack.Screen name="imports"
-                          options={{ title: "Import & sync" }} />
-            <Stack.Screen name="assistant" options={{ title: "Assistant" }} />
-            <Stack.Screen name="settings" options={{ title: "Settings" }} />
-            {/* an installed add-on's screens — every screen needs its own
-                entry, since an unregistered route falls back to its FILENAME
-                as the title */}
-            {ext.screens.map((sc) => (
-              <Stack.Screen key={sc.name} name={sc.name}
-                            options={{ title: sc.title }} />
-            ))}
-            <Stack.Screen name="welcome" options={{ title: "Setup" }} />
-            <Stack.Screen name="security"
-                          options={{ title: "Security & household" }} />
-            <Stack.Screen name="notifications"
-                          options={{ title: "Email & Push" }} />
-            <Stack.Screen name="help" options={{ title: "Help" }} />
-            <Stack.Screen name="feedback"
-                          options={{ title: "Feedback & bug reports" }} />
-          </Stack>
+          <Screens />
           </KeyboardAvoidingView>
         </Gate>
         </LogosProvider>

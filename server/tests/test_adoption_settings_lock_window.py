@@ -138,7 +138,8 @@ class AdoptionSettingsLockWindowTests(unittest.TestCase):
 
     def test_a_settings_writer_waiting_on_the_account_does_not_deadlock(self):
         """The doors that classify an account or move it to a business
-        take the settings row FIRST and the account row after. An adoption
+        take the pairing lock, then the settings row, and the account row
+        last (budget.account_config_txn). An adoption
         holding the account and waiting for the settings row would close
         that cycle; it must let the account go instead, wait, and finish.
         """
@@ -154,8 +155,10 @@ class AdoptionSettingsLockWindowTests(unittest.TestCase):
             except Exception as e:              # noqa: BLE001
                 out["error"] = e
 
+        from oikonome.sync.reanchor import hold_pairing_lock
         writer = self.observer
         with writer.transaction():
+            hold_pairing_lock(writer)
             writer.execute("SELECT config FROM tenant_settings FOR UPDATE")
             t = threading.Thread(target=run)
             t.start()

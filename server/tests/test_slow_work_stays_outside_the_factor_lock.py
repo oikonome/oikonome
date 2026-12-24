@@ -11,7 +11,7 @@ household on the instance with a handful of requests.
 So the webhook doors validate the URL first, with nothing held, and take
 the lock only around the re-check and the write; and a control connection
 that waits on a lock gives up after a bounded time instead of queueing
-forever, answering 409 so the client can retry.
+forever, answering 503 so the client can retry.
 """
 import contextlib
 import os
@@ -193,7 +193,7 @@ class ControlConnectionsStopWaitingOnLocks(unittest.TestCase):
         finally:
             holder.close()
 
-    def test_a_door_that_cannot_get_the_lock_answers_409(self):
+    def test_a_door_that_cannot_get_the_lock_answers_503(self):
         from oikonome.web import security
         security._limiter._hits.clear()
         client = TestClient(self.app)
@@ -217,7 +217,7 @@ class ControlConnectionsStopWaitingOnLocks(unittest.TestCase):
                         "new_password": "another-long-passphrase-42"})
         finally:
             holder.close()
-        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.status_code, 503, r.text)
         self.assertEqual(r.json().get("error"), "busy")
 
 

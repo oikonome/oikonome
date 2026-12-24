@@ -12,6 +12,7 @@ are pooled (tenancy.py owns the pools and the connection budget).
 """
 
 import contextlib
+import contextvars
 import datetime as dt
 import time
 import html as _htmlmod
@@ -60,7 +61,9 @@ _TS_FIELD = turnstile.FIELD
 # _resolve_current_user below
 from .session_user import current_user  # noqa: F401
 from .security import AutoBanMiddleware, BodySizeLimitMiddleware, \
-    OriginCheckMiddleware, forwarded_host, limit, request_scheme
+    SignedOutUploadMiddleware, \
+    OriginCheckMiddleware, TrailingNewlineMiddleware, forwarded_host, limit, \
+    request_scheme
 
 # Per-client-IP backstops on the two credential doors. Turnstile is the bot
 # gate and the per-address caps (account lockout, per-mailbox mail quotas)
@@ -146,7 +149,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # sets its own header and keeps it — the polls that answer 304 to
         # a matching ETag say "private, no-cache" (store, but always ask
         # again first), and a merchant logo is an immutable image.
-        if _never_cached(request.url.path):
+        if _never_cached(security.route_path(request)):
             h.setdefault("Cache-Control", "no-store")
         return resp
 
@@ -192,10 +195,23 @@ app.add_middleware(SecurityHeadersMiddleware)
 # small in-process ring, summarized to Redis — see reqmetrics.py)
 from .reqmetrics import RequestTimingMiddleware  # noqa: E402
 app.add_middleware(RequestTimingMiddleware)
+
+
+def _upload_signed_in(request: Request) -> bool:
+    with _control_conn() as conn:
+        return sessions.lookup_session(
+            conn, request.cookies.get(sessions.COOKIE_NAME, "")) is not None
+
+
+app.add_middleware(SignedOutUploadMiddleware, signed_in=_upload_signed_in,
+                   cookie=sessions.COOKIE_NAME)
 # Body-size ceiling, added just under the ban check — an oversized
 # body must be refused before any middleware buffers it, but a banned IP
 # should still be shed first (cheaper).
 app.add_middleware(BodySizeLimitMiddleware)
+# above everything that reads the path, so no gate and no list of doors can
+# name a different route than the router serves
+app.add_middleware(TrailingNewlineMiddleware)
 # added LAST → outermost: a banned IP is rejected here before any other
 # middleware, routing, or DB work runs (sheds bot load on a small host).
 app.add_middleware(AutoBanMiddleware)
@@ -212,6 +228,20 @@ class ReauthRefused(HTTPException):
 
     def __init__(self, detail, headers=None):
         super().__init__(401, detail, headers=headers)
+
+
+def _passkey_refused(route: str, e: Exception) -> None:
+    """One security line saying WHY a passkey was turned away.
+
+    The person is told only that it did not work, and the detailed line
+    below each call is kept out of the feedback log, so without this an
+    operator cannot tell a key the server has never seen from an app
+    build whose signing origin is missing from the trusted list — and the
+    second one refuses every person on that build. `kind` is the exception
+    type; `why` is its message, which for an origin mismatch begins with
+    the origin that was presented. Neither is a strike toward a ban."""
+    security._sec_event("passkey_refused", security.current_ip() or "-",
+                        route=route, kind=type(e).__name__, why=str(e))
 
 
 def _control_conn():
@@ -253,6 +283,10 @@ NEEDS_2FA_OK = ("/api/logout", "/api/totp", "/api/passkeys", "/api/recovery",
                 # no enrollment first: the door demands its own fresh
                 # elevation, and the erasure is the person's due
                 "/api/account/delete",
+                # ending the support access somebody granted only takes
+                # access away, so nothing is owed for it first; granting
+                # it, one path up, stays gated
+                "/api/support-access/revoke",
                 # the step-up assertion IS presenting the strong factor —
                 # gating it behind "have a strong factor" is circular, and
                 # the self-guarded doors above accept its ticket
@@ -841,13 +875,17 @@ def _resolve_current_user(request: Request) -> dict:
     # What the `current_user` dependency (web/session_user.py) runs for
     # every request.
     auth = request.headers.get("authorization", "")
-    if auth.startswith("Bearer " + api_tokens.PREFIX):
+    if api_tokens.carries_script_token(auth):
         # The door check needs the token's scope, and the scope is on the
         # row — but an unauthenticated caller must not be able to make the
         # lookup do work on a path no scope could ever reach, so the union
         # of both allowlists is checked BEFORE the lookup and the exact
         # scope after it.
-        method, path = request.method, request.url.path
+        #
+        # The path is the one the router matches, read by the same helper
+        # the Origin check uses: mounted under a prefix, the door the
+        # Origin check exempts and the door authorized here are one.
+        method, path = request.method, security.route_path(request)
         pushable = (method, path) in SCRIPT_TOKEN_ALLOW
         readable = _read_token_allowed(method, path)
         if not (pushable or readable):
@@ -898,6 +936,9 @@ def _resolve_current_user(request: Request) -> dict:
                 "role": "owner" if scope == "push" else "viewer",
                 "script_token": True, "token_scope": scope,
                 "token_id": str(row["id"])}
+    # Every gate below names a door by the path the router matches: with a
+    # mount prefix left on, none of their lists would match anything.
+    path = security.route_path(request)
     if auth.startswith("Bearer " + widget_tokens.PREFIX):
         # a home-screen widget token is a CHILD of a device token that
         # can reach one door — the glance payload — and nothing else. The
@@ -906,7 +947,7 @@ def _resolve_current_user(request: Request) -> dict:
         # and the per-IP budget is the read-token one: a widget polls on
         # the OS's clock, and a leaked token must not become a way to
         # hammer the Today computation.
-        if (request.method, request.url.path) != WIDGET_TOKEN_DOOR:
+        if (request.method, path) != WIDGET_TOKEN_DOOR:
             raise HTTPException(
                 403, "widget tokens can only read the glance payload")
         _script_token_ratelimit(request, "read")
@@ -935,8 +976,9 @@ def _resolve_current_user(request: Request) -> dict:
     frozen = lockout_for(sess.get("tenant_status"))
     if frozen is not None:
         code, message, still_open = frozen
-        if (request.url.path not in ("/api/logout", "/logout")
-                and not path_within(request.url.path, still_open)):
+        if (path not in ("/api/logout", "/logout")
+                and not permissions.lockout_open(request.method, path,
+                                                 still_open)):
             raise HTTPException(code, message)
     # Three gates below ask "is this a write?", and they do NOT all mean
     # the same thing by it.
@@ -958,18 +1000,16 @@ def _resolve_current_user(request: Request) -> dict:
     # billing-lapsed tenant would keep unmetered access to the one endpoint
     # that costs per call, and a hosted account with zero factors reach it.
     mutating = request.method not in ("GET", "HEAD", "OPTIONS")
-    role_write = mutating and not permissions.read_only_route(
-        request.url.path)
-    if role_write and not permissions.can_write(sess["role"],
-                                                request.url.path):
+    role_write = mutating and not permissions.read_only_route(path)
+    if role_write and not permissions.can_write(sess["role"], path):
         raise HTTPException(
-            403, permissions.denial(sess["role"], request.url.path))
-    if mutating and permissions.credential_door(request.url.path):
+            403, permissions.denial(sess["role"], path))
+    if mutating and permissions.credential_door(path):
         demoguard.deny_shared_credentials(sess)
-    if mutating and permissions.people_door(request.url.path):
+    if mutating and permissions.people_door(path):
         demoguard.deny_shared_grant(sess)
     if (mutating
-            and not billing_write_ok(request.method, request.url.path)
+            and not billing_write_ok(request.method, path)
             and _billing_write_blocked(sess)):
         raise HTTPException(402, "this account is read-only right now")
     # Server enforcement of the forced-2FA-enrollment gate. Enforced in
@@ -982,7 +1022,7 @@ def _resolve_current_user(request: Request) -> dict:
     # has_totp rides the session row; only TOTP-less users pay the passkey
     # lookup.
     if (mutating
-            and not path_within(request.url.path, NEEDS_2FA_OK)
+            and not path_within(path, NEEDS_2FA_OK)
             and _lacks_second_factor(sess)):
         raise HTTPException(
             403, "enroll a second factor (authenticator or passkey) "
@@ -1420,6 +1460,75 @@ def _smtp_for(email: str, tenant_id=None):
         return None
 
 
+def _stored_cfg(tc) -> dict:
+    """The household's settings exactly as stored, read on a tenant
+    connection the caller holds. Not `budget.load_config`: that seeds a
+    first-run budget from a scan of the ledger and may write it, which a
+    mail on its way out has no business doing."""
+    row = tc.execute("SELECT config FROM tenant_settings").fetchone()
+    cfg = row["config"] if row else None
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _household_cfg(tenant_id) -> dict:
+    """A household's settings for choosing a mail's face, or {} when they
+    cannot be read. NEVER raises: every caller is on its way to a mail
+    that must go out anyway, in the default face."""
+    try:
+        tc = tenancy.tenant_connect(tenant_id)
+        try:
+            return _stored_cfg(tc)
+        finally:
+            tc.close()
+    except Exception:                            # noqa: BLE001
+        return {}
+
+
+def _login_face(email: str, tenant_id=None, *, cfg: dict | None = None) -> str:
+    """The face of a mail to one sign-in address: its household's theme,
+    or plain text when that address asked for it. "dark" when there is no
+    such account or anything about it cannot be read. NEVER raises.
+    `cfg`: the household's stored settings when the caller already holds
+    them (read inside its own transaction)."""
+    from ..notify import mailstyle
+    try:
+        if tenant_id is None:
+            with _control_conn() as _c:
+                row = _c.execute("SELECT tenant_id FROM users WHERE email=%s",
+                                 (email,)).fetchone()
+            if not row:
+                return mailstyle.DARK
+            tenant_id = row["tenant_id"]
+        return mailstyle.face_for(
+            cfg if cfg is not None else _household_cfg(tenant_id), email)
+    except Exception:                            # noqa: BLE001
+        return mailstyle.DARK
+
+
+def _tenant_face(tenant_id) -> str:
+    """The designed face of mail a household sends to an address that is
+    not one of its own (an invitation): its theme, never plain text.
+    NEVER raises."""
+    from ..notify import mailstyle
+    return mailstyle.theme_face(_household_cfg(tenant_id))
+
+
+# The face an address had just before its mail choices moved to another
+# address. A change of sign-in email moves the choices first and mails the
+# address left behind afterwards, from a thread, so that notice cannot ask
+# the household any more: it is asked beforehand and carried here.
+_face_before_move: contextvars.ContextVar = contextvars.ContextVar(
+    "face_before_move", default=None)
+
+
+def _deliver_in_face(face, deliver, *args) -> None:
+    """Run one notice sender, on its own thread, with the face its address
+    had before the move. Around the sender rather than an argument to it,
+    so each sender keeps the arguments it has always been called with."""
+    _face_before_move.set(face)
+    deliver(*args)
+
+
 def _deliver_unlock(email: str, token: str) -> None:
     """Email the one-time link that lets this account answer the human
     check without JavaScript. Same out-of-band discipline and same
@@ -1427,21 +1536,25 @@ def _deliver_unlock(email: str, token: str) -> None:
     base URL is never derived from request headers."""
     path = f"/unlock?token={token}"
     from . import report as _report
+    from ..notify import mailkit
     smtp = _smtp_for(email)
     base = os.environ.get("OIKONOME_BASE_URL", "").rstrip("/")
     if smtp and smtp["configured"] and not base:
         log.warning("SMTP is configured but OIKONOME_BASE_URL is not set — "
                     "refusing to email a Host-derived unlock link")
     if smtp and smtp["configured"] and base:
-        url = f"{base}{path}"
-        plain = (f"Open this link, then sign in as usual (link valid 30 "
-                 f"minutes, one use):\n\n{url}\n\nIt does NOT sign you in "
-                 f"by itself — you will still need your password.")
-        html = (f"<p><a href=\"{url}\">Open this link</a>, then sign in as "
-                f"usual (link valid 30 minutes, one use).</p>"
-                f"<p>It does <b>not</b> sign you in by itself — you will "
-                f"still need your password.</p>")
         try:
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Sign-in help",
+                paragraphs=[
+                    "Open this link, then sign in as usual. It does not "
+                    "sign you in by itself: you will still need your "
+                    "password."],
+                action=("Open the sign-in page", f"{base}{path}"),
+                after=["The link is valid for 30 minutes and works once."],
+                not_you="If you did not ask for sign-in help, ignore this "
+                        "mail; nothing changes."),
+                _login_face(email))
             _report.send("Sign-in help — Oikonome", plain, html, [email],
                          smtp=smtp, bcc=False)
             return
@@ -1458,6 +1571,7 @@ def _deliver_reset(email: str, token: str) -> None:
     must be identical no matter what happened."""
     path = f"/reset?token={token}"
     from . import report as _report
+    from ..notify import mailkit
     smtp = _smtp_for(email)
     # OIKONOME_BASE_URL pins the emailed link's origin. Deriving it
     # from the Host / X-Forwarded-Proto headers would let a forged /forgot
@@ -1470,11 +1584,20 @@ def _deliver_reset(email: str, token: str) -> None:
                     "refusing to email a Host-derived reset link; set "
                     "OIKONOME_BASE_URL to enable reset emails")
     if smtp and smtp["configured"] and base:
-        url = f"{base}{path}"
-        plain = (f"Reset your password (link valid 1 hour, one use):\n\n{url}\n")
-        html = (f"<p><a href=\"{url}\">Reset your password</a> "
-                f"(link valid 1 hour, one use).</p>")
         try:
+            # The link is the whole purpose of this mail, so it is a
+            # button on a line of its own under a heading and a sentence:
+            # a link inside a one-line body is easy to take for a heading,
+            # and a mail client's own header panel can sit on top of it.
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Reset your password",
+                paragraphs=["Someone asked to reset the password on your "
+                            "Oikonome account."],
+                action=("Reset your password", f"{base}{path}"),
+                after=["The link is valid for 1 hour and works once."],
+                not_you="If this wasn't you, ignore this mail; your "
+                        "password stays as it is."),
+                _login_face(email))
             _report.send("Reset your password — Oikonome", plain, html, [email],
                          smtp=smtp, bcc=False)
             return
@@ -1494,19 +1617,22 @@ def _deliver_welcome(email: str, token: str) -> None:
     Welcome copy instead; link TTL is the 7-day WELCOME_TTL."""
     path = f"/reset?token={token}"
     from . import report as _report
+    from ..notify import mailkit
     base = os.environ.get("OIKONOME_BASE_URL", "").rstrip("/")
     smtp = _report._env_smtp()
     if smtp["configured"] and base:
-        url = f"{base}{path}"
-        # Three sentences, nothing else: whose account,
-        # what to do, how long the link lives.
-        plain = (f"Your Oikonome account is ready.\n\n"
-                 f"Choose your password (link valid 7 days, one use):\n\n"
-                 f"{url}\n")
-        html = (f"<p>Your Oikonome account is ready.</p>"
-                f"<p><a href=\"{url}\">Choose your password</a> "
-                f"(link valid 7 days, one use).</p>")
         try:
+            # whose account, what to do, how long the link lives, and a
+            # line for the person who expected none of it
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Welcome to Oikonome",
+                paragraphs=["Your Oikonome account is ready. Choose a "
+                            "password to start using it."],
+                action=("Choose your password", f"{base}{path}"),
+                after=["The link is valid for 7 days and works once."],
+                not_you="If you were not expecting an account, ignore "
+                        "this mail; it stays unused without the link."),
+                _login_face(email))
             _report.send("Welcome to Oikonome — set your password",
                          plain, html, [email], smtp=smtp, bcc=False)
             return
@@ -2140,6 +2266,11 @@ _SECURITY_CHANGES = {
                      "for your Oikonome account.",
     "totp_replaced": "The authenticator app that gives your Oikonome "
                      "sign-in codes was replaced with a new one.",
+    # the old printed sheet dies with the authenticator it stood in for
+    "totp_replaced_reissued": "The authenticator app that gives your "
+                              "Oikonome sign-in codes was replaced with a "
+                              "new one, and a new set of recovery codes "
+                              "was made: the old ones no longer work.",
     "totp_disabled": "Sign-in codes from an authenticator app were turned "
                      "off on your Oikonome account.",
     "passkey_added": "A passkey was added to your Oikonome account.",
@@ -2156,6 +2287,22 @@ _SECURITY_CHANGES = {
     "passkey_removed_reissued": "A passkey was removed from your Oikonome "
                                 "account, and a new set of recovery codes "
                                 "was made: the old ones no longer work.",
+    # hosted, when the change is asked for: the rotation happens then, and
+    # withdrawing the request would leave nothing pending to notice it by
+    "email_change_requested": "A new sign-in email was asked for on your "
+                              "Oikonome account. The address you sign in "
+                              "with stays the same until the new one is "
+                              "confirmed, but passkeys on the account were "
+                              "removed now, except one that is its only "
+                              "second factor.",
+    "email_change_requested_reissued": "A new sign-in email was asked for "
+                              "on your Oikonome account, and a new set of "
+                              "recovery codes was made: the old ones no "
+                              "longer work. The address you sign in with "
+                              "stays the same until the new one is "
+                              "confirmed, but passkeys on the account were "
+                              "removed now, except one that is its only "
+                              "second factor.",
     "password_reissued": "The password on your Oikonome account was "
                          "changed, and a new set of recovery codes was "
                          "made: the old ones no longer work.",
@@ -2214,19 +2361,23 @@ def _deliver_security_notice(email: str, tenant_id, change: str) -> None:
     first = _SECURITY_CHANGES.get(change)
     if not first or not email:
         return
+    from ..notify import mailkit
     signed_out = ("" if change in _KEEPS_OTHER_SIGN_INS else
                   " Other signed-in browsers and devices were signed out.")
-    body = (f"{first}{signed_out} If this was you, there is nothing to do. "
-            f"If it was NOT you, reset your password from the sign-in page "
-            f"now, then ")
-    body += _not_you_line()
     smtp = _smtp_for(email, tenant_id)
     sent = False
     if smtp and smtp["configured"]:
         try:
-            _report.send("Security change on your account — Oikonome", body,
-                         f"<p>{_htmlmod.escape(body)}</p>", [email],
-                         smtp=smtp, bcc=False)
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Security change on your account",
+                paragraphs=[f"{first}{signed_out}",
+                            "If this was you, there is nothing to do."],
+                not_you="If it was NOT you, open Oikonome and choose "
+                        "Forgot password on the sign-in page to set a new "
+                        "password now, then " + _not_you_line()),
+                _login_face(email, tenant_id))
+            _report.send("Security change on your account — Oikonome", plain,
+                         html, [email], smtp=smtp, bcc=False)
             sent = True
         except Exception:                                # noqa: BLE001
             log.exception("security notice (%s) to %s failed", change, email)
@@ -2327,26 +2478,28 @@ def _deliver_email_change_notice(old_email: str, new_email: str, tenant_id,
     if token is not None and configured and not base:
         log.warning("SMTP is configured but OIKONOME_BASE_URL is not set — "
                     "refusing to email a Host-derived email-revert link")
+    from ..notify import mailkit
+    changed = ["The sign-in email of the Oikonome account that used this "
+               "address was changed to ", mailkit.bold(shown),
+               ". This address no longer signs in to it."]
+    heading = "Your sign-in email was changed"
+    # this address's own choice of format moved to the new address with
+    # the person, so the face is the one read before that move
+    face = _face_before_move.get() or _login_face(old_email, tenant_id)
     if token is not None and configured and base:
-        url = f"{base}{path}"
-        plain = (f"The sign-in email of the Oikonome account that used "
-                 f"this address was changed to {shown}. This address no "
-                 f"longer signs in to it.\n\nIf this was you, there is "
-                 f"nothing to do.\n\nIf it was NOT you, this link puts the "
-                 f"account back on this address, signs every browser and "
-                 f"device out, and sends a password reset here (valid "
-                 f"{hours} hours, one use):\n\n{url}\n\nThen "
-                 + _not_you_line() + "\n")
-        html = (f"<p>The sign-in email of the Oikonome account that used "
-                f"this address was changed to <b>{_htmlmod.escape(shown)}"
-                f"</b>. This address no longer signs in to it.</p>"
-                f"<p>If this was you, there is nothing to do.</p>"
-                f"<p>If it was <b>not</b> you, <a href=\"{url}\">put the "
-                f"account back on this address</a>. That signs every "
-                f"browser and device out and sends a password reset here "
-                f"(link valid {hours} hours, one use).</p>"
-                f"<p>Then {_htmlmod.escape(_not_you_line())}</p>")
         try:
+            plain, html = mailkit.render(mailkit.Message(
+                heading=heading,
+                paragraphs=[
+                    changed, "If this was you, there is nothing to do.",
+                    "If it was NOT you, put the account back on this "
+                    "address. That signs every browser and device out and "
+                    "sends a password reset here."],
+                action=("Put the account back on this address",
+                        f"{base}{path}"),
+                after=[f"The link is valid for {hours} hours and works "
+                       "once.", "Then " + _not_you_line()]),
+                face)
             _report.send("Your sign-in email was changed — Oikonome", plain,
                          html, [old_email], smtp=smtp, bcc=False)
             mailed = True
@@ -2365,18 +2518,14 @@ def _deliver_email_change_notice(old_email: str, new_email: str, tenant_id,
         ask = (f" Ask them for the link that puts the account back on "
                f"this address (valid {hours} hours, one use)."
                if token is not None else "")
-        plain = (f"The sign-in email of the Oikonome account that used "
-                 f"this address was changed to {shown}. This address no "
-                 f"longer signs in to it.\n\nIf this was you, there is "
-                 f"nothing to do. If it was NOT you, "
-                 + _not_you_line() + ask + "\n")
-        html = (f"<p>The sign-in email of the Oikonome account that used "
-                f"this address was changed to <b>{_htmlmod.escape(shown)}"
-                f"</b>. This address no longer signs in to it.</p>"
-                f"<p>If this was you, there is nothing to do. If it was "
-                f"<b>not</b> you, "
-                f"{_htmlmod.escape(_not_you_line() + ask)}</p>")
         try:
+            plain, html = mailkit.render(mailkit.Message(
+                heading=heading,
+                paragraphs=[
+                    changed,
+                    "If this was you, there is nothing to do. If it was "
+                    "NOT you, " + _not_you_line() + ask]),
+                face)
             _report.send("Your sign-in email was changed — Oikonome",
                          plain, html, [old_email], smtp=smtp, bcc=False)
         except Exception:                                # noqa: BLE001
@@ -2394,17 +2543,24 @@ def _deliver_email_reverted_notice(gone_email: str, tenant_id) -> None:
     if the change was the owner's own (away from an inbox someone else
     reads), this is how they learn that inbox undid it. NEVER raises."""
     from . import report as _report
-    body = ("The Oikonome account that used this address was moved back "
-            "to its previous sign-in email, using the link sent there, and "
-            "every browser and device was signed out. This address no "
-            "longer signs in to it. If you did not expect this, ")
-    body += _not_you_line()
+    from ..notify import mailkit
     smtp = _smtp_for(gone_email, tenant_id)
     if smtp and smtp["configured"]:
         try:
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Your sign-in email was changed back",
+                paragraphs=[
+                    "The Oikonome account that used this address was moved "
+                    "back to its previous sign-in email, using the link "
+                    "sent there, and every browser and device was signed "
+                    "out. This address no longer signs in to it."],
+                not_you="If you did not expect this, " + _not_you_line()),
+                # this address no longer belongs to the account and its
+                # choices went back with the person: the face it had
+                # before that, or the household's theme when none was read
+                _face_before_move.get() or _tenant_face(tenant_id))
             _report.send("Your sign-in email was changed back — Oikonome",
-                         body, f"<p>{_htmlmod.escape(body)}</p>",
-                         [gone_email], smtp=smtp, bcc=False)
+                         plain, html, [gone_email], smtp=smtp, bcc=False)
             return
         except Exception:                                # noqa: BLE001
             log.exception("email-revert notice to %s failed", gone_email)
@@ -2417,19 +2573,35 @@ def _deliver_factor_cleared_notice(email: str) -> None:
     told, so a clear the person did not ask for is not silent. NEVER
     raises; mail-less installs log the fact."""
     from . import report as _report
+    from ..notify import mailkit
     smtp = _smtp_for(email)
-    body = ("The second factor on your Oikonome account — authenticator, "
-            "passkeys and recovery codes — was removed by the instance "
-            "operator, and every signed-in session and device was signed "
-            "out. If you asked for this, use Reset password to set a new "
-            "password (no code is needed now), then enrol a new "
-            "authenticator. If you did NOT ask for this, ")
-    body += (f"write to {support_email()} straight away." if support_email()
-             else "tell whoever runs this instance straight away.")
+    # the page that mails a reset link, never a token: safe to put in a
+    # notice, and only under the pinned origin, as every mailed link is.
+    # A mail that tells the person to reset carries the way to do it.
+    base = os.environ.get("OIKONOME_BASE_URL", "").rstrip("/")
+    forgot = f"{base}/forgot" if base else ""
     if smtp and smtp["configured"]:
         try:
-            _report.send("Your second factor was removed — Oikonome", body,
-                         f"<p>{body}</p>", [email], smtp=smtp, bcc=False)
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Your second factor was removed",
+                paragraphs=[
+                    "The second factor on your Oikonome account — "
+                    "authenticator, passkeys and recovery codes — was "
+                    "removed by the instance operator, and every signed-in "
+                    "session and device was signed out.",
+                    "If you asked for this, reset your password to set a "
+                    "new one (no code is needed now), then enrol a new "
+                    "authenticator." if forgot else
+                    "If you asked for this, use Forgot password on the "
+                    "sign-in page to set a new password (no code is needed "
+                    "now), then enrol a new authenticator."],
+                action=("Reset your password", forgot) if forgot else None,
+                after=(["You will be sent a link to choose a new "
+                        "password."] if forgot else []),
+                not_you="If you did NOT ask for this, " + _not_you_line()),
+                _login_face(email))
+            _report.send("Your second factor was removed — Oikonome", plain,
+                         html, [email], smtp=smtp, bcc=False)
             return
         except Exception:                                # noqa: BLE001
             log.exception("second-factor-cleared notice to %s failed", email)
@@ -2450,28 +2622,24 @@ def _deliver_factor_reset_notice(email: str, tenant_id: str, lands_at,
     smtp = _smtp_for(email)
     mailed = False
     if smtp and smtp["configured"] and base:
-        url = f"{base}{path}"
-        plain = (f"Someone holding a password-reset link for this Oikonome "
-                 f"account said they have lost the authenticator and the "
-                 f"recovery codes too, and asked for a reset that removes "
-                 f"them.\n\nNothing has changed yet. That reset becomes "
-                 f"possible on {when}. If this was you, nothing to do — "
-                 f"request a fresh reset link after that date and it will "
-                 f"work without a code.\n\nIf this was NOT you, cancel it "
-                 f"with one click (or simply sign in, which also cancels "
-                 f"it):\n\n{url}\n"
-                 + (f"\nQuestions: {support_email()}\n" if support_email() else ""))
-        html = (f"<p>Someone holding a password-reset link for this Oikonome "
-                f"account said they have lost the authenticator and the "
-                f"recovery codes too, and asked for a reset that removes "
-                f"them.</p><p><b>Nothing has changed yet.</b> That reset "
-                f"becomes possible on <b>{when}</b>. If this was you, "
-                f"nothing to do — request a fresh reset link after that "
-                f"date and it will work without a code.</p><p>If this was "
-                f"NOT you, <a href=\"{url}\">cancel it</a> with one click "
-                f"(or simply sign in, which also cancels it).</p>"
-                + (f"<p>Questions: {support_email()}</p>" if support_email() else ""))
         try:
+            from ..notify import mailkit
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Account recovery requested",
+                paragraphs=[
+                    "Someone holding a password-reset link for this "
+                    "Oikonome account said they have lost the authenticator "
+                    "and the recovery codes too, and asked for a reset that "
+                    "removes them.",
+                    [mailkit.bold("Nothing has changed yet."),
+                     " That reset becomes possible on ", mailkit.bold(when),
+                     ". If this was you, nothing to do — request a fresh "
+                     "reset link after that date and it will work without "
+                     "a code."],
+                    "If this was NOT you, cancel it with one click (or "
+                    "simply sign in, which also cancels it)."],
+                action=("Cancel the reset", f"{base}{path}")),
+                _login_face(email, tenant_id))
             _report.send("Account recovery requested — Oikonome", plain,
                          html, [email], smtp=smtp, bcc=False)
             mailed = True
@@ -2492,18 +2660,22 @@ def _deliver_factor_reset_notice(email: str, tenant_id: str, lands_at,
 # ---- signup page + email verification -----------------------------
 
 
-def _verification_body(url: str) -> tuple[str, str]:
-    """The confirmation mail. Super simple, the invite mail's shape: one
-    line, one link, one sentence of reassurance. It deliberately does NOT
-    explain what the daily verdict will be — that belongs in the app's
-    setup wizard, which the person is about to walk through, not between
-    them and the link. Clicking the link IS the confirmation (no button on
-    the other side)."""
-    plain = (f"Confirm your email address for Oikonome (link valid 7 days, "
-             f"one use):\n\n{url}\n")
-    html = (f"<p><a href=\"{url}\">Confirm your email address</a> for "
-            f"Oikonome (link valid 7 days, one use).</p>")
-    return plain, html
+def _verification_message(url: str):
+    """The confirmation mail. Super simple, the invite mail's shape: a
+    heading, one sentence, one button, one sentence of reassurance. It
+    deliberately does NOT explain what the daily verdict will be — that
+    belongs in the app's setup wizard, which the person is about to walk
+    through, not between them and the link. Clicking the link IS the
+    confirmation (no button on the other side)."""
+    from ..notify import mailkit
+    return mailkit.Message(
+        heading="Confirm your email",
+        paragraphs=["Confirm this address to finish setting up your "
+                    "Oikonome account."],
+        action=("Confirm your email address", url),
+        after=["The link is valid for 7 days and works once."],
+        not_you="If you did not open an Oikonome account, ignore this "
+                "mail; the address is never confirmed without the link.")
 
 
 # How many reclaim mails one ADDRESS may receive per hour, whatever IP asks.
@@ -2579,43 +2751,37 @@ def _deliver_reclaim(email: str, token: str) -> None:
         # click) is where the commitment is made. Every outcome named
         # here must be one the code actually performs — copy that promises
         # a road the door does not take is worse than no copy at all.
-        plain = (f"Someone — probably you — started creating an Oikonome "
-                 f"account for this address, which already has an "
-                 f"unconfirmed one. Open this link to finish; you'll "
-                 f"choose your password as part of it, and the page says "
-                 f"exactly what it will do before you press anything "
-                 f"(link valid 1 hour, one use):\n\n{url}\n\nWhat "
-                 f"finishing does depends on what that unconfirmed "
-                 f"account holds. If it holds nothing, finishing REPLACES "
-                 f"it. If this address was only added to someone else's "
-                 f"household, it is moved out into a new, empty household "
-                 f"of your own, and that household's records stay where "
-                 f"they are. And if that unconfirmed account holds "
-                 f"anything at all — records, a subscription, or other "
-                 f"people — the page will not act: nothing is deleted and "
-                 f"nothing is handed over, and it tells you how to reach "
-                 f"us instead.\n\n"
-                 f"If this wasn't you, ignore this mail; nothing changes "
-                 f"without the link.\n")
-        html = (f"<p>Someone — probably you — started creating an Oikonome "
-                f"account for this address, which already has an "
-                f"unconfirmed one. <a href=\"{url}\">Finish creating your "
-                f"account</a> — you'll choose your password as part of "
-                f"it, and the page says exactly what it will do before "
-                f"you press anything (link valid 1 hour, one use).</p>"
-                f"<p>What finishing does depends on what that unconfirmed "
-                f"account holds. If it holds nothing, finishing "
-                f"<b>replaces</b> it. If this address was only added "
-                f"to someone else's household, it is <b>moved out</b> "
-                f"into a new, empty household of your own, and that "
-                f"household's records stay where they are. If that "
-                f"unconfirmed account holds <b>anything at all</b> — "
-                f"records, a subscription, or other people — the page "
-                f"will not act: nothing is deleted and nothing is handed "
-                f"over, and it tells you how to reach us instead.</p><p>If this "
-                f"wasn't you, ignore this mail; nothing changes without "
-                f"the link.</p>")
         try:
+            from ..notify import mailkit
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Finish creating your account",
+                paragraphs=[
+                    "Someone — probably you — started creating an Oikonome "
+                    "account for this address, which already has an "
+                    "unconfirmed one. Open the link to finish; you'll "
+                    "choose your password as part of it, and the page says "
+                    "exactly what it will do before you press anything."],
+                action=("Finish creating your account", url),
+                after=[
+                    "The link is valid for 1 hour and works once.",
+                    ["What finishing does depends on what that unconfirmed "
+                     "account holds. If it holds nothing, finishing ",
+                     mailkit.bold("replaces"), " it. If this address was "
+                     "only added to someone else's household, it is ",
+                     mailkit.bold("moved out"), " into a new, empty "
+                     "household of your own, and that household's records "
+                     "stay where they are. And if that unconfirmed account "
+                     "holds ", mailkit.bold("anything at all"), " — "
+                     "records, a subscription, or other people — the page "
+                     "will not act: nothing is deleted and nothing is "
+                     "handed over, and it tells you how to reach us "
+                     "instead."]],
+                not_you="If this wasn't you, ignore this mail; nothing "
+                        "changes without the link."),
+                # a fixed face: the existing row's household may be a
+                # squatter's, and nothing of it is read here, its theme
+                # included
+                "dark")
             _report.send("Finish creating your account — Oikonome",
                          plain, html, [email], smtp=smtp, bcc=False)
             return
@@ -2650,7 +2816,11 @@ def _deliver_verification(email: str, token: str, tenant_id) -> None:
         return
     path = f"/verify-email?token={token}"
     from . import report as _report
+    from ..notify import mailkit, mailstyle
     smtp = None
+    # the face follows the same road as the relay: read from the household
+    # where a connection is opened for it anyway, the default otherwise
+    face = mailstyle.DARK
     if not DEV_MODE and env_flag("OIKONOME_HOSTED"):
         # hosted always sends through the operator's relay, and a household
         # created a moment ago has no relay of its own — so no database
@@ -2661,6 +2831,10 @@ def _deliver_verification(email: str, token: str, tenant_id) -> None:
             tc = tenancy.tenant_connect(tenant_id)
             try:
                 smtp = _report.resolve_smtp(tc)
+                try:
+                    face = mailstyle.face_for(_stored_cfg(tc), email)
+                except Exception:                # noqa: BLE001
+                    face = mailstyle.DARK
             finally:
                 tc.close()
         except Exception:                        # noqa: BLE001
@@ -2678,8 +2852,8 @@ def _deliver_verification(email: str, token: str, tenant_id) -> None:
                     "refusing to email a Host-derived verification link")
     if smtp and smtp["configured"] and base:
         url = f"{base}{path}"
-        plain, html = _verification_body(url)
         try:
+            plain, html = mailkit.render(_verification_message(url), face)
             _report.send("Confirm your email — Oikonome",
                          plain, html, [email], smtp=smtp, bcc=False)
             return
@@ -2689,7 +2863,7 @@ def _deliver_verification(email: str, token: str, tenant_id) -> None:
     _log_link("email verification link", email, path)
 
 
-def _recipient_invite_body(url: str, inviter: str | None) -> tuple[str, str]:
+def _recipient_invite_message(url: str, inviter: str | None):
     """The invite mail — written for a person who did not ask for it.
 
     This is the only mail Oikonome sends to someone who has no account and
@@ -2702,35 +2876,25 @@ def _recipient_invite_body(url: str, inviter: str | None) -> tuple[str, str]:
 
     The address is not enrolled by this message arriving. Nothing else is
     ever sent to it unless the link is opened."""
-    who = f"{inviter} " if inviter else ""
-    plain = (
-        f"{who}invited you to receive their daily Oikonome summary.\n\n"
-        f"It's one short email each morning: are they on budget "
-        f"today, and the one number to hit if they're not. It contains "
-        f"their real balances and spending, so it only starts if you say "
-        f"yes.\n\n"
-        f"Say yes or no here (link valid 14 days, one use):\n\n{url}\n\n"
-        f"Until you do, nothing else is sent to this address. There is no "
-        f"account to create, we don't track opens, and we never send "
-        f"marketing.\n\n"
-        f"If you don't know who this is, ignore this email — one message "
-        f"is all that arrives.\n")
-    inviter_html = (f"<b>{_html_escape(inviter)}</b> " if inviter else "")
-    html = (
-        f"<p>{inviter_html}invited you to receive their daily Oikonome "
-        f"summary.</p>"
-        f"<p>It's one short email each morning: "
-        f"are they on budget today, and the one number to hit if they're "
-        f"not. It contains their real balances and spending, so it only "
-        f"starts if you say yes.</p>"
-        f"<p><a href=\"{url}\">Say yes or no</a> (link valid 14 days, "
-        f"one use).</p>"
-        f"<p>Until you do, nothing else is sent to this address. There is "
-        f"no account to create, we don't track opens, and we never send "
-        f"marketing.</p>"
-        f"<p style=\"color:#666\">If you don't know who this is, ignore "
-        f"this email — one message is all that arrives.</p>")
-    return plain, html
+    from ..notify import mailkit
+    asked = ([mailkit.bold(inviter), " invited you to receive their daily "
+              "Oikonome summary."] if inviter else
+             "You were invited to receive a household's daily Oikonome "
+             "summary.")
+    return mailkit.Message(
+        heading="An invitation to a daily summary",
+        paragraphs=[
+            asked,
+            "It's one short email each morning: are they on budget today, "
+            "and the one number to hit if they're not. It contains their "
+            "real balances and spending, so it only starts if you say yes."],
+        action=("Say yes or no", url),
+        after=["The link is valid for 14 days and works once.",
+               "Until you answer, nothing else is sent to this address. "
+               "There is no account to create, we don't track opens, and "
+               "we never send marketing."],
+        not_you="If you don't know who this is, ignore this email — one "
+                "message is all that arrives.")
 
 
 # What `_tenant_smtp` answers when the relay settings could not be READ:
@@ -2806,7 +2970,8 @@ def record_unbuildable_link(email: str) -> None:
 def _deliver_recipient_invite(email: str, token: str, tenant_id,
                               inviter: str | None = None,
                               smtp: dict | None = None,
-                              resolved: bool = False) -> tuple[bool, str]:
+                              resolved: bool = False,
+                              face: str | None = None) -> tuple[bool, str]:
     """Send one invite. Same out-of-band doctrine as _deliver_verification:
     tenant SMTP, links only under a PINNED OIKONOME_BASE_URL, the
     server-log line IS the delivery on a mail-less self-host, and it NEVER
@@ -2828,7 +2993,10 @@ def _deliver_recipient_invite(email: str, token: str, tenant_id,
 
     `smtp`/`resolved` let a caller sending several invites for one tenant
     resolve the settings once instead of once per address — `resolved=True`
-    means "this IS the answer", including when it is None."""
+    means "this IS the answer", including when it is None. `face` is the
+    inviting household's designed face when the caller already knows it;
+    otherwise it is read here. The invited address has no say in it yet,
+    so it is never plain text."""
     from . import spamdefense
     if spamdefense.recipient_blocked(email):
         log.info("skipping recipient invite to blocked recipient %s", email)
@@ -2853,18 +3021,23 @@ def _deliver_recipient_invite(email: str, token: str, tenant_id,
         record_unbuildable_link(email)
     if smtp and smtp["configured"] and base:
         url = f"{base}{path}"
-        plain, html = _recipient_invite_body(url, inviter)
         subject = (f"{inviter} invited you to their daily Oikonome summary"
                    if inviter else
                    "You've been invited to a daily Oikonome summary")
         try:
+            from ..notify import mailkit
+            plain, html = mailkit.render(
+                _recipient_invite_message(url, inviter),
+                face or _tenant_face(tenant_id))
             _report.send(subject, plain, html, [email], smtp=smtp, bcc=False)
+            from ..notify import delivery as _delivery
+            _delivery.note_accepted()
             return True, "sent"
         except Exception as exc:                 # noqa: BLE001
             log.exception("recipient invite to %s failed; "
                           "logging the link instead", email)
             from ..notify import delivery as _delivery
-            _delivery.record_send_failure(email, str(exc))
+            _delivery.record_send_failure(email, exc)
             _log_link("recipient invite link", email, path)
             return False, "undelivered"
     _log_link("recipient invite link", email, path)
@@ -3494,11 +3667,22 @@ def signup_reclaim_finish(request: Request, token: str = Form(""),
             # for a release that did not land). The self-serve delete
             # door commits in the same order for the same reason.
             from .. import erasure as _erasure
+            # Asked again here: the writer locks can be a long wait, and
+            # the household has been unguarded since the member lock went.
+            # One that came into use meanwhile keeps its bank links rather
+            # than losing them to a wipe that will then not happen.
+            if _reclaim_road(admin, r) != "replace":
+                log.warning("signup reclaim: tenant %s came into use before "
+                            "it was erased — left in place", old_tid)
+                return _reclaim_page(token, email=email, road="blocked",
+                                     status=409)
             try:
                 released = _erasure.release_external(old_tid)
                 retry_ids = _erasure.collect_retry_ids(old_tid)
                 _erasure.record_pending_release(admin, old_tid, released,
                                                 retry_ids)
+            except ext.GateUnavailable:
+                raise            # nothing released, and nothing may be wiped
             except Exception:                            # noqa: BLE001
                 log.warning("signup reclaim: external release of tenant %s "
                             "failed", old_tid, exc_info=True)
@@ -3516,8 +3700,14 @@ def signup_reclaim_finish(request: Request, token: str = Form(""),
                     tenancy.delete_tenant_rows(admin, old_tid)
                     wiped = True
             if not wiped:
+                # its banks were already removed at the provider: said on
+                # the Accounts page, not left looking connected
+                from ..jobs.worker import archive_released_plaid_items
+                archived = archive_released_plaid_items(old_tid)
                 log.warning("signup reclaim: tenant %s came into use while "
-                            "it was being erased — left in place", old_tid)
+                            "it was being erased — left in place, %d "
+                            "released bank link(s) archived", old_tid,
+                            archived)
                 return _reclaim_page(token, email=email, road="blocked",
                                      status=409)
         try:
@@ -3633,14 +3823,16 @@ def signup_reclaim_finish(request: Request, token: str = Form(""),
     return resp
 
 
-def _audit_control(action: str, target: str) -> None:
+def _audit_control(action: str, target: str,
+                   detail: str | None = None) -> None:
     """A control-plane audit line, best-effort."""
     try:
         admin = tenancy.admin_connect()
         try:
             admin.execute(
                 "INSERT INTO admin_audit (action, target, detail, ip) "
-                "VALUES (%s, %s, NULL, NULL)", (action, target))
+                "VALUES (%s, %s, to_jsonb(%s::text), NULL)",
+                (action, target, detail))
         finally:
             admin.close()
     except Exception:                                    # noqa: BLE001
@@ -3723,6 +3915,25 @@ def _operator_signup_notice(email: str, tenant_id: str,
                      args=(email, tenant_id, reclaimed), daemon=True).start()
 
 
+def _household_invite_message(url: str, inviter: str):
+    """The mail that invites someone to join a household: who is asking
+    comes first, because an invitation from nobody is the shape of a
+    phishing mail, and the last line is for the person who has no idea
+    who that is."""
+    from ..notify import mailkit
+    return mailkit.Message(
+        heading="You're invited to Oikonome",
+        paragraphs=[
+            [mailkit.bold(inviter), " invited you to join their household "
+             "in Oikonome."] if inviter else
+            "You were invited to join a household in Oikonome.",
+            "Create your account to see it."],
+        action=("Create your account", url),
+        after=["The link is valid for 7 days and works once."],
+        not_you="If you don't know who this is, ignore this mail; no "
+                "account is created without the link.")
+
+
 def _deliver_invite(email: str, signup_path: str) -> None:
     """Email a freshly minted invite to the requester. Same doctrine as
     every other mail; log line is the fallback delivery."""
@@ -3734,12 +3945,17 @@ def _deliver_invite(email: str, signup_path: str) -> None:
     from . import report as _report
     smtp = _report._env_smtp()
     if smtp["configured"] and base:
-        url = f"{base}{signup_path}"
-        plain = (f"You're in! Create your Oikonome account here (link valid "
-                 f"14 days, one use):\n\n{url}")
-        html = (f"<p>You're in! <a href=\"{url}\">Create your Oikonome "
-                f"account</a> (link valid 14 days, one use).</p>")
         try:
+            from ..notify import mailkit
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Your Oikonome invite",
+                paragraphs=["You're in! Create your Oikonome account with "
+                            "the link below."],
+                action=("Create your account", f"{base}{signup_path}"),
+                after=["The link is valid for 14 days and works once."],
+                not_you="If you did not ask for an invite, ignore this "
+                        "mail; no account is created without the link."),
+                "dark")
             _report.send("Your Oikonome invite", plain, html, [email],
                          smtp=smtp, bcc=False)
             return
@@ -3811,7 +4027,14 @@ def _verify_email_act(token: str, reopen: bool = False):
     if reopened:
         # the installed gate paused what would keep charging a frozen
         # household; outside the transaction, like the console's restore
-        ext.gate.on_tenant_restored(reopened)
+        word = ext.gate.on_tenant_restored(reopened)
+        if word in ext.RESTORE_UNFINISHED:
+            # the pause may still stand: on record for the operator, whose
+            # Restore button asks the add-on again
+            log.warning("reopen of %s: billing not resumed (%s)", reopened,
+                        word)
+            _audit_control("tenant_delete_restored_billing", str(reopened),
+                           detail=f"release={word}")
     email = (row or spent)["email"]
     if ok:
         # someone just proved this mailbox receives mail, so any bounce
@@ -4002,10 +4225,12 @@ async def _auth_redirect(request: Request, exc: StarletteHTTPException):
     and render branded 404s; API routes keep JSON errors — the SPA and
     integrations parse them."""
     from fastapi.responses import JSONResponse, RedirectResponse
-    page = not _machine_path(request.url.path)
+    page = not _machine_path(security.route_path(request))
     if (exc.status_code == 401 and page
-            and not request.url.path.startswith("/login")):
-        return RedirectResponse("/login", status_code=303)
+            and not security.route_path(request).startswith("/login")):
+        return RedirectResponse(
+            (request.scope.get("root_path") or "").rstrip("/") + "/login",
+            status_code=303)
     if exc.status_code == 404 and page:
         return _error_page(404, "404",
                            "There's nothing at this address — the link may "
@@ -4047,7 +4272,7 @@ from psycopg.errors import InvalidTextRepresentation  # noqa: E402
 @app.exception_handler(passwords.HasherBusy)
 async def _pool_starved(request: Request, exc: Exception):
     from fastapi.responses import JSONResponse
-    if _machine_path(request.url.path):
+    if _machine_path(security.route_path(request)):
         return JSONResponse(
             {"detail": "server busy — try again shortly"},
             status_code=503, headers={"Retry-After": "15"})
@@ -4059,22 +4284,42 @@ async def _pool_starved(request: Request, exc: Exception):
 
 # A control connection waits on a lock only so long (tenancy's control
 # limits). Running out of that wait means another change to the same
-# account or record was in progress: nothing was written, and the same
-# request sent again shortly will go through — a conflict, not a fault.
-from psycopg.errors import (LockNotAvailable, QueryCanceled,  # noqa: E402
+# account or record was in progress: the wait was rolled back, and the same
+# request sent again shortly will go through.
+#
+# Which status a contended request gets, one rule: a 409 is said by a route
+# that read the record and can say what changed, because that is what every
+# client takes it for — a merge reads it as "this suggestion changed", a
+# sign-in as "pick a device to sign out". The handlers here never know what
+# changed, only that the server could not get to it, so they answer 503
+# with Retry-After, which every client offers or makes again.
+from psycopg.errors import (DeadlockDetected,  # noqa: E402
+                             LockNotAvailable, QueryCanceled,
                              UniqueViolation)
+
+
+@app.exception_handler(DeadlockDetected)
+async def _deadlocked(request: Request, exc: DeadlockDetected):
+    """Two writers each held a row the other needed, and Postgres rolled
+    this one back. The same request sent again goes through, so it is shed
+    like a starved pool: a 503 (the rule above). Two writers taking rows in opposite
+    orders is a defect worth finding, so the route is logged: its pattern,
+    since the path itself can name a row."""
+    route = getattr(request.scope.get("route"), "path", "(no route)")
+    log.warning("deadlock: rolled back %s %s", request.method, route)
+    return await _pool_starved(request, exc)
 
 
 @app.exception_handler(LockNotAvailable)
 async def _lock_busy(request: Request, exc: LockNotAvailable):
     from fastapi.responses import JSONResponse
-    if _machine_path(request.url.path):
+    if _machine_path(security.route_path(request)):
         return JSONResponse(
             {"error": "busy",
              "detail": "another change to this account is in progress — "
                        "try again in a moment"},
-            status_code=409, headers={"Retry-After": "2"})
-    return _error_page(409, "One moment",
+            status_code=503, headers={"Retry-After": "2"})
+    return _error_page(503, "One moment",
                        "Another change to this account is in progress. "
                        "Wait a moment and try again.",
                        headers={"Retry-After": "2"})
@@ -4090,7 +4335,7 @@ async def _config_full(request: Request, exc: ConfigTooLarge):
     fault: nothing was written, and every door that writes the document
     answers the same way without catching it itself."""
     from fastapi.responses import JSONResponse
-    if _machine_path(request.url.path):
+    if _machine_path(security.route_path(request)):
         return JSONResponse({"detail": str(exc)}, status_code=413)
     return _error_page(413, "Settings are full", str(exc))
 
@@ -4121,7 +4366,37 @@ async def _db_refused(request: Request, exc: psycopg.OperationalError):
         raise exc
     log.warning("database refused a connection on %s: %s",
                 request.url.path, exc)
+    if request.method not in ("GET", "HEAD") and _db_went_away(exc):
+        return _outcome_unknown(request)
     return await _pool_starved(request, exc)
+
+
+def _db_went_away(exc: BaseException) -> bool:
+    """The connection broke while it was in use, so the statement it was
+    carrying, a commit among them, may have been done. A connection that
+    was never made (refused, no slot, still starting) carried nothing."""
+    code = getattr(exc, "sqlstate", None)
+    if code is not None:
+        return code.startswith("08") or code in ("57P01", "57P02")
+    return not (isinstance(exc, psycopg.errors.ConnectionTimeout)
+                or str(exc).startswith((
+                    "connection failed", "connection timeout",
+                    "connection is bad", "failed to resolve host")))
+
+
+def _outcome_unknown(request: Request):
+    """The answer to a change whose connection broke under it. Never the
+    503 above: that one promises nothing was written, and a client keeps
+    what it holds (the old recovery codes) on the strength of it."""
+    from fastapi.responses import JSONResponse
+    if _machine_path(security.route_path(request)):
+        return JSONResponse(
+            {"detail": "the connection was lost while this was being saved — "
+                       "check whether it went through before trying again"},
+            status_code=504)
+    return _error_page(504, "Check whether that went through",
+                       "The connection was lost while this was being saved. "
+                       "Look at the page again before you repeat it.")
 
 
 # A statement stopped by its time cap is the load-shed case, not a bug in
@@ -4140,7 +4415,7 @@ async def _bad_literal(request: Request, exc: InvalidTextRepresentation):
     route surfaces a bare 500 on '/api/thing/not-a-uuid'. One handler covers
     the class; a uuid miss reads as 404 (the id names no record), any
     other bad literal as 400."""
-    if _machine_path(request.url.path):
+    if _machine_path(security.route_path(request)):
         from fastapi.responses import JSONResponse
         if "uuid" in str(exc):
             return JSONResponse({"detail": "no such record"}, status_code=404)
@@ -4172,7 +4447,7 @@ async def _bad_text(request: Request, exc: DataError):
     and is re-raised, so it still reaches the 500 handler and the log."""
     if not _is_nul_refusal(exc):
         raise exc
-    if _machine_path(request.url.path):
+    if _machine_path(security.route_path(request)):
         from fastapi.responses import JSONResponse
         return JSONResponse({"detail": _NUL_MSG}, status_code=400)
     return _error_page(400, "Can't use that text",
@@ -4193,7 +4468,7 @@ async def _bad_surrogate(request: Request, exc: UnicodeEncodeError):
     and is re-raised to the 500 handler and the log."""
     if exc.reason != "surrogates not allowed":
         raise exc
-    if _machine_path(request.url.path):
+    if _machine_path(security.route_path(request)):
         from fastapi.responses import JSONResponse
         return JSONResponse({"detail": _SURROGATE_MSG}, status_code=400)
     return _error_page(400, "Can't use that text",
@@ -4208,7 +4483,7 @@ async def _unhandled_error(request: Request, exc: Exception):
     the traceback still reaches the logs — the page's "it's been logged"
     stays true. API routes keep the plain-text body clients already treat
     as opaque."""
-    if _machine_path(request.url.path):
+    if _machine_path(security.route_path(request)):
         from fastapi.responses import PlainTextResponse
         return PlainTextResponse("Internal Server Error", status_code=500)
     return _error_page(500, "Something went wrong",
@@ -4946,6 +5221,17 @@ def _proof_still_stands(conn, user_id, proof: dict) -> bool:
     for col in ("password_hash", "totp_secret"):
         if col in proof and row[col] != proof[col]:
             return False
+    # A bare password passed only because the account had no passkey when
+    # it was asked (_passkey_only_login_blocked): one enrolled since makes
+    # it as short of a factor as an authenticator would, and the rotation
+    # that came with it could not see this session. Read on this
+    # connection; _has_passkey would take a second one.
+    if (env_flag("OIKONOME_HOSTED") and "password_hash" in proof
+            and not row["totp_secret"] and not proof.get("passkey_id")
+            and proof.get("recovery_code_id") is None
+            and conn.execute("SELECT 1 FROM passkeys WHERE user_id=%s "
+                             "LIMIT 1", (user_id,)).fetchone()):
+        return False
     if proof.get("passkey_id") and conn.execute(
             "SELECT 1 FROM passkeys WHERE id=%s AND user_id=%s",
             (proof["passkey_id"], user_id)).fetchone() is None:
@@ -6023,8 +6309,10 @@ def totp_confirm(request: Request, user: dict = Depends(current_user),
                      (crypto.encrypt_cp(secret), new_counter,
                       user["user_id"]))
     _notify_security_change(
-        user, posture.notice("totp_replaced" if row0 and row0["totp_secret"]
-                             else "totp_enrolled", posture.FACTOR))
+        # a first factor's sheet voids none, so only a replacement says the
+        # old codes are dead
+        user, posture.notice("totp_replaced", posture.FACTOR, rotated)
+        if replacing else "totp_enrolled")
     return {"ok": True, **rotated}
 
 
@@ -6338,11 +6626,12 @@ def me(user: dict = Depends(current_user)):
     # schedule itself stays the owner's to set
     from ..notify import email_prefs as _email_prefs
     daily_email = {"on": True, "hour": 7, "summary": False, "muted": False,
-                   "prefs": {k: True for k in _email_prefs.KINDS},
+                   "prefs": _email_prefs.view({}, ""),
                    "cadences": {"daily": True}}
     merchant_logos = True
     from .. import localtime as _localtime
     _tz_name, _tz_source = _localtime.instance_tz_name(), "instance"
+    _tz_declined = False
     try:
         from ..db import tenancy as _ten
         tc = _ten.tenant_connect(user["tenant_id"])
@@ -6353,6 +6642,7 @@ def me(user: dict = Depends(current_user)):
             merchant_logos = cfg.get("merchant_logos", True) is not False
             if _localtime.valid_zone(cfg.get("timezone")):
                 _tz_name, _tz_source = cfg["timezone"], "household"
+            _tz_declined = cfg.get("timezone_declined") is True
             from ..notify.schedule import effective_email_schedule
             _sched = effective_email_schedule(cfg)
             d = (_sched.get("daily") or {})
@@ -6376,7 +6666,7 @@ def me(user: dict = Depends(current_user)):
                          {str(m).strip().lower() for m in muted},
                 # which kinds of the household's mail reach this inbox,
                 # and which cadences the household sends at all
-                "prefs": _email_prefs.row(cfg, user.get("email")),
+                "prefs": _email_prefs.view(cfg, user.get("email")),
                 "cadences": {c: bool(isinstance(_sched.get(c), dict)
                                      and _sched[c].get("on"))
                              for c in ("daily", "monthly", "yearly")}}
@@ -6488,6 +6778,9 @@ def me(user: dict = Depends(current_user)):
             # household has none and the device's zone differs
             "timezone": _tz_name,
             "timezone_source": _tz_source,
+            # the owner chose the instance's zone by hand: no client adopts
+            # its device's zone over that choice
+            "timezone_declined": _tz_declined,
             "instance_timezone": _localtime.instance_tz_name(),
             # hosted one-door bank linking — true when the
             # PLATFORM aggregator credentials are present (env-resolved;
@@ -6576,19 +6869,21 @@ def invite_create(request: Request, user: dict = Depends(current_user),
     if to and pinned:
         url = f"{pinned}/app/invite?token={inv['token']}"  # pinned origin
         from . import report
+        from ..notify import mailkit, mailstyle
         tconn = tenancy.tenant_connect(user["tenant_id"])
         try:
             smtp = report.resolve_smtp(tconn)
+            # the inviting household's designed face: the invited address
+            # has no account yet, so it has chosen nothing
+            face = mailstyle.theme_face(_stored_cfg(tconn))
         finally:
             tconn.close()
         if smtp["configured"]:
             try:
+                plain, html = mailkit.render(_household_invite_message(
+                    url, str(user.get("email") or "").strip()), face)
                 report.send(
-                    "You're invited to Oikonome",
-                    f"Create your account here (link valid 7 days, "
-                    f"one use):\n\n{url}\n",
-                    f"<p><a href=\"{url}\">Create your account</a> "
-                    f"(link valid 7 days, one use).</p>",
+                    "You're invited to Oikonome", plain, html,
                     # single-recipient transactional mail: To=the
                     # invitee. The bcc default would put To=sender +
                     # Bcc=invitee, sending the invite TWICE — once to
@@ -6868,9 +7163,11 @@ def _without_mailbox(lst, mine: str) -> tuple[list, bool]:
     return kept, hit
 
 
-def _recipients_without(tenant_id, cfg: dict, mine: str) -> bool:
+def _recipients_without(tenant_id, cfg: dict, mine: str,
+                        owners: set[str] | None = None) -> bool:
     """Drop `mine` from the configured recipient list in `cfg`; whether
-    an entry named it.
+    an entry named it. `owners`: the owners' addresses as the caller's
+    own transaction sees them, when it has just moved one.
 
     A configured list means "the owner plus these people", and an absent
     one means "every verified user of the household" — so a drop that
@@ -6885,7 +7182,9 @@ def _recipients_without(tenant_id, cfg: dict, mine: str) -> bool:
     if not hit:
         return False
     if not kept:
-        kept = sorted(mailguard.owner_addresses(tenant_id) - {mine})
+        if owners is None:
+            owners = mailguard.owner_addresses(tenant_id)
+        kept = sorted(owners - {mine})
     # with no owner left to fall back on there is nothing safe to store:
     # an emptied list would widen, so the entry stays rather than that
     if kept:
@@ -6936,8 +7235,36 @@ def _refuse_listed_address_unless_owner(user: dict, email) -> None:
                      "the account owner to change it")
 
 
-def _move_mail_lists(tenant_id, old_email, new_email) -> bool:
+def _hold_household_settings(admin, tenant_id) -> dict | None:
+    """Lock the household's settings row in a login-address door's admin
+    transaction, and return the document as stored (None: the household
+    has none yet). Taken right after the factor lock — its place in the
+    canonical order (auth/posture: address lock → factor lock →
+    tenant_settings → users rows) — so the door never waits on it while
+    holding a `users` row. The admin role bypasses row-level security, so
+    the row is named by tenant id."""
+    # a household with no settings row yet gets an empty one, as the
+    # settings transaction would make: the move must still record the
+    # address it left, so a tab loaded before the change cannot save it back
+    admin.execute(
+        "INSERT INTO tenant_settings (tenant_id, config) VALUES (%s, '{}')"
+        " ON CONFLICT (tenant_id) DO NOTHING", (tenant_id,))
+    row = admin.execute(
+        "SELECT config FROM tenant_settings WHERE tenant_id=%s FOR UPDATE",
+        (tenant_id,)).fetchone()
+    return dict(row["config"] or {}) if row else None
+
+
+def _move_mail_lists(admin, tenant_id, old_email,
+                     new_email) -> tuple[bool, str | None]:
     """A person's login address changed from `old_email` to `new_email`.
+
+    Run in the door's admin transaction, after its `users` write, so the
+    address and everything keyed by it move in ONE commit: a settings save
+    forgets the mail switches of an address that is neither on the list nor
+    signs in here, and a save landing between a committed address and a
+    later move would see the old address nowhere and forget the person's
+    switches before the move could carry them.
 
     Their mute moves with them: it is their own "do not mail me", and left
     under the old address it would stop applying the moment they changed.
@@ -6947,27 +7274,41 @@ def _move_mail_lists(tenant_id, old_email, new_email) -> bool:
     be mailed on the old address's consent; the owner re-adds the new
     address and that invite asks again. The old address is remembered as
     gone, so a settings page loaded before the change cannot save it back.
-    Returns whether a recipient entry was dropped, so the reply can say."""
+
+    Returns whether a recipient entry was dropped, so the reply can say,
+    and the face of a mail to the old address read BEFORE its choices
+    moved (None when there was nothing to read: the caller asks the
+    household as usual)."""
     old = (old_email or "").strip().lower()
     new = (new_email or "").strip().lower()
     if not old or old == new:
-        return False
-    tc = tenancy.tenant_connect(tenant_id)
-    try:
-        with budget.config_txn(tc) as cfg:
-            dropped = _recipients_without(tenant_id, cfg, old)
-            muted, was_muted = _without_mailbox(cfg.get("email_muted"), old)
-            if was_muted:
-                if not any(str(m).strip().lower() == new for m in muted):
-                    muted.append(new)
-                cfg["email_muted"] = muted
-            # so do their choices of which mail they receive
-            from ..notify import email_prefs
-            email_prefs.move(cfg, old, new)
-            _api.remember_removed_address(cfg, old)
-    finally:
-        tc.close()
-    return dropped
+        return False, None
+    cfg = _hold_household_settings(admin, tenant_id)
+    if cfg is None:
+        return False, None
+    left_face = _login_face(old, tenant_id, cfg=cfg)
+    before = json.loads(json.dumps(cfg))
+    # the owners as this transaction sees them: one of them may be the
+    # person moving, whose new address is not committed yet
+    owners = {str(r["email"]).strip().lower() for r in admin.execute(
+        "SELECT email FROM users WHERE tenant_id=%s AND role='owner'",
+        (tenant_id,)).fetchall() if r["email"]}
+    dropped = _recipients_without(tenant_id, cfg, old, owners=owners)
+    muted, was_muted = _without_mailbox(cfg.get("email_muted"), old)
+    if was_muted:
+        if not any(str(m).strip().lower() == new for m in muted):
+            muted.append(new)
+        cfg["email_muted"] = muted
+    # so do their choices of which mail they receive
+    from ..notify import email_prefs
+    email_prefs.move(cfg, old, new)
+    _api.remember_removed_address(cfg, old)
+    if cfg != before:
+        from ..engine.compat import jsonb
+        admin.execute(
+            "UPDATE tenant_settings SET config=%s, updated_at=now() "
+            "WHERE tenant_id=%s", (jsonb(cfg), tenant_id))
+    return dropped, left_face
 
 
 @app.get("/invite/{token}")
@@ -7199,8 +7540,10 @@ def passkey_register(request: Request, user: dict = Depends(current_user),
                         body.get("credential") or {}, rp_id, origin,
                         label=str(body.get("label") or ""))
                 except ValueError as e:
+                    _passkey_refused("passkey_register", e)
                     raise HTTPException(400, str(e))
                 except Exception as e:            # noqa: BLE001 — lib errors
+                    _passkey_refused("passkey_register", e)
                     raise HTTPException(
                         400, f"passkey rejected: {type(e).__name__}")
 
@@ -7434,8 +7777,10 @@ def stepup_passkey(request: Request, user: dict = Depends(current_user),
                 conn, user["user_id"], str(body.get("challenge_id") or ""),
                 body.get("credential") or {}, rp_id, origin)
         except ValueError as e:
+            _passkey_refused("stepup_passkey", e)
             raise ReauthRefused(str(e))
         except Exception as e:                    # noqa: BLE001 — lib errors
+            _passkey_refused("stepup_passkey", e)
             raise ReauthRefused(f"passkey check failed: "
                                 f"{type(e).__name__}")
     return {"stepup_ticket": ticket}
@@ -7472,6 +7817,7 @@ def passkey_login(request: Request, body: dict = Body(...)):
         except ValueError as e:
             log.warning("passkey login rejected (ValueError): %s rp_id=%s origin=%s",
                         e, rp_id, origin, extra={"no_capture": True})
+            _passkey_refused("login_passkey", e)
             raise ReauthRefused(str(e))
         except Exception as e:                    # noqa: BLE001 — lib errors
             # Surface the exception type + short message so the login page
@@ -7480,6 +7826,7 @@ def passkey_login(request: Request, body: dict = Body(...)):
             msg = f"{type(e).__name__}: {e}"
             log.warning("passkey login failed: %s rp_id=%s origin=%s",
                         msg[:200], rp_id, origin, extra={"no_capture": True})
+            _passkey_refused("login_passkey", e)
             raise ReauthRefused(f"passkey sign-in failed: "
                                 f"{type(e).__name__}")
     security.account_limit_or_429(
@@ -7563,9 +7910,14 @@ def sessions_revoke(request: Request, user: dict = Depends(current_user),
         # revoked below) or finds its ticket burned. Unlocked, the
         # revoke cannot see a redeem still in flight and the ticket burn
         # then finds nothing, leaving a fresh device token behind.
-        with _control_conn() as conn, conn.transaction():
+        from ..auth import recovery
+        with recovery.issue_staged(tenancy.admin_connect, False) as batch, \
+                _control_conn() as conn, conn.transaction():
             _lock_user_factors(conn, user["user_id"])
             n = sessions.revoke_all_others(conn, user["user_id"], token)
+            # a pending change of the sign-in address asked for from THIS
+            # session, which whoever copied its cookie could have made
+            posture.end_email_requests(conn, batch, user["user_id"])
             # The Settings card lists phones next to browsers and the
             # bulk button is "everywhere else" — leaving oikd_ tokens
             # live after this click is the same session the user just
@@ -8120,7 +8472,7 @@ _delete_tenant_rows = tenancy.delete_tenant_rows
 # the single most destructive endpoint (full tenant wipe).
 @app.post("/api/account/delete",
           dependencies=[Depends(limit("account_delete", 5, 3600))])
-@documented(response=Ok)
+@documented(response=auth_shapes.AccountDeleted)
 def account_delete(request: Request, user: dict = Depends(current_user),
                    password: str = Form(""), totp_code: str = Form(""),
                    recovery_code: str = Form("")):
@@ -8128,7 +8480,14 @@ def account_delete(request: Request, user: dict = Depends(current_user),
     must not ride a minutes-old proof), or the legacy in-body password
     (and the current TOTP code when 2FA is on); then deletes every tenant
     row across all tenant tables plus the control-plane user/sessions,
-    atomically."""
+    atomically.
+
+    While the billing add-on is registered but not loaded the rows cannot
+    go. The request is then recorded as a deletion that is due (`pending`
+    in the answer): the household is locked like any other waiting to be
+    deleted, nothing is released, and the nightly purge erases it once the
+    add-on loads. Refusing would leave the person to come back and ask
+    again for an erasure they are owed."""
     demoguard.deny_shared_login(user)
     # viewers are already stopped by current_user's write gate
     # (this path isn't in VIEWER_WRITE_OK), but household erasure must not
@@ -8159,6 +8518,33 @@ def account_delete(request: Request, user: dict = Depends(current_user),
                                 recovery_code)
     else:
         _require_elevation(user, fresh_seconds=60)
+    # the status it is taken from is kept, so calling the deletion off
+    # puts the household back where it stood
+    schedule = (
+        "UPDATE tenants SET status_before_delete = CASE WHEN "
+        "status='pending_delete' THEN status_before_delete ELSE status END, "
+        "status='pending_delete', delete_after=now() WHERE id=%s")
+    try:
+        ext.gate.require_available("deleting an account")
+    except ext.GateUnavailable as e:
+        log.error("account deletion of %s recorded, to be finished by the "
+                  "nightly purge: %s", user["tenant_id"], e)
+        from .adminconsole import _audit
+        admin = tenancy.admin_connect()
+        try:
+            with admin.transaction():
+                admin.execute(schedule, (user["tenant_id"],))
+                _audit(admin, "tenant_delete_scheduled",
+                       target=str(user["tenant_id"]),
+                       detail="asked for by the owner; the billing add-on "
+                              "is not loaded, the nightly purge finishes it",
+                       ip=security.client_ip(request))
+        finally:
+            admin.close()
+        resp = Response('{"ok": true, "pending": true}',
+                        media_type="application/json")
+        _clear_session_cookie(resp, request)
+        return resp
     # Release everything held at external services BEFORE the rows go —
     # aggregator items, the platform-side aggregator user, whatever an
     # installed gate holds. Best-effort: a vendor outage must not block an erasure the
@@ -8166,6 +8552,9 @@ def account_delete(request: Request, user: dict = Depends(current_user),
     # — see erasure.release_external, which records that the channel was
     # considered; that module's docstring is the erasure contract.)
     from .. import erasure as _erasure
+    # the receipt's face is read now: after the wipe there is no household
+    # left to ask which theme, or which format, this address chose
+    receipt_face = _login_face(user.get("email") or "", user["tenant_id"])
     admin = tenancy.admin_connect()
     try:
         # An in-flight sync resurrects erased data: the domain tables
@@ -8181,9 +8570,7 @@ def account_delete(request: Request, user: dict = Depends(current_user),
         # erasure.WRITER_LOCKS) — a writer already running finishes and
         # releases before the first row is deleted, and any new one's
         # try-lock fails until the wipe is committed.
-        admin.execute(
-            "UPDATE tenants SET status='pending_delete', delete_after=now() "
-            "WHERE id=%s", (user["tenant_id"],))
+        admin.execute(schedule, (user["tenant_id"],))
         _erasure.hold_writers(admin, user["tenant_id"])
         released = _erasure.release_external(user["tenant_id"])
         # Capture the non-secret retry identifiers WHILE the rows still
@@ -8193,7 +8580,15 @@ def account_delete(request: Request, user: dict = Depends(current_user),
         # retry handle.
         retry_ids = _erasure.collect_retry_ids(user["tenant_id"])
         _erasure.audit_release(admin, user["tenant_id"], released, retry_ids)
-        _delete_tenant_rows(admin, user["tenant_id"])
+        try:
+            _delete_tenant_rows(admin, user["tenant_id"])
+        except Exception:
+            # the nightly purge finishes the job, but an operator may
+            # restore the household first: its removed banks must not look
+            # connected then
+            from ..jobs.worker import archive_released_plaid_items
+            archive_released_plaid_items(user["tenant_id"])
+            raise
     finally:
         # explicit unlock — close() below would release it too (admin
         # connections are not pooled), but a failed erasure retried on this
@@ -8208,8 +8603,10 @@ def account_delete(request: Request, user: dict = Depends(current_user),
     from ..notify import account_mail
     xp, xh = ext.gate.erasure_receipt(None, user["tenant_id"], released)
     account_mail.account_deleted(user.get("email") or "",
-                                 extra_plain=xp, extra_html=xh)
-    resp = Response('{"ok": true}', media_type="application/json")
+                                 extra_plain=xp, extra_html=xh,
+                                 face=receipt_face)
+    resp = Response('{"ok": true, "pending": false}',
+                    media_type="application/json")
     _clear_session_cookie(resp, request)
     return resp
 
@@ -8240,7 +8637,7 @@ def me_email(user: dict = Depends(current_user), body: dict = Body(...)):
                     cfg, {"address": mine, "kind": body.get("kind"),
                           "on": body.get("on")}, user)
                 from ..notify import email_prefs
-                prefs = email_prefs.row(cfg, mine)
+                prefs = email_prefs.view(cfg, mine)
         finally:
             tc.close()
         return {"ok": True, "prefs": prefs}
@@ -8353,7 +8750,7 @@ def _member_notify(cc, cfg: dict, tenant_id, rows: list[dict],
             "mail_listed": (on_mail or email in listed_set
                             or r.get("role") == "owner" or not configured),
             "email_muted": email in muted_set,
-            "email_prefs": _email_prefs.row(cfg, email),
+            "email_prefs": _email_prefs.view(cfg, email),
             "push_muted": bool(r["push_muted"]),
             "push_browsers": int(browsers.get(uid, 0)),
             "push_phones": int(phones.get(uid, 0)),
@@ -8460,7 +8857,7 @@ def account_leave(request: Request, user: dict = Depends(current_user),
     demoguard.deny_shared_login(user)
     if user["role"] == "owner":
         raise HTTPException(400, "the owner deletes the account under "
-                                 "Settings → Delete account")
+                                 "Settings → Your account")
     if password or recovery_code:
         # LEGACY: in-body re-proof, checks and wording unchanged
         with _control_conn() as conn:
@@ -8701,6 +9098,9 @@ def email_change(request: Request, user: dict = Depends(current_user),
             # reaching it only after this transaction held the users row
             # would invert the order the TOTP doors use.
             _lock_user_factors(admin, user["user_id"])
+            # the household's settings next, in the canonical order: the
+            # move below rewrites the mail lists in this same transaction
+            _hold_household_settings(admin, user["tenant_id"])
             _caller_still_signed_in(admin, user)
             if admin.execute("SELECT 1 FROM users WHERE email=%s AND id!=%s",
                              (new_email, user["user_id"])).fetchone():
@@ -8757,6 +9157,8 @@ def email_change(request: Request, user: dict = Depends(current_user),
                     change_token = None
                     revert_token = _move_login_email(
                         admin, user["user_id"], u["email"], new_email)
+                    moved = _move_mail_lists(
+                        admin, user["tenant_id"], u["email"], new_email)
     except UniqueViolation as e:
         # a writer that does not take the address lock (an operator's own
         # edit, a future door) got there first: still the caller's 409,
@@ -8770,6 +9172,8 @@ def email_change(request: Request, user: dict = Depends(current_user),
         raise _email_change_cap_refusal(*withheld)
     rotated = _rotated_answer(new_email, rotated)
     if change_token is not None:
+        _notify_security_change(user, posture.notice(
+            "email_change_requested", posture.CREDENTIAL, rotated))
         _send_email_change_confirm(new_email, change_token,
                                    user["tenant_id"])
         # "email" is still the sign-in address: nothing moved yet
@@ -8777,7 +9181,7 @@ def email_change(request: Request, user: dict = Depends(current_user),
                 "verify_sent": _PENDING_VERIFY_SENT,
                 "mail_list_entry_dropped": False, **rotated}
     mail_list_entry_dropped = _after_login_email_moved(
-        user["tenant_id"], u["email"], new_email, revert_token,
+        user["tenant_id"], u["email"], new_email, revert_token, moved,
         proven=False)
     return {"ok": True, "email": new_email, "pending_email": None,
             "verify_sent": False,
@@ -8826,12 +9230,12 @@ def _move_login_email(admin, user_id, old_email: str, new_email: str):
 
 
 def _after_login_email_moved(tenant_id, old_email: str, new_email: str,
-                             revert_token, *, proven: bool) -> bool:
+                             revert_token, moved, *, proven: bool) -> bool:
     """What follows a committed move of the login address, outside the
-    transaction: the delivery record, the household's mail lists, and the
-    notice (with its undo link) to the address left behind. `proven`: the
-    new mailbox has just answered a link. Returns whether a mail-list
-    entry was dropped."""
+    transaction: the delivery record and the notice (with its undo link)
+    to the address left behind. `moved`: what `_move_mail_lists` answered
+    inside the transaction. `proven`: the new mailbox has just answered a
+    link. Returns whether a mail-list entry was dropped."""
     # whatever was recorded about the OLD address is now irrelevant to
     # this account, and the new one starts with a clean slate — a stale row
     # from a previous owner of the same address would otherwise pause the
@@ -8857,16 +9261,20 @@ def _after_login_email_moved(tenant_id, old_email: str, new_email: str,
     # wiped by an account that merely renamed itself to it.
     from ..notify import delivery as _delivery
     _delivery.clear(new_email, reactivate=proven, keep_complaint=True)
-    # the household's mail lists are keyed by address: the person's mute
-    # follows them, and the old address stops being mailed
-    dropped = _move_mail_lists(tenant_id, old_email, new_email)
+    # the household's mail lists moved with the address, in its
+    # transaction; the face of the notice below was read there, before the
+    # old address's plain-text choice went away with the person
+    dropped, left_face = moved
+    if left_face is None:
+        left_face = _login_face(old_email, tenant_id)
     # The old address hears about it, with the link that undoes it. The
     # change revoked everything else the old login reached, so a change
     # made from a hijacked session would otherwise be silent: the owner is
     # simply signed out, and the address they know names no account.
     import threading
-    threading.Thread(target=_deliver_email_change_notice,
-                     args=(old_email, new_email, tenant_id, revert_token),
+    threading.Thread(target=_deliver_in_face,
+                     args=(left_face, _deliver_email_change_notice,
+                           old_email, new_email, tenant_id, revert_token),
                      daemon=True).start()
     return dropped
 
@@ -8995,6 +9403,9 @@ def _resend_email_change(request: Request, user: dict,
                 change_token = _email_change.resend(admin, live)
     finally:
         admin.close()
+    if rotated is not None:
+        _notify_security_change(user, posture.notice(
+            "email_change_requested", posture.CREDENTIAL, rotated))
     _send_email_change_confirm(live["new_email"], change_token,
                                user["tenant_id"])
     return {"ok": True, "email": live["old_email"],
@@ -9009,6 +9420,9 @@ def _rotated_answer(new_email: str, rotated: dict | None = None) -> dict:
     posture report; all zeros when it ran none)."""
     from ..notify import emailhint as _emailhint
     return {**(rotated if rotated is not None else posture.blank_report()),
+            # an earlier request this one replaced is what was asked for,
+            # not news
+            "email_change_withdrawn": None,
             # a "did you mean…?" for an address that looks like a typo of a
             # major provider. Advisory ONLY — a form that refuses your own
             # email is worse than a rare undelivered message, and some real
@@ -9128,19 +9542,22 @@ def _deliver_email_change_confirm(new_email: str, token: str,
         log.warning("SMTP is configured but OIKONOME_BASE_URL is not set — "
                     "refusing to email a Host-derived email-change link")
     if smtp and smtp["configured"] and base:
-        url = f"{base}{path}"
-        plain = (f"Someone asked to make this address the sign-in email of "
-                 f"an Oikonome account. If it was you, confirm it here "
-                 f"(link valid {hours} hours, one use):\n\n{url}\n\n"
-                 f"If it was not you, ignore this mail: nothing changes "
-                 f"unless the button on that page is pressed.\n")
-        html = (f"<p>Someone asked to make this address the sign-in email "
-                f"of an Oikonome account. If it was you, "
-                f"<a href=\"{url}\">confirm the new email</a> (link valid "
-                f"{hours} hours, one use).</p><p>If it was not you, ignore "
-                f"this mail: nothing changes unless the button on that "
-                f"page is pressed.</p>")
         try:
+            from ..notify import mailkit
+            plain, html = mailkit.render(mailkit.Message(
+                heading="Confirm your new sign-in email",
+                paragraphs=["Someone asked to make this address the "
+                            "sign-in email of an Oikonome account. If it "
+                            "was you, confirm it."],
+                action=("Confirm the new email", f"{base}{path}"),
+                after=[f"The link is valid for {hours} hours and works "
+                       "once."],
+                not_you="If it was not you, ignore this mail: nothing "
+                        "changes unless the button on that page is "
+                        "pressed."),
+                # the address is not the account's yet, so the account's
+                # household theme decides, not a choice stored for it
+                _tenant_face(tenant_id))
             _report.send("Confirm your new sign-in email — Oikonome", plain,
                          html, [new_email], smtp=smtp, bcc=False)
             return
@@ -9216,6 +9633,7 @@ def email_change_confirm_finish(token: str = Form("")):
             admin.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
                           ("oikonome:signup:" + new.lower(),))
             _lock_user_factors(admin, r["user_id"])
+            _hold_household_settings(admin, r["tenant_id"])
             r = _email_change.lookup(admin, token, for_update=True)
             if r is None or not _email_change.spend(admin, r["id"]):
                 return _email_change_page(state="gone",
@@ -9230,6 +9648,8 @@ def email_change_confirm_finish(token: str = Form("")):
                                           status=409)
             revert_token = _move_login_email(
                 admin, r["user_id"], r["old_email"], new)
+            moved = _move_mail_lists(admin, r["tenant_id"], r["old_email"],
+                                     new)
     except UniqueViolation as e:
         # a writer that does not take the address lock got there first
         if "email" not in (e.diag.constraint_name or ""):
@@ -9246,7 +9666,7 @@ def email_change_confirm_finish(token: str = Form("")):
     finally:
         admin.close()
     _after_login_email_moved(r["tenant_id"], r["old_email"], new,
-                             revert_token, proven=True)
+                             revert_token, moved, proven=True)
     return _email_change_page(state="done", new_email=new)
 
 
@@ -9284,6 +9704,8 @@ def email_revert_page(token: str = ""):
                                   status=400)
     return _email_revert_page(state="confirm", token=token,
                               old_email=r["old_email"],
+                              removes_members=bool(
+                                  reset_mod._recovery_member_window_days()),
                               shown=email_revert.mask(r["current_email"]))
 
 
@@ -9301,7 +9723,8 @@ def email_revert_finish(token: str = Form("")):
     it is the reset, once completed, that clears whatever a hijacker
     enrolled. Everything else here only takes access away — sessions,
     devices, script tokens, push, webhooks, a support window, a pending
-    recovery — which is the safe direction for whoever clicks.
+    recovery, pending invites, the members who joined through this owner's
+    invites since the change — which is the safe direction for whoever clicks.
 
     One transaction under the address lock signup and the email change
     take, then the per-user factor lock (the canonical order), so a signup
@@ -9319,6 +9742,7 @@ def email_revert_finish(token: str = Form("")):
             admin.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
                           ("oikonome:signup:" + old.lower(),))
             _lock_user_factors(admin, r["user_id"])
+            _hold_household_settings(admin, r["tenant_id"])
             # re-read under the locks: a twin click, or a change that
             # landed meanwhile, decides what this one finds
             r = email_revert.lookup(admin, token, for_update=True)
@@ -9346,11 +9770,14 @@ def email_revert_finish(token: str = Form("")):
             # The REVERT rotation (auth/posture), before the users row:
             # every session and device (no caller to spare — this is a
             # link), mint tickets, script tokens, webhooks, support grants,
-            # push, and any reset link or cooling-off recovery started
-            # meanwhile by whoever held the account — before the fresh
-            # reset below is minted, so that one is the only one that
-            # works. No factor and not the sheet: the reset asks for one.
-            posture.rotate(admin, None, {"user_id": uid}, posture.REVERT)
+            # push, pending invites and the members who joined through them
+            # since the change being undone (never an earlier one), and
+            # any reset link or cooling-off recovery started meanwhile by
+            # whoever held the account — before the fresh reset below is
+            # minted, so that one is the only one that works. No factor
+            # and not the sheet: the reset asks for one.
+            posture.rotate(admin, None, {"user_id": uid}, posture.REVERT,
+                           since=r["changed_at"])
             # the address the revert leaves is reported like any other
             # move, but the undo of a hijack never waits on the add-on: a
             # gate that cannot record it — absent, or failing in the
@@ -9378,6 +9805,12 @@ def email_revert_finish(token: str = Form("")):
             except Exception as e:                       # noqa: BLE001
                 log.warning("email revert: verification not recorded: %s", e)
             reset_token = reset_mod.create_reset(admin, uid)
+            # the person's own mute follows them back, as it followed them
+            # away, in the same commit as the address; the face of the
+            # notice is the one the address being left had chosen, read
+            # before that choice goes back with the person
+            _dropped, left_face = _move_mail_lists(
+                admin, r["tenant_id"], r["current_email"], old)
     except UniqueViolation as e:
         # a writer that does not take the address lock got there first
         if "email" not in (e.diag.constraint_name or ""):
@@ -9386,13 +9819,14 @@ def email_revert_finish(token: str = Form("")):
                                   status=409)
     finally:
         admin.close()
-    # the person's own mute follows them back, as it followed them away
-    _move_mail_lists(r["tenant_id"], r["current_email"], old)
+    if left_face is None:
+        left_face = _login_face(r["current_email"], r["tenant_id"])
     import threading
     threading.Thread(target=_deliver_reset, args=(old, reset_token),
                      daemon=True).start()
-    threading.Thread(target=_deliver_email_reverted_notice,
-                     args=(r["current_email"], r["tenant_id"]),
+    threading.Thread(target=_deliver_in_face,
+                     args=(left_face, _deliver_email_reverted_notice,
+                           r["current_email"], r["tenant_id"]),
                      daemon=True).start()
     return _email_revert_page(state="done", old_email=old)
 

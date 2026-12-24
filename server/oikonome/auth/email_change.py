@@ -54,8 +54,9 @@ def resend(admin_conn, live: dict) -> str:
 
 # A request still speaks for the account only while the account is on the
 # address it was made from and the credential that made it is signed in:
-# a reset, a revert, a reclaim, a sign-out everywhere or a password change
-# made from another session each end it without having to know it exists.
+# a reset, a revert or a reclaim ends it without having to know it exists.
+# The doors that keep the caller's own session (a password or factor change,
+# "sign out everywhere else") end it by name: posture.end_email_requests.
 _STILL_ASKED = """
     lower(u.email) = lower(r.old_email)
     AND CASE

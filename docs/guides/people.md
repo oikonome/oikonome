@@ -12,7 +12,7 @@ spent.
 Nothing by person appears until the household lists **two or more
 people**. People are names, not logins: someone keeping the books alone
 turns it on by adding a second person — say, "Sam" — under
-**Settings → Household → People**. Sam needs no account and never has to
+**Settings → Household → Whose money**. Sam needs no account and never has to
 sign in. A child is a person money is spent on, with no login at all.
 
 - Each person has a name and a colour; the colour marks their part on

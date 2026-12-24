@@ -659,13 +659,15 @@ class OnboardingApiTests(unittest.TestCase):
         r = c.post("/api/settings", json={"timezone": "Mars/Olympus_Mons"})
         self.assertEqual(r.status_code, 400)
         self.assertIsNone(c.get("/api/settings").json()["timezone"])
-        # a device adopting its own zone is welcome while the household
-        # still follows the instance, and refused once someone chose a
+        # a device adopting its own zone is refused once someone chose a
         # zone by hand — a phone in another place, or one restoring an
-        # old snapshot, must not overwrite that choice
+        # old snapshot, must not overwrite that choice. Following the
+        # instance, chosen by hand above, is such a choice
+        # (test_a_hand_chosen_instance_zone_is_kept covers a household
+        # that never chose)
         r = c.post("/api/settings", json={"timezone": "Europe/Paris",
                                            "timezone_adopted": True})
-        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.status_code, 409)
         c.post("/api/settings", json={"timezone": "America/Denver"})
         r = c.post("/api/settings", json={"timezone": "Asia/Tokyo",
                                            "timezone_adopted": True})

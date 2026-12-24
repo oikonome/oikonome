@@ -93,7 +93,10 @@ log = logging.getLogger(__name__)
 #      (the importer pairs receipts and names merchants), and never asked
 #      for the first time once a transaction row is held: a rename holds
 #      identity while it moves rows, so a writer that restated a row and
-#      then asked for identity would wait on a rename waiting on that row;
+#      then asked for identity would wait on a rename waiting on that row.
+#      A sync writes each feed row under the same lock in shared mode
+#      (merchant_identity.SHARED_IDENTITY_LOCK), in the same place in this
+#      order, so no charge changes its name while a rename holds it;
 #   2.5 the household people lock (engine.people._lock; a person's door
 #      takes it through people.lock_for_request), after identity and
 #      before every row it guards and the bill-ceiling lock: a restore
@@ -109,7 +112,9 @@ log = logging.getLogger(__name__)
 #      the bill-ceiling lock a restore holds while its income lands, and
 #      before the settings row it merges later;
 #   3. the settings row before any accounts row (engine.budget.config_txn),
-#      and before the household-member lock (oikonome:tenant-members), which
+#      both under the pairing lock (budget.account_config_txn): a restore
+#      holds that lock and takes the two rows the other way round;
+#      the settings row also comes before the household-member lock (oikonome:tenant-members), which
 #      comes before the inviter's invite rows and then users rows: an
 #      owner's rotation or recovery pauses the outbound settings
 #      (notify.outbound_pause) and only then waits out the invite claims
@@ -123,7 +128,9 @@ log = logging.getLogger(__name__)
 #      the member lock there would close a cycle with an owner removing
 #      that member;
 #   4. bill offers, then bills, then transaction rows
-#      (engine.bills._rename_locks);
+#      (engine.bills._rename_locks). Approving or rejecting an offer to
+#      add a merchant to a bill takes identity before the offer, because a
+#      rename rewrites such offers while it holds the bills;
 #   5. a merchant-wide category write and a rename both touch category
 #      rules and the rows those rules file, in opposite orders (the write:
 #      rule, then rows; the rename: rows, then rules), so each holds the
@@ -232,6 +239,28 @@ def push_may_write(conn, tenant_id) -> bool:
     return not being_deleted(tenant_id)
 
 
+def gone_or_going(conn, tenant_id) -> bool:
+    """For a door a person may use after their household left, called inside
+    its write transaction before the first write: True when an erasure is
+    under way or done, so nothing may be stored. It takes the same shared
+    lock as :func:`push_may_write`, which makes an erasure that starts now
+    wait and delete what the door wrote. A household only waiting out its
+    grace period is neither: it may be restored, and its people's answers
+    are still kept."""
+    got = conn.execute(
+        "SELECT pg_try_advisory_xact_lock_shared(hashtext(%s)) AS ok",
+        (PUSH_LOCK.format(tenant_id),)).fetchone()
+    if not (got["ok"] if isinstance(got, dict) else got[0]):
+        return True
+    from .db import tenancy
+    cc = tenancy.control_connect()
+    try:
+        return cc.execute("SELECT 1 FROM tenants WHERE id=%s",
+                          (str(tenant_id),)).fetchone() is None
+    finally:
+        cc.close()
+
+
 def release_writers(conn, tenant_id) -> None:
     """Undo a session-level :func:`hold_writers`, best-effort per key."""
     for key in reversed(writer_lock_keys(tenant_id)):
@@ -248,10 +277,14 @@ def release_external(tenant_id) -> dict:
     ``"plaid_failed"`` (item ids, or ``"all"``
     when the release itself blew up) whenever fewer Items released than
     the tenant held, so the pending marker gets a retry handle before the
-    rows go. Never raises."""
+    rows go. Raises only `ext.GateUnavailable`, before anything is
+    released: with the gate add-on not loaded the wipe that follows is
+    refused (tenancy.delete_tenant_rows), and the household it leaves
+    standing must keep its bank links."""
     from . import ext
     from .sync import mx, plaid
     from .jobs import plaid_links
+    ext.gate.require_available("erasing a household")
     results: dict = {}
     # first, the bank links still open: an Item the person finished at
     # Plaid but nobody exchanged yet would outlive the session rows the
@@ -338,8 +371,9 @@ def _plaid_failed_ids(results: dict, retry_ids: dict | None) -> list:
 
 def collect_retry_ids(tenant_id) -> dict:
     """Non-secret identifiers for retrying a failed external release, read
-    while the tenant rows still exist. Plaid item ids only, and never an
-    access token (a secret). An add-on that holds its own identifiers reads
+    while the tenant rows still exist: the Plaid item ids, and the MX user's
+    guid (the settings row holds its only copy). Never an access token or
+    a key (secrets). An add-on that holds its own identifiers reads
     them in its ``ext.gate.erasure_receipt``/``on_tenant_purge`` hooks,
     which also run before the rows go."""
     from .db import tenancy
@@ -353,6 +387,10 @@ def collect_retry_ids(tenant_id) -> dict:
         rows = conn.execute(
             "SELECT id FROM items WHERE aggregator='plaid'").fetchall()
         out["plaid_item_ids"] = [r["id"] for r in rows]
+        from .engine import budget
+        guid = budget.load_config(conn).get("mx_user_guid")
+        if guid:
+            out["mx_user_guid"] = str(guid)
     except Exception as e:                                 # noqa: BLE001
         log.warning("erasure: retry-id read failed for %s: %s", tenant_id, e)
     finally:

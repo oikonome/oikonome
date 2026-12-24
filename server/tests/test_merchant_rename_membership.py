@@ -40,8 +40,8 @@ class RenameCoversLateArrivals(unittest.TestCase):
             "SELECT current_setting('app.tenant_id') AS t").fetchone()["t"])
         self.addCleanup(other.close)
 
-        def racing(c, d):
-            got = real(c, d)
+        def racing(c, d, *into):
+            got = real(c, d, *into)
             if not calls:
                 calls.append(1)
                 add_txn(other, "2026-07-02", 12.0, "BIGBOX WHSE #0088",

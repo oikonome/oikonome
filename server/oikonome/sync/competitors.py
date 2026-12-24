@@ -29,7 +29,8 @@ from .base import (FileRowCount, FileImportIds, Transaction, check_split_account
                    drop_before_history, ensure_split_account, split_former,
                    tally_split, upsert_transactions)
 from .csvimport import (bounded_dict_reader, check_width, date_order,
-                        parse_money_text, scrub_identifiers)
+                        left_out_warnings, lowered, parse_money_text,
+                        scrub_identifiers)
 from .rowcap import capped
 from .dedup import Deduper
 
@@ -113,18 +114,20 @@ def _generic(conn, account_id: str, text: str, *, prefix: str,
     # comma, an unquoted comma in a memo) — dropped, not fatal to the file
     rows = [{k: v for k, v in row.items() if k is not None}
             for row in capped(reader, what="transactions")]
-    lows = [{k.strip().lower(): (v or "") for k, v in row.items()}
-            for row in rows]
+    lows = lowered(rows)
     order = date_order(low.get("date", "") for low in lows)
+    left_out = 0
     for row, low in zip(rows, lows):
-        if not low.get("date") or not low.get("amount"):
+        if not low.get("date", "").strip() or not low.get(
+                "amount", "").strip():
+            left_out += any(v.strip() for v in low.values())
             continue
         date = _date(low["date"], order)
         amount = _money(low["amount"])
         if flip:
             amount = -amount
-        name = (low.get(name_col) or "?").strip()
         merchant = (low.get(merchant_col) or "").strip() if merchant_col else ""
+        name = (low.get(name_col) or "").strip() or merchant or "?"
         parsed.append((date, amount, name, merchant, low, dict(row)))
 
     # these exports are whole-household files with an `account` column,
@@ -137,13 +140,14 @@ def _generic(conn, account_id: str, text: str, *, prefix: str,
     vendor_accounts = {(p[4].get("account") or "").strip() for p in parsed}
     vendor_accounts.discard("")
     if len(vendor_accounts) <= 1:
-        return _import_into(conn, account_id, parsed, prefix=prefix,
-                            batch_id=batch_id, categorize=categorize)
+        return {**_import_into(conn, account_id, parsed, prefix=prefix,
+                               batch_id=batch_id, categorize=categorize),
+                "warnings": left_out_warnings(left_out)}
     by_vendor: dict[str, list[tuple]] = {}
     for p in parsed:
         by_vendor.setdefault((p[4].get("account") or "?").strip(), []).append(p)
     total = {"imported": 0, "matched": 0, "rows": 0, "skipped_duplicates": 0,
-             "split_accounts": {}}
+             "split_accounts": {}, "warnings": left_out_warnings(left_out)}
     check_split_accounts(by_vendor)
     run_ids: dict = {}          # one FileImportIds per target across the run
     for vendor_name in sorted(by_vendor):
@@ -180,8 +184,9 @@ def _import_into(conn, account_id: str, parsed: list[tuple], *, prefix: str,
     else:
         ids.also_former(former)
     skipped_dupes = 0
-    for date, amount, name, merchant, low, raw in parsed:
-        if deduper.claim(date, amount, name, merchant):
+    covered = deduper.covered([p[:4] for p in parsed])
+    for (date, amount, name, merchant, low, raw), held in zip(parsed, covered):
+        if held:
             skipped_dupes += 1
             continue
         tid = ids.id_for(date, amount, name)

@@ -36,7 +36,8 @@ class MotionAndFocus(unittest.TestCase):
     def test_every_endless_css_animation_has_a_reduced_motion_stop(self):
         reduce = _reduce_blocks()
         for sel in (".rcpt-progress span", ".chat-typing i", ".syncdot.busy",
-                    ".syncfill.indet", ".bf-fill.live::after", ".sk"):
+                    ".syncfill.indet", ".bf-fill.live::after", ".sk",
+                    ".restart-dot", ".restart-prog.wait i"):
             self.assertRegex(reduce, re.escape(sel) + r"\{[^}]*animation:none", sel)
 
     def test_script_motion_asks_first(self):
@@ -50,7 +51,9 @@ class MotionAndFocus(unittest.TestCase):
             self.assertNotIn('behavior: "smooth"', p.read_text(), p)
         self.assertIn("if (n <= from || reducedMotion())",
                       (WEB / "pages" / "Welcome.tsx").read_text())
-        self.assertIn('reducedMotion() ? "none" : "spin', (WEB / "App.tsx").read_text())
+        # the restart page moves only through CSS (stopped above), never a
+        # script-set animation that would ignore the reader's setting
+        self.assertNotIn('animation: "spin', (WEB / "App.tsx").read_text())
 
     def test_a_focused_field_draws_an_outline_beside_its_edge(self):
         for sel in ("input:focus,select:focus", "textarea:focus",

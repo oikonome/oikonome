@@ -1,23 +1,24 @@
-# The money map
+# Monthly budget: the plan as bars
 
-The money map is the plan drawn as a row of **budget gauges**: every
+The Monthly budget card is the plan drawn as a row of **budget gauges**: every
 bar is a gauge of its own budget, so "how am I doing against the plan"
 reads identically on every line — a bar filled to the end has used its
 whole budget, whatever the dollar amounts. (Dollar amounts and an
 over/under delta sit at the right of each row.)
 
-The hero bar lives in each page's **verdict card**, not on the money-map
-card itself, and it tracks **variable spending** — the money the verdict
-judges — against its budget. On the Month lens that is the whole month:
-what's left of the variable budget, the pace tick, and how far over or
-under you are. On Today the verdict is a sentence (On budget / Over
-budget / Under budget, with today's pace), and the track beneath it is
-scoped to the day — **Left to spend today**, today's spend against
-today's allowance. Bills, savings transfers and excess cash aren't
-judged, so they don't dilute it.
+The hero bar lives in each page's **verdict card**, not on the Monthly budget card itself, and it tracks **everyday
+spending** — the money the verdict judges — against its budget. On the Month lens that is the whole month:
+what's left of the everyday budgets, the plan tick, and how far over or
+under you are. On Today the card leads with **Left to spend today**, the
+verdict is one sentence under it (On plan / Over plan so far / Under plan so far — and Over budget once
+the month's money is gone — with what is left of the month; see
+[What the words mean](words.md)), and the track
+is scoped to the day — today's spend against today's allowance. Bills, savings transfers and spare money aren't judged, so they don't dilute it.
 
 It appears on Today and on the Month and Year lenses, scaled to
-each timeframe. (The Budget page keeps its per-row bars — when editing
+each timeframe. (On Today the map's rows are on the **Monthly budget**
+page, which the Detail face's "Monthly budget" row opens for the day on
+view.) (The Budget page keeps its per-row bars — when editing
 a single category, its own scale is the right one.)
 
 ## Reading a row
@@ -27,16 +28,15 @@ Each row is `label · actual / budget · delta`:
 - **Filled** portion — spent, gone.
 - **Light** portion — the remainder, still coming out of checking.
 - **Amber** segment (Bills) — awaiting: scheduled but not yet posted.
-- A **vertical tick** through the bar marks where "on pace for today"
-  sits; the filled bar turning red means actuals passed it.
+- A **vertical tick** through the bar marks where the plan puts spending by today; the filled bar turning red means actuals passed it.
 - Spending past the budget renders as a **striped segment past a solid
   budget divider** — the budget boundary stays visible exactly when it
   matters, and everything past the line is overspend. (The daily email
   shows the striped segment as a solid darker red.)
 - The right-side delta says it in words. On Today a spending row reads
-  against today's pace: `$X over pace`, `$X under pace` or `on pace`
+  against the plan by today: `$X over plan so far`, `$X under plan so far` or `on plan`
   (the Today guide says the same). On the Month and Year views it reads
-  `over by $X`; `$X over pace so far` (past the pace tick, still inside
+  `over by $X`; `$X over plan so far` (past the plan tick, still inside
   budget); `$X left`. On Bills,
   `$X still due` — this month's bills not yet paid and any bill late
   from an earlier month; a month that is over says how it came out
@@ -74,12 +74,16 @@ Each row is `label · actual / budget · delta`:
   when a savings plan or posted transfers exist. A plan with no
   destination account has nothing to measure and folds into the footer
   instead of drawing an empty bar.
-- Excess cash is never a bar: it folds into the footer line "Also this
-  month: $X planned excess (the plan's, with bills evened out)", beside
-  any plan-only savings row — with "none this month" once the month's
-  spending has gone past its budget by at least the excess (the Budget
+- **Spare** — the money the plan does not assign — is never a bar: it
+  folds into the footer line "Also this month: $X a month your plan
+  doesn't assign — it stays in checking" (or "— it goes to <goal> at
+  month end" when a goal takes it; "— up to $Y goes to <goal> at month
+  end, the rest stays in checking" when the goal's plan is smaller than
+  the spare figure; "your sweep goals" when several take it), beside any plan-only savings row —
+  and reads "$X spare · used up this month by overspending" once the
+  month's spending has gone past its budget by at least that much (the Budget
   page's summary line says the same, muted rather than green). It is the plan line's figure — income less
-  the budgets, the bills evened out to a month and savings — so it does
+  the budgets, the bills as a monthly average and savings — so it does
   not move with this month's spending or this month's bill schedule.
 - **Every label opens its rows** (Today, the month lens, the year
   lens): a category name opens the transactions the number counts for
@@ -94,15 +98,15 @@ Each row is `label · actual / budget · delta`:
 ## Where the cash numbers went
 
 Checking-now and card-debt-now are **point-in-time facts**, not plan
-rows — they live as plain numbers at the top of Today's Cash timeline
-card (**checking now**, **card debt**, **paychecks still due**, and
+rows — they live as plain numbers at the top of the Cash timeline
+card, on the page Today's "Cash timeline" row opens (**checking now**, **card debt**, **paychecks still due**, and
 **left at month end** — the balance the month ends on after this month's
-bills, paychecks, card payments and spending at your usual pace; with no
+bills, paychecks, card payments and spending as you usually do; with no
 paycheck set up the note under it says so and counts none), the last
 shown red when the month is forecast to end below $0. The one-line
-plan flow at the bottom of the verdict card
-carries no cash numbers. Cash *warnings* have exactly one home: the
-verdict card.
+plan flow at the top of the Monthly budget page
+carries no cash numbers. Cash *warnings* have exactly one home: Today,
+with the lines behind the number.
 
 ## Gotchas
 

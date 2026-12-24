@@ -37,7 +37,7 @@ class JobTests(unittest.TestCase):
         real_sync = worker.simplefin.sync
         with mock.patch.object(
                 worker.simplefin, "sync",
-                side_effect=lambda conn, iid, tok, since=None: real_sync(
+                side_effect=lambda conn, iid, tok, since=None, **kw: real_sync(
                     conn, iid, tok, since=since, transport=_transport())):
             out = worker.sync_tenant(self.tid)
         self.assertTrue(out["sfin-1"].startswith("ok:"))
@@ -54,7 +54,7 @@ class JobTests(unittest.TestCase):
         real_sync = worker.simplefin.sync
         with mock.patch.object(
                 worker.simplefin, "sync",
-                side_effect=lambda conn, iid, tok, since=None: real_sync(
+                side_effect=lambda conn, iid, tok, since=None, **kw: real_sync(
                     conn, iid, tok, since=since, transport=_transport())), \
              mock.patch.object(
                 llm_categorize, "categorize_new",
@@ -72,7 +72,7 @@ class JobTests(unittest.TestCase):
         real_sync = worker.simplefin.sync
         with mock.patch.object(
                 worker.simplefin, "sync",
-                side_effect=lambda conn, iid, tok, since=None: real_sync(
+                side_effect=lambda conn, iid, tok, since=None, **kw: real_sync(
                     conn, iid, tok, since=since, transport=_transport())), \
              mock.patch.object(llm_categorize, "categorize_new",
                                side_effect=RuntimeError("model down")):
@@ -83,7 +83,7 @@ class JobTests(unittest.TestCase):
     def test_sync_tenant_isolates_item_failures(self):
         sync_base.upsert_item(self.conn, "sfin-bad", "simplefin", "Demo",
                               "https://u:p@bridge.test/simplefin")
-        def boom(conn, iid, tok, since=None):
+        def boom(conn, iid, tok, since=None, **kw):
             raise RuntimeError("bridge down")
         with mock.patch.object(worker.simplefin, "sync", side_effect=boom):
             out = worker.sync_tenant(self.tid)

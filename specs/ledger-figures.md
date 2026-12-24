@@ -74,6 +74,10 @@ that links to it. So on the history page a bill paid this
 month shows under "This month" and "All" (the page's default), not under
 "3m" or "1y". The page's other parts are unchanged: the lifetime card is
 lifetime, and the by-month table still ends with the month in progress.
+The by-month table counts what the lifetime card counts, one per charge
+(two on one day are two): settled rows, a linked or hidden twin once, and
+no transfer or card payment. A history inside its thirteen months adds up
+to the lifetime card.
 `merchant_history` keeps `months=` (months back from today) as its own
 mode for a caller that passes no timeframe; no client door uses it with a
 key. Which rows BELONG to a merchant is not this section's subject: the
@@ -125,6 +129,15 @@ rule, else one classification when a model is configured). An answer
 that names money moving (a transfer, a card or loan payment) makes the
 check a flow row instead.
 
+**The latest answer decides:** an answer's category carries
+`category_source = "check_payee"`, and `categorize_check_payee` files over
+it: a corrected payee, a person's answer after the image's, a merchant
+after "a transfer". A payee nothing can place puts the check back under
+Checks: the earlier category was the other payee's. The aggregator's own flow label still stands, and so
+does a person's override. A check answered before that source existed says
+`rule_llm`; with a check number and the aggregator's `TRANSFER_OUT` in raw
+it is read as an answer too.
+
 **The answer is kept, the category derived from it:** a feed re-sync
 re-stamps the row as a transfer, and a re-anchor carries the note but
 not the category. So `check_classify`, after filing, runs every check
@@ -134,6 +147,14 @@ pass). The door's own categorise also files a check the feed re-stamped
 in the moment between its note and its categorise. An answered check
 therefore never asks twice and never stays under Checks while its
 payee's rule can say more.
+
+**An image removed takes its category with it**
+(`refile_without_image`, from `receipts.delete`): a payee read off the
+wrong check must not keep a check out of spending. The person's note, else
+another image on the charge, files it again; with neither the bank's own
+label comes back, or Checks where that was a transfer or nothing, and a
+charge with no check number and no bank label is Other. A person's
+category is not touched.
 
 **Older client:** never asks; the check still counts as spending under
 Checks. **Restore:** the category is derived, so a restored row that

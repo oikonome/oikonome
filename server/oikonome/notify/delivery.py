@@ -40,6 +40,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import smtplib
+import threading
 
 from ..db import tenancy
 
@@ -71,34 +73,167 @@ PROVIDER_DECISIONS = frozenset({"ManuallyDeactivated", "Blocked"})
 
 # Postmark's "you tried to send to an inactive recipient" — API error 406 on
 # the SMTP submission. This is what a suppressed address looks like from the
-# send side, and matching it is how the send path learns anything at all.
-_INACTIVE_RE = re.compile(r"inactive|error\s*code:?\s*'?406", re.I)
-# A PERMANENT SMTP failure at submission (the relay refused outright).
+# send side, and matching it is how the send path learns anything at all. The
+# word "inactive" alone is not it: a relay says that of our own account too.
+_INACTIVE_RE = re.compile(
+    r"^406 |marked as inactive|inactive (address|recipient)"
+    r"|error\s*code:?\W*406", re.I)
+_LISTED_RE = re.compile(r"^406 |error\s*code:?\W*406", re.I)
+# A PERMANENT refusal of THIS ADDRESS at submission.
 #
 # Tight on purpose. A false positive here pauses someone's mail, which is the
 # exact silence this whole feature exists to end — so the cost of matching too
 # eagerly is worse than the cost of missing one bounce and catching it on the
-# next send. A bare `\b55\d\b` is the shape to avoid — any message quoting a
-# byte count or a port satisfies it.
+# next send. And a refusal that is about the relay (a rejected login, a From
+# the relay will not send for, a policy, a quota) comes back for every
+# address at once: read as a dead mailbox it would silence every household on
+# the instance, and stay after the relay is repaired, because the hold itself
+# stops the send that would clear it.
 #
-# What is left matches only things that ARE the reply code: the enhanced
-# status (`5.1.1`), smtplib's own repr of a refusal (`(550, b'...')` /
-# `{'a@b.com': (550, ...)}`), and the unambiguous phrases.
-_PERMANENT_RE = re.compile(
-    r"\b5\.\d\.\d\b"                 # enhanced status code
-    r"|\(\s*5\d\d\s*,"               # smtplib error tuple: "(550, b'…'"
-    r"|unknown user|user unknown|no such user"
+# So two things must both hold. The refusal came at a stage where the relay
+# was judging the recipient (_recipient_refusal), and its words name the
+# recipient: an enhanced status about the address or its mailbox, or, from a
+# relay that sends none, one of the unambiguous phrases. A relay also gives
+# its own troubles at the recipient stage ("5.7.1 Relay access denied",
+# "5.7.1 Sender address rejected"), which is why the stage is not enough.
+#
+# The status counts only where a reply puts it, at the start of a line: a
+# client address quoted further on ("[5.1.80.12] blocked") is no status.
+_ENHANCED_RE = re.compile(
+    r"^\s*(?:[245]\d\d[ -])?([245]\.\d{1,3}\.\d{1,3})(?![\d.])", re.M)
+# The statuses that say the address or its mailbox is not there, from RFC 3463
+# and the providers' own lists. Not 5.1.0 (Microsoft: "Sender denied"), 5.1.7,
+# 5.1.8, 5.1.20 and 5.1.90 (the sender's), 5.2.0 (Microsoft's submission
+# errors: a From it will not send as, a quota, outbound spam), 5.2.2 (full,
+# or again a quota), 5.2.3 (this message is too large), nor anything of 5.3
+# (the system), 5.6 (the content) or 5.7 (policy).
+_DEAD_STATUSES = frozenset({"5.1.1", "5.1.2", "5.1.3", "5.1.6", "5.1.10",
+                            "5.1.241", "5.2.1", "5.4.1", "5.4.4"})
+# Statuses too general to say either way, so the words decide, as they do
+# for a relay that sends no status. Outlook.com answers an unknown mailbox
+# with 5.5.0.
+_WORDS_DECIDE = frozenset({None, "5.0.0", "5.5.0"})
+_NO_SUCH_RE = re.compile(
+    r"unknown user|user unknown|no such (user|recipient|mailbox|address)"
+    r"|no mailbox (here )?by that name|invalid recipient"
     r"|does not exist|recipient (address )?rejected"
-    r"|mailbox (unavailable|not found)|address rejected",
+    r"|mailbox (unavailable|not found)",
     re.I)
+# The relay is complaining of who the mail is FROM, whatever else it quotes.
+_SENDER_RE = re.compile(
+    r"\bsender\b|mail from\b|from address|from domain|send ?as\b", re.I)
+# Or of this server, its login, its standing or its pace. ("relay recipient
+# table" is Postfix's name for a list of the recipients it knows.)
+_US_RE = re.compile(
+    r"\b(?:helo|ehlo|authenticat\w*|client|quota|limit|rate|suspended|spam"
+    r"|blocked|policy|relay(?:ing)?(?! recipient))\b", re.I)
+_ADDRESS_RE = re.compile(r"<[^<>\s]*>|[^\s<>:;,]+@[^\s<>:;,]+")
 # Positive evidence the reply was TRANSIENT (4xx). Postfix's
 # standard greylist/deferral text — "450 4.7.1 <addr>: Recipient address
 # rejected: ..." — carries a phrase from the permanent set, so one greylist
 # event would write a HardBounce row the hold then makes permanent by
 # construction (clear() only runs on a successful send, which the hold
-# itself prevents). A 4.x.x enhanced status or a (4xx, smtplib tuple
-# vetoes the phrase branch; same bare-number discipline as above.
+# itself prevents).
 _TRANSIENT_RE = re.compile(r"\b4\.\d\.\d\b|\(\s*4\d\d\s*,", re.I)
+
+
+def _recipient_refusal(error) -> tuple[int, str] | None:
+    """(reply code, reply text) when the relay refused the message at a
+    stage where it was judging who it is for, else None. That is the RCPT
+    reply, or the reply to the message itself: a provider checks its
+    suppression list there. A failed login, a refused sender, a TLS or
+    connection fault never gets as far as an address."""
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        replies = list(error.recipients.values())
+        if len(replies) != 1:
+            return None          # one copy goes to one person; which was it
+        code, text = replies[0]
+    elif isinstance(error, smtplib.SMTPDataError):
+        code, text = error.smtp_code, error.smtp_error
+    else:
+        return None
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    return code, str(text)
+
+
+def _names_a_dead_address(code: int, text: str) -> bool:
+    # without the addresses: one may spell any of the words looked for
+    text = _ADDRESS_RE.sub(" ", text)
+    if (not 500 <= code <= 599 or _TRANSIENT_RE.search(text)
+            or _SENDER_RE.search(text) or _US_RE.search(text)):
+        return False
+    found = _ENHANCED_RE.search(text)
+    status = found.group(1) if found else None
+    if status in _WORDS_DECIDE:
+        return bool(_NO_SUCH_RE.search(text))
+    return status in _DEAD_STATUSES
+
+
+# The safety net under the reading above. Mailboxes die one at a time; a
+# refusal that comes back word for word for one mailbox after another, with
+# no accepted message between them, is about this server, whatever it says.
+# At this many the marks it made are taken back and none are added until
+# something is accepted or refused differently. Kept per process: a sweep
+# sends from one, and losing it costs a repeat of the count.
+SAME_REFUSAL_LIMIT = 3
+_run_lock = threading.Lock()
+_run_text: str | None = None
+_run_seen: set[str] = set()
+_run_marked: set[str] = set()
+
+
+def _refusal_key(code: int, text: str) -> str:
+    """The refusal without what differs from one message to the next: the
+    addresses, and every word with a digit in it (queue ids, host names,
+    times)."""
+    words = _ADDRESS_RE.sub(" ", text).lower().split()
+    status = _ENHANCED_RE.search(text)
+    return " ".join([str(code), status.group(1) if status else "-",
+                     *(w for w in words if not re.search(r"\d", w))])
+
+
+def _about_us(email: str, key: str) -> tuple[bool, set[str]]:
+    """Note one more refusal; (is this text about us, marks to take back)."""
+    global _run_text
+    with _run_lock:
+        if key != _run_text:
+            _run_text = key
+            _run_seen.clear()
+            _run_marked.clear()
+        if len(_run_seen) < 1_000:
+            _run_seen.add(email)
+        if len(_run_seen) < SAME_REFUSAL_LIMIT:
+            return False, set()
+        undo = set(_run_marked)
+        _run_marked.clear()
+        return True, undo
+
+
+def note_accepted() -> None:
+    """The relay took a message: whatever it refused before was not us."""
+    global _run_text
+    with _run_lock:
+        _run_text = None
+        _run_seen.clear()
+        _run_marked.clear()
+
+
+def _take_back(emails: set[str]) -> None:
+    """Remove the marks this process made for a refusal that turned out to
+    be about us, unless the provider's webhook has confirmed one since."""
+    if not emails:
+        return
+    try:
+        conn = _write_conn()
+        try:
+            conn.execute("DELETE FROM email_delivery_state "
+                         "WHERE email = ANY(%s) AND state = 'bouncing' "
+                         "AND provider_id IS NULL", (sorted(emails),))
+        finally:
+            conn.close()
+    except Exception:                              # noqa: BLE001
+        log.exception("delivery: could not take back %d marks", len(emails))
 
 
 def _norm(email: str) -> str:
@@ -125,19 +260,21 @@ def _read_conn():
 def record_failure(email: str, *, state: str = "bouncing",
                    bounce_type: str | None = None, reason: str | None = None,
                    provider_id: str | None = None,
-                   suppressed: bool = False) -> None:
-    """Remember that mail to this address failed. Idempotent per address:
+                   suppressed: bool = False) -> bool:
+    """Remember that mail to this address failed; True when nothing was
+    known against it before. Idempotent per address:
     a repeat bumps the count and the timestamp rather than piling up rows,
     and a later report that carries a provider_id or a suppression flag
     fills those in without losing the first sighting. A complaint stands
     whatever is reported after it: only the recipient can take it back."""
     e = _norm(email)
     if not e:
-        return
+        return False
+    fresh = False
     try:
         conn = _write_conn()
         try:
-            conn.execute(
+            row = conn.execute(
                 """INSERT INTO email_delivery_state
                        (email, state, bounce_type, reason, provider_id,
                         suppressed)
@@ -155,15 +292,18 @@ def record_failure(email: str, *, state: str = "bouncing",
                        suppressed  = email_delivery_state.suppressed
                                      OR EXCLUDED.suppressed,
                        fail_count  = email_delivery_state.fail_count + 1,
-                       last_seen   = now()""",
+                       last_seen   = now()
+                   RETURNING xmax = 0 AS fresh""",
                 (e, state, bounce_type, (reason or "")[:500] or None,
-                 provider_id, suppressed))
+                 provider_id, suppressed)).fetchone()
+            fresh = bool(row and row["fresh"])
         finally:
             conn.close()
         log.warning("delivery: %s is %s (%s)", e, state,
                     bounce_type or reason or "no detail")
     except Exception:                              # noqa: BLE001
         log.exception("delivery: could not record failure for %s", e)
+    return fresh
 
 
 def clear(email: str, *, reactivate: bool = True,
@@ -240,21 +380,38 @@ def restore(row: dict) -> None:
                       row.get("email"))
 
 
-def record_send_failure(email: str, error: str) -> None:
+def record_send_failure(email: str, error: BaseException) -> None:
     """Classify an exception raised by the send path. Only a PERMANENT
-    failure is recorded — a timeout or a connection reset says nothing
-    about the address, and pausing someone's mail over one is worse than
-    the problem."""
-    text = error or ""
-    if _INACTIVE_RE.search(text):
-        record_failure(email, bounce_type="Suppressed", reason=text,
-                       suppressed=True)
-    elif _PERMANENT_RE.search(text) and not _TRANSIENT_RE.search(text):
-        # A phrase match with 4xx evidence alongside it is a deferral
-        # (greylisting, reject_unverified_recipient) — say nothing and let
-        # the next scheduled send find out
-        record_failure(email, bounce_type="HardBounce", reason=text)
-    # anything else: transient until the provider says otherwise
+    refusal of this address is recorded — a timeout, a connection reset or
+    a relay that will not take our login says nothing about the address,
+    and pausing someone's mail over one is worse than the problem."""
+    refusal = _recipient_refusal(error)
+    if refusal is None:
+        return
+    code, text = refusal
+    if _INACTIVE_RE.search(f"{code} {text}") and not _SENDER_RE.search(text):
+        kind, suppressed = "Suppressed", True
+    elif _names_a_dead_address(code, text):
+        kind, suppressed = "HardBounce", False
+    else:
+        return   # the relay's trouble, or transient until the provider
+        #          says otherwise
+    e = _norm(email)
+    # the provider's own code for an address on its suppression list is about
+    # that address however many get it, so it never counts toward the rule
+    ours, undo = ((False, set()) if _LISTED_RE.search(f"{code} {text}")
+                  else _about_us(e, _refusal_key(code, text)))
+    if ours:
+        log.warning("delivery: the relay refuses one mailbox after another "
+                    "in the same words, so none is marked — check its login, "
+                    "sender address and quota: %s", _ADDRESS_RE.sub(
+                        "<address>", text)[:200])
+        _take_back(undo)
+        return
+    if record_failure(e, bounce_type=kind, suppressed=suppressed,
+                      reason=f"{type(error).__name__}: {error}"):
+        with _run_lock:
+            _run_marked.add(e)
 
 
 # ---- reads ----------------------------------------------------------------

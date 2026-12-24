@@ -119,7 +119,7 @@ class BillsPageShapeTests(unittest.TestCase):
         # the row's ↺ asks for a restore of the health flag, and that request
         # reaches the hint endpoint (through the page's one hint mutation)
         self.assertIn('onHint(b.payee, "restore", "health")', self.src)
-        self.assertRegex(self.src, r"api\.billsHint\(payee, action, target\)")
+        self.assertRegex(self.src, r"api\.billsHint\(payee, action, target,")
 
     def test_linklike_buttons_shed_the_base_button_chrome(self):
         """.linklike has no stylesheet rule — the border/background come off

@@ -14,6 +14,7 @@
 // right, awaiting/still-due on the Bills row.
 import { Link } from "react-router";
 import { money } from "../api/client";
+import { isSpareRow, planRowTitle } from "../moneymath";
 import { RowAddsUp } from "./BillsTable";
 import type { PlanRow } from "./PlanBars";
 import type { ReactNode } from "react";
@@ -127,8 +128,8 @@ function MapBar({ row, indent = false }: { row: PlanRow; indent?: boolean }) {
       <div style={{ display: "flex", justifyContent: "space-between",
                     gap: ".6rem", fontSize: 13, paddingLeft: ind }}>
         {row.to
-          ? <Link className="catlink" to={row.to}>{row.label}</Link>
-          : <span>{row.label}</span>}
+          ? <Link className="catlink" to={row.to}>{planRowTitle(row)}</Link>
+          : <span>{planRowTitle(row)}</span>}
         <span className="sub" style={{ textAlign: "right" }}>
           {row.actualLabel ?? money(row.actual)} / {unbudgeted ? "—" : money(row.budget)}
           {delta && <span style={{ color: delta.color, fontWeight: 600,
@@ -181,9 +182,9 @@ export default function MoneyMap({ rows, total: totalRow, footnote }: {
   // the excess row's words are the server's (todayview.map_rows): it is
   // the plan's figure, said as one
   const foldedBits = folded.map((r) =>
-    r.label === "Excess cash"
+    isSpareRow(r)
       ? r.caption ?? ""
-      : `${r.label.toLowerCase()} plan ${money(r.budget)}/mo (plan only)`);
+      : `${planRowTitle(r).toLowerCase()} plan ${money(r.budget)}/mo (plan only)`);
   return (
     <>
       {total && <MapBar row={total} />}

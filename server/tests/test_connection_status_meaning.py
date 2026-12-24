@@ -16,7 +16,7 @@ import unittest.mock
 import httpx
 
 from oikonome.sync import base as sync_base
-from oikonome.sync import plaid
+from oikonome.sync import plaid, simplefin
 from oikonome.web.pages import _connections
 
 from .util import make_db, write_config
@@ -38,6 +38,22 @@ class StatusMeaningTests(unittest.TestCase):
                      "PENDING_DISCONNECT", "USER_PERMISSION_REVOKED"):
             self.assertEqual(plaid.status_kind(f"error:{code}"), "reauth",
                              code)
+
+    def test_a_refusal_by_another_feed_is_an_expired_sign_in_too(self):
+        # what an MX bank, a SimpleFIN token and a Coinbase key store
+        self.assertEqual(plaid.status_kind("error:LoginRequired"), "reauth")
+        # MX has lost the bank: a sign-in is not what expired
+        self.assertEqual(plaid.status_kind("error:ConnectionLost"),
+                         "attention")
+
+    def test_another_feeds_short_outage_is_retrying_too(self):
+        # SimpleFIN and MX store the class of the error
+        for name in ("ConnectTimeout", "ReadTimeout", "ConnectError",
+                     "RemoteProtocolError", "HTTPStatusError"):
+            self.assertEqual(plaid.status_kind(f"error:{name}"), "retrying",
+                             name)
+        # the whole MX key refused
+        self.assertEqual(plaid.status_kind("login_required"), "reauth")
 
     def test_the_webhook_receivers_own_words_classify_too(self):
         """The receiver stores 'pending_expiration'/'revoked'/
@@ -83,6 +99,143 @@ class ConnectionsPayloadTests(unittest.TestCase):
         self.conn.execute("UPDATE items SET status='error:ITEM_LOGIN_REQUIRED' "
                           "WHERE id='it-p'")
         self.assertEqual(self._kind(), "reauth")
+
+    def _row(self, item="it-p"):
+        return [r for r in _connections(self.conn) if r["id"] == item][0]
+
+    def _shell(self, item, accounts=1):
+        """A bank as a restored export leaves it: no credential, its
+        accounts still under it."""
+        sync_base.upsert_item(self.conn, item, "plaid", "Demo", None)
+        self.conn.execute("UPDATE items SET status='restored' WHERE id=%s",
+                          (item,))
+        for i in range(accounts):
+            self.conn.execute(
+                "INSERT INTO accounts (id, item_id, name, type) "
+                "VALUES (%s, %s, 'Checking', 'depository')",
+                (f"{item}-a{i}", item))
+
+    def test_a_restored_bank_asks_to_be_linked_again(self):
+        # nothing will ever sync it: no poll clears the state, only a
+        # fresh link does
+        self.conn.execute("DELETE FROM items WHERE id='it-p'")
+        self._shell("it-r")
+        row = self._row("it-r")
+        self.assertEqual(row["status"], "restored")
+        self.assertEqual(row["status_kind"], "gone")
+        self.assertTrue(row["needs_attention"])
+        self.assertNotIn("no_token", row)
+
+    def test_a_restored_bank_still_holding_accounts_is_not_history(self):
+        # two logins at one bank come back from an export and one is linked
+        # again: the other's accounts are still waiting for theirs
+        self._shell("it-r")
+        row = self._row("it-r")
+        self.assertFalse(row["replaced"])
+        self.assertTrue(row["needs_attention"])
+        # one whose accounts all moved to the new link has nothing to ask
+        self._shell("it-e", accounts=0)
+        row = self._row("it-e")
+        self.assertTrue(row["replaced"])
+        self.assertFalse(row["needs_attention"])
+        self.assertNotIn("bank feed", row["removed_text"])
+
+    def test_another_feeds_restored_row_is_not_sent_to_a_bank_sign_in(self):
+        # "gone" is answered with a new Plaid link, which cannot bring back
+        # a bank that came through another feed
+        self._shell("it-r")
+        self.conn.execute("UPDATE items SET aggregator='mx' WHERE id='it-r'")
+        row = self._row("it-r")
+        self.assertEqual(row["status_kind"], "retrying")
+        # and says what does bring it back
+        self.assertIn("MX client_id and API key", row["repair_text"])
+        self.conn.execute("UPDATE items SET aggregator='simplefin-org' "
+                          "WHERE id='it-r'")
+        self.assertIn("new setup token", self._row("it-r")["repair_text"])
+        # an instance that takes no keys of a household's own
+        with unittest.mock.patch.dict("os.environ",
+                                      {"OIKONOME_HOSTED": "1"}):
+            said = self._row("it-r")["repair_text"]
+        self.assertIn("Connect a bank", said)
+        self.assertNotIn("setup token", said)
+
+    def _feed(self, agg, status, good_days_ago=None):
+        """A connection of another feed, linked long ago."""
+        self.conn.execute("DELETE FROM items WHERE id='it-f'")
+        sync_base.upsert_item(self.conn, "it-f", agg, "Harbor Bank", "tok")
+        self.conn.execute(
+            "UPDATE items SET status=%s, linked_at=now() - interval "
+            "'90 days' WHERE id='it-f'", (status,))
+        self.conn.execute("DELETE FROM sync_log WHERE item_id='it-f'")
+        if good_days_ago is not None:
+            self.conn.execute(
+                "INSERT INTO sync_log (item_id, ran_at, added) VALUES "
+                "('it-f', now() - make_interval(days => %s), 0)",
+                (good_days_ago,))
+        return self._row("it-f")
+
+    def test_an_outage_that_goes_on_for_days_stops_being_called_one(self):
+        """A feed's error names no code, so a bridge that is down and one
+        that refuses this household for good look the same for an hour. Only
+        the first may ask for nothing."""
+        for agg, status in (("simplefin", "error:HTTPStatusError"),
+                            ("mx", "error:ReadTimeout"),
+                            ("coinbase", "error:RuntimeError")):
+            with self.subTest(agg):
+                row = self._feed(agg, status, good_days_ago=0)
+                self.assertEqual(row["status_kind"], "retrying")
+                self.assertFalse(row["needs_attention"])
+                self.assertIsNone(row["repair_text"])
+                row = self._feed(agg, status, good_days_ago=10)
+                self.assertEqual(row["status_kind"], "attention")
+                self.assertTrue(row["needs_attention"])
+                self.assertTrue(row["repair_text"])
+        # one that never had a good pull is judged from when it was linked
+        self.assertEqual(self._feed("mx", "error:ReadTimeout")["status_kind"],
+                         "attention")
+
+    def test_a_bridge_down_for_maintenance_is_not_a_broken_token(self):
+        """A maintenance page (answered 200) and a reply too slow to finish
+        are the bridge's trouble. Neither may ask at once for a new setup
+        token, which would repair nothing."""
+        page = httpx.MockTransport(lambda req: httpx.Response(
+            200, text="<html>Down for maintenance</html>"))
+        slow = httpx.MockTransport(lambda req: httpx.Response(
+            200, json={"accounts": []}))
+        for name, transport, deadline in (
+                ("page", page, simplefin.FETCH_DEADLINE), ("slow", slow, -1.0)):
+            with self.subTest(name):
+                self._feed("simplefin", "ok", good_days_ago=0)
+                with unittest.mock.patch.object(
+                        simplefin, "FETCH_DEADLINE", deadline), \
+                        self.assertRaises(httpx.TransportError):
+                    simplefin.sync(self.conn, "it-f",
+                                   "https://u:p@bridge.example.dev/simplefin",
+                                   transport=transport)
+                row = self._row("it-f")
+                self.assertTrue(row["status"].startswith("error:"), row)
+                self.assertEqual(row["status_kind"], "retrying")
+                self.assertFalse(row["needs_attention"])
+                self.assertIsNone(row["repair_text"])
+
+    def test_a_broken_connection_with_no_button_says_its_repair(self):
+        self.assertIn("setup token", self._feed(
+            "simplefin", "error:LoginRequired", 0)["repair_text"])
+        self.assertIn("API key", self._feed(
+            "mx", "login_required", 0)["repair_text"])
+        self.assertIsNone(self._feed("mx", "ok", 0)["repair_text"])
+        # a Plaid bank has its button
+        self.conn.execute("UPDATE items SET status='error:ITEM_LOGIN_REQUIRED'"
+                          " WHERE id='it-p'")
+        self.assertIsNone(self._row()["repair_text"])
+
+    def test_a_coinbase_key_is_a_connection_and_a_script_is_not(self):
+        row = self._feed("coinbase", "error:LoginRequired", 0)
+        self.assertTrue(row["needs_attention"])
+        self.assertIn("new API key", row["repair_text"])
+        self.conn.execute("UPDATE items SET access_token=NULL, "
+                          "status='archived' WHERE id='it-f'")
+        self.assertNotIn("it-f", [r["id"] for r in _connections(self.conn)])
 
 
 class InstitutionHealthTests(unittest.TestCase):

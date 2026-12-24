@@ -672,6 +672,8 @@ class CashCostsReport(Shape):
     card accounts, by year. An empty `by_year` means nothing to show."""
     by_year: list[CashCostYear]
     ytd: CashCostYear | None
+    year: str
+    """The year `paid_ytd` and `earned_ytd` are for, charged or not."""
     paid_ytd: float
     """This year's interest and fees less refunds; 0 with nothing
     charged."""

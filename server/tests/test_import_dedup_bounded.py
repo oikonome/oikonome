@@ -14,7 +14,7 @@ thousands of rows share one amount/date cell.
 import datetime as dt
 import unittest
 
-from oikonome.sync.dedup import Deduper
+from oikonome.sync.dedup import SCAN_CEILING, Cover, Deduper, _tokens
 
 from .util import add_txn, make_db, write_config
 
@@ -80,6 +80,10 @@ class ClaimScanBoundTests(unittest.TestCase):
         """The bucketed scan prefers the nearest date for off-day name
         matches."""
         d = dt.date(2026, 7, 10)
+        # the feed goes on around these days, so it covers them all
+        for off in (-20, 20):
+            add_txn(self.conn, d + dt.timedelta(days=off), 9.0, "LIBRARY",
+                    account="chk", txn_id=f"agg:edge{off}")
         add_txn(self.conn, d - dt.timedelta(days=3), 4.50, "STARBUCKS",
                 account="chk", txn_id="agg:far")
         add_txn(self.conn, d - dt.timedelta(days=1), 4.50, "STARBUCKS",
@@ -94,6 +98,44 @@ class ClaimScanBoundTests(unittest.TestCase):
                                  "STARBUCKS"))
         # both consumed — a third identical row finds nothing
         self.assertFalse(dd.claim(d, 4.50, "STARBUCKS"))
+
+
+class _Counted(dict):
+    """A candidate that counts how often it is looked at."""
+    looks = 0
+
+    def __getitem__(self, key):
+        if key == "tokens":
+            _Counted.looks += 1
+        return super().__getitem__(key)
+
+
+class OneFareManyTimesTests(unittest.TestCase):
+    """Two files of one fare on the same few days: what a row costs does not
+    grow with how many copies the rows before it used up."""
+
+    def _looks(self, n, days):
+        start = dt.date(2026, 3, 2)
+        dd = Deduper(None, "chk", "csv", [])
+        dd._read_cover = lambda: Cover(
+            [(start, start + dt.timedelta(days=days))])
+        for i in range(n):
+            day = start + dt.timedelta(days=i % days)
+            dd._by_cell.setdefault((1000, day), []).append(_Counted(
+                tokens=_tokens("SAMPLE FERRY FARE"), used=False))
+        _Counted.looks = 0
+        held = dd.covered([(start + dt.timedelta(days=i % days), 10.0,
+                            "SAMPLE FERRY FARE") for i in range(2 * n)])
+        self.assertEqual(sum(held), n)
+        return _Counted.looks
+
+    def test_the_candidates_looked_at_grow_with_the_rows(self):
+        for days in (1, 4):
+            with self.subTest(days=days):
+                few, many = self._looks(1000, days), self._looks(3000, days)
+                self.assertLess(many, 4 * few)      # three times the rows
+                # a row's own ceiling, whatever became of the candidates
+                self.assertLess(many, 6000 * 2 * SCAN_CEILING)
 
 
 if __name__ == "__main__":

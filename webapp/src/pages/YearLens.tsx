@@ -7,7 +7,7 @@ import { api, money, type Change, type YearLensData, catLabel }
   from "../api/client";
 import MoneyMap from "../components/MoneyMap";
 import { sentPlanRows, sentPlanTotal } from "../components/PlanBars";
-import { VERDICT } from "./Today";
+import { verdictPill } from "./Today";
 import { changeLook, netSign, signedMoney, signedPct } from "../moneymath";
 import PageSkeleton from "../components/PageSkeleton";
 import { FailedLine, StaleLine } from "../components/Loaded";
@@ -50,9 +50,7 @@ export default function YearLens({ y, onMonth }: {
            can't be mistaken for each other ---- */}
       <div className="ygrid">
         {d.cells.map((c) => {
-          const v = c.verdict
-            ? VERDICT[c.verdict as keyof typeof VERDICT] ?? VERDICT["ON BUDGET"]
-            : null;
+          const v = c.verdict ? verdictPill(c) : null;
           const isNet = c.status === "net";
           // the server's words for a cell (lenses.cell_words): the pill
           // of a cell that is not a verdict, the figure under it, and the

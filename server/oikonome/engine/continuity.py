@@ -362,7 +362,7 @@ def render_pdf(p: dict) -> bytes:
         story.append(P("(The owner has not written this section yet. It is "
                        "meant to say where passwords are kept, where the "
                        "will and insurance policies are, and who to call — "
-                       "Settings → Data → Continuity packet.)", small))
+                       "Settings → Banks & data → Continuity packet.)", small))
 
     # ---- who can sign in -----------------------------------------------------
     story.append(P("Who can sign in to Oikonome", h2))
@@ -370,7 +370,7 @@ def render_pdf(p: dict) -> bytes:
         "These accounts can open the household in Oikonome and see "
         "everything current — balances, transactions, bills. A viewer "
         "sees; a member can also change things; only the owner can "
-        "download the full export from Settings → Data.", body))
+        "download the full export from Settings → Banks & data.", body))
     story.append(table(["Email", "Role"],
                        [[m["email"], m["role"]] for m in p.get("people", [])],
                        widths=[W * 0.7, W * 0.3]))
@@ -551,7 +551,7 @@ def render_pdf(p: dict) -> bytes:
         "Nothing needs to move quickly except that.",
         "2. Sign in to Oikonome with one of the accounts listed under "
         "\"Who can sign in\" to see today's balances and every transaction. "
-        "Settings → Data downloads everything as spreadsheets.",
+        "Settings → Banks & data downloads everything as spreadsheets.",
         "3. Call each institution in the accounts section. Ask for the "
         "deceased-accounts or estate desk; they will say which documents "
         "they need (usually a death certificate and proof you are the "
@@ -562,7 +562,7 @@ def render_pdf(p: dict) -> bytes:
         "process. Social Security: 1-800-772-1213.",
         "6. For each business above, the registered agent and the state's "
         "business registry know what must be filed and by when.",
-        "7. Print a fresh copy of this packet from Settings → Data → "
+        "7. Print a fresh copy of this packet from Settings → Banks & data → "
         "Continuity packet whenever the accounts change.",
     ):
         steps.append(P(line, body))

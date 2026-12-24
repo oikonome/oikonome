@@ -75,7 +75,8 @@ class StartAtBootBehindTheShimTests(unittest.TestCase):
             (inst / "docker").mkdir(parents=True)
             (inst / "scripts").mkdir()
             shutil.copy(ROOT / "oikonome.sh", inst / "oikonome.sh")
-            for f in ("check-prereqs.sh", "version-stamp.sh", "env-file.sh"):
+            for f in ("check-prereqs.sh", "version-stamp.sh", "env-file.sh",
+                      "maint-lock.sh"):
                 shutil.copy(ROOT / "scripts" / f, inst / "scripts" / f)
             (inst / "docker" / ".env").write_text(
                 "COMPOSE_PROJECT_NAME=acme\n")

@@ -59,6 +59,9 @@ The per-site reasoning is repeated at each query.
 from __future__ import annotations
 
 import logging
+from typing import NamedTuple
+
+from psycopg.pq import TransactionStatus
 
 from . import merchant_dedup, merchant_sql
 
@@ -104,10 +107,22 @@ def _lock_identity(conn) -> None:
         (_IDENTITY_LOCK_SPACE,))
 
 
+# The same lock in SHARED mode, as an expression for the statement that
+# writes a feed's row: syncs write beside each other, and none while a
+# rename, a merge or an undo (which hold it exclusively) reads the rows and
+# moves them. Held for that one statement by a sync that commits row by row.
+# A transaction that will resolve what it writes takes the exclusive lock
+# before its first row instead (before_feed): two that held this one and
+# then asked for that would wait on each other.
+SHARED_IDENTITY_LOCK = (
+    f"pg_advisory_xact_lock_shared({_IDENTITY_LOCK_SPACE}, hashtext("
+    "coalesce(current_setting('app.tenant_id', true), '')))")
+
+
 def lock_identity_for_request(conn) -> None:
     """`_lock_identity` for a person's request (the merchant rename, merge
     and undo doors): the same lock, waited on at most the request bound,
-    then LockNotAvailable — answered 409 "busy" — so a door behind a
+    then LockNotAvailable — answered 503 "busy" — so a door behind a
     restore, which holds this lock for minutes, never pins a pooled
     connection. Workers, syncs and the restore keep the unbounded wait."""
     from ..sync.reanchor import bounded_lock_wait
@@ -141,6 +156,17 @@ def _str_field(d: dict, key: str, max_len: int = 2048) -> str | None:
 def _entity_id(d: dict, key: str = "entity_id") -> str | None:
     v = _str_field(d, key, max_len=_ENTITY_ID_MAX + 1)
     return v if v and len(v) <= _ENTITY_ID_MAX else None
+
+
+# The part of a row's raw that plaid_identity reads, for a pass over many
+# rows: a file's rows keep every column of the file, and a ledger's worth of
+# those does not fit in the memory the app has.
+IDENTITY_KEYS = ("counterparties", "merchant_entity_id", "merchant_name",
+                 "name", "logo_url", "website")
+IDENTITY_RAW = ("CASE WHEN jsonb_typeof(t.raw) = 'object' THEN "
+                "jsonb_build_object(" + ", ".join(
+                    f"'{k}', t.raw -> '{k}'" for k in IDENTITY_KEYS)
+                + ") END")
 
 
 def plaid_identity(raw: dict | None) -> dict | None:
@@ -554,7 +580,11 @@ def _descriptor_evidence(conn, asks) -> dict:
     descriptor at a time, each question was a read of the whole ledger
     (nothing indexes the bank line), and a file import of mostly unique
     lines asked it once per line, inside the transaction holding the
-    household's identity lock."""
+    household's identity lock.
+
+    A row a person pinned to another payee (merchant_sql.PINNED) is never
+    evidence, here or in any reader below: it is one charge's exception,
+    and says nothing about its line or its key."""
     banks, own_bank, own_id = [], [], []
     for bank, ids in asks:
         if not (bank or "").strip():
@@ -579,7 +609,8 @@ def _descriptor_evidence(conn, asks) -> dict:
     others = f"""FROM transactions t
                 LEFT JOIN unnest(%s::text[], %s::text[]) AS a(bank, id)
                        ON a.id = t.id AND a.bank = t.name
-               WHERE t.name = ANY(%s) AND {_LIVE_OR_SETTLED} AND a.id IS NULL"""
+               WHERE t.name = ANY(%s) AND {_LIVE_OR_SETTLED} AND a.id IS NULL
+                 AND {merchant_sql.NOT_PINNED}"""
     for r in conn.execute(
             f"""SELECT t.name AS bank, lower(t.merchant_name) AS n {others}
                   AND t.merchant_name IS NOT NULL GROUP BY 1, 2""",
@@ -732,6 +763,7 @@ def _cleaned_line_evidence(conn, asks, cities, deciding=()) -> dict:
                  WHERE {_LIVE_OR_SETTLED}
                    AND t.merchant_name IS NOT NULL
                    AND t.merchant_id IS NOT NULL
+                   AND {merchant_sql.NOT_PINNED}
                    AND lower(t.name) LIKE ANY(%s)
                    AND NOT (t.id = ANY(%s))
                  GROUP BY 1, 2, 3""",
@@ -783,11 +815,12 @@ def _base_evidence(conn, bases) -> dict:
     if not keys:
         return out
     for r in conn.execute(
-            """SELECT lower(t.name) AS bank, lower(t.merchant_name) AS n,
+            f"""SELECT lower(t.name) AS bank, lower(t.merchant_name) AS n,
                       t.merchant_id AS mid
                  FROM transactions t
                 WHERE lower(t.name) = ANY(%s) AND t.removed = 0
                   AND t.pending = 0
+                  AND {merchant_sql.NOT_PINNED}
                 GROUP BY 1, 2, 3""", (keys,)).fetchall():
         if r["n"] is not None:
             out[r["bank"]]["named"].add(r["n"])
@@ -1095,6 +1128,7 @@ def _agreement_evidence(conn, asks) -> dict:
                   AND {_LIVE_OR_SETTLED}
                   AND t.merchant_outlet IS NULL
                   AND t.merchant_name IS NOT NULL
+                  AND {merchant_sql.NOT_PINNED}
                   AND NOT EXISTS (
                       SELECT 1 FROM jsonb_array_elements(
                           CASE WHEN jsonb_typeof(t.raw -> 'counterparties')
@@ -1371,7 +1405,11 @@ def resolve(conn, *, txn_ids: list[str] | None = None,
     Returns counters. Idempotent."""
     stats = {"rows": 0, "plaid": 0, "named": 0, "created": 0}
     before = conn.execute("SELECT count(*) AS n FROM merchants").fetchone()["n"]
-    where = ["t.removed = 0"]
+    # A row a person pinned to another payee is never resolved from its
+    # own record: its raw carries the entity the person overruled, and
+    # read once it would lend that entity to every row of the key. It is
+    # filed by its key at the end of the pass (`_pins_follow`).
+    where = ["t.removed = 0", merchant_sql.NOT_PINNED]
     args: list = []
     if txn_ids is not None:
         if not txn_ids:
@@ -1392,7 +1430,8 @@ def resolve(conn, *, txn_ids: list[str] | None = None,
         # resolved too — its source serves the ledger the moment the
         # primary's aggregator fails, and nothing re-resolves on failover.
         row_sql = (
-            f"""SELECT t.id, {merchant_sql.RAW_KEY} AS raw_key, t.raw,
+            f"""SELECT t.id, {merchant_sql.RAW_KEY} AS raw_key,
+                       {IDENTITY_RAW} AS raw,
                        t.name AS bank_name,
                        (t.merchant_outlet IS NOT NULL) AS is_outlet,
                        t.merchant_name_set_aside AS set_aside,
@@ -1454,6 +1493,7 @@ def resolve(conn, *, txn_ids: list[str] | None = None,
                            bool_or(t.merchant_outlet IS NOT NULL) AS outlet
                       FROM transactions t
                      WHERE t.removed = 0
+                       AND {merchant_sql.NOT_PINNED}
                        AND {merchant_sql.RAW_KEY} = ANY(%s::text[])
                        AND NOT (t.id = ANY(%s))
                      GROUP BY 1""",
@@ -1981,11 +2021,57 @@ def resolve(conn, *, txn_ids: list[str] | None = None,
                                                  + len(g["group"]))
         for g, answer in zip(adopters, answers):
             _settle(g, answer)
+        waiting = _pins_follow(conn, txn_ids, list(by_key))
+        if waiting:
+            stats["pins_unfiled"] = waiting
     if txn_ids is None:
         stats["pruned"] = prune_empty(conn)
     after = conn.execute("SELECT count(*) AS n FROM merchants").fetchone()["n"]
     stats["created"] = after - before + stats.get("pruned", 0)
     return stats
+
+
+def _pins_follow(conn, txn_ids, keys) -> int:
+    """File every pinned row the pass could have left behind under the
+    merchant its key's alias now names; the count that could not be.
+
+    A pinned row (merchant_sql.PINNED) is skipped by `resolve`, so it is
+    filed here, by its key, after the pass has written its aliases: key ->
+    merchant stays a function for pinned rows too, whatever the pass
+    moved. The rows are the pass's own (`txn_ids`; None is the whole
+    ledger) and every pinned row carrying a key the pass decided (`keys`).
+    Where the key's alias names no live merchant the row keeps the
+    merchant it has and is counted; nothing is minted for it.
+
+    Called inside resolve's locked transaction. A household that never
+    answered a payee question has no such row and pays one indexed read."""
+    if not conn.execute("SELECT 1 FROM payee_answers LIMIT 1").fetchone():
+        return 0
+    scope, args = "", []
+    if txn_ids is not None:
+        scope = f" AND (t.id = ANY(%s) OR {merchant_sql.RAW_KEY} = ANY(%s))"
+        args = [list(txn_ids), [k for k in keys if k != "?"]]
+    rows = conn.execute(
+        f"""SELECT t.id, {merchant_sql.RAW_KEY} AS raw_key, t.merchant_id
+              FROM transactions t
+             WHERE t.removed = 0 AND {merchant_sql.PINNED}{scope}""",
+        args).fetchall()
+    if not rows:
+        return 0
+    alias = {r["raw_merchant"]: r["merchant_id"] for r in conn.execute(
+        "SELECT raw_merchant, merchant_id FROM merchant_canonical"
+        " WHERE raw_merchant = ANY(%s) AND merchant_id IS NOT NULL",
+        (list({r["raw_key"] for r in rows}),)).fetchall()}
+    live = _survivors(conn, alias.values())
+    waiting = 0
+    for r in rows:
+        home = live.get(alias.get(r["raw_key"]))
+        if home is None:
+            waiting += 1
+        elif home != r["merchant_id"]:
+            conn.execute("UPDATE transactions SET merchant_id = %s"
+                         " WHERE id = %s", (home, r["id"]))
+    return waiting
 
 
 def fold_twins(conn, limit: int = 50) -> dict:
@@ -2129,8 +2215,9 @@ def prune_empty(conn) -> int:
     in between, the pointer is gone before anything read it: the bill is
     left holding an id nothing answers to and a fallback name no live
     merchant carries. The hold lasts one night; the row goes on the pass
-    after the bill let go of it. A merchant a 1099 vendor mark names is
-    held for as long as the mark names it (_HELD_BY_A_MARK).
+    after the bill let go of it. A merchant a 1099 vendor mark or a person
+    rule names is held for as long as it is named (_HELD_BY_A_MARK,
+    _HELD_BY_A_RULE).
 
     Under the household's identity lock, and in one transaction, because
     "nothing points here" is only true for as long as nobody else is
@@ -2161,6 +2248,15 @@ _HELD_BY_A_BILL = """(SELECT 1 FROM merchants h
 # only a merchant a mark still names.
 _HELD_BY_A_MARK = """(SELECT 1 FROM vendor_1099 v WHERE v.merchant_id = {m})"""
 
+# A merchant a person rule names ("this store is Robin's"). The rule is keyed
+# by the merchant's id and nothing else, so with the merchant gone it could
+# never apply again, even when the same payee's next charge arrives. A rule a
+# merge set aside is a record, not an answer, and holds nothing.
+_HELD_BY_A_RULE = """(SELECT 1 FROM person_rules pr
+                       WHERE pr.kind = 'merchant' AND pr.key = {m}::text
+                         AND (pr.disabled_reason IS NULL OR NOT starts_with(
+                                  pr.disabled_reason, 'merged into ')))"""
+
 
 def _prune_empty_locked(conn) -> int:
     """prune_empty's statements, for a caller already holding the lock."""
@@ -2176,7 +2272,8 @@ def _prune_empty_locked(conn) -> int:
                                WHERE c.parent_id = t.merchant_id
                                   OR c.merged_into = t.merchant_id)
               AND NOT EXISTS {_HELD_BY_A_BILL.format(m="t.merchant_id")}
-              AND NOT EXISTS {_HELD_BY_A_MARK.format(m="t.merchant_id")}""")
+              AND NOT EXISTS {_HELD_BY_A_MARK.format(m="t.merchant_id")}
+              AND NOT EXISTS {_HELD_BY_A_RULE.format(m="t.merchant_id")}""")
     return conn.execute(
         f"""DELETE FROM merchants m
             WHERE NOT EXISTS (SELECT 1 FROM transactions t
@@ -2186,7 +2283,305 @@ def _prune_empty_locked(conn) -> int:
               AND NOT EXISTS (SELECT 1 FROM merchants c
                                WHERE c.parent_id = m.id OR c.merged_into = m.id)
               AND NOT EXISTS {_HELD_BY_A_BILL.format(m="m.id")}
-              AND NOT EXISTS {_HELD_BY_A_MARK.format(m="m.id")}""").rowcount
+              AND NOT EXISTS {_HELD_BY_A_MARK.format(m="m.id")}
+              AND NOT EXISTS {_HELD_BY_A_RULE.format(m="m.id")}""").rowcount
+
+
+class BeforeFeed(NamedTuple):
+    """What `before_feed` found."""
+    rows: dict      # transaction id -> (bank line, feed's name, merchant)
+    stale: set      # those the merchant is not resolved from (see below)
+    locked: bool    # were the offers and bills behind them locked
+
+
+def before_feed(conn, txn_ids: list[str]) -> BeforeFeed:
+    """The bank line, the feed's name and the merchant of each of these rows
+    that already has one, for `resolve_again`: read before a feed writes the
+    rows again, so a charge whose line it corrected is told from one it only
+    put a name to.
+
+    A row whose key is not one of its merchant's strings was written by an
+    earlier pass whose resolver failed: what it read before is lost, and it
+    is `stale`.
+
+    Inside a caller's transaction the identity lock is taken here, before
+    its rows: the resolver will want it, and the rows are written under it
+    (SHARED_IDENTITY_LOCK). There (a pushed account, a locked import) the
+    offers and bills those merchants hang on are locked here as well, before
+    any row is written: approving an offer holds them while it stamps the
+    charges, so asked for after the rows they would each wait on the
+    other."""
+    if txn_ids and conn.info.transaction_status != TransactionStatus.IDLE:
+        _lock_identity(conn)
+    rows = conn.execute(
+        f"""SELECT t.id, t.name, t.merchant_name, t.merchant_id,
+                   NOT EXISTS (SELECT 1 FROM merchant_canonical a
+                                WHERE a.raw_merchant = {merchant_sql.RAW_KEY}
+                                  AND a.merchant_id = t.merchant_id)
+                   AND EXISTS (SELECT 1 FROM merchant_canonical a
+                                WHERE a.merchant_id = t.merchant_id) AS stale
+              FROM transactions t WHERE t.id = ANY(%s) AND t.removed = 0
+               AND t.merchant_id IS NOT NULL""",
+        (list(txn_ids),)).fetchall() if txn_ids else []
+    had = {r["id"]: (r["name"], r["merchant_name"], r["merchant_id"])
+           for r in rows}
+    locked = bool(had) and (conn.info.transaction_status
+                            != TransactionStatus.IDLE)
+    if locked:
+        from . import bills
+        from . import people as _people
+        _people._lock(conn)
+        bills.lock_merchant_split(
+            conn, _spoken_for(conn, {h[2] for h in had.values()}))
+    return BeforeFeed(had, {r["id"] for r in rows if r["stale"]}, locked)
+
+
+def resolve_again(conn, txn_ids: list[str], before: BeforeFeed | None = None
+                  ) -> dict:
+    """`resolve` for rows that may already have a merchant (Plaid Enrich, a
+    feed sending charges again). `before` is what `before_feed` read ahead
+    of the write; None when only names were added (Enrich).
+
+    A feed that names a payee for the first time gives its charges to that
+    name's merchant. Where that is the same payee under a new name, what the
+    household said about it goes along (`_renamed_to` says when). In every
+    other case it stays on the merchant it was said about, which is kept
+    even with no charge left: a tax number, a 1099 mark or a person must
+    never land on a payee nobody said it of, and a charge the feed corrects
+    back finds everything where it was.
+
+    Only a bill's link is also ADDED to the new merchant while the old one
+    keeps it, since a link may name both: the bill goes on covering the
+    charges it covered.
+
+    Every door that resolves rows already resolved comes through here or
+    through re_resolve_recleaned; `resolve` itself carries nothing."""
+    if not txn_ids:
+        return resolve(conn, txn_ids=txn_ids, only_unresolved=False)
+    with conn.transaction():
+        _lock_identity(conn)
+        had = {r["id"]: r["merchant_id"] for r in conn.execute(
+            "SELECT id, merchant_id FROM transactions "
+            " WHERE id = ANY(%s) AND removed = 0 AND merchant_id IS NOT NULL",
+            (list(txn_ids),)).fetchall()}
+        if before is not None:
+            # as a rename or a merge since then left them
+            now = _survivors(conn, {h[2] for h in before.rows.values()})
+            had |= {t: now[h[2]] for t, h in before.rows.items()
+                    if now.get(h[2]) is not None}
+        if not had:
+            return resolve(conn, txn_ids=txn_ids, only_unresolved=False)
+        # The people lock after identity and before anything is read that
+        # may be carried; then the offers and bills, before any row moves
+        # (re_resolve_recleaned takes the same three in the same order).
+        from . import bills
+        from . import people as _people
+        _people._lock(conn)
+        said = _spoken_for(conn, set(had.values()))
+        if before is None or not before.locked:
+            bills.lock_merchant_split(conn, said)
+        stats = resolve(conn, txn_ids=txn_ids, only_unresolved=False)
+        ids = [t for t, mid in had.items() if mid in said]
+        if not ids:
+            return stats
+        lines = _BankLines(conn)
+        stale = before.stale if before else set()
+        went: dict = {}            # old merchant -> the rows it lost
+        for r in conn.execute(
+                f"SELECT t.id, t.merchant_id, t.name, t.merchant_name, "
+                f"       {merchant_sql.RAW_KEY} AS raw "
+                f"  FROM transactions t WHERE t.id = ANY(%s) AND t.removed = 0"
+                f"   AND t.merchant_id IS NOT NULL ORDER BY t.id",
+                (ids,)).fetchall():
+            new = _survivor(conn, r["merchant_id"])
+            if new is None or new == had[r["id"]]:
+                continue
+            line, name, _mid = (before.rows if before else {}).get(
+                r["id"], (r["name"], None, None))
+            if r["id"] in stale:
+                line, name = _before_stale(conn, had[r["id"]], new,
+                                           r["name"], ids, lines)
+            went.setdefault(had[r["id"]], []).append({
+                "into": new, "raw": r["raw"], "line": lines.of(r["name"]),
+                "same_line": lines.of(line) == lines.of(r["name"]),
+                # a name that only repeats the bank line is no name
+                "same_name": name is None or name == r["merchant_name"]
+                or lines.of(name) == lines.of(line)})
+        for old in sorted(went, key=str):
+            _follow_feed(conn, old, went[old], lines)
+    return stats
+
+
+def _before_stale(conn, old_mid, new_mid, now: str, ids: list,
+                  lines: _BankLines) -> tuple:
+    """(bank line, feed's name) a stale row most likely had, as far as the
+    strings of its old merchant tell. One known by this bank line alone had
+    no name. Of any other it is not known, "" for the name, which moves
+    nothing but has the household asked; and a merchant with charges beside
+    these is another payee, so the line was corrected."""
+    known = {lines.of(a["raw_merchant"]) for a in conn.execute(
+        "SELECT raw_merchant FROM merchant_canonical WHERE merchant_id = %s",
+        (old_mid,)).fetchall()}
+    if known == {lines.of(now)}:
+        return now, None
+    elsewhere = conn.execute(
+        "SELECT 1 FROM transactions WHERE merchant_id = %s AND removed = 0 "
+        "   AND NOT id = ANY(%s) LIMIT 1", (new_mid, ids)).fetchone()
+    return (None if elsewhere else now), ""
+
+
+class _BankLines:
+    """Which merchants the charges under each bank line are filed with, read
+    once, and only when a merchant the household spoke about lost a charge."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.cities = merchant_dedup.cities_for(conn)
+        self._clean: dict = {}
+        self._at = None
+
+    def of(self, name) -> str:
+        """A bank line with its store numbers and references cleaned off."""
+        if name not in self._clean:
+            self._clean[name] = (merchant_dedup.canonical_merchant(
+                name or "", self.cities) or name or "").lower()
+        return self._clean[name]
+
+    def _read(self):
+        if self._at is None:
+            self._at = {}, {}
+            for r in self.conn.execute(
+                    "SELECT DISTINCT name, merchant_id, removed = 0 AS live "
+                    "  FROM transactions WHERE merchant_id IS NOT NULL"
+                    ).fetchall():
+                line = self.of(r["name"])
+                self._at[0].setdefault(r["merchant_id"], set()).add(line)
+                if r["live"]:
+                    self._at[1].setdefault(line, set()).add(r["merchant_id"])
+        return self._at
+
+    def under(self, mid) -> set:
+        """Every line a merchant's charges came under, removed ones too."""
+        return self._read()[0].get(mid, set())
+
+    def merchants(self, line) -> set:
+        """The merchants of the live charges under one line."""
+        return self._read()[1].get(line, set())
+
+
+def _follow_feed(conn, old_mid, rows: list[dict], lines: _BankLines) -> None:
+    """What the household said about a merchant that just lost `rows` to a
+    feed. Inside resolve_again's locked transaction."""
+    from . import bills
+    mine = {r["line"] for r in rows if r["same_line"]} | {
+        lines.of(a["raw_merchant"]) for a in conn.execute(
+            "SELECT raw_merchant FROM merchant_canonical "
+            " WHERE merchant_id = %s", (old_mid,)).fetchall()}
+    # a merchant whose every charge came under this one's lines is new: a
+    # store with charges of its own is never the same payee renamed
+    fresh = {m for m in {r["into"] for r in rows if r["same_line"]}
+             if lines.under(m) <= mine and not _said_apart(conn, m, old_mid)}
+    if not fresh:
+        return
+    name = {r["id"]: r["name"] for r in conn.execute(
+        "SELECT id, name FROM merchants WHERE id = ANY(%s)",
+        (sorted({old_mid, *fresh}, key=str),)).fetchall()}
+    parts = [(str(m), name[m], sorted({r["raw"] for r in rows
+                                       if r["into"] == m}))
+             for m in sorted(fresh, key=str)]
+    if not _renamed_to(conn, old_mid, rows, fresh, mine, lines):
+        bills.follow_merchant_split(conn, old_mid, name[old_mid], parts,
+                                    keep_old=True, wait=False)
+        # and a 1099 mark that stays behind is asked about
+        from . import selfemploy
+        selfemploy.note_payments_moved(conn, old_mid, name[old_mid],
+                                       [p[0] for p in parts])
+        return
+    # An offer is kept by name, which no pointer carries. The clean's own
+    # aliases left on the old merchant name no live row and go along, or
+    # they would keep it standing.
+    bills.follow_merchant_split(conn, old_mid, name[old_mid], parts,
+                                keep_old=False, wait=False)
+    (new_mid, _name, raws), = parts
+    conn.execute("UPDATE merchant_canonical SET merchant_id = %s "
+                 " WHERE merchant_id = %s", (new_mid, old_mid))
+    pair = _retire_into(conn, old_mid, new_mid, raws)
+    if pair is not None:
+        merchant_dedup._rekey_rules(conn, pair["from"], pair["into"])
+
+
+def _renamed_to(conn, old_mid, rows: list[dict], fresh: set, mine: set,
+                lines: _BankLines) -> bool:
+    """Did the feed only put another name to `old_mid`? Yes when its last
+    charge left, every one of them without a change to its bank line or to a
+    name the feed had already given it, and all the charges under those
+    lines, whichever pass moved them, are with one new merchant; and nothing
+    says the old one is a payee of its own: an identity the feed gave it, a
+    string a person or a reviewer mapped to it, a charge a person filed
+    elsewhere. Anything less and the heir is not clear."""
+    if len(fresh) != 1 or {r["into"] for r in rows} != fresh \
+            or not all(r["same_line"] and r["same_name"] for r in rows):
+        return False
+    if set().union(*(lines.merchants(n) for n in mine)) != fresh:
+        return False
+    return not conn.execute(
+        "SELECT m.plaid_entity_id IS NOT NULL OR EXISTS ("
+        "         SELECT 1 FROM merchant_canonical a "
+        "          WHERE a.merchant_id = m.id AND a.method <> 'layer1') "
+        "       OR EXISTS (SELECT 1 FROM transactions t "
+        "                   WHERE t.merchant_id = m.id AND t.removed = 0) "
+        "       AS known FROM merchants m WHERE m.id = %s",
+        (old_mid,)).fetchone()["known"]
+
+
+def _said_apart(conn, mid, old_mid) -> bool:
+    """Is anything stored about `mid` itself? A bill it shares with
+    `old_mid`, and an offer to add it to one, are what an earlier pass over
+    the same charges extended to it."""
+    if _spoken_for(conn, {mid}, beside=old_mid):
+        return True
+    return conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM merchant_canonical a "
+        "                WHERE a.merchant_id = %(m)s AND a.method <> 'layer1') "
+        "    OR EXISTS (SELECT 1 FROM merchants c "
+        "                WHERE c.id <> %(o)s "
+        "                  AND (c.merged_into = %(m)s OR c.parent_id = %(m)s))"
+        "    AS yes", {"m": mid, "o": old_mid}).fetchone()["yes"]
+
+
+def _spoken_for(conn, mids, beside=None) -> set:
+    """Which of these merchants something is stored about: a person rule, a
+    1099 mark, a bill that pays them or a pending offer to add them to one,
+    a category a person taught their name, an answered merge offer. With
+    `beside`, bills that pay that merchant too do not count, nor offers."""
+    return {r["id"] for r in conn.execute(
+        f"""SELECT m.id FROM merchants m
+             WHERE m.id = ANY(%(mids)s) AND m.merged_into IS NULL
+               AND (EXISTS {_HELD_BY_A_RULE.format(m="m.id")}
+                 OR EXISTS {_HELD_BY_A_MARK.format(m="m.id")}
+                 OR EXISTS (SELECT 1 FROM vendor_1099 v
+                             WHERE v.merchant_id IS NULL
+                               AND lower(v.merchant) = lower(m.name))
+                 OR EXISTS (SELECT 1 FROM bills b
+                             WHERE b.raw -> 'merchant_refs' @> jsonb_build_array(
+                                       jsonb_build_object('id', m.id::text))
+                               AND NOT COALESCE(
+                                   b.raw -> 'merchant_refs' @> jsonb_build_array(
+                                       jsonb_build_object('id', %(beside)s::text)),
+                                   false))
+                 OR (%(beside)s::text IS NULL AND EXISTS (
+                       SELECT 1 FROM bill_proposals o
+                        WHERE o.status = 'pending' AND o.kind = 'merchant'
+                          AND lower(COALESCE(o.evidence->>'merchant_name',
+                                             o.payee)) = lower(m.name)))
+                 OR EXISTS (SELECT 1 FROM merchant_categories c
+                             WHERE c.source = 'user'
+                               AND lower(c.merchant) = lower(m.name))
+                 OR EXISTS (SELECT 1 FROM merchant_merge_proposals p
+                             WHERE p.status IN ('rejected', 'approved')
+                               AND m.id IN (p.from_merchant_id,
+                                            p.into_merchant_id)))""",
+        {"mids": list(mids), "beside": beside and str(beside)}).fetchall()}
 
 
 def re_resolve_recleaned(conn, was: dict) -> list[dict]:
@@ -2266,34 +2661,46 @@ def re_resolve_recleaned(conn, was: dict) -> list[dict]:
                 _follow_split(conn, old_mid, parts, keep_old=bool(left))
                 continue
             new_mid = next(iter(parts))
-            _retire_if_empty(conn, old_mid, new_mid)
-            pair = conn.execute(
-                "SELECT o.name AS old, s.name AS new "
-                "  FROM merchants o JOIN merchants s ON s.id = o.merged_into "
-                " WHERE o.id = %s AND s.id = %s", (old_mid, new_mid)).fetchone()
-            if pair is None:
-                continue                 # still has rows or aliases: not retired
-            conn.execute(
-                """UPDATE merchants s
-                      SET logo_url = COALESCE(s.logo_url, l.logo_url),
-                          website = COALESCE(s.website, l.website),
-                          phone = COALESCE(s.phone, l.phone),
-                          updated_at = now()
-                     FROM merchants l
-                    WHERE s.id = %s AND l.id = %s
-                      AND (s.logo_url IS NULL OR s.website IS NULL
-                           OR s.phone IS NULL)""", (new_mid, old_mid))
-            # A 1099 vendor mark is held by merchant id, and the pointer
-            # left behind already carries a lone mark across. Two marks —
-            # one made for each merchant while the list showed them apart —
-            # would both follow the survivor, where only one mark per
-            # merchant may stand; fold them the way a person's merge does.
-            from . import selfemploy
-            selfemploy.follow_merchant_rename(
-                conn, pair["old"], [old_mid],
-                sorted(r for r in raws if was[r] == old_mid))
-            retired.append({"from": pair["old"], "into": pair["new"]})
+            pair = _retire_into(conn, old_mid, new_mid, sorted(
+                r for r in raws if was[r] == old_mid))
+            if pair is not None:         # else it still has rows or aliases
+                retired.append(pair)
     return retired
+
+
+def _retire_into(conn, old_mid, new_mid, raws: list[str]) -> dict | None:
+    """Retire a merchant whose every string and charge just went to one
+    other, `raws` being the strings: the pointer a bill follows, the logo,
+    site and phone the survivor lacks, the 1099 marks and the person rules.
+    Returns {"from": old name, "into": survivor's name}, for the category
+    rules kept under the name, or None when something still points at the
+    old merchant. Inside the caller's locked transaction."""
+    _retire_if_empty(conn, old_mid, new_mid)
+    pair = conn.execute(
+        "SELECT o.name AS old, s.name AS new "
+        "  FROM merchants o JOIN merchants s ON s.id = o.merged_into "
+        " WHERE o.id = %s AND s.id = %s", (old_mid, new_mid)).fetchone()
+    if pair is None:
+        return None
+    conn.execute(
+        """UPDATE merchants s
+              SET logo_url = COALESCE(s.logo_url, l.logo_url),
+                  website = COALESCE(s.website, l.website),
+                  phone = COALESCE(s.phone, l.phone),
+                  updated_at = now()
+             FROM merchants l
+            WHERE s.id = %s AND l.id = %s
+              AND (s.logo_url IS NULL OR s.website IS NULL
+                   OR s.phone IS NULL)""", (new_mid, old_mid))
+    # A 1099 vendor mark is held by merchant id, and the pointer
+    # left behind already carries a lone mark across. Two marks —
+    # one made for each merchant while the list showed them apart —
+    # would both follow the survivor, where only one mark per
+    # merchant may stand; fold them the way a person's merge does.
+    from . import selfemploy
+    selfemploy.follow_merchant(conn, pair["old"], [old_mid],
+                               (new_mid, pair["new"]), raws)
+    return {"from": pair["old"], "into": pair["new"]}
 
 
 def _follow_split(conn, old_mid, parts: dict, *, keep_old: bool) -> None:
@@ -2464,13 +2871,27 @@ def _rule_holders(conn, raws: list[str]) -> dict:
                         "LIMIT 1").fetchone():
         return {}
     return {r["raw"]: r["mid"] for r in conn.execute(
-        f"""SELECT DISTINCT {merchant_sql.RAW_KEY} AS raw,
-                   t.merchant_id::text AS mid
-              FROM transactions t
-             WHERE {merchant_sql.RAW_KEY} = ANY(%s) AND t.removed = 0
-               AND t.merchant_id IS NOT NULL
-               AND t.merchant_id::text IN (SELECT key FROM person_rules
-                                            WHERE kind = 'merchant')""",
+        f"""WITH held AS MATERIALIZED (
+                SELECT DISTINCT {merchant_sql.RAW_KEY} AS raw,
+                       t.merchant_id::text AS mid, mm.name AS stands
+                  FROM transactions t JOIN merchants mm ON mm.id = t.merchant_id
+                 WHERE {merchant_sql.RAW_KEY} = ANY(%s) AND t.removed = 0
+                   AND t.merchant_id::text IN (SELECT key FROM person_rules
+                                                WHERE kind = 'merchant')),
+            judged AS MATERIALIZED (
+                SELECT raw, mid,
+                       {merchant_sql.key_is_its_own('held.raw', 'held.stands')}
+                           AS own
+                  FROM held)
+            SELECT raw, mid FROM judged
+               -- or it stays with the merchant that has it, and this one
+               -- is being folded into that
+             WHERE own OR EXISTS (
+                        SELECT 1 FROM merchant_canonical a
+                          JOIN merchants h ON h.id = a.merchant_id
+                         WHERE a.raw_merchant = judged.raw
+                           AND lower(a.canonical) = lower(h.name))
+             ORDER BY own DESC, mid""",    # the one being folded in, last
         (raws,)).fetchall()}
 
 
@@ -2517,9 +2938,9 @@ def _retire_if_empty(conn, mid, survivor) -> None:
     restore could reimport it as a cycle.
 
     Called only from inside a locked transaction (reconcile_raws,
-    re_resolve_recleaned), and it must stay that way: like prune_empty it reads "does anything still point
-    here" and then writes on the answer, which a concurrent resolve can
-    invalidate between the two."""
+    re_resolve_recleaned, resolve_again), and it must stay that way: like
+    prune_empty it reads "does anything still point here" and then writes on
+    the answer, which a concurrent resolve can invalidate between the two."""
     survivor = _survivor(conn, survivor) or survivor
     if survivor == mid:
         return                       # a merchant is never merged into itself

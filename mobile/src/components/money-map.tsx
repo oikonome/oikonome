@@ -10,7 +10,8 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import type { PlanTotal, RowStatus, ServerPlanRow } from "../lib/api";
 import { BillsAddsUp } from "./bills-table";
-import { ledgerParams, terseCaption } from "../lib/pure";
+import { isSpareRow, ledgerParams, planRowTitle, terseCaption }
+  from "../lib/pure";
 import { C, money as money$ } from "../lib/theme";
 
 // the web map prints whole dollars (its money() default) — cents live on
@@ -30,6 +31,9 @@ export interface PlanRow {
   to?: string;
   label: string; actual: number; expected: number; budget: number;
   pending?: number; caption?: string; judged: boolean;
+  // what a person reads for the row, and its stable key (the server's
+  // `title` and `key`); absent from an older server
+  title?: string; rowKey?: string;
   // header override for the actual side — "—" when nothing is measurable
   actualLabel?: string;
   // what the row says beside its figures (todayview.row_status); null or
@@ -46,6 +50,7 @@ export interface PlanRow {
 export function sentPlanRows(rows: readonly ServerPlanRow[]): PlanRow[] {
   return rows.map((r) => ({
     label: r.label, judged: r.judged, actual: r.actual,
+    title: r.title ?? undefined, rowKey: r.key ?? undefined,
     expected: r.expected, budget: r.budget,
     pending: r.pending || undefined, to: r.to ?? undefined,
     actualLabel: r.actual_label ?? undefined,
@@ -161,9 +166,9 @@ function MapBar({ row, indent = false, onBudget }:
                        style={({ pressed }) => [s.labelPress, pressed && s.labelPressed]}>
               {({ pressed }) => (
                 <Text style={[s.label, pressed && { color: C.accent }]}
-                      numberOfLines={1}>{row.label}</Text>)}
+                      numberOfLines={1}>{planRowTitle(row)}</Text>)}
             </Pressable>
-          : <Text style={s.label} numberOfLines={1}>{row.label}</Text>}
+          : <Text style={s.label} numberOfLines={1}>{planRowTitle(row)}</Text>}
         <Text style={s.nums}>
           {row.actualLabel ?? money(row.actual)} /{" "}
           {unbudgeted ? "—" : money(row.budget)}
@@ -218,12 +223,12 @@ export default function MoneyMap({ rows, footnote, total: totalRow }: {
   const hasPending = shown.some((r) => (r.pending ?? 0) > 0.5);
   // the excess row's words are the server's (todayview.map_rows)
   const foldedBits = folded.map((r) =>
-    r.label === "Excess cash"
+    isSpareRow(r)
       ? (r.caption !== undefined
           ? r.caption
           // older-server path: stands in for `caption`
           : `${money(r.budget)} excess stays in checking`)
-      : `${r.label.toLowerCase()} plan ${money(r.budget)}/mo (plan only)`);
+      : `${planRowTitle(r).toLowerCase()} plan ${money(r.budget)}/mo (plan only)`);
   return (
     <View>
       {total && <MapBar row={total} onBudget={onBudget} />}

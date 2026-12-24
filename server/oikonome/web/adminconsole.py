@@ -551,8 +551,9 @@ def _queue_depth() -> int | None:
     never an error — the console must render with the queue down)."""
     try:
         import redis as _redis
+        from ..envurls import redis_url
         r = _redis.from_url(
-            os.environ.get("REDIS_URL", "redis://localhost:6379/0"),
+            redis_url(),
             socket_connect_timeout=2, socket_timeout=2)
         return int(r.zcard("arq:queue"))
     except Exception:                                     # noqa: BLE001
@@ -2100,11 +2101,18 @@ def broadcast_set(request: Request, message: str = Form(""),
     admin = tenancy.admin_connect()
     try:
         if message:
+            # A plain banner has no deadline. Left in place, a past restart's
+            # deadline would make clients draw this banner as a restart
+            # countdown and the sweep of past restarts delete it. A restart
+            # still ahead keeps its deadline: the host goes down either way,
+            # and clients need it to cover the outage.
             admin.execute(
                 """INSERT INTO broadcast (id, message, severity, set_at)
                    VALUES (1, %s, %s, now())
                    ON CONFLICT (id) DO UPDATE SET message = EXCLUDED.message,
-                     severity = EXCLUDED.severity, set_at = now()""",
+                     severity = EXCLUDED.severity, set_at = now(),
+                     deadline = CASE WHEN broadcast.deadline > now()
+                                     THEN broadcast.deadline END""",
                 (message, severity))
             _audit(admin, "broadcast_set", detail=message[:120],
                    ip=client_ip(request))
@@ -2179,6 +2187,10 @@ def tenant_detail(request: Request, tenant_id: str, msg: str = ""):
                WHERE tenant_id=%s ORDER BY ran_at DESC LIMIT 20""",
             (tenant_id,)).fetchall()
         extra = ext.gate.tenant_context(admin, tenant_id)
+        last_word = admin.execute(
+            "SELECT detail #>> '{}' AS d FROM admin_audit "
+            "WHERE action='tenant_delete_restored_billing' AND target=%s "
+            "ORDER BY id DESC LIMIT 1", (tenant_id,)).fetchone()
         counts = admin.execute(
             """SELECT (SELECT count(*) FROM accounts WHERE tenant_id=%s)
                         AS accounts,
@@ -2204,6 +2216,11 @@ def tenant_detail(request: Request, tenant_id: str, msg: str = ""):
                                 # template tests membership rather than
                                 # naming any of them
                                 frozen_statuses=_frozen_statuses(),
+                                # a restore whose billing resume did not go
+                                # through is offered again
+                                resume_owed=bool(last_word and (
+                                    last_word["d"] or "").removeprefix(
+                                        "release=") in ext.RESTORE_UNFINISHED),
                                 # the gated forms ask for a passkey
                                 # assertion exactly where the server will
                                 # demand one: with no key enrolled the
@@ -2255,7 +2272,14 @@ def _purge_tenant(admin, tenant_id: str, expected: str, ip: str) -> dict:
         released = _erasure.release_external(tenant_id)
         retry_ids = _erasure.collect_retry_ids(tenant_id)
         _erasure.record_pending_release(admin, tenant_id, released, retry_ids)
-        tenancy.delete_tenant_rows(admin, tenant_id)
+        try:
+            tenancy.delete_tenant_rows(admin, tenant_id)
+        except Exception:
+            # the household stays, with its banks already removed at the
+            # provider: archived, so it does not look connected
+            from ..jobs.worker import archive_released_plaid_items
+            archive_released_plaid_items(tenant_id)
+            raise
         _audit(admin, "tenant_delete", target=tenant_id,
                detail=f"owner={expected} plaid_items_released="
                       f"{released['plaid_items']} released={released['released']} "
@@ -2299,6 +2323,17 @@ def tenant_delete(request: Request, tenant_id: str = Form(...),
                                 f"({expected}) to confirm.")
         grace = _grace_days()
         if mode == "immediate" or grace == 0:
+            # before the passkey assertion is spent and before any bank link
+            # is released: without the billing add-on the rows cannot go
+            try:
+                ext.gate.require_available("erasing a household")
+            except ext.GateUnavailable as e:
+                log.error("immediate delete of %s refused: %s", tenant_id, e)
+                resp = _dashboard(request, notice=f"Not deleted — {e}. "
+                                  "Nothing was changed; try again once it "
+                                  "loads.")
+                resp.status_code = 503
+                return resp
             # An immediate purge is unrecoverable outside backups — for the
             # household it is every bit as destructive as host
             # restore/reset/uninstall, which demand a fresh single-use
@@ -2375,7 +2410,7 @@ def tenant_restore(request: Request, tenant_id: str = Form(...)):
         # is archived once the household is back, so it is not handed back
         # looking connected.
         from ..jobs import worker as _worker
-        busy = stale = False
+        busy = stale = standing = False
         with admin.transaction():
             row = admin.execute(
                 "SELECT COALESCE(status_before_delete,'active') AS prev, "
@@ -2404,6 +2439,10 @@ def tenant_restore(request: Request, tenant_id: str = Form(...)):
                               + (" stale_purge_claim_cleared" if stale
                                  else ""),
                        ip=client_ip(request))
+            else:
+                standing = admin.execute(
+                    "SELECT 1 FROM tenants WHERE id=%s",
+                    (tenant_id,)).fetchone() is not None
     finally:
         admin.close()
     if stale and row is not None:
@@ -2414,24 +2453,33 @@ def tenant_restore(request: Request, tenant_id: str = Form(...)):
                                  "released, so it cannot be restored now.")
         resp.status_code = 409
         return resp
-    if row is None:
+    if row is None and not standing:
         # the page is rendered with the transaction closed, never inside it
-        return _dashboard(request,
-                          notice="Not scheduled for deletion and "
-                                 "not frozen — nothing to restore.")
+        return _dashboard(request, notice="No such tenant.")
     # Tell the installed gate the deletion was called off, so the pause
     # the scheduling put on its rails comes back off. Outside the
     # transaction: a round trip to an outside service must not be held
     # across the row lock this door takes against the worker's purge. A
     # no-op for a tenant that was never paused, which is most of them.
+    # Asked for a household that is not frozen too: a restore whose resume
+    # failed has already cleared the freeze, and pressing Restore again is
+    # the retry its notice asks for.
     billing_word = ext.gate.on_tenant_restored(tenant_id)
-    notice = f"Tenant restored to {row['prev']}."
+    if row is not None:
+        notice = f"Tenant restored to {row['prev']}."
+    else:
+        notice = "Not scheduled for deletion and not frozen — "
+        notice += ("its subscription was still paused, and is collecting "
+                   "again now." if billing_word == "resumed"
+                   else "nothing to restore.")
     # what happened to the money is audited like the schedule's pause was,
     # in its own row because it happens after the restore's transaction —
     # and a pause this door refused to lift (an operator's own) is said to
     # the operator's face, not only to the log
-    if billing_word and billing_word not in ("n/a", "none", "disabled",
-                                             "not_paused"):
+    # — and a retry is recorded whatever it answered, since the tenant page
+    # offers it for as long as the last word on record left a pause standing
+    if billing_word and (row is None or billing_word not in (
+            "n/a", "none", "disabled", "not_paused")):
         admin = tenancy.admin_connect()
         try:
             _audit(admin, "tenant_delete_restored_billing", target=tenant_id,
@@ -2444,8 +2492,12 @@ def tenant_restore(request: Request, tenant_id: str = Form(...)):
                        "that is what you mean.")
         elif billing_word == "resume_failed":
             notice += (" Stripe did not answer the resume — the subscription "
-                       "is still paused; retry the restore or resume it in "
-                       "Stripe.")
+                       "is still paused; press Restore again on the "
+                       "tenant's page or resume it in Stripe.")
+        elif billing_word == "unavailable":
+            notice += (" The billing add-on is not loaded, so a "
+                       "subscription the deletion paused is still paused; "
+                       "press Restore again on the tenant's page once it loads.")
     return _dashboard(request, notice=notice)
 
 
@@ -2486,7 +2538,7 @@ def tenant_export(request: Request, tenant_id: str = Form(...),
                 request,
                 notice="Export refused: this household has not granted "
                        "support access. Ask them to grant it in Settings → "
-                       "Security → Support access; they can also export their own data "
+                       "Your account → Support access; they can also export their own data "
                        "there without you.")
         if _passkey_count():
             if not _stepup_ok(_session(request), admin, stepup):

@@ -317,6 +317,25 @@ class WithheldPayInTheEstimateTests(_Household):
         self.assertEqual(est["se_tax"], UNCAPPED)
         self.assertIn("$108,000 of 2026 pay", est["ss_wages_note"])
 
+    def test_shopping_at_the_employer_is_not_pay_taken_back(self):
+        """A person who works at a store also buys there: those purchases
+        go out to the same payer from the same account, and are spending,
+        not a paycheck handed back. Only a transfer or payment back to the
+        payer comes off the pay received."""
+        self._regular()
+        self.conn.execute(
+            "INSERT INTO transactions (id,account_id,date,amount,name,"
+            "merchant_name,category_primary,pending,removed,raw) VALUES "
+            "('shop-1','chk','2026-06-20',40000,%s,%s,'GENERAL_MERCHANDISE',"
+            "0,0,'{}'), ('shop-2','chk','2026-06-21',20000,%s,%s,"
+            "'GENERAL_MERCHANDISE',0,0,'{\"x\":1}')",
+            (PAYER, PAYER, PAYER, PAYER))
+        (s,) = self._series()
+        self._answer(s["key"], "spouse")
+        est = self._est()
+        self.assertEqual(est["se_tax"], _se(16_500.0))
+        self.assertIn("$168,000 of 2026 pay", est["ss_wages_note"])
+
     def test_the_years_confirmed_w2_replaces_the_paychecks(self):
         self._regular()
         (s,) = self._series()

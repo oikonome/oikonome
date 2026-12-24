@@ -78,11 +78,28 @@ SPLIT_JOIN = _categories.SPLIT_JOIN
 
 # What the AGGREGATOR called the row, before any rule touched it: Plaid's own
 # personal_finance_category primary (the raw payload outlives every later
-# re-stamp), else the category_plaid column bank sync wrote. NULL for rows
-# no aggregator labelled (CSV imports), so a predicate built on it must be
+# re-stamp), else the category_plaid column bank sync wrote, else whether MX
+# called it a transfer. NULL for rows no aggregator labelled (CSV imports)
+# and for MX rows that are no transfer, so a predicate built on it must be
 # a no-op there. `t` must be the transactions alias.
+#
+# MX has no Plaid category; the names it sent stay in raw. This reads them
+# as sync/mx._category does, for the transfers alone. No percent sign: the
+# text is spliced into queries with and without parameters.
+_MX_CAT = "LOWER(BTRIM(COALESCE(t.raw ->> 'category', '')))"
+_MX_TOP = "LOWER(BTRIM(COALESCE(t.raw ->> 'top_level_category', '')))"
+_TRANSFER_NAMES = ("('transfer', 'transfers', 'internal transfer', "
+                   "'balance adjustments', 'transfer for cash spending')")
+_MX_TRANSFER = f"""CASE WHEN starts_with(t.id, 'mx:')
+      AND {_MX_CAT} NOT IN ('mortgage payment', 'credit card payment',
+                            'credit card payments')
+      AND ({_MX_CAT} IN {_TRANSFER_NAMES} OR {_MX_TOP} IN {_TRANSFER_NAMES}
+           OR ({_MX_TOP} = 'investments'
+               AND NOT (t.amount < 0 AND starts_with({_MX_CAT}, 'dividend'))))
+    THEN CASE WHEN t.amount > 0 THEN 'TRANSFER_OUT' ELSE 'TRANSFER_IN' END
+    END"""
 ORIGINAL_CAT = ("COALESCE(t.raw #>> '{personal_finance_category,primary}', "
-                "t.category_plaid)")
+                f"t.category_plaid, {_MX_TRANSFER})")
 # Money in is only INCOME when the aggregator did not call it a transfer. A
 # user's merchant rule may reclassify a TRANSFER row into a spend category
 # (a person paid through a payment app is "Child care" to the household),
@@ -90,9 +107,11 @@ ORIGINAL_CAT = ("COALESCE(t.raw #>> '{personal_finance_category,primary}', "
 # merchant too — a partial refund sent back. That inflow is no longer a
 # transfer to the effective-category test, but it is still not income: a
 # reclassified transfer counts as income only when the user explicitly made
-# it INCOME (a per-row override — rules refuse flow categories).
+# it INCOME (a per-row override — rules refuse flow categories). Loan
+# proceeds are held to the same rule: a rule naming the lender's payments a
+# service does not turn the money borrowed from it into income.
 NOT_RECLASSIFIED_TRANSFER_IN = f"""
-  AND NOT (COALESCE({ORIGINAL_CAT}, '') IN ('TRANSFER_IN','TRANSFER_OUT')
+  AND NOT (COALESCE({ORIGINAL_CAT}, '') IN {_categories.NOT_EARNED_SQL}
            AND COALESCE(t.category_override, t.category_primary, '')
                <> 'INCOME')"""
 
@@ -118,6 +137,13 @@ INCOME_NET = """GREATEST(-t.amount - COALESCE((SELECT SUM(pr.amount)
     FROM reimbursements pr
     JOIN transactions pe ON pe.id = pr.expense_id AND pe.removed = 0
     WHERE pr.reimburse_id = t.id AND pr.partial = 1), 0), 0)"""
+
+# Both sides of the netting in one ledger-signed figure, for a reader that
+# sums charges and money back together: a charge's unrepaid rest, and the
+# part of a deposit no charge claimed (negative).
+NET_SIGNED = (f"CASE WHEN t.amount > 0 THEN {NET_AMOUNT} "
+              f"WHEN t.amount < 0 THEN -({INCOME_NET}) "
+              "ELSE t.amount END")
 
 # The same net, as a join. NET_AMOUNT's correlated subquery is re-run for
 # every output row (a SubPlan), which on an all-history aggregate means tens
@@ -957,7 +983,7 @@ def _unarrived_withdrawals(conn, today: dt.date) -> str | None:
                   AND t.date >= %s AND t.date <= %s
                 ORDER BY t.date, t.id""", (since, today)).fetchall():
         d = as_dict(r["raw"])
-        if d.get("type") != "fiat_withdrawal":
+        if d.get("type") != "fiat_withdrawal" or _crypto_void(d):
             continue
         usd = _native_usd(d)
         if usd is None:
@@ -1253,22 +1279,37 @@ def _trend_estimated_until(conn, months: list) -> int:
     return len(months) - 1
 
 
+# No share or coin count, price or basis a household holds comes near this;
+# held to it, a count times a price and every sum of them stay finite.
+_MAX_FIGURE = 1e15
+
+
 def _f(x):
-    try:
-        return float(x)
-    except (TypeError, ValueError):
-        return None
+    """A figure read out of a record's own document, or None when it is no
+    usable number: text, NaN, or one past _MAX_FIGURE. The document is
+    stored as the feed, a push or a restored archive sent it."""
+    v = _finite(x)
+    return None if v is None or abs(v) > _MAX_FIGURE else v
 
 
 def _security(raw):
     """Normalize an investment transaction's raw JSON to (ticker, share_delta,
     price) across all sources (QFX/Plaid brokerages, workplace-plan feeds,
-    robo-advisors, Coinbase). Returns None for non-investment rows."""
+    robo-advisors, Coinbase). Returns None for non-investment rows, and for
+    one whose security is not named in text."""
+    s = _security_of(raw)
+    return s if s and isinstance(s[0], str) else None
+
+
+def _security_of(raw):
     d = as_dict(raw)
+    if _crypto_void(d):
+        return None
     if "native_amount" in d and isinstance(d.get("amount"), dict):        # coinbase
         qty = _f(d["amount"].get("amount")); nat = _native_usd(d)
-        return (d["amount"]["currency"], qty or 0.0,
-                (abs(nat / qty) if qty and nat is not None else None))
+        # a vanishing quantity makes a price past any bound: no price
+        return (d["amount"].get("currency"), qty or 0.0,
+                (_f(abs(nat / qty)) if qty and nat is not None else None))
     if "shares" in d:                                                     # plan feeds, robo-advisors
         return (d.get("symbol") or d.get("fund"), _f(d["shares"]) or 0.0, _f(d.get("price")))
     if "units" in d:                                                      # QFX brokerages
@@ -1285,8 +1326,9 @@ _TRANSFER_MIN = 10_000
 def _is_transfer(raw) -> bool:
     d = as_dict(raw)
     if "native_amount" in d:
-        return str(d.get("type")) in ("pro_withdrawal", "pro_deposit", "exchange_deposit",
-                                      "exchange_withdrawal", "fiat_deposit", "fiat_withdrawal")
+        return not _crypto_void(d) and str(d.get("type")) in (
+            "pro_withdrawal", "pro_deposit", "exchange_deposit",
+            "exchange_withdrawal", "fiat_deposit", "fiat_withdrawal")
     t = str(d.get("type") or "").lower()
     return any(k in t for k in ("invbanktran", "acat", "withdraw", "deposit from",
                                 "transfer", "in-kind"))
@@ -1296,8 +1338,14 @@ def _transfer_dir(raw, amount: float) -> float:
     """Signed cash flow INTO the investment world (+ in, − out). Direction is read
     from the transaction TYPE, not the stored amount sign — importers disagree on
     sign (one robo-advisor stores deposits opposite to a QFX brokerage), so the type name is
-    the only reliable cue."""
-    t = str(as_dict(raw).get("type") or "").lower()
+    the only reliable cue. A Coinbase record is read by its own dollars instead
+    (positive = into the wallet): it names a venue transfer from the other venue's
+    side, so a "pro_deposit" leaves the wallet."""
+    d = as_dict(raw)
+    if "native_amount" in d:
+        usd = _native_usd(d)
+        return -amount if usd is None else usd
+    t = str(d.get("type") or "").lower()
     mag = abs(amount)
     if any(k in t for k in ("withdraw", "liquidation", "redemption", "send")):
         return -mag
@@ -1312,7 +1360,7 @@ def _slim_raw(r: dict) -> dict:
     if r["is_cb"]:                                                   # coinbase
         return {"native_amount": {"amount": r["cb_native"]},
                 "amount": {"amount": r["cb_qty"], "currency": r["cb_cur"]},
-                "type": r["r_type"]}
+                "type": r["r_type"], "status": r["cb_status"]}
     d: dict = {"type": r["r_type"]}
     if r["has_shares"]:                            # plan feeds, robo-advisors
         d.update(shares=r["shares"], symbol=r["symbol"], price=r["price"])
@@ -1400,6 +1448,7 @@ def _reconstruct_trend(conn, today_total, today: dt.date | None = None):
                       raw->'amount'->>'amount' AS cb_qty,
                       raw->'amount'->>'currency' AS cb_cur,
                       raw->'native_amount'->>'amount' AS cb_native,
+                      raw->>'status' AS cb_status,
                       raw ? 'shares' AS has_shares, raw->>'shares' AS shares,
                       COALESCE(NULLIF(raw->>'symbol',''), NULLIF(raw->>'fund',''))
                           AS symbol,
@@ -1625,11 +1674,13 @@ def _retirement_pl(conn) -> list[dict]:
                WHERE i.aggregator='plan_csv' AND a.balance_current IS NOT NULL"""
             + scope + """
                ORDER BY a.balance_current DESC, a.id""", sp).fetchall():
-        c = conn.execute(
-            """SELECT COALESCE(SUM((raw ->> 'amount')::float8),0) c
+        # read here, not cast in SQL: one stored amount that is no number
+        # would fail the whole query
+        c = sum(_f(r["amount"]) or 0.0 for r in conn.execute(
+            """SELECT raw ->> 'amount' AS amount
                FROM transactions WHERE account_id=%s AND removed=0
                  AND raw ->> 'type' = 'Contribution'""",
-            (a["id"],)).fetchone()["c"]
+            (a["id"],)))
         val = a["v"] or 0.0
         out.append({"name": a["nm"], "institution": a["inst"],
                     "contributed": round(c, 2),
@@ -1706,7 +1757,7 @@ def _brokerage_pl(conn) -> list[dict]:
         if day is not None and (d["as_of"] is None or day < d["as_of"]):
             d["as_of"] = day
         try:
-            cb = as_dict(h["raw"]).get("cost_basis")
+            cb = _f(as_dict(h["raw"]).get("cost_basis"))
         except (TypeError, ValueError):
             cb = None
         d["c"] += cb if cb is not None else val    # no basis → basis=value (0 gain)
@@ -1743,7 +1794,18 @@ def _brokerage_pl(conn) -> list[dict]:
 # The row types that move dollars. pro_/exchange_ transfers are the
 # holder's own money moving between venues — counting them as flows buries
 # the gains made there inside the cost basis.
-_CRYPTO_FIAT_TYPES = {"buy", "sell", "fiat_deposit", "fiat_withdrawal"}
+_CRYPTO_FIAT_TYPES = ("buy", "sell", "fiat_deposit", "fiat_withdrawal")
+
+# How Coinbase closes a record that never went through. It keeps listing
+# such a record, with its full amount, beside the one that replaced it.
+_CRYPTO_VOID = ("failed", "canceled", "cancelled", "expired")
+
+
+def _crypto_void(d: dict) -> bool:
+    """Whether a Coinbase record moved nothing, coins or dollars, because
+    it failed, was canceled or expired. A record still under way, or one
+    with no status, is not void."""
+    return "native_amount" in d and d.get("status") in _CRYPTO_VOID
 
 
 def _native_usd(raw: dict) -> float | None:
@@ -1773,14 +1835,16 @@ def _bank_cash_flows(raws) -> tuple[float, float]:
     for raw in raws:
         d = as_dict(raw)
         kind = d.get("type")
-        if kind not in _CRYPTO_FIAT_TYPES:
+        if kind not in _CRYPTO_FIAT_TYPES or _crypto_void(d):
             continue
         usd = _native_usd(d)
         if usd is None:
             continue
         detail = d.get(kind)
         trade = detail.get("id") if isinstance(detail, dict) else None
-        if trade:
+        # the stored record is whatever was sent: an id is text
+        # or a number, else none
+        if trade and isinstance(trade, (str, int)):
             trades.setdefault((kind, trade), []).append(usd)
         elif usd > 0:
             cash_in += usd
@@ -2504,14 +2568,15 @@ def _bank_account_ids(conn, *, brokerage_cash: bool = True) -> list[str]:
 # unclaimed part from income. A partial-linked deposit is a repayment by
 # construction, so a transfer set by hand on one reads the same way. Not a
 # deposit with a full pair (a full link spends all of it), and not one the
-# aggregator itself called a transfer — that was never income.
+# aggregator itself called a transfer or a loan's proceeds — that was never
+# income.
 #
 # Links to a charge that has left the ledger claim nothing: a deposit
 # whose every charge was withdrawn is income again in full until the pair
 # is released. It still has to carry some pair, so a transfer set by hand
 # on a deposit nobody linked stays a transfer.
-PARTLY_CLAIMED_DEPOSIT = """(t.category_override = 'TRANSFER_IN'
-    AND COALESCE(t.category_primary, '') NOT IN ('TRANSFER_IN','TRANSFER_OUT')
+PARTLY_CLAIMED_DEPOSIT = f"""(t.category_override = 'TRANSFER_IN'
+    AND COALESCE(t.category_primary, '') NOT IN {_categories.NOT_EARNED_SQL}
     AND EXISTS (SELECT 1 FROM reimbursements ar WHERE ar.reimburse_id = t.id)
     AND NOT EXISTS (SELECT 1 FROM reimbursements fr
                     JOIN transactions fe ON fe.id = fr.expense_id
@@ -2526,14 +2591,15 @@ PARTLY_CLAIMED_DEPOSIT = """(t.category_override = 'TRANSFER_IN'
 # The income definition, as SQL over bank rows. Own-money inflows a bank
 # stamps INCOME are excluded (_NOT_OWN_MONEY_SQL), and so is a brokerage
 # cash account's deposit that is not stamped INCOME
-# (_BROKERAGE_CASH_ONLY_INCOME_SQL). Callers supply the bank account ids
+# (_BROKERAGE_CASH_ONLY_INCOME_SQL). Transfers and loan proceeds are not
+# income (categories.NOT_EARNED_SQL). Callers supply the bank account ids
 # as the one parameter.
 _INCOME_WHERE = f"""t.removed=0 AND t.amount < 0 AND t.account_id = ANY(%s)
               {_NOT_OWN_MONEY_SQL}
               {_NOT_MONEY_BACK_SQL}
               {_BROKERAGE_CASH_ONLY_INCOME_SQL}
               AND (COALESCE(t.category_override, t.category_primary, '')
-                   NOT IN ('TRANSFER_IN','TRANSFER_OUT')
+                   NOT IN {_categories.NOT_EARNED_SQL}
                    OR {PARTLY_CLAIMED_DEPOSIT})
               {NOT_RECLASSIFIED_TRANSFER_IN}
               {_NOT_SHADOW.format(col="t.account_id")}
@@ -2911,7 +2977,7 @@ def month_deposit_rows(conn, year: int, month: int, since: dt.date,
                    ({INCOME_NET})::float8 AS net,
                    (a.type = 'depository'
                     AND COALESCE(t.category_override, t.category_primary, '')
-                        NOT IN ('TRANSFER_OUT','TRANSFER_IN')) AS matchable
+                        NOT IN {_categories.NOT_EARNED_SQL}) AS matchable
             FROM transactions t JOIN accounts a ON a.id = t.account_id
             WHERE t.removed = 0 AND t.amount < 0
               AND t.date >= %s AND t.date < %s
@@ -3607,8 +3673,10 @@ def payer_flows_between(conn, a: dt.date, b: dt.date):
     and its identity key (`raw_key`), for paychecks.received:
     `income` is income_payer_rows' rows in that window (refunds and the
     household's own transfers are not income), `paid` every row that sent
-    money out over the same accounts, so money paid back to a payer is set
-    against its pay."""
+    money out over the same accounts as a transfer, a payment or income
+    handed back — never a purchase (a spending category) — so money paid
+    back to a payer is set against its pay, and shopping at the employer
+    is not."""
     from . import merchant_sql
     excl, ex_p = excluded_accounts_sql(conn)
     banks = _bank_account_ids(conn)
@@ -3630,6 +3698,8 @@ def payer_flows_between(conn, a: dt.date, b: dt.date):
                    t.account_id, t.pending
              FROM transactions t {MC_JOIN}
             WHERE t.removed = 0 AND t.amount > 0 AND t.account_id = ANY(%s)
+                  AND COALESCE({_categories.EFFECTIVE_SQL}, '')
+                      IN ('', {_categories.FLOW_SQL[1:-1]})
                   {excl} AND t.date >= %s AND t.date <= %s""",
         (banks, *ex_p, a, b)).fetchall()
     return income, paid
@@ -5556,14 +5626,21 @@ def compute_fees(conn, today: dt.date | None = None) -> dict:
         f"SELECT id FROM accounts WHERE type='investment'"
         f" AND NOT (id = ANY(%s))"
         f" AND ({budget.COMBINE_OR} entity_id IS NULL)", (shadows,))]
-    fee_where = _FEE_WHERE.replace("%", "%%")
+    # and by row, as Spending does: a fee assigned to a business is the
+    # business's, one a repayment link or the person made a transfer is out,
+    # and a partly repaid one counts what was not repaid
+    fee_where = (_FEE_WHERE.replace("%", "%%") + f"""
+             AND COALESCE(t.category_override, '')
+                 NOT IN ('TRANSFER_OUT','TRANSFER_IN')
+             AND ABS({NET_SIGNED}) >= 0.005""" + budget.PERSONAL_ONLY_SQL)
+    fee_sum = _R2.format(f"SUM({NET_SIGNED})")
     by_platform = conn.execute(
-        f"""SELECT i.institution_name inst, {_R2.format('SUM(t.amount)')} amt, COUNT(*) n
+        f"""SELECT i.institution_name inst, {fee_sum} amt, COUNT(*) n
            FROM transactions t JOIN accounts a ON a.id=t.account_id JOIN items i ON i.id=a.item_id
            WHERE t.account_id = ANY(%s) AND {fee_where}
            GROUP BY inst ORDER BY amt DESC""", (inv_ids,)).fetchall()
     by_year = {r["yr"]: r["amt"] for r in conn.execute(
-        f"""SELECT to_char(t.date,'YYYY') yr, {_R2.format('SUM(t.amount)')} amt
+        f"""SELECT to_char(t.date,'YYYY') yr, {fee_sum} amt
            FROM transactions t JOIN accounts a ON a.id=t.account_id
            WHERE t.account_id = ANY(%s) AND {fee_where}
            GROUP BY yr""", (inv_ids,))}
@@ -5607,6 +5684,9 @@ def compute_fees(conn, today: dt.date | None = None) -> dict:
 # bank's tag and statement words speak only for an unsplit row — a fee row
 # split into fee and goods is only its fee part, and a fee folded into a
 # purchase counts once split out.
+#
+# A row assigned to a business is that business's cost, out of Spending and
+# in its books: the predicate Spending uses keeps it out of here too.
 _CASH_COST_WHERE = (r"""t.removed=0 AND t.pending=0 AND t.account_id = ANY(%s)
   AND UPPER(COALESCE(t.category_override, t.category_primary, ''))
       NOT IN ('INCOME','TRANSFER_IN','TRANSFER_OUT','LOAN_PAYMENTS')
@@ -5617,7 +5697,8 @@ _CASH_COST_WHERE = (r"""t.removed=0 AND t.pending=0 AND t.account_id = ANY(%s)
         OR UPPER(COALESCE(t.category_detailed,'')) = 'BANK FEES'
         OR (' ' || LOWER(t.name) || ' ') LIKE '%% interest charge%%'
         OR (' ' || LOWER(t.name) || ' ') LIKE '%% purchase interest %%'
-        OR (' ' || LOWER(t.name) || ' ') LIKE '%% finance charge %%')))""")
+        OR (' ' || LOWER(t.name) || ' ') LIKE '%% finance charge %%')))"""
+                    + budget.PERSONAL_ONLY_SQL)
 _INTEREST_WORDS = ("interest charge", "purchase interest", "finance charge",
                    "interest charged")
 
@@ -5658,6 +5739,9 @@ def cash_cost_kind(name: str, detailed: str) -> str:
 def cash_cost_rows(conn, since: dt.date | None = None) -> list[dict]:
     """Every fee and interest charge (and their refunds — negative rows) on
     the household's bank and card accounts, newest first, each classified.
+    `amount` is net of reimbursement links, as Spending counts the row
+    (NET_SIGNED); a row with nothing left is not listed. `charged` is what
+    the bank took, for the notice of a new charge.
     `since` bounds the scan for the daily edge check."""
     ids = _cash_account_ids(conn)
     if not ids:
@@ -5666,7 +5750,8 @@ def cash_cost_rows(conn, since: dt.date | None = None) -> list[dict]:
     bound = "AND t.date >= %s" if since else ""
     params: tuple = (ids, *((since,) if since else ()), *ex_p)
     rows = conn.execute(
-        f"""SELECT t.id, t.date, {_categories.PART_AMOUNT} AS amount,
+        f"""SELECT t.id, t.date, {_categories.part_net(NET_SIGNED)} AS amount,
+                   {_categories.PART_AMOUNT} AS charged,
                    t.name, t.account_id,
                    COALESCE(t.category_detailed,'') AS detailed,
                    {DISPLAY_MERCHANT} payee, a.name AS account
@@ -5676,8 +5761,11 @@ def cash_cost_rows(conn, since: dt.date | None = None) -> list[dict]:
              ORDER BY t.date DESC, t.amount DESC""", params).fetchall()
     out = []
     for r in rows:
+        if abs(float(r["amount"] or 0)) < 0.005:
+            continue
         out.append({"id": r["id"], "date": as_date(r["date"]),
-                    "amount": float(r["amount"] or 0),
+                    "amount": float(r["amount"]),
+                    "charged": float(r["charged"]),
                     "name": (r["payee"] or r["name"] or "").strip(),
                     "account": r["account"] or "", "account_id": r["account_id"],
                     "kind": cash_cost_kind(r["name"], r["detailed"])})
@@ -5752,6 +5840,9 @@ def compute_cash_costs(conn, today: dt.date | None = None) -> dict:
     paid_d = ytd["shown"]["net"] if ytd else 0
     earned_d = whole_dollars(earned_ytd)
     return {"by_year": by_year, "ytd": ytd,
+            # the year `paid_ytd` is for: with nothing charged in it no
+            # row carries it, and `by_year[0]` is the last one charged
+            "year": str(today.year),
             # what interest and fees cost this year, net of refunds — $0
             # with nothing charged; the tile prints it
             "paid_ytd": round(ytd["net"], 2) if ytd else 0.0,

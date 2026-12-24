@@ -15,11 +15,11 @@ from ..engine import activity as _activity
 from ..engine import paychecks as _paychecks
 from .api_common import (_ck_year, _conn, _csv_safe, _csv_writer,
                          _filename_safe, _may_edit, _owner_only, router,
-                         _same_site_download, _ser, _today, _user)
+                         _literal_true, _same_site_download, _ser, _today, _user)
 from .fields import Fields, json_fields
 from .schemas import documented, Ok
-from .schemas.business import (AccountEntitySet, PairingAnswer,
-                               PairingAnswered, BalanceSheet, BizData,
+from .schemas.business import (AccountEntityAssign, AccountEntitySet,
+                               PairingAnswer, PairingAnswered, BalanceSheet, BizData,
                                BizTxns, BusinessSummary, Combine, Combined,
                                Created, Entities, Entity, EntityAssign,
                                EntityCreate, EntityDeleteForever,
@@ -851,6 +851,10 @@ def business_classify(entity_id: str, txn_id: str,
         # free text bound straight into the row: anything but a string is
         # the client's mistake (400), never a driver error (500)
         note = body.text("note") or None
+        # a loan payment's interest: null or "" forgets it, a body without
+        # the key (an older client, a bucket or line change) keeps it
+        names_interest = body.present("interest_amount")
+        interest = body.money("interest_amount")
         # the request is judged as sent, even when the stored bucket wins
         bucket = body.one_of("bucket", books.BUCKETS, required=True,
                              msg=f"bucket must be one of {books.BUCKETS}")
@@ -888,16 +892,33 @@ def business_classify(entity_id: str, txn_id: str,
                 # hold the transaction row's lock (taken by live_txn_id
                 # above), so a queue confirm and a bucket change cannot
                 # interleave and the later write cannot undo the earlier one.
-                if line is not None:
-                    have = conn.execute(
-                        "SELECT bucket FROM business_txn_class "
-                        "WHERE txn_id=%s", (txn_id,)).fetchone()
-                    if have is not None and have["bucket"]:
-                        bucket = have["bucket"]
+                # An interest amount is no bucket decision either, so the
+                # stored bucket stays for it too.
+                have = conn.execute(
+                    "SELECT bucket, sched_c_line FROM business_txn_class "
+                    "WHERE txn_id=%s", (txn_id,)).fetchone()
+                if (line is not None or names_interest) \
+                        and have is not None and have["bucket"]:
+                    bucket = have["bucket"]
+                if interest is not None:
+                    interest = round(interest, 2)
+                    books.check_interest(conn, entity_id, txn_id, interest)
+                    # stated interest is what the Interest line is for; a
+                    # line the person chose stays
+                    if line is None and (names_line or have is None
+                                         or not have["sched_c_line"]):
+                        line, names_line = books.INTEREST_LINE, True
+                elif (names_interest and have is None and line is None
+                        and note is None):
+                    # nothing stored to forget, and forgetting is not a
+                    # decision about the row's bucket
+                    return {"ok": True}
                 books.classify(
                     conn, txn_id, bucket,
                     sched_c_line=line if names_line else books.KEEP,
-                    note=note)
+                    note=note,
+                    interest_amount=(interest if names_interest
+                                     else books.KEEP))
         except ValueError as e:
             raise HTTPException(400, str(e))
         return {"ok": True}
@@ -927,6 +948,13 @@ def business_pnl(entity_id: str, user: dict = Depends(_user()),
         return out
     finally:
         conn.close()
+
+
+def _counted_cell(t: dict) -> str:
+    """A ledger row's "Counted as cost" cell: blank for a row that is no
+    cost and reverses none."""
+    v = t.get("cost_amount")
+    return "" if v is None else f"{v:.2f}"
 
 
 def _year_end_sheet(conn, entity_id: str, year: int | None,
@@ -1009,6 +1037,8 @@ def _year_end_sheet(conn, entity_id: str, year: int | None,
     return {"assets": assets, "liabilities": liabilities,
             "total_assets": round(ta, 2), "total_liabilities": round(tl, 2),
             "net": round(ta - tl, 2), "capital_account": round(capital, 2),
+            "principal_note": books.capital_principal_note(
+                conn, entity_id, year, upto, lifetime),
             "as_of": as_of.isoformat(),
             "as_of_note": ("year-end balances, rebuilt from today's balance "
                            "and the transactions since"),
@@ -1038,6 +1068,7 @@ def business_year_package(entity_id: str, request: Request,
     _same_site_download(request)
     _owner_only(user)
     import io as _io
+    import textwrap
     import zipfile as _z
 
     from fastapi.responses import Response
@@ -1088,8 +1119,9 @@ def business_year_package(entity_id: str, request: Request,
                    "                       and the startup/organizational split\n"
                    "  ledger.csv           every business transaction with its\n"
                    "                       bucket and Schedule C line; Net\n"
-                   "                       amount (what was not paid back)\n"
-                   "                       is what the P&L adds up\n"
+                   "                       amount is what was not paid\n"
+                   "                       back; Counted as cost is what the\n"
+                   "                       P&L's expenses add up\n"
                    "  balance-sheet.csv    assets, liabilities, capital account\n"
                    f"                       as of {sheet['as_of']} "
                    f"({sheet['as_of_note']})\n"
@@ -1111,7 +1143,18 @@ def business_year_package(entity_id: str, request: Request,
                    "reads \"Uncategorized — needs a line\" and needs a\n"
                    "decision before filing. Business costs paid on a\n"
                    "personal card count in the capital account as money\n"
-                   "the owner put in.\n")
+                   "the owner put in.\n"
+                   "Only the interest of a loan payment is a cost. Where the\n"
+                   "owner entered it, Counted as cost is that interest and\n"
+                   "Net amount is the whole payment, which is not the P&L's\n"
+                   "figure for it. Where the owner did not, the whole payment\n"
+                   "is counted and its line says \"(includes principal)\".\n"
+                   + "".join(
+                       "\n" + textwrap.fill(f"{what}: {note}", 62) + "\n"
+                       for what, note in (
+                           ("Profit and loss", pnl["principal_note"]),
+                           ("Capital account", sheet.get("principal_note")))
+                       if note))
         z.writestr("profit-and-loss.csv", _csv([
             ["Business", name], ["Period", period], [],
             ["Line", "Amount"],
@@ -1127,23 +1170,27 @@ def business_year_package(entity_id: str, request: Request,
             # Still through _csv_safe, like every cell of a file built to
             # be opened by an accountant's Excel.
         ] + [[_csv_safe(str(k)), f"{v:.2f}"] for k, v in
-             sorted((pnl.get("operating_by_line") or {}).items())]))
+             sorted((pnl.get("operating_by_line") or {}).items())]
+            + ([[], ["Note", pnl["principal_note"]]]
+               if pnl["principal_note"] else [])))
         z.writestr("ledger.csv", _csv([
             ["Date", "Payee", "Amount", "Net amount", "Bucket",
-             "Schedule C line", "Category"]] + [
+             "Schedule C line", "Category", "Counted as cost"]] + [
             # every free-text cell goes through _csv_safe — `category` carries
             # the user's own category_override verbatim, and this file is built
             # to be handed to an accountant, so the person who opens it in Excel
-            # is not the person who typed it. "Net amount" is what the P&L
-            # counts (what was not paid back); "Amount" is what the bank
-            # recorded — without the net column the rows under a Schedule C
-            # line would not add up to that line.
+            # is not the person who typed it. "Net amount" is what was not
+            # paid back; "Amount" is what the bank recorded. "Counted as
+            # cost" is what the P&L's expenses add up — without it the rows under a
+            # Schedule C line would not add up to that line. It is last, so
+            # a reader by position finds the older columns where they were.
             [str(x.get("date") or ""), _csv_safe(x.get("payee") or ""),
              f'{float(x.get("amount") or 0):.2f}',
              f'{float(books._net(x) or 0):.2f}',
              _csv_safe(x.get("effective_bucket") or ""),
              _csv_safe(books.ledger_line(x)),
-             _csv_safe(x.get("category") or "")] for x in txns]))
+             _csv_safe(x.get("category") or ""),
+             _counted_cell(x)] for x in txns]))
         z.writestr("balance-sheet.csv", _csv(
             [["As of", sheet["as_of"]], ["Basis", sheet["as_of_note"]], []]
             + [["Assets", "Amount"]]
@@ -1156,6 +1203,8 @@ def business_year_package(entity_id: str, request: Request,
             + [["Total liabilities", f'{sheet.get("total_liabilities", 0):.2f}'],
                [], ["Net", f'{sheet.get("net", 0):.2f}'],
                ["Capital account", f'{sheet.get("capital_account", 0):.2f}']]
+            + ([[sheet["principal_note"]]] if sheet.get("principal_note")
+               else [])
             # why capital and net differ, in the page's own sentences
             + [[line] for line in sheet.get("reconcile") or []]
             # an account whose year-end balance cannot be rebuilt is named,
@@ -1214,11 +1263,15 @@ def business_pnl_csv(entity_id: str, request: Request,
         p = books.pnl(conn, entity_id, year, txns=txns)   # reuse, don't re-query
         # a past year's export states the capital account at that year's
         # end, like the year-end package — not today's running balance
-        capital = (p["capital"]["capital_balance"] if year is None else
-                   _year_end_sheet(conn, entity_id, year, _today(conn),
-                                   books.entity_transactions(
-                                       conn, entity_id, None))
-                   ["capital_account"])
+        if year is None:
+            capital = p["capital"]["capital_balance"]
+            capital_note = p["capital"]["principal_note"]
+        else:
+            sheet = _year_end_sheet(
+                conn, entity_id, year, _today(conn),
+                books.entity_transactions(conn, entity_id, None))
+            capital = sheet["capital_account"]
+            capital_note = sheet["principal_note"]
     finally:
         conn.close()
     buf = _io.StringIO()
@@ -1239,12 +1292,18 @@ def business_pnl_csv(entity_id: str, request: Request,
     w.writerow(["  §195 amortizable over 180 mo (est.)",
                 f'{p["startup_deduction"]["amortizable"]:.2f}'])
     w.writerow(["Capital account balance", f'{capital:.2f}'])
+    if p["principal_note"]:
+        w.writerow(["Note on operating expenses and profit",
+                    p["principal_note"]])
+    if capital_note:
+        w.writerow(["Note on the capital account", capital_note])
     w.writerow([])
-    # "Net amount" is what the summary above counts (a charge less what was
-    # paid back); "Amount" is what the bank recorded. Both, so the rows
-    # re-foot to the summary and still match the statement.
+    # "Amount" is what the bank recorded, "Net amount" that less what was
+    # paid back, and "Counted as cost" what the expenses above add up: the
+    # rows re-foot to the summary and still match the statement. The last
+    # one stays last, so a reader by position finds the older columns.
     w.writerow(["Date", "Payee", "Amount", "Net amount", "Bucket",
-                "Schedule C line", "Category"])
+                "Schedule C line", "Category", "Counted as cost"])
     for t in txns:
         # bucket goes through _csv_safe like every other free-text cell (and
         # like the same field in the year-end package): the column is plain
@@ -1256,7 +1315,7 @@ def business_pnl_csv(entity_id: str, request: Request,
                     f'{books._net(t):.2f}',
                     _csv_safe(t.get("effective_bucket") or ""),
                     _csv_safe(books.ledger_line(t)),
-                    _csv_safe(t["category"] or "")])
+                    _csv_safe(t["category"] or ""), _counted_cell(t)])
     name = f"oikonome-books-{_filename_safe(ent['name'], 'entity')}-{year or 'all'}.csv"
     return Response(buf.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition":
@@ -1622,20 +1681,30 @@ def se_vendor_mark(entity_id: str, user: dict = Depends(_user()),
         # digits are kept); a bool, a list or an object never was
         tin = body.text_or_int("tin_last4", strip=False,
                                msg="tin_last4 must be a string")
-        # left out, the payee is marked reportable; sent as null it has
+        # left out, the payee is marked reportable, unless a TIN is all the
+        # body says: that keeps the mark on file. Sent as null it has
         # always read as false
+        keep_mark = not keep_tin and not body.present("reportable")
         reportable = (bool(body.flag("reportable"))
                       if body.present("reportable") else True)
         try:
-            with _entity_write(conn, entity_id):
-                if keep_tin:
-                    # a toggle that does not speak of the TIN keeps the one
-                    # on file, read under the same write lock as the save;
-                    # only an explicit "" or null clears it
-                    tin = selfemploy.vendor_tin(conn, entity_id, merchant)
-                selfemploy.mark_vendor(
-                    conn, entity_id, merchant,
-                    reportable=reportable, tin_last4=tin)
+            # the TIN box and the contractor mark save on their own and can
+            # arrive together: the later reads what the earlier wrote
+            with conn.transaction():
+                selfemploy.hold_vendor_marks(conn)
+                with _entity_write(conn, entity_id):
+                    if keep_tin:
+                        # a toggle that does not speak of the TIN keeps the one
+                        # on file, read under the same lock as the save;
+                        # only an explicit "" or null clears it
+                        tin = selfemploy.vendor_tin(conn, entity_id, merchant)
+                    if keep_mark:
+                        on_file = selfemploy.vendor_on_file(
+                            conn, entity_id, merchant)
+                        reportable = on_file is None or on_file["reportable"]
+                    selfemploy.mark_vendor(
+                        conn, entity_id, merchant,
+                        reportable=reportable, tin_last4=tin)
         except ValueError as e:
             raise HTTPException(400, str(e))
         return {"ok": True}
@@ -1699,11 +1768,12 @@ def entities_import_flags(entity_id: str, user: dict = Depends(_user())):
         conn.close()
 
 
-@router.post("/accounts/{account_id}/entity")
-@documented(response=AccountEntitySet, body=EntityAssign)
+@router.post("/accounts/{account_id:path}/entity")
+@documented(response=AccountEntitySet, body=AccountEntityAssign)
 def account_assign_entity(account_id: str, user: dict = Depends(_user()),
                           body: Fields = Depends(json_fields)):
-    """Assign a whole account to a business entity (or null → personal)."""
+    """Assign a whole account to a business entity (or null → personal).
+    An account another business has is refused unless `move` is true."""
     demoguard.deny(user)
     _may_edit(user)
     from ..engine import entities
@@ -1718,7 +1788,8 @@ def account_assign_entity(account_id: str, user: dict = Depends(_user()),
                 raise HTTPException(409 if "archived" in str(_e) else 404,
                                     str(_e))
         try:                             # …and so is moving OUT of one
-            if not entities.assign_account(conn, account_id, eid):
+            if not entities.assign_account(conn, account_id, eid,
+                                           move=_literal_true(body, "move")):
                 raise HTTPException(404, "no such account")
         except ValueError as _e:
             raise HTTPException(409, str(_e))

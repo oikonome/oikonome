@@ -71,6 +71,11 @@ def assistant_ask_api(user: dict = Depends(_user()),
     question = body.text("question")
     if not question:
         raise HTTPException(400, "question required")
+    if len(question) > assistant.QUESTION_MAX:
+        raise HTTPException(
+            400, f"That question is {len(question):,} characters long. The "
+                 f"assistant takes up to {assistant.QUESTION_MAX:,} "
+                 "characters, so shorten it and ask again.")
     # a follow-up names the conversation it continues; the model then
     # sees that thread's earlier turns — and only that thread's
     thread_id = body.text("thread_id", default=None, strip=False,

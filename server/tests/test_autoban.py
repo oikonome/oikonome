@@ -10,6 +10,8 @@ import types
 import unittest
 from unittest import mock
 
+from starlette.datastructures import Headers
+
 from oikonome.auth import passwords
 from oikonome.web import security
 
@@ -23,7 +25,7 @@ def _req(peer=PUB, xff=None):
     if xff is not None:
         headers["x-forwarded-for"] = xff
     return types.SimpleNamespace(
-        client=types.SimpleNamespace(host=peer), headers=headers)
+        client=types.SimpleNamespace(host=peer), headers=Headers(headers))
 
 
 class AutoBanTests(unittest.TestCase):

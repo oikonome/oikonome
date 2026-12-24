@@ -30,11 +30,6 @@ type Ask = { fresh: boolean; resolve: () => void;
 
 export function ElevationProvider({ children }: { children: ReactNode }) {
   const [ask, setAsk] = useState<Ask | null>(null);
-  // the last thing the server told us about this session: skips the GET
-  // when a second prompt lands inside a window we already opened (only a
-  // `fresh` route asks then), and is thrown away once that window lapses
-  // because the methods can change — adding a passkey flips the proof
-  const info = useRef<Elevation | null>(null);
   // several guarded calls can fail together (a page firing two mutations):
   // they share one sheet rather than stacking; a fresh ask queues behind
   const chain = useRef<Promise<void>>(Promise.resolve());
@@ -63,8 +58,7 @@ export function ElevationProvider({ children }: { children: ReactNode }) {
       {children}
       {ask && (
         <ElevateSheet fresh={ask.fresh}
-          cached={info.current}
-          onDone={(e) => { info.current = e; setAsk(null); ask.resolve(); }}
+          onDone={() => { setAsk(null); ask.resolve(); }}
           onCancel={() => { setAsk(null);
             ask.reject(new Error("Confirmation cancelled — nothing was changed.")); }} />
       )}
@@ -95,16 +89,17 @@ function elevateError(e: unknown): string {
   if (m.includes("recovery_required") && !/not valid/i.test(m))
     return "This account confirms with its passkey or a recovery code.";
   if (m.includes("recovery")) return "That recovery code didn't match.";
-  if (m.includes("too many")) return "Too many attempts — try again in a few minutes.";
+  // everything else in the server's words: a lock's line names its real
+  // wait, which grows to hours
   return errText(e);
 }
 
-function ElevateSheet({ fresh, cached, onDone, onCancel }: {
-  fresh: boolean; cached: Elevation | null;
-  onDone: (e: Elevation) => void; onCancel: () => void;
+function ElevateSheet({ fresh, onDone, onCancel }: {
+  fresh: boolean; onDone: () => void; onCancel: () => void;
 }) {
-  const inWindow = !!cached?.until && Date.parse(cached.until) > Date.now();
-  const [info, setInfo] = useState<Elevation | null>(inWindow ? cached : null);
+  // asked every time the sheet opens, as the phone does, never kept from an
+  // earlier one: adding an authenticator or a passkey changes the proof
+  const [info, setInfo] = useState<Elevation | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [pw, setPw] = useState("");
@@ -149,7 +144,7 @@ function ElevateSheet({ fresh, cached, onDone, onCancel }: {
 
   const submit = async (body: Parameters<typeof api.elevate>[0]) => {
     setBusy(true); setErr(null);
-    try { onDone(await api.elevate(body)); }
+    try { await api.elevate(body); onDone(); }
     catch (e) { setErr(elevateError(e)); }
     finally { setBusy(false); }
   };

@@ -51,6 +51,13 @@ HOST_SIDE = {
 }
 
 
+# Documented for someone running their own push relay: read by the relay
+# process, which is deployed apart from this compose file. Forwarding them
+# into the instance's containers would do nothing — and an empty forwarded
+# keys-file variable would tell a relay to refuse every sender.
+RELAY_SIDE = {"OIKONOME_RELAY_KEYS", "OIKONOME_RELAY_KEYS_FILE"}
+
+
 def _documented() -> set[str]:
     text = ENV_EXAMPLE.read_text()
     return set(re.findall(r"^#?\s*(OIKONOME_[A-Z0-9_]+)=", text, re.M))
@@ -101,7 +108,7 @@ def _service_env(service: str) -> set[str]:
 
 class ComposePassthroughTests(unittest.TestCase):
     def test_every_app_read_documented_knob_is_forwarded(self):
-        need = (_documented() & _read_by_app()) - HOST_SIDE
+        need = (_documented() & _read_by_app()) - HOST_SIDE - RELAY_SIDE
         fwd = _forwarded()
         missing = sorted(n for n in need if n not in fwd)
         self.assertEqual(
@@ -203,6 +210,15 @@ class ComposePassthroughTests(unittest.TestCase):
             "the web process imports code that reads these documented "
             "knobs, but compose never forwards them to the app container: "
             + ", ".join(missing))
+
+    def test_the_schema_steps_lock_waits_reach_migrate(self):
+        """Only the one-shot migrate service applies the schema, and the
+        checks above ask about the app and the worker."""
+        source = (PKG / "db" / "migrate.py").read_text()
+        knobs = set(re.findall(r"OIKONOME_MIGRATE_[A-Z0-9_]+", source))
+        self.assertTrue(knobs)
+        self.assertEqual(knobs - _service_env("migrate"), set())
+        self.assertEqual(knobs - _documented(), set())
 
     def test_the_installed_version_reaches_the_worker(self):
         """Webhooks are delivered by the worker, and both their User-Agent

@@ -150,7 +150,7 @@ class TestDecomposition(CustomBucketBase):
         st = self.status()
         self.assertEqual(st["verdict"], "OVER BUDGET")
         other = next(r for r in st["reasons"] if r["bucket"] == "other")
-        self.assertTrue(any("Gadgets bucket" in x and "over pace" in x
+        self.assertTrue(any("Gadgets: $" in x and "over plan so far" in x
                             for x in other["detail"]), other["detail"])
 
     def test_ruleless_bucket_is_a_plan_placeholder(self):

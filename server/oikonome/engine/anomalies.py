@@ -143,7 +143,9 @@ def detect(conn, today: dt.date) -> list[str]:
     ).fetchall()}
     for r in reporting.cash_cost_rows(conn, since=fresh):
         r = {**r, "account": labels.get(r["account_id"]) or r["account"]}
-        if r["amount"] < COST_MIN or r["date"] < fresh:
+        # what the bank charged, whatever has been paid back since: a line
+        # is known by its words, and one whose figure moved is told again
+        if r["charged"] < COST_MIN or r["date"] < fresh:
             continue
         # with its year, as the double charge's days: an annual fee posts
         # on the same day for the same amount a year later
@@ -161,9 +163,9 @@ def detect(conn, today: dt.date) -> list[str]:
             gap = (f"first since {as_date(prior):%b %Y}" if prior
                    else "first ever on this account")
             msgs.append(f"Interest charged: {r['account']} "
-                        f"{_money(r['amount'])} on {when} — {gap}")
+                        f"{_money(r['charged'])} on {when} — {gap}")
         else:
-            msgs.append(f"Fee charged: {r['name']} {_money(r['amount'])} "
+            msgs.append(f"Fee charged: {r['name']} {_money(r['charged'])} "
                         f"on {when} ({r['account']})")
     return msgs
 

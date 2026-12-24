@@ -473,10 +473,13 @@ class PdfBombTests(unittest.TestCase):
 
         import pypdfium2
 
+        from oikonome.sync import pdf_sandbox
+
         from .test_pdfimport import image_page_pdf, image_stream
         bomb = image_page_pdf(30_000, 30_000,
                               image_stream(30_000, 30_000, b"\x80" * 3))
-        with mock.patch.object(pypdfium2, "PdfDocument") as opened:
+        with mock.patch.object(pdf_sandbox, "IN_PROCESS", True), \
+                mock.patch.object(pypdfium2, "PdfDocument") as opened:
             with self.assertRaises(ValueError) as cm:
                 receipts._pdf_first_page_png(bomb)
         opened.assert_not_called()

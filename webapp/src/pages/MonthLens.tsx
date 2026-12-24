@@ -8,11 +8,11 @@ import { Link } from "react-router";
 import MoneyMap, { Track } from "../components/MoneyMap";
 import { sentPlanRows, sentPlanTotal } from "../components/PlanBars";
 import { api, mmdd, money, type MonthLensData, catLabel } from "../api/client";
-import { VERDICT } from "./Today";
+import { verdictPill } from "./Today";
 import PageSkeleton from "../components/PageSkeleton";
 import { FailedLine, NoAccountsLine, StaleLine, useNoAccounts }
   from "../components/Loaded";
-import { EMPTY_LINES, signedMoney } from "../moneymath";
+import { EMPTY_LINES, signedMoney, tightMonthLine } from "../moneymath";
 
 // the class for a line whose tone the server chose (lenses.hero_words)
 const TONE_CLS: Record<string, string> = { neg: "neg", pos: "pos" };
@@ -37,7 +37,7 @@ export default function MonthLens({ y, m }: { y: number; m: number }) {
   const past = d.standing === "before_budget" || d.standing === "no_data";
   // a month with no rows at all: its line, and nothing else to draw
   const noData = d.standing === "no_data";
-  const v = VERDICT[d.verdict as keyof typeof VERDICT] ?? VERDICT["ON BUDGET"];
+  const v = verdictPill(d);
   // an unjudged month (verdict null, budget_set false) still carries a
   // numeric variable_budget; the ?? only covers an older server's null
   const budget = d.variable_budget ?? 0;
@@ -128,8 +128,8 @@ export default function MonthLens({ y, m }: { y: number; m: number }) {
         {d.variable_scale && (
           <div className="sub" style={{ marginTop: ".35rem", color: "var(--amber)" }}>
             {/* the one sentence Today, Budget and the phone print */}
-            Variable budgets auto-scaled from{" "}
-            {money(d.variable_scale.static_total)} to fit this month's bills.</div>
+            {tightMonthLine(d.variable_scale,
+              `Variable budgets auto-scaled from ${money(d.variable_scale.static_total)} to fit this month's bills.`)}</div>
         )}
         {/* income vs spend as one flow line (mirrors Today's plan line) */}
         {!noData && <div style={{ marginTop: ".9rem", paddingTop: ".7rem",

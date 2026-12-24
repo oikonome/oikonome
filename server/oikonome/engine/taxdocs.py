@@ -15,6 +15,7 @@ import base64
 import json
 import logging
 import math
+import os
 import re
 
 # NOT xml.etree — the SSA earnings record is a file the USER uploads, and
@@ -49,6 +50,35 @@ _1040_PROMPT = (
     '"wages": number|null}. year = the TAX year of the return. tax_paid '
     "= total tax (liability, not refund). Use null when a line is "
     'absent. If this is not a tax return, return {}.\n\nTEXT:\n')
+
+# The boxes the prompt asks for, and the only ones kept: box a of the form
+# is the employee's whole SSN and box b the employer's EIN, and a number
+# there would otherwise be stored and exported like a wage.
+_W2_BOXES = ("1", "2", "3", "4", "5", "6")
+
+
+def _w2_boxes(raw: dict) -> dict:
+    return {b: raw[b] for b in _W2_BOXES if _is_num(raw.get(b))}
+
+
+# The same two boxes under any spelling an older build may have stored
+# ("a", "box a", "Employee's SSN"), read with everything but letters and
+# digits dropped, so box 12a is not box a. Migration 254 spells it in SQL.
+_W2_ID_KEY = re.compile(
+    r"^(box)?[ab]$|ssn|ein$|tin$|socialsecurityn|identificationn"
+    r"|employerid|taxid")
+
+
+def w2_without_ids(amounts):
+    """A stored or archived W-2's boxes without the SSN and the EIN. Older
+    builds kept boxes under other names than today's ("box1"), so what is
+    taken out is named, rather than what is kept."""
+    if not isinstance(amounts, dict):
+        return amounts
+    return {k: v for k, v in amounts.items()
+            if not _W2_ID_KEY.search(re.sub(r"[^a-z0-9]", "",
+                                            str(k).lower()))}
+
 
 # every field each prompt asks for, so the reply's object answering the
 # whole schema outranks a fragment the model quoted on its way there (a
@@ -206,10 +236,76 @@ def read_context(conn) -> dict:
     connection held across that wait is one fewer for every household."""
     from . import budget
     from . import llm_categorize as llm
+    # the backend first: a pause that lands between the two reads is then
+    # seen by the consent, never missed by it
+    backend = dict(llm._backend(conn, role="vision") or {})
     cfg = budget.load_config(conn)
-    return {"backend": dict(llm._backend(conn, role="vision") or {}),
-            "remote_ok": str(cfg.get("taxdocs_allow_remote_llm") or "")
-            .strip().lower() in ("1", "true", "yes", "on")}
+    return {"backend": backend, "remote_ok": offbox_consent(cfg),
+            "paused": ai_paused(cfg)}
+
+
+def ai_paused(cfg: dict) -> bool:
+    """Whether the household's own AI endpoint is standing down until the
+    owner confirms it (notify/outbound_pause)."""
+    from ..notify import outbound_pause
+    held = outbound_pause.paused(cfg)
+    return bool(held and held["llm"])
+
+
+# Beside a consent: the operator's endpoint as it was when the yes was
+# given (operator_endpoint). That one is set outside the settings, so no
+# save sees it move.
+CONSENT_ENV_KEY = "taxdocs_consent_env"
+
+
+def operator_endpoint() -> str:
+    """The instance's own endpoint as a consent remembers it: a digest of
+    the address a stored credential is held to (restore._destination), so
+    nothing in the URL is stored."""
+    import hashlib
+
+    from ..sync.restore import _destination
+    return hashlib.sha256(repr(_destination(
+        os.environ.get("OIKONOME_LLM_URL"))).encode()).hexdigest()
+
+
+def consent_covers_operator(cfg: dict) -> bool:
+    """Whether the stored yes still holds where a document or a check reads
+    through the operator's endpoint: False once that has moved to another
+    address off this machine and network. A yes with no endpoint beside it
+    is from before that was kept, and holds (worker.stamp_document_consents
+    gives it one)."""
+    from . import llm_categorize as llm
+    told = cfg.get(CONSENT_ENV_KEY)
+    if not told or told == operator_endpoint():
+        return True
+    # a pause sends everything to the operator's only until it is lifted
+    live = {k: v for k, v in cfg.items() if k != "outbound_paused"}
+    if all(llm.resolve_role(live, role)[0] != "env"
+           for role in ("vision", "categorize")):
+        return True
+    url = os.environ.get("OIKONOME_LLM_URL") or ""
+    return not url or _endpoint_is_local(url)
+
+
+def offbox_consent(cfg: dict) -> bool:
+    """Whether the owner's yes to sending tax documents and checks to a
+    remote model covers a document read now. It is a yes to the endpoint in
+    use when it was given; while that endpoint is paused every task reads
+    through the operator's instead, which nobody said yes to. The one
+    predicate the tax-document and the check gates both ask."""
+    return (str(cfg.get("taxdocs_allow_remote_llm") or "").strip().lower()
+            in ("1", "true", "yes", "on") and not ai_paused(cfg)
+            and consent_covers_operator(cfg))
+
+
+PAUSED_REFUSAL = (
+    "your own AI model is paused since your sign-in details changed, and "
+    "until you confirm it this instance's own model answers instead. "
+    "Reading {what} would send {sent} to that model, which is not on this "
+    "machine or network and which your permission does not cover. Confirm "
+    "your settings in the banner at the top of Settings, then try again, "
+    "or enter the {figures} by hand.")
 
 
 def _ctx(conn_or_ctx) -> dict:
@@ -236,14 +332,19 @@ def _require_offbox_consent(conn, kind: str) -> None:
         return
     if ctx["remote_ok"]:
         return
+    if ctx.get("paused"):
+        raise ValueError(PAUSED_REFUSAL.format(
+            what=f"a {kind}",
+            sent="the document, including your Social Security number,",
+            figures="figures"))
     raise ValueError(
         f"reading a {kind} would send an image of the whole document — "
         f"including your Social Security number — to the LLM endpoint you "
         f"configured, which is not on this machine or network. Enter the "
-        f"figures by hand, point Settings → AI at a local "
+        f"figures by hand, point Settings → Advanced → AI at a local "
         f"model, or turn on 'allow sensitive documents to be sent to my "
         f"remote "
-        f"model' in Settings → AI if you intend to send it.")
+        f"model' in Settings → Advanced → AI if you intend to send it.")
 
 
 def _chat_json(conn, messages, keys: tuple[str, ...],
@@ -255,7 +356,7 @@ def _chat_json(conn, messages, keys: tuple[str, ...],
     backend = _ctx(conn)["backend"]
     if not backend.get("url"):
         raise ValueError("this document type needs the LLM — configure it "
-                         "under Settings → AI")
+                         "under Settings → Advanced → AI")
     vision = any(isinstance(m.get("content"), list) for m in messages)
     if vision:
         vm = str(backend.get("vision_model") or "").strip()
@@ -298,7 +399,7 @@ def _require_vision(conn) -> None:
     the caller would have had for free."""
     if not _ctx(conn)["backend"].get("url"):
         raise ValueError("this document type needs the LLM — configure it "
-                         "under Settings → AI")
+                         "under Settings → Advanced → AI")
 
 
 def _w2_image(data: bytes, mime: str) -> tuple[bytes, str]:
@@ -312,10 +413,7 @@ def _w2_image(data: bytes, mime: str) -> tuple[bytes, str]:
     receipt byte cap and pixel ceiling — an image whose size cannot be read
     is refused rather than sent on raw — and every decode, PDF or image,
     waits its turn at the same gate the receipt parses queue on."""
-    import io
-
-    from PIL import Image
-
+    from ..sync import pdf_sandbox
     from . import receipts
     if mime != "application/pdf":
         if mime not in receipts.IMAGE_MIMES:
@@ -323,21 +421,24 @@ def _w2_image(data: bytes, mime: str) -> tuple[bytes, str]:
         if len(data) > receipts.MAX_IMAGE:
             raise ValueError("this image is too large (5 MB max) — "
                              "upload a smaller scan or the PDF")
-        try:
-            with Image.open(io.BytesIO(data)) as im:
-                px = (im.width or 0) * (im.height or 0)
-        except Exception:                         # noqa: BLE001
-            raise ValueError("couldn't read this image — upload a PNG or "
-                             "JPEG scan of the W-2")
-        if not px or px > receipts.MAX_DECODE_PX:
-            raise ValueError("this image is too large to read — upload a "
-                             "smaller scan or the PDF")
     if not receipts._DECODE_GATE.acquire(timeout=receipts._DECODE_WAIT_S):
         raise ValueError(BUSY_ERROR)
     try:
         if mime == "application/pdf":
             return receipts._pdf_first_page_png(data), "image/png"
-        return receipts._shrink_image(data, mime)
+        out = pdf_sandbox.scaled_image(
+            data, max_px=receipts.MAX_VISION_PX,
+            max_pixels=receipts.MAX_DECODE_PX,
+            wait=receipts._DECODE_WAIT_S)
+        return (data, mime) if out is None else (out, "image/jpeg")
+    except pdf_sandbox.PdfBusy:
+        raise ValueError(BUSY_ERROR)
+    except pdf_sandbox.ImageTooLarge:
+        raise ValueError("this image is too large to read — "
+                         f"{pdf_sandbox.IMAGE_TOO_LARGE_ADVICE} or the PDF")
+    except pdf_sandbox.ImageUnreadable:
+        raise ValueError("couldn't read this image — upload a PNG or "
+                         "JPEG scan of the W-2")
     finally:
         receipts._DECODE_GATE.release()
 
@@ -356,8 +457,7 @@ def parse_w2(conn, data: bytes, mime: str) -> list[dict]:
     # non-dict boxes (the model returning a list, say) are dropped rather
     # than fatal — the year row still previews, boxes stay hand-editable
     raw_boxes = out.get("boxes")
-    boxes = ({str(k): v for k, v in raw_boxes.items() if _is_num(v)}
-             if isinstance(raw_boxes, dict) else {})
+    boxes = _w2_boxes(raw_boxes) if isinstance(raw_boxes, dict) else {}
     return [{"year": year,
              "employer": str(out.get("employer") or "")[:120] or None,
              # masked at the parse, not at the write: only the last four are
@@ -403,6 +503,14 @@ def analyze(conn, filename: str, data: bytes, mime: str) -> dict:
     return stage(conn, kind, rows, filename)
 
 
+def _refuse_oversized(data: bytes) -> None:
+    from ..sync.pdfimport import MAX_TEXT_BYTES
+    if len(data) > MAX_TEXT_BYTES:
+        raise ValueError(
+            "this file is far larger than any tax document — upload "
+            "the transcript, W-2 or return itself")
+
+
 def parse(ctx: dict, filename: str, data: bytes,
           mime: str) -> tuple[str, list[dict]]:
     """Detect + parse one document with no database at hand. Detection
@@ -413,6 +521,9 @@ def parse(ctx: dict, filename: str, data: bytes,
     kind, rows = None, []
     head = data[:4096].lstrip()
     if head.startswith(b"<") or name.endswith(".xml"):
+        # an element costs far more in memory than its few bytes on disk,
+        # and a whole working life of earnings is a few tens of KB
+        _refuse_oversized(data)
         try:
             rows = parse_ssa_xml(data)
             kind = "ssa"
@@ -432,11 +543,7 @@ def parse(ctx: dict, filename: str, data: bytes,
             # The PDF branch is capped by extract_text; a plain-text upload
             # gets the same ceiling, since every parser below reads the
             # whole text and nothing a tax document holds comes near it.
-            from ..sync.pdfimport import MAX_TEXT_BYTES
-            if len(data) > MAX_TEXT_BYTES:
-                raise ValueError(
-                    "this file is far larger than any tax document — upload "
-                    "the transcript, W-2 or return itself")
+            _refuse_oversized(data)
             text = data.decode("utf-8", errors="replace")
         upper = text.upper()
         if "TAX PERIOD" in upper and "ADJUSTED GROSS INCOME" in upper:
@@ -972,7 +1079,7 @@ def _w2_plan(conn, r, year) -> dict:
     raw_boxes = r.get("boxes")
     if raw_boxes is not None and not isinstance(raw_boxes, dict):
         raise ValueError("each row's `boxes` must be an object")
-    boxes = {k: v for k, v in (raw_boxes or {}).items() if _is_num(v)}
+    boxes = _w2_boxes(raw_boxes or {})
     # a NaN/inf reaches DOUBLE PRECISION unchanged and every report that
     # sums the year 500s from then on; a 400-digit JSON integer is an int
     # that math.isfinite itself overflows on
@@ -1187,17 +1294,6 @@ def _uuid_or_none(v) -> str | None:
         return None
 
 
-# The identifiers a tax document's file name spells when payroll or tax
-# software names it after the person or the employer: an SSN (3-2-4) and
-# an EIN (2-7), its groups run together or parted by a short run of
-# spaces (any Unicode space), dots, underscores or dashes (ASCII, the
-# typographic dashes, the minus sign). Bounded runs, so the match stays
-# linear. Only this path masks them: the card-number grammar is shared
-# with ledger names, where these shapes are not expected.
-_TAX_SEP = r"(?:[\s._\-\u2010-\u2015\u2212]{0,3})"
-_TAX_ID_RE = re.compile(
-    rf"(?<![0-9])(?:[0-9]{{3}}{_TAX_SEP}[0-9]{{2}}{_TAX_SEP}"
-    rf"|[0-9]{{2}}{_TAX_SEP}[0-9]{{3}})([0-9]{{4}})(?![0-9])")
 # fullwidth digits read as the digits they show
 _FULLWIDTH_DIGITS = {0xFF10 + i: ord("0") + i for i in range(10)}
 
@@ -1212,7 +1308,7 @@ def _clean_filename(name) -> str | None:
     from ..sync import card_number
     base = re.split(r"[\\/]", name.strip())[-1]
     base = base.translate(_FULLWIDTH_DIGITS)
-    cut = _TAX_ID_RE.sub(card_number.MARK + r"\1", card_number.cut(base))
+    cut = card_number.cut_tax_document_ids(card_number.cut(base))
     return cut[:FILENAME_MAX] or None
 
 
@@ -1883,6 +1979,8 @@ def _held_form(d) -> dict | None:
         # the boxes as the live door keeps them: finite numbers only
         amounts = {k: v for k, v in amounts.items()
                    if isinstance(k, str) and _is_num(v) and _money(v)}
+        if form == "W-2":
+            amounts = w2_without_ids(amounts)
     text = lambda v: v if isinstance(v, str) else None   # noqa: E731
     doc_id = d.get("id")
     return {"id": (doc_id if isinstance(doc_id, int)

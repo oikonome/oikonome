@@ -81,6 +81,27 @@ COSTCO = Store(label="Costco",
                # two; a warehouse receipt is always a single swipe
                split_records=("receipt_type", "online"), split_window=14)
 
+# What a record's payment_method reads when the money never crossed a
+# bank card: a store gift-card balance, card points, card rewards. No bank
+# feed carries such a payment, so the record explains no charge, and matched
+# by its cents it would take an unrelated one. GIFT_CARD is the value the
+# store-orders push contract writes (docs/community-scripts.md); the others
+# are the store's own names for the same kinds of payment, as collectors
+# have stored them. Compared exactly: a method that names a balance AND a
+# card is partly on the card and stays matchable, and so does a method that
+# is merely unknown.
+GIFT_CARD = "Gift card"
+BALANCE_METHODS = frozenset({
+    GIFT_CARD,
+    "Amazon Gift Card",
+    "Amazon Visa points",
+    "Amazon Chase Co-Branded Credit Card Rewards",
+})
+# the part of an order a collector recorded only as "not charged to a
+# card", without naming what paid it
+UNNAMED_NON_CARD = "Not on a card charge"
+NOT_ON_A_CARD = BALANCE_METHODS | {UNNAMED_NON_CARD}
+
 # bounds on the search for a record's split charges: the nearest few
 # unmatched charges, in combinations of up to four
 _SPLIT_MAX_CANDIDATES = 12
@@ -119,6 +140,13 @@ def _usable(amount) -> bool:
         return False
 
 
+def _stamp(prefix: str, category) -> str | None:
+    """The category a record gives its charge, or None when the record
+    names none: matched all the same, the charge keeps the category it has."""
+    category = str(category or "").strip()
+    return f"{prefix}{category}" if category else None
+
+
 def run_match(conn, store: Store) -> dict:
     """Match the store's transactions against its purchase records."""
     prefix = f"{store.label} - "
@@ -136,14 +164,21 @@ def run_match(conn, store: Store) -> dict:
     # charge could win the one-to-one match and leave the PRIMARY stamped
     # unmatched, which the budget sees (it drops shadows). Matching only
     # the primary keeps the food/other split right.
-    from . import links
+    #
+    # Not a row a person pinned to another payee (specs/payee-answers.md):
+    # its bank line still reads as the store's, and the person said it is
+    # not. It gets no stamp and takes no order record, so a record it had
+    # wrongly taken is free for the real charge on this run.
+    from . import links, merchant_sql
+    from ..sync.pairing import pair
     shadows = links.shadow_ids(conn)
     plaid_rows = [dict(r) for r in conn.execute(
-        """SELECT t.id, t.date, t.authorized_date, t.amount, t.name,
+        f"""SELECT t.id, t.date, t.authorized_date, t.amount, t.name,
                   t.merchant_name, a.mask
            FROM transactions t LEFT JOIN accounts a ON a.id = t.account_id
            LEFT JOIN items i ON i.id = a.item_id
            WHERE t.removed = 0
+             AND {merchant_sql.NOT_PINNED}
              AND COALESCE(a.type,'') != 'investment'
              AND COALESCE(a.subtype,'') != 'crypto'
              AND NOT (t.account_id = ANY(%s))
@@ -156,7 +191,14 @@ def run_match(conn, store: Store) -> dict:
     # or past any real charge, written before the doors bounded it)
     # overflows that conversion, and one such row would fail this pass for
     # the whole household on every run; it is skipped instead.
-    records = [r for r in records if _usable(r["amount"])]
+    #
+    # A record not paid by a card (NOT_ON_A_CARD) is dropped here too,
+    # before either pass sees it: it takes no charge in the exact pass and
+    # is not summed from charges in the split pass. Matches are rebuilt on
+    # every run, so one it held before is released by this run and its
+    # charge is stamped like any charge without a record.
+    records = [r for r in records if _usable(r["amount"])
+               and r["payment_method"] not in NOT_ON_A_CARD]
     store_txns = [t for t in store_txns if _usable(t["amount"])]
 
     # Index records by absolute cent amount for exact-amount candidates
@@ -165,16 +207,20 @@ def run_match(conn, store: Store) -> dict:
         by_cents.setdefault(round(abs(row["amount"]) * 100), []).append(row)
 
     used: set[str] = set()
-    matches: list[tuple[str, str, str]] = []  # (txn_id, dedup_key, override)
+    # (txn_id, dedup_key, override; None = the record names no category)
+    matches: list[tuple[str, str, str | None]] = []
 
-    # Oldest first so backfilled history matches deterministically
-    for txn in sorted(store_txns, key=lambda t: t["date"]):
+    # Every charge against every record of its cents, decided together: the
+    # record's own card first, then the closest date of all, so an order
+    # goes to the charge a day from it and not to an older one that was
+    # merely looked at first. Ties fall by date and id, so the same rows
+    # always match the same way.
+    edges = []
+    txn_by_id = {t["id"]: t for t in store_txns}
+    for txn in store_txns:
         cents = round(abs(txn["amount"]) * 100)
         txn_date = txn["authorized_date"] or txn["date"]
-        best = None
         for cand in by_cents.get(cents, []):
-            if cand["dedup_key"] in used:
-                continue
             # Sign must correspond: charge (+) ↔ record charge (-)
             if (txn["amount"] > 0) != (cand["amount"] < 0):
                 continue
@@ -183,14 +229,14 @@ def run_match(conn, store: Store) -> dict:
             if not (-store.window_after <= delta <= store.window_before):
                 continue
             mask_bonus = 0 if (txn["mask"] and txn["mask"] in (cand["payment_method"] or "")) else 1
-            score = (mask_bonus, abs(delta))
-            if best is None or score < best[0]:
-                best = (score, cand)
-        if best:
-            cand = best[1]
-            used.add(cand["dedup_key"])
-            matches.append((txn["id"], cand["dedup_key"],
-                            f"{prefix}{cand['category']}"))
+            edges.append((txn["id"], cand["dedup_key"], 0,
+                          (mask_bonus, abs(delta))))
+    for txn_id, dedup_key in pair(
+            edges, in_key=lambda i: (as_date(txn_by_id[i]["date"]), i),
+            cand_key=lambda k: (as_date(by_key[k]["date"]), k)).items():
+        used.add(dedup_key)
+        matches.append((txn_id, dedup_key,
+                        _stamp(prefix, by_key[dedup_key]["category"])))
 
     # Split records second, over what the exact pass left: a record that
     # is still unexplained may be the SUM of a few charges posted over its
@@ -224,9 +270,8 @@ def run_match(conn, store: Store) -> dict:
                 for t in combo:
                     taken.add(t["id"])
                     matches.append((t["id"], rec["dedup_key"],
-                                    f"{prefix}{rec['category']}"))
+                                    _stamp(prefix, rec["category"])))
 
-    matched_ids = {m[0] for m in matches}
     kind = store.label.lower()
     txn_amount = {t["id"]: t["amount"] for t in store_txns}
     # the parts each matched charge would carry, from its record's items;
@@ -236,17 +281,31 @@ def run_match(conn, store: Store) -> dict:
                                              txn_amount[txn_id], prefix))]
     split_rows = 0
     with conn.transaction():
-        # The parts were computed from the amount read above, outside this
-        # transaction. Lock the rows they are for, first and in id order
-        # (transactions before their splits, as splits.set_split takes
-        # them), so a sync cannot post a new amount between the check
-        # below and the insert; a row whose amount already moved is
-        # skipped there, and the next run splits what it now says.
-        if auto_splits:
-            conn.execute(
-                "SELECT id FROM transactions WHERE id = ANY(%s) "
-                "ORDER BY id FOR UPDATE",
-                (sorted(t for t, _ in auto_splits),))
+        # The charges were read, matched and carved outside this
+        # transaction. Lock every row about to be written, first and in id
+        # order (transactions before their splits, as splits.set_split
+        # takes them; the answer door takes its rows in the same order), so
+        # nothing moves between the checks here and the writes. A sync may
+        # already have posted a new amount: such a row gets no parts below,
+        # and the next run splits what it now says.
+        writes = {m[0] for m in matches}
+        if store.mark_unmatched:
+            writes |= {t["id"] for t in store_txns}
+        # Or a person may have pinned the row to another payee since. The
+        # pin cleared the store's stamp, so nothing but the pin itself
+        # tells these writes to stay away; and a record paid by several
+        # charges is not explained by the ones left without it.
+        mine = {r["id"] for r in conn.execute(
+            f"""SELECT t.id FROM transactions t
+                 WHERE t.id = ANY(%s) AND {merchant_sql.NOT_PINNED}
+                 ORDER BY t.id FOR UPDATE""", (sorted(writes),))}
+        pinned = writes - mine
+        if pinned:
+            lost = {m[1] for m in matches if m[0] in pinned}
+            matches = [m for m in matches if m[1] not in lost]
+            store_txns = [t for t in store_txns if t["id"] not in pinned]
+        matched_ids = {m[0] for m in matches}
+        auto_splits = [s for s in auto_splits if s[0] in matched_ids]
         # Recompute from scratch: clear prior store overrides + matches —
         # THIS store's, by kind, never a person's pin that happens to
         # start with the store's name
@@ -257,11 +316,12 @@ def run_match(conn, store: Store) -> dict:
         # bought; the bill only knows who was paid) and never a person's
         # pin; the kind on the row decides, not the order of writers
         for txn_id, dedup_key, override in matches:
-            conn.execute(
-                """UPDATE transactions SET category_override=%s, override_source=%s
-                    WHERE id=%s AND (override_source IS NULL
-                                     OR override_source IN ('amazon','costco','bill'))""",
-                (override, kind, txn_id))
+            if override is not None:
+                conn.execute(
+                    """UPDATE transactions SET category_override=%s, override_source=%s
+                        WHERE id=%s AND (override_source IS NULL
+                                         OR override_source IN ('amazon','costco','bill'))""",
+                    (override, kind, txn_id))
             conn.execute(
                 f"""INSERT INTO {store.matches} (transaction_id, dedup_key)
                     VALUES (%s,%s)

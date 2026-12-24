@@ -303,9 +303,9 @@ export function moneyCases(impl, assert) {
     },
     "a restore says which stored credentials it did not keep, and nothing else": () => {
       const AI = "The AI service's address changed, so its key was not kept. "
-        + "Enter it again under Settings → AI.";
+        + "Enter it again under Settings → Advanced → AI.";
       const MAIL = "The mail server changed, so its password was not kept. "
-        + "Enter it again under Settings → Email & Push.";
+        + "Enter it again under Settings → Advanced → Email server.";
       // an older server sends no field; an empty list has nothing to say
       assert.equal(droppedCredentialsNote(undefined), null);
       assert.equal(droppedCredentialsNote(null), null);
@@ -314,6 +314,12 @@ export function moneyCases(impl, assert) {
       assert.equal(droppedCredentialsNote(["mail_password"]), MAIL);
       assert.equal(droppedCredentialsNote(["ai_key", "mail_password"]),
                    `${AI} ${MAIL}`);
+      const DOCS = "The AI service's address changed, so sending tax "
+        + "documents and checks to it is off. Allow it again under "
+        + "Settings → Advanced → AI.";
+      assert.equal(droppedCredentialsNote(["document_consent"]), DOCS);
+      assert.equal(droppedCredentialsNote(["ai_key", "document_consent"]),
+                   `${AI} ${DOCS}`);
       // the sentences keep their own order, whatever order arrives
       assert.equal(droppedCredentialsNote(["mail_password", "ai_key"]),
                    `${AI} ${MAIL}`);
@@ -364,7 +370,7 @@ export function moneyCases(impl, assert) {
       // a ledger that began today: no suggestion, and the line says why
       assert.equal(historyBasisNote({ history_days: 0, history_scaled: true,
                                       not_enough_history: true }),
-                   "Not enough history yet — come back tomorrow.");
+                   "No history yet — type your own figures.");
     },
     "a whole-value save keeps what another device saved meanwhile": () => {
       // one field changed here, another changed elsewhere: both survive
@@ -497,7 +503,7 @@ export function moneyCases(impl, assert) {
                                     value: -9000 }), "-9000");
       assert.equal(assetValueText({ name: "Home", value: 380000 }), "380000");
     },
-    "a receipt's typed details are money in, a real day and a short store": () => {
+    "a receipt's typed details are an amount, a real day and a short store": () => {
       assert.deepEqual(receiptDetailsDraft("$12.34", "2030-03-01"),
         { ok: true, body: { total: 12.34, date: "2030-03-01" } });
       assert.deepEqual(receiptDetailsDraft(" 1,204.5 ", "2030-03-01", "  Lantern  "),
@@ -510,7 +516,9 @@ export function moneyCases(impl, assert) {
       // banker's way, like every money figure here (a half goes to even)
       assert.equal(receiptDetailsDraft("4.005", "2026-01-31").body.total, 4);
       assert.equal(receiptDetailsDraft("4.015", "2026-01-31").body.total, 4.02);
-      for (const bad of ["", "abc", "0", "-3", "0.004", "."])
+      // a return slip's total is money back
+      assert.equal(receiptDetailsDraft("-$60", "2030-03-01").body.total, -60);
+      for (const bad of ["", "abc", "0", "-0", "0.004", "-0.004", ".", "-"])
         assert.equal(receiptDetailsDraft(bad, "2030-03-01").ok, false, bad);
       for (const bad of ["", "03/01/2030", "2026-02-30", "2026-13-01", "2026-9-4"])
         assert.equal(receiptDetailsDraft("5", bad).ok, false, bad);
@@ -787,6 +795,15 @@ export function moneyCases(impl, assert) {
                                       z), false, z);
       assert.equal(adoptsDeviceZone(undefined, "America/Chicago"), false);
     },
+    "a household that chose the instance's zone by hand keeps it": () => {
+      const me = { role: "owner", demo: false, hosted: true,
+                   timezone: "Etc/UTC", timezone_source: "instance" };
+      assert.equal(adoptsDeviceZone({ ...me, timezone_declined: true },
+                                    "America/Chicago"), false);
+      // an older server sends no mark: adopted as before
+      assert.equal(adoptsDeviceZone({ ...me, timezone_declined: false },
+                                    "America/Chicago"), true);
+    },
     "an account still enrolling its second factor adopts no zone until it has one": () => {
       const me = { role: "owner", demo: false, hosted: true, needs_2fa: true,
                    timezone: "Etc/UTC", timezone_source: "instance" };
@@ -898,6 +915,22 @@ export function moneyCases(impl, assert) {
       assert.deepEqual(remergeWholeList("llm_roles", base, { categorize: "a1" },
                                         theirs),
                        { categorize: "d4", vision: "d4" });
+    },
+    "moved Social Security estimates merge per claim age": () => {
+      const base = { 67: 2000 };
+      const theirs = { 67: 2000, 70: 3000 };           // age 70 added there
+      assert.deepEqual(
+        remergeWholeList("ss_estimates", base, { 67: 2100 }, theirs),
+        { 67: 2100, 70: 3000 });
+      // an age emptied here stays emptied; nothing stored reads as none
+      assert.deepEqual(remergeWholeList("ss_estimates", base, {}, theirs),
+                       { 70: 3000 });
+      assert.deepEqual(remergeWholeList("ss_estimates", null, { 62: 900 },
+                                        theirs),
+                       { 62: 900, 67: 2000, 70: 3000 });
+      assert.deepEqual(listVersionsFor({ ss_estimates: {} },
+                                       { ss_estimates: "s1" }),
+                       { ss_estimates: "s1" });
     },
     "a moved asset list merges by name and keeps the other device's asset": () => {
       const a = (name, value, as_of = null) => ({ name, value, kind: "property", as_of });

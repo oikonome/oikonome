@@ -740,7 +740,8 @@ class TheOperatorsDoor(unittest.TestCase):
                 mock.patch("oikonome.db.tenancy.tenant_connect",
                            return_value=conn) as connect, \
                 mock.patch.object(card_user_history, "run",
-                                  return_value=counts) as run:
+                                  return_value=counts) as run, \
+                mock.patch("oikonome.jobs.worker.answer_sync_nudge"):
             out = io.StringIO()
             with redirect_stdout(out), self.assertRaises(SystemExit) as e:
                 cli.main()

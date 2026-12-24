@@ -343,10 +343,15 @@ def gather(conn, d: dict) -> dict:
 
 # ---- the section, per recipient ----------------------------------------
 
-def render(acts: dict, tenant_id: str, email: str) -> tuple[str, str]:
+def render(acts: dict, tenant_id: str, email: str,
+           face: str = "dark") -> tuple[str, str]:
     """`(plain, html)` of the "Needs you" section for ONE actor's copy of
     the mail, or ("", "") when there is nothing to act on. The caller has
     already decided this address may act (see `actors`).
+
+    `face` is the designed face of the mail the section joins (dark or
+    light), so it wears that mail's colours. For "plain" — a send with no
+    designed body at all — the HTML half is "".
 
     Buttons need a link, and a link needs a mailable base (report.
     mailable_base — a LAN URL in recurring mail gets it filtered). Without
@@ -382,8 +387,9 @@ def render(acts: dict, tenant_id: str, email: str) -> tuple[str, str]:
                    for a in alerts],
         "moneyc": todayview._moneyc,
     }
-    html = todayview._inline(
-        todayview._env.get_template("email_needs_you.html").render(**ctx))
+    html = "" if face == "plain" else todayview._inline(
+        todayview._env.get_template("email_needs_you.html").render(**ctx),
+        face)
 
     plain = ["", "Needs you" + (" — one tap each, no sign-in" if base else "")]
     if props:
@@ -411,24 +417,22 @@ def render(acts: dict, tenant_id: str, email: str) -> tuple[str, str]:
             plain.append("  " + pre + a["message"])
             if a["mute_url"]:
                 plain.append(f"    mute: {a['mute_url']}")
-    return "\n".join(plain), html
+    from . import mailkit
+    return mailkit.text_lines(plain), html
 
 
-def attach(plain: str, html: str, extra_plain: str, extra_html: str
-           ) -> tuple[str, str]:
-    """The section goes INSIDE the mail's two-level wrapper (`…</div></div>`)
-    so it inherits the mail's background — the same seam the unsubscribe
-    footer uses, and it must be attached BEFORE that footer so the footer
-    stays last."""
+def attach(plain: str, html: str | None, extra_plain: str, extra_html: str
+           ) -> tuple[str, str | None]:
+    """The section goes INSIDE the mail's wrapper so it inherits the
+    mail's background — the mail kit places it, as it places the
+    unsubscribe footer — and it must be attached BEFORE that footer so the
+    footer stays last. A text-only copy (`html` None) takes the plain
+    section and stays text-only."""
     if not (extra_plain or extra_html):
         return plain, html
-    tail = "</div></div>"
-    if html.rstrip().endswith(tail):
-        cut = html.rstrip()
-        html = cut[:-len(tail)] + extra_html + tail
-    else:
-        html = html + extra_html
-    return plain.rstrip("\n") + "\n" + extra_plain + "\n", html
+    from . import mailkit
+    return (plain.rstrip("\n") + "\n" + extra_plain + "\n",
+            mailkit.place_inside(html, extra_html))
 
 
 # ---- the page: describe (GET) and apply (POST) -------------------------

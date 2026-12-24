@@ -57,7 +57,7 @@ class UsualPace(unittest.TestCase):
                                round(p["daily"], 2), places=2)
         self.assertEqual(
             todayview.pace_sentence(fc).split(" A heavier month")[0],
-            "The forecast spends $163 a day on everyday purchases — your "
+            "The forecast spends $163 a day on everyday spending — your "
             "last 60 days.")
 
     def test_the_sentence_names_the_envelope_money_the_walk_spends(self):
@@ -75,7 +75,7 @@ class UsualPace(unittest.TestCase):
         self.assertEqual(
             todayview.pace_sentence(fc).split(" A heavier month")[0],
             f"The forecast spends {money(fc['pace_basis']['daily'])} a day "
-            "on everyday purchases — your last 60 days — plus "
+            "on everyday spending — your last 60 days — plus "
             f"{money(env)} a day of envelope money.")
 
     def test_a_ledger_begun_this_month_burns_the_verdicts_pace(self):

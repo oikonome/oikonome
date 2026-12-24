@@ -401,7 +401,9 @@ class ManageApiTests(unittest.TestCase):
             r = self.client.post("/api/jobs/email", json={})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["subject"], sent["subject"])
-        self.assertIn("budget", r.json()["subject"].lower())
+        # the subject leads with the verdict's words: about the plan
+        # while the month has money left, "Over budget" once it is gone
+        self.assertRegex(r.json()["subject"].lower(), r"plan|budget")
         self.assertTrue(sent["recipients"])
 
     def test_jobs_email_surfaces_smtp_failure(self):

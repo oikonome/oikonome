@@ -113,7 +113,7 @@ class MonthMailContextTests(unittest.TestCase):
 
     def test_the_strip_is_coloured_by_the_sign_of_the_net_not_the_verdict(self):
         strip = self.ctx["strip"]
-        green, red = "#5cb56b", "#e0695d"
+        green, red = "var(--green)", "var(--red)"
         # August: over its budget on the Year lens, yet made money — green
         self.assertEqual(strip[7]["text"], "−$120")
         self.assertEqual(strip[7]["fg"], red)
@@ -144,7 +144,7 @@ class MonthMailContextTests(unittest.TestCase):
         self.assertIn("no net", ctx["flow"]["sentence"])
         # a month without income shows what went out, in grey
         self.assertEqual(ctx["strip"][0]["text"], "$8,560 out")
-        self.assertEqual(ctx["strip"][0]["fg"], "#8b98a3")
+        self.assertEqual(ctx["strip"][0]["fg"], "var(--mut)")
         self.assertTrue(ctx["ytd"]["unknown_months"])
 
     def test_the_budget_is_the_fixed_bar_then_the_variable_split(self):
@@ -156,7 +156,7 @@ class MonthMailContextTests(unittest.TestCase):
         # the bar is what the cap absorbed; the $30 spill is everyday
         # spending, said in the note and in the red bar
         self.assertEqual((car["actual_text"], car["plan_text"]), ("$180", "$150"))
-        self.assertEqual(car["bar"], "#e0695d")
+        self.assertEqual(car["bar"], "var(--red)")
         self.assertEqual(car["note"], "monthly pool · $30 past the pool, "
                                       "counted in spending")
         # Bills without the pinned envelope's share: 4790−180 of 4850−150
@@ -166,11 +166,11 @@ class MonthMailContextTests(unittest.TestCase):
         self.assertIn("$60 due, not posted", rows["Bills"]["note"])
         self.assertIn("$90 under the plan", rows["Bills"]["note"])
         self.assertIn("without Car repairs", rows["Bills"]["note"])
-        self.assertEqual(rows["Bills"]["bar"], "#5cb56b")
+        self.assertEqual(rows["Bills"]["bar"], "var(--green)")
         self.assertEqual(rows["Food"]["note"], "$62 over")
-        self.assertEqual(rows["Food"]["bar"], "#e0695d", "red where it ran past")
+        self.assertEqual(rows["Food"]["bar"], "var(--red)", "red where it ran past")
         self.assertEqual(rows["Everything else"]["note"], "$215 under")
-        self.assertEqual(rows["Everything else"]["bar"], "#5cb56b")
+        self.assertEqual(rows["Everything else"]["bar"], "var(--green)")
         self.assertEqual(rows["Everything else"]["frac"], 84.6)
 
     def test_a_carve_out_is_its_own_bar_and_the_parent_keeps_the_rest(self):
@@ -183,10 +183,10 @@ class MonthMailContextTests(unittest.TestCase):
         ctx = lens_email.month_mail_context(d, _year(), 2026, 9)
         rows = [(r["label"], r["actual_text"], r["plan_text"], r["bar"])
                 for r in ctx["rows"]]
-        self.assertEqual(rows[:4], [("Bills", "$4,610", "$4,700", "#5cb56b"),
-                                    ("Food", "$1,062", "$1,000", "#e0695d"),
-                                    ("Everything else", "$765", "$1,000", "#5cb56b"),
-                                    ("Pottery class", "$420", "$400", "#e0695d")])
+        self.assertEqual(rows[:4], [("Bills", "$4,610", "$4,700", "var(--green)"),
+                                    ("Food", "$1,062", "$1,000", "var(--red)"),
+                                    ("Everything else", "$765", "$1,000", "var(--green)"),
+                                    ("Pottery class", "$420", "$400", "var(--red)")])
         self.assertFalse(any(r["child"] for r in ctx["rows"]))
 
     def test_an_envelope_cap_is_its_own_bar_largest_cap_first(self):
@@ -214,11 +214,11 @@ class MonthMailContextTests(unittest.TestCase):
         env = [(r["label"], r["actual_text"], r["plan_text"], r["bar"], r["note"])
                for r in ctx["rows"][3:]]
         self.assertEqual(env, [
-            ("Dog walker", "$1,200", "$1,500", "#5cb56b",
+            ("Dog walker", "$1,200", "$1,500", "var(--green)",
              "monthly pool · $300 left"),
-            ("Pottery class", "$400", "$400", "#e0695d",
+            ("Pottery class", "$400", "$400", "var(--red)",
              "monthly pool · $160 past the pool, counted in spending"),
-            ("Furnace service", "$228", "$300", "#5cb56b",
+            ("Furnace service", "$228", "$300", "var(--green)",
              "yearly pool · $72 left")])
 
     def test_the_bars_add_up_to_what_went_out_with_an_envelope_spill(self):
@@ -248,7 +248,7 @@ class MonthMailContextTests(unittest.TestCase):
         d["bills"].update(posted=5100.0, planned=4850.0, awaiting=0.0)
         ctx = lens_email.month_mail_context(d, _year(), 2026, 9)
         bills = ctx["rows"][0]
-        self.assertEqual(bills["bar"], "#e0695d")
+        self.assertEqual(bills["bar"], "var(--red)")
         self.assertIn("$220 over the plan", bills["note"])  # 5100−180 vs 4850−150
 
     def test_a_closed_month_over_its_bill_plan_says_so_beside_a_bill_not_paid(self):
@@ -431,7 +431,7 @@ class MonthlyMailRendersTests(unittest.TestCase):
         last = TODAY.replace(day=1) - dt.timedelta(days=1)
         freeze_month(self.conn, last.year, last.month)
         subject, plain, html = lens_email.build_monthly(self.conn, TODAY)
-        self.assertRegex(subject, r"report card: (ON|OVER|UNDER) budget \(")
+        self.assertRegex(subject, r"report card: (on|over|under) budget \(")
         last = TODAY.replace(day=1) - dt.timedelta(days=1)
         for s in ("Year to date net", f"Net for {last:%B}",
                   "Monthly budget", ">Food<", ">Everything else<",

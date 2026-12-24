@@ -2,8 +2,8 @@
 
 Under rootless Podman every client reaches the app from the pod network, so
 auto-ban, per-IP limits and OIKONOME_ADMIN_IPS act on one shared address and
-never on the real client — and with HTTPS on, the app port stays open to the
-LAN from inside the trusted-proxy range. The script does not change the
+never on the real client — and with HTTPS on, a client of an app port that is
+still open to the LAN arrives from inside the trusted-proxy range. The script does not change the
 networking, so it must say so wherever an operator sets up or inspects an
 instance (install, https, status), naming the remedies — and stay quiet
 under a rootful engine.
@@ -37,7 +37,7 @@ def _run(args: list[str], *, rootless: bool, env_text: str = "") -> str:
         shutil.copy(ROOT / "scripts" / "maint-lock.sh",
                     inst / "scripts" / "maint-lock.sh")
         (inst / "scripts" / "check-prereqs.sh").write_text(
-            "require_prereqs() { COMPOSE=true; ENGINE=podman; }\n"
+            "require_prereqs() { COMPOSE=compose-stub; ENGINE=podman; }\n"
             "port_busy() { return 1; }\n")
         (inst / "install.sh").write_text("#!/bin/sh\nexit 0\n")
         (inst / "install.sh").chmod(0o755)
@@ -45,6 +45,10 @@ def _run(args: list[str], *, rootless: bool, env_text: str = "") -> str:
         (inst / "docker" / ".env").write_text("OIKONOME_PORT=1\n" + env_text)
         bindir = Path(d) / "bin"
         bindir.mkdir()
+        # no database container runs here, so nothing can be asked of one
+        compose = bindir / "compose-stub"
+        compose.write_text('#!/bin/sh\n[ "$1" != exec ]\n')
+        compose.chmod(0o755)
         podman = bindir / "podman"
         podman.write_text(
             "#!/bin/sh\n"
@@ -74,9 +78,16 @@ class RootlessPodmanWarningTests(unittest.TestCase):
         self.assertWarns_(_run(["status"], rootless=True))
 
     def test_https_warns_and_names_the_forgeable_headers(self):
-        out = _run(["https", "fin.example.test"], rootless=True)
+        """Turning HTTPS on closes the plain port, unless an address was
+        chosen for it."""
+        args = ["https", "fin.example.test"]
+        out = _run(args, rootless=True,
+                   env_text="OIKONOME_BIND_ADDRESS=0.0.0.0\n")
         self.assertWarns_(out)
         self.assertIn("forge X-Forwarded-For", out)
+        out = _run(args, rootless=True)
+        self.assertWarns_(out)
+        self.assertNotIn("forge X-Forwarded-For", out)
 
     def test_rootful_podman_stays_quiet(self):
         for args in (["install"], ["status"], ["https", "fin.example.test"]):

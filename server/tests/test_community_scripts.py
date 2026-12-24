@@ -113,6 +113,36 @@ class TestCoinbaseExample(unittest.TestCase):
             self.assertTrue(t["id"].startswith("coinbase:"))
             self.assertEqual(t["account_id"], "coinbase-example")
 
+    def test_the_payload_is_readable_by_its_owner_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "state" / "payload.json"
+            self._pull(out)
+            self.assertEqual(out.parent.stat().st_mode & 0o777, 0o700)
+            out.chmod(0o644)            # as an earlier version left it
+            self._pull(out)
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+            self.assertEqual([p.name for p in out.parent.iterdir()],
+                             ["payload.json"])
+
+    def test_cash_is_converted_and_an_empty_answer_is_not_published(self):
+        fixture = json.loads(FIXTURE.read_text())
+        fixture["wallets"].append({
+            "id": "w-eur", "currency": {"code": "EUR", "type": "fiat"},
+            "balance": {"amount": "200.00", "currency": "EUR"}})
+        fixture["spot"]["EUR"] = 1.25
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "in.json", Path(td) / "payload.json"
+            src.write_text(json.dumps(fixture))
+            p = run("pull", "--fixture", str(src), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            (acct,) = json.loads(out.read_text())["accounts"]
+            self.assertEqual(acct["balance_current"], 30500.00)
+            out.unlink()
+            src.write_text(json.dumps(dict(fixture, wallets=[])))
+            p = run("pull", "--fixture", str(src), "--out", str(out))
+            self.assertNotEqual(p.returncode, 0)
+            self.assertFalse(out.exists())
+
     def test_push_dry_run(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "payload.json"
@@ -236,6 +266,56 @@ class TestMirrorTargets(unittest.TestCase):
         self.assertEqual(p.returncode, 0, "the primary decides the exit code")
         self.assertEqual(len(self.srv.calls), 1)
         self.assertIn("staging", p.stderr)
+
+
+class TestContainerDefault(unittest.TestCase):
+    """With no token file the push goes into a container, and the name it
+    falls back to is the one the installer gives a first install."""
+
+    def _door(self, engine: str, running: str = "", **env) -> str:
+        with tempfile.TemporaryDirectory() as t:
+            stub = Path(t) / engine
+            stub.write_text('#!/bin/sh\nfor a; do :; done\n'
+                            f'[ "$a" = "{running}" ] && echo true\n')
+            stub.chmod(0o755)
+            env.setdefault("PATH", f"{t}:{os.environ['PATH']}")
+            out = Path(t) / "payload.json"
+            run_script(SCRIPT, "pull", "--fixture", str(FIXTURE),
+                       "--out", str(out))
+            p = run_script(SCRIPT, "push", "--in", str(out), "--dry-run",
+                           env={"OIKONOME_CREDENTIALS": str(Path(t) / "none"),
+                                "OIKONOME_CONTAINER_ENGINE": engine,
+                                "OIKONOME_APP_CONTAINER": "", **env})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)["door"]
+
+    def test_the_default_is_a_first_installs_app_container(self):
+        self.assertIn('set_env COMPOSE_PROJECT_NAME "oikonome-${PORT}"',
+                      (REPO / "install.sh").read_text())
+        self.assertEqual(self._door("docker"), "exec oikonome-8042-app-1")
+        self.assertEqual(self._door("podman"), "exec oikonome-8042_app_1")
+
+    def test_a_stack_started_by_hand_is_found_when_it_runs(self):
+        # compose.yaml's own project name, with no COMPOSE_PROJECT_NAME set
+        self.assertEqual(self._door("docker", "oikonome-app-1"),
+                         "exec oikonome-app-1")
+        self.assertEqual(self._door("podman", "oikonome_app_1"),
+                         "exec oikonome_app_1")
+
+    def test_the_running_one_is_found_whichever_way_its_name_is_joined(self):
+        # `podman compose` hands off to docker-compose where that is
+        # installed, and the names then carry hyphens
+        for engine, running in (("podman", "oikonome-app-1"),
+                                ("podman", "oikonome-8042-app-1"),
+                                ("docker", "oikonome-8042_app_1")):
+            with self.subTest(engine=engine, running=running):
+                self.assertEqual(self._door(engine, running),
+                                 f"exec {running}")
+
+    def test_a_named_container_wins(self):
+        self.assertEqual(
+            self._door("docker", OIKONOME_APP_CONTAINER="other-app-1"),
+            "exec other-app-1")
 
 
 class _Redirector(BaseHTTPRequestHandler):

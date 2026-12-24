@@ -21,6 +21,7 @@ So the tests are about the whole loop, in the order it has to hold:
     suggestion that never blocks.
 """
 
+import smtplib
 import datetime as dt
 import os
 import unittest
@@ -34,6 +35,12 @@ from .util import make_db
 
 def ensure_schema():
     make_db().close()
+
+
+def refused(code: int, text: str,
+            to: str = "x@y.com") -> smtplib.SMTPRecipientsRefused:
+    """The relay's reply to RCPT TO, as smtplib raises it."""
+    return smtplib.SMTPRecipientsRefused({to: (code, text.encode())})
 
 
 def wipe(email: str):
@@ -164,10 +171,9 @@ class SendFailureClassificationTests(unittest.TestCase):
     def test_postmark_406_inactive_is_recorded_as_suppression(self):
         e = addr()
         self.addCleanup(wipe, e)
-        delivery.record_send_failure(e, (
-            "SMTPDataError: (406, \"You tried to send to recipient(s) that "
-            "have been marked as inactive. Found inactive addresses: "
-            f"{e}.\")"))
+        delivery.record_send_failure(e, smtplib.SMTPDataError(406, (
+            "You tried to send to recipient(s) that have been marked as "
+            f"inactive. Found inactive addresses: {e}.").encode()))
         row = delivery.state_for(e)
         self.assertIsNotNone(row)
         self.assertTrue(row["suppressed"])
@@ -175,8 +181,7 @@ class SendFailureClassificationTests(unittest.TestCase):
     def test_permanent_5xx_is_recorded(self):
         e = addr()
         self.addCleanup(wipe, e)
-        delivery.record_send_failure(
-            e, "SMTPRecipientsRefused: 550 5.1.1 unknown user")
+        delivery.record_send_failure(e, refused(550, "5.1.1 unknown user"))
         self.assertIsNotNone(delivery.state_for(e))
 
     def test_a_greylist_450_is_not_a_hard_bounce(self):
@@ -188,24 +193,24 @@ class SendFailureClassificationTests(unittest.TestCase):
         e = addr()
         self.addCleanup(wipe, e)
         for reply in (
-                "450 4.7.1 <%s>: Recipient address rejected: "
-                "Greylisted, see http://postgrey.schweikert.ch" % e,
-                "(450, b'4.1.1 <%s>: Recipient address rejected: "
-                "unverified address')" % e):
+                refused(450, "4.7.1 <%s>: Recipient address rejected: "
+                        "Greylisted, see http://postgrey.schweikert.ch" % e),
+                refused(450, "4.1.1 <%s>: Recipient address rejected: "
+                        "unverified address" % e)):
             delivery.record_send_failure(e, reply)
             self.assertIsNone(
                 delivery.state_for(e),
                 f"a 4xx deferral was recorded as permanent: {reply!r}")
         # a genuine 5xx with the same phrase still records
         delivery.record_send_failure(
-            e, "550 5.1.1 <%s>: Recipient address rejected: "
-               "User unknown" % e)
+            e, refused(550, "5.1.1 <%s>: Recipient address rejected: "
+                       "User unknown" % e))
         self.assertIsNotNone(delivery.state_for(e))
 
     def test_a_timeout_says_nothing_about_the_address(self):
         e = addr()
         self.addCleanup(wipe, e)
-        delivery.record_send_failure(e, "TimeoutError: timed out")
+        delivery.record_send_failure(e, TimeoutError("timed out"))
         self.assertIsNone(delivery.state_for(e))
 
     def test_a_stray_three_digit_number_is_not_a_bounce(self):
@@ -213,21 +218,22 @@ class SendFailureClassificationTests(unittest.TestCase):
         like one. A false positive pauses a working address — the exact
         silence this feature exists to end — so it is the expensive
         direction to be wrong in."""
-        for benign in ("TimeoutError: read timed out after 554 ms",
-                       "OSError: wrote 550 of 1200 bytes",
-                       "SMTPServerDisconnected: connection lost (port 587)"):
+        for benign in (TimeoutError("read timed out after 554 ms"),
+                       OSError("wrote 550 of 1200 bytes"),
+                       smtplib.SMTPServerDisconnected(
+                           "connection lost (port 587)")):
             e = addr()
             self.addCleanup(wipe, e)
             delivery.record_send_failure(e, benign)
-            self.assertIsNone(delivery.state_for(e), benign)
+            self.assertIsNone(delivery.state_for(e), repr(benign))
 
     def test_smtplibs_own_refusal_shape_is_caught(self):
         """What `SMTPRecipientsRefused` actually stringifies to."""
         e = addr()
         self.addCleanup(wipe, e)
-        delivery.record_send_failure(e, (
-            "SMTPRecipientsRefused: {'x@y.com': (550, b'5.1.1 The email "
-            "account that you tried to reach does not exist')}"))
+        delivery.record_send_failure(e, refused(
+            550, "5.1.1 The email account that you tried to reach does "
+                 "not exist"))
         self.assertIsNotNone(delivery.state_for(e))
 
     def test_an_unsubscribe_is_not_reported_as_a_bounce(self):
@@ -244,7 +250,7 @@ class SendFailureClassificationTests(unittest.TestCase):
         e = addr()
         self.addCleanup(wipe, e)
         delivery.record_send_failure(
-            e, "ConnectionRefusedError: [Errno 111] Connection refused")
+            e, ConnectionRefusedError(111, "Connection refused"))
         self.assertIsNone(delivery.state_for(e))
 
 
@@ -704,26 +710,38 @@ class RecipientListParsingTests(unittest.TestCase):
 
 
 class VerificationMailTests(unittest.TestCase):
-    """The confirmation mail is one link and one sentence — the invite
-    mail's shape. What the product sends and when is
-    explained in the setup wizard, not in the mail."""
+    """The confirmation mail is a heading, one sentence and one link — the
+    invite mail's shape. What the product sends and when is explained in
+    the setup wizard, not in the mail."""
+
+    URL = "https://example.com/verify-email?t=x"
+
+    def _bodies(self):
+        from unittest import mock
+        from oikonome.notify import mailkit
+        from oikonome.web.app import _verification_message
+        with mock.patch.dict(os.environ, {"OIKONOME_BASE_URL": ""}):
+            return mailkit.render(_verification_message(self.URL), "dark")
 
     def test_it_is_one_link_and_nothing_to_read(self):
-        from oikonome.web.app import _verification_body
-        plain, html = _verification_body("https://example.com/verify-email?t=x")
+        plain, html = self._bodies()
         for body in (plain, html):
-            self.assertIn("https://example.com/verify-email?t=x", body)
+            self.assertIn(self.URL, body)
             self.assertIn("Confirm your email", body)
-            self.assertLess(len(body), 400)
             self.assertNotIn("What you'll get", body)
             self.assertNotIn("Settings", body)
+        self.assertLess(len(plain), 400)
+        self.assertEqual(html.count("href="), 1)
+        self.assertEqual(plain.count("http"), 1)
 
-    def test_it_is_the_link_and_nothing_else(self):
-        """One line and the link — no "if this wasn't you" reassurance either,
-        because the link is the whole task."""
-        from oikonome.web.app import _verification_body
-        for body in _verification_body("https://example.com/v"):
-            self.assertNotIn("ignore this email", body)
+    def test_it_says_what_to_do_if_you_did_not_sign_up(self):
+        """A confirmation can reach someone who never opened an account
+        (a mistyped address): the mail says that ignoring it is enough,
+        and promises nothing about what else may arrive."""
+        for body in self._bodies():
+            self.assertIn("If you did not open an Oikonome account, ignore "
+                          "this mail", body)
+            self.assertNotIn("nothing else", body.lower())
 
 
 class ErasureSweepTests(unittest.TestCase):
@@ -753,8 +771,11 @@ class ErasureSweepTests(unittest.TestCase):
                 "SET config = EXCLUDED.config",
                 (tid, jsonb({"email_recipients": [extra]})))
             for e in (owner, extra, bystander):
+                delivery.note_accepted()     # mail to others went through
                 delivery.record_send_failure(
-                    e, "550 5.1.1 recipient rejected: unknown user")
+                    e, smtplib.SMTPRecipientsRefused(
+                {"x@y.com": (
+                    550, b"5.1.1 recipient rejected: unknown user")}))
                 self.assertIsNotNone(delivery.state_for(e))
             tenancy.delete_tenant_rows(admin, tid)
             self.assertIsNone(delivery.state_for(owner),

@@ -27,8 +27,7 @@ does the same job without opening anything new.
 2. From the `docker/` folder, run `docker compose up -d app`: compose
    recreates the app container with the new setting. No rebuild is
    needed.
-3. Sign in as the owner → **Settings → Integrations → Integration
-   tokens** (these are read-only) → name it after the assistant →
+3. Sign in as the owner → **Settings → Advanced → Integration tokens** (these are read-only) → name it after the assistant →
    **Create token**. The token (`oik_…`) is shown once; copy it.
 
 While the setting is off the address answers `404`, exactly as a path
@@ -112,7 +111,7 @@ that says why in a sentence.
 
 ## Revoke it
 
-**Settings → Integrations → Integration tokens → Revoke** on the token.
+**Settings → Advanced → Integration tokens → Revoke** on the token.
 It stops on the next request. A password or email change revokes every
 token you minted. To close the endpoint altogether, remove
 `OIKONOME_MCP_ENABLED` from `docker/.env` and run

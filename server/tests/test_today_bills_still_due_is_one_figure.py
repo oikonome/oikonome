@@ -79,13 +79,13 @@ class StillDueTests(unittest.TestCase):
         calling the average this month's. Figures are invented."""
         weight = todayview.bills_weight(self.st)
         sched = charts._money(self.st["scheduled_month"])
-        self.assertEqual(weight, f"evened out; this month lighter: {sched}")
+        self.assertEqual(weight, f"monthly average; this month lighter: {sched}")
         self.assertEqual(todayview.build_context(self.st)["day"]
                          ["bills_weight"], weight)
         heavy = dict(self.st, scheduled_month=self.st["avg_bills"] + 350)
         self.assertEqual(
             todayview.bills_weight(heavy),
-            "evened out; this month heavier: "
+            "monthly average; this month heavier: "
             f"{charts._money(heavy['scheduled_month'])}")
         typical = dict(self.st, scheduled_month=self.st["avg_bills"] + 60)
         self.assertIsNone(todayview.bills_weight(typical))
@@ -100,15 +100,16 @@ class StillDueTests(unittest.TestCase):
         self.assertIn(f"({words})</span>", html)
         self.assertNotIn("under your average", plain + html)
         # the chain ends in the Budget page's words for the excess
-        words = todayview.plan_excess_words(st)["text"]
+        words = todayview.plan_excess_words(st)["word"]
         ex = charts._money(st["plan_line"]["excess"])
         self.assertIn(f"-> {ex} {words}", plain)
         self.assertIn(f"</b> {words}</span>", html)
         self.assertEqual(todayview.build_context(st)["day"]
-                         ["plan_excess_words"]["text"], words)
+                         ["plan_excess_words"]["word"], words)
         self.assertIn("$450 still due", html)
         # the table is not mailed
-        self.assertNotIn("Under plan", html)
+        # (the verdict's own "Under plan so far" is not the table's row)
+        self.assertNotIn("Under plan", html.replace("Under plan so far", ""))
 
 
 class TheMonthsWeightClaimsNoSumWithTheCaptions(unittest.TestCase):
@@ -145,7 +146,7 @@ class TheMonthsWeightClaimsNoSumWithTheCaptions(unittest.TestCase):
                                   fixed["occ_budget"], places=0)
         weight = todayview.bills_weight(st)
         self.assertEqual(
-            weight, "evened out; this month lighter: "
+            weight, "monthly average; this month lighter: "
                     f"{charts._money(st['scheduled_month'])}")
         ctx = todayview.build_context(st)
         said = [weight] + [r.get("caption") or "" for r in ctx["map"]["rows"]]

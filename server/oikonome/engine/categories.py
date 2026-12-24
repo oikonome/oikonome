@@ -139,6 +139,14 @@ GENERIC_SQL = "('GENERAL_MERCHANDISE', 'GENERAL_SERVICES', 'OTHER')"
 FLOW = ("TRANSFER_IN", "TRANSFER_OUT", "LOAN_PAYMENTS", "INCOME")
 FLOW_SQL = "('TRANSFER_IN', 'TRANSFER_OUT', 'LOAN_PAYMENTS', 'INCOME')"
 
+# Money in that nobody earned: the household's own money moving, and money
+# borrowed. The aggregator files the proceeds of a loan or a cash advance
+# under a primary of its own (LOAN_DISBURSEMENTS) where it once called them
+# a transfer in. Every reader that asks "is this deposit income?" leaves
+# these out.
+LOAN_PROCEEDS = "LOAN_DISBURSEMENTS"
+NOT_EARNED_SQL = f"('TRANSFER_IN', 'TRANSFER_OUT', '{LOAN_PROCEEDS}')"
+
 # The 16 Plaid personal_finance_category PRIMARY values — the canonical set
 # a user may pick from. Split for the picker: spend primaries first (what a
 # merchant almost always is), flow behind them (an escrow wire really is

@@ -1,0 +1,57 @@
+{
+  "about": "Examples of the store-orders push contract (docs/community-scripts.md): a row's key, which stored keys count as equal, which payment methods carry a card's last four digits, which method texts mean a payment that was not on a card (kept as a record, never matched to a bank charge), and which pairs of methods contradict. The server's tests read this table; a client that builds keys should be tested against it too.",
+  "keys": [
+    {"case": "a purchase", "account": "main", "order_number": "900-0000001-0000001", "date": "2026-03-04", "is_refund": 0, "amount": -18.75, "key": "main|900-0000001-0000001|2026-03-04|C|-18.75"},
+    {"case": "a refund", "account": "main", "order_number": "900-0000001-0000001", "date": "2026-03-09", "is_refund": 1, "amount": 18.75, "key": "main|900-0000001-0000001|2026-03-09|R|18.75"},
+    {"case": "one cent", "account": "main", "order_number": "900-0000002-0000002", "date": "2026-03-04", "is_refund": 0, "amount": -0.01, "key": "main|900-0000002-0000002|2026-03-04|C|-0.01"},
+    {"case": "a thousand dollars", "account": "main", "order_number": "900-0000003-0000003", "date": "2026-03-04", "is_refund": 0, "amount": -1000, "key": "main|900-0000003-0000003|2026-03-04|C|-1000.00"},
+    {"case": "one decimal place", "account": "main", "order_number": "900-0000004-0000004", "date": "2026-03-04", "is_refund": 0, "amount": -19.9, "key": "main|900-0000004-0000004|2026-03-04|C|-19.90"},
+    {"case": "zero", "account": "main", "order_number": "900-0000005-0000005", "date": "2026-03-04", "is_refund": 0, "amount": 0, "key": "main|900-0000005-0000005|2026-03-04|C|0.00"},
+    {"case": "a label with a space", "account": "home office", "order_number": "900-0000006-0000006", "date": "2026-03-04", "is_refund": 0, "amount": -8.5, "key": "home office|900-0000006-0000006|2026-03-04|C|-8.50"},
+    {"case": "no account: the default label", "account": null, "order_number": "900-0000007-0000007", "date": "2026-03-04", "is_refund": 0, "amount": -8.5, "key": "main|900-0000007-0000007|2026-03-04|C|-8.50"},
+    {"case": "a date with a time: the day alone", "account": "main", "order_number": "900-0000008-0000008", "date": "2026-03-04T09:41:07Z", "is_refund": 0, "amount": -8.5, "key": "main|900-0000008-0000008|2026-03-04|C|-8.50"},
+    {"case": "a float that is not exact in binary", "account": "main", "order_number": "900-0000009-0000009", "date": "2026-03-04", "is_refund": 0, "amount": -1.15, "key": "main|900-0000009-0000009|2026-03-04|C|-1.15"}
+  ],
+  "equal_keys": [
+    {"a": "main|900-0000005-0000005|2026-03-04|C|-0.00", "b": "main|900-0000005-0000005|2026-03-04|C|0.00", "equal": true},
+    {"a": "main|900-0000001-0000001|2026-03-04|C|-18.75", "b": "main|900-0000001-0000001|2026-03-04|C|-18.75", "equal": true},
+    {"a": "main|900-0000001-0000001|2026-03-04|C|-18.75", "b": "main|900-0000001-0000001|2026-03-04|C|18.75", "equal": false},
+    {"a": "main|900-0000001-0000001|2026-03-04|C|-10.00", "b": "main|900-0000001-0000001|2026-03-04|C|10.00", "equal": false},
+    {"a": "main|900-0000001-0000001|2026-03-04|C|-18.75", "b": "Main|900-0000001-0000001|2026-03-04|C|-18.75", "equal": false}
+  ],
+  "not_on_a_card": [
+    "Amazon Chase Co-Branded Credit Card Rewards",
+    "Amazon Gift Card",
+    "Amazon Visa points",
+    "Gift card",
+    "Not on a card charge"
+  ],
+  "methods": [
+    {"method": "Visa - 1234", "last_four": "1234"},
+    {"method": "Visa ****1234", "last_four": "1234"},
+    {"method": "1234", "last_four": "1234"},
+    {"method": "Visa", "last_four": null},
+    {"method": "", "last_four": null},
+    {"method": "unknown", "last_four": null},
+    {"method": "Gift card", "last_four": null},
+    {"method": "Not on a card charge", "last_four": null},
+    {"method": "12345", "last_four": null},
+    {"method": "Visa - 123", "last_four": null},
+    {"method": "Visa - 1234 (default)", "last_four": null}
+  ],
+  "contradictions": [
+    {"a": "Visa - 1234", "b": "Visa - 1234", "contradict": false},
+    {"a": "Visa - 1234", "b": "Visa ****1234", "contradict": false},
+    {"a": "Visa - 1234", "b": "Visa - 9876", "contradict": true},
+    {"a": "Visa - 1234", "b": "Visa", "contradict": false},
+    {"a": "Visa - 1234", "b": "", "contradict": false},
+    {"a": "Visa - 1234", "b": "unknown", "contradict": false},
+    {"a": "Visa - 1234", "b": "Gift card", "contradict": true},
+    {"a": "Gift card", "b": "Visa - 1234", "contradict": true},
+    {"a": "Gift card", "b": "Gift card", "contradict": false},
+    {"a": "Gift card", "b": "Visa", "contradict": false},
+    {"a": "Gift card", "b": "", "contradict": false},
+    {"a": "Visa - 1234", "b": "Not on a card charge", "contradict": false},
+    {"a": "Gift card", "b": "Not on a card charge", "contradict": false}
+  ]
+}

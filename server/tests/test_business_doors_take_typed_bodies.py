@@ -59,7 +59,7 @@ DOORS = {
     "POST:/api/business/entities/{entity_id}/mileage": "se_mileage_add",
     "POST:/api/business/entities/{entity_id}/vendors": "se_vendor_mark",
     "POST:/api/business/combine": "business_combine",
-    "POST:/api/accounts/{account_id}/entity": "account_assign_entity",
+    "POST:/api/accounts/{account_id:path}/entity": "account_assign_entity",
     "POST:/api/transactions/{txn_id:path}/entity": "txn_assign_entity",
 }
 
@@ -195,7 +195,7 @@ class BusinessDoorsRefuseWrongTypes(_Base):
                 {"merchant": "Matrix Plumbing", "reportable": True}),
             "POST:/api/business/combine": (
                 "post", "/api/business/combine", {"on": False}),
-            "POST:/api/accounts/{account_id}/entity": (
+            "POST:/api/accounts/{account_id:path}/entity": (
                 "post", "/api/accounts/chk/entity", {"entity_id": None}),
             "POST:/api/transactions/{txn_id:path}/entity": (
                 "post", f"/api/transactions/{txn}/entity",

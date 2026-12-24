@@ -8,20 +8,28 @@
 // server may have stored) is shown, never hidden
 // behind blank boxes: a blank box would otherwise save as $0 and wipe a
 // figure the person could not see. For the same reason a box left blank
-// over a stored figure keeps that figure rather than sending zero. The
-// rules live in wizard-logic.ts so plain node can pin them.
+// over a stored figure (the server's budgets_set — whoever chose it)
+// keeps that figure rather than sending zero, and a box nobody changed
+// is not sent again. The rules live in wizard-logic.ts so plain node can
+// pin them.
+//
+// The wizard's Continue saves through `saveRef` and reads what it may do
+// from `onContinue`: with figures stored and nothing changed it leaves
+// and writes nothing.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 
-import { errText } from "../lib/api";
+import { ApiError, errText } from "../lib/api";
 import { SETTINGS_SAVES, saveSettings } from "../lib/cache";
 import { inputPhase, isPlanSavingsGoal, parseMoneyDraft, plannerWaits,
          SAVE_WAITS_FAILED, UNKNOWN_FIGURE } from "../lib/pure";
 import { useSession } from "../lib/session";
 import { C } from "../lib/theme";
-import { keptBudget, manualBudgetsBody, manualBudgetsPrefill,
-         manualBudgetsRefusal, planSaved } from "./wizard-logic";
+import { type BudgetsContinue, keptBudget, MANUAL_BUDGET_WORDS,
+         manualBudgetsBody, manualBudgetsPrefill, manualBudgetsRefusal,
+         manualContinue, manualOverIncome, manualTouched }
+  from "./wizard-logic";
 import { TAP, ws } from "./wizard-ui";
 import { Note } from "./ui";
 
@@ -59,8 +67,14 @@ function Field({ label, value, onChange, suggestion, from, kept = 0 }: {
   );
 }
 
-export function ManualBudgets({ viewer, onSaved }: {
-  viewer: boolean; onSaved: (set?: boolean) => void;
+export function ManualBudgets({ viewer, onSaved, onContinue, saveRef }: {
+  viewer: boolean; onSaved: (set: boolean) => void;
+  /** what the wizard's Continue does now (manualContinue); null while
+   *  the form has not opened */
+  onContinue?: (c: BudgetsContinue | null) => void;
+  /** the form's own save, for Continue: resolves true when a budget is
+   *  stored afterwards */
+  saveRef?: { current: (() => Promise<boolean>) | null };
 }) {
   const { client } = useSession();
   const qc = useQueryClient();
@@ -74,16 +88,20 @@ export function ManualBudgets({ viewer, onSaved }: {
   const [food, setFood] = useState("");
   const [other, setOther] = useState("");
   const [init, setInit] = useState(false);
+  // what the boxes opened with: a box still holding it was not changed
+  const [opened, setOpened] = useState({ income: "", food: "", other: "" });
   const [msg, setMsg] = useState<{ text: string; bad?: boolean } | null>(null);
   useEffect(() => {
     if (init || !st.data || !ob.data) return;
     const p = manualBudgetsPrefill(ob.data, st.data);
     setIncome(p.income); setFood(p.food); setOther(p.other);
+    setOpened(p);
     setInit(true);
   }, [init, st.data, ob.data]);
 
   const num = (v: string) => parseMoneyDraft(v) ?? 0;
-  const hasBudget = !!ob.data && planSaved(ob.data);
+  // figures are stored (the server's budgets_set), whoever chose them
+  const hasBudget = !!ob.data && !!ob.data.budgets_set;
   const keepIncome = keptBudget(st.data?.budgeted_income_monthly, true);
   const keepFood = keptBudget(st.data?.food_monthly, hasBudget);
   const keepOther = keptBudget(st.data?.other_monthly, hasBudget);
@@ -103,23 +121,42 @@ export function ManualBudgets({ viewer, onSaved }: {
     mutationFn: async (): Promise<boolean> => {
       // the goals list is replaced wholesale on save: carry every other
       // goal through from the server's current copy, and keep the stored
-      // Savings goal's own spelling and target. Whether a budget is stored
-      // is read fresh too — it decides whether a blank box keeps a figure.
-      const [cur, o] = await Promise.all([client!.settingsFull(),
-                                          client!.onboarding()]);
-      const others = (cur.savings_goals ?? [])
-        .filter((g) => !isPlanSavingsGoal(g.name));
-      const curGoal = (cur.savings_goals ?? [])
-        .find((g) => isPlanSavingsGoal(g.name));
-      const { body, monthlyPlan } = manualBudgetsBody(
-        { income, food, other }, cur, planSaved(o), bills);
-      await saveSettings(qc, client!, {
-        ...body,
-        savings_goals: [...others,
-          { ...(curGoal ?? { name: "Savings", target: 0, tokens: [],
-                             start_balance: 0 }),
-            monthly_plan: monthlyPlan }],
-      }, cur);
+      // Savings goal's own spelling and target. Whether figures are stored
+      // is read fresh too — it decides whether a blank box keeps a figure
+      // and whether an unchanged one is sent (manualBudgetsBody).
+      // With nothing stored the body fills a blank box with zero and
+      // sends every box. That read is as old as its answer, so the save
+      // asks the server to write it only while still no budget is stored
+      // (only_if_budget_unset); when another device stored one in
+      // between, nothing is written and the body is built once more from
+      // the fresh read, where a blank box keeps the stored figure (the
+      // web's ManualBudgets). An older server ignores the key.
+      for (let attempt = 0; ; attempt++) {
+        const [cur, o] = await Promise.all([client!.settingsFull(),
+                                            client!.onboarding()]);
+        const others = (cur.savings_goals ?? [])
+          .filter((g) => !isPlanSavingsGoal(g.name));
+        const curGoal = (cur.savings_goals ?? [])
+          .find((g) => isPlanSavingsGoal(g.name));
+        const draft = { income, food, other };
+        const { body, monthlyPlan } = manualBudgetsBody(
+          draft, cur, !!o.budgets_set, bills, manualTouched(draft, opened));
+        try {
+          await saveSettings(qc, client!, {
+            ...body,
+            ...(o.budgets_set ? {} : { only_if_budget_unset: true }),
+            savings_goals: [...others,
+              { ...(curGoal ?? { name: "Savings", target: 0, tokens: [],
+                                 start_balance: 0 }),
+                monthly_plan: monthlyPlan }],
+          }, cur);
+          break;
+        } catch (e) {
+          if (attempt > 0 || !(e instanceof ApiError && e.status === 409
+              && (e.body as { error?: unknown } | undefined)?.error
+                 === "budget_set_meanwhile")) throw e;
+        }
+      }
       // "Saved" is only true when the step's own gate now passes; read it
       // back rather than assume, and hand the wizard the fresh answer
       const after = await client!.onboarding();
@@ -127,6 +164,8 @@ export function ManualBudgets({ viewer, onSaved }: {
       return !!after.budgets_set;
     },
     onSuccess: (ok) => {
+      // what is on screen is now what is stored
+      setOpened({ income, food, other });
       setMsg(ok ? { text: "Saved — Continue below." }
         : { text: "Saved, but no food or everything-else budget is stored "
             + "yet — enter one above.", bad: true });
@@ -136,6 +175,21 @@ export function ManualBudgets({ viewer, onSaved }: {
     },
     onError: (e) => setMsg({ text: errText(e), bad: true }),
   });
+  // what the wizard's Continue does with the form as it stands
+  const cont = !init || viewer ? null : manualContinue({
+    stored: hasBudget, draft: { income, food, other }, opened, waits });
+  const contKey = cont ? `${cont.action}|${cont.disabled}|${cont.hint ?? ""}`
+    : "";
+  useEffect(() => {
+    onContinue?.(cont);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contKey]);
+  useEffect(() => {
+    if (!saveRef) return;
+    saveRef.current = () => save.mutateAsync();
+    return () => { saveRef.current = null; };
+  });
+  const overIncome = manualOverIncome(eff(income, keepIncome), savings);
   if (!init && ((!st.data && st.isError) || (!ob.data && ob.isError)))
     return (
       <View style={ws.body}>
@@ -152,7 +206,7 @@ export function ManualBudgets({ viewer, onSaved }: {
   };
   return (
     <View style={ws.body}>
-      <Field label="Income (approved paychecks)" value={income}
+      <Field label={MANUAL_BUDGET_WORDS.income} value={income}
              onChange={edit(setIncome)} suggestion={s0?.income_monthly}
              kept={keepIncome} />
       <View style={[ws.row, { justifyContent: "space-between" }]}>
@@ -167,20 +221,26 @@ export function ManualBudgets({ viewer, onSaved }: {
              suggestion={s0?.other_monthly} kept={keepOther} />
       <View style={[ws.row, { justifyContent: "space-between" }]}>
         <Text style={{ color: C.text, fontSize: 14 }}>
-          Savings (what's left)</Text>
+          {MANUAL_BUDGET_WORDS.savings}</Text>
         <Text style={{ color: C.mut, fontSize: 14 }}>
           {savings === null ? UNKNOWN_FIGURE : whole(savings)}</Text>
       </View>
-      {savings !== null && savings < 0 && (
+      <Text style={ws.mut}>{MANUAL_BUDGET_WORDS.savingsHelp}</Text>
+      {/* only once income has a figure: before one is typed every plan
+          is "over" an income of nothing */}
+      {overIncome !== null && (
         <Text style={[ws.mut, { color: C.warn }]}>
-          The plan is {whole(-savings)} over income.</Text>
+          The plan is {whole(overIncome)} over income.</Text>
       )}
       {!viewer && (
         <Pressable accessibilityRole="button" style={[ws.btn, { alignSelf: "flex-start" },
                            (save.isPending || !!waits) && { opacity: 0.5 }]}
                    disabled={save.isPending || !!waits}
                    onPress={() => {
-                     const refusal = manualBudgetsRefusal(food, other);
+                     // over stored figures a blank box keeps its figure,
+                     // so there is nothing to refuse
+                     const refusal = hasBudget ? null
+                       : manualBudgetsRefusal(food, other);
                      if (refusal) { setMsg({ text: refusal, bad: true }); return; }
                      save.mutate();
                    }}>

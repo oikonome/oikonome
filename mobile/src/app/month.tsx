@@ -14,9 +14,9 @@ import { FailedLine, NoAccountsLine, StaleLine, useNoAccounts }
 import { Card, H, KV, Pill, Skeleton } from "../components/ui";
 import { useSession } from "../lib/session";
 import { C, money } from "../lib/theme";
-import { VERDICT } from "../lib/verdict";
-import { catLabel, EMPTY_LINES, householdDay, routeYm, signedMoney }
-  from "../lib/pure";
+import { verdictPill } from "../lib/verdict";
+import { catLabel, EMPTY_LINES, householdDay, routeYm, signedMoney,
+         tightMonthLine } from "../lib/pure";
 import { useMe } from "../lib/viewer";
 import { useSheetAnimation } from "../lib/a11y";
 
@@ -196,9 +196,9 @@ export default function MonthLens() {
                            gap: 8 }}>
               <Text style={[s.verdict,
                             { color: d.verdict === null ? C.mut
-                                : VERDICT[d.verdict]?.color ?? C.text }]}>
+                                : verdictPill(d).color }]}>
                 {d.verdict === null ? (d.standing_label ?? "no budget set")
-                  : VERDICT[d.verdict]?.label ?? d.verdict}
+                  : verdictPill(d).label}
               </Text>
               <Pill text={d.status === "final" ? "final"
                 : d.status === "future" ? "planned"
@@ -280,9 +280,8 @@ export default function MonthLens() {
             )}
             {d.variable_scale && (
               <Text style={{ color: C.warn, fontSize: 12 }}>
-                Variable budgets auto-scaled from{" "}
-                {money(d.variable_scale.static_total, false)} to fit this
-                month&apos;s bills.
+                {tightMonthLine(d.variable_scale,
+              `Variable budgets auto-scaled from ${money(d.variable_scale.static_total, false)} to fit this month's bills.`)}
               </Text>
             )}
             {d.projection && (() => {

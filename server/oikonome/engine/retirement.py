@@ -696,73 +696,97 @@ def default_spend(conn, floor: float = 24_000,
 _SAVING_DETAILED = ("PLAN_CONTRIBUTION",
                     "TRANSFER_IN_INVESTMENT_AND_RETIREMENT_FUNDS",
                     "TRANSFER_IN_DEPOSIT", "TRANSFER_IN_ACCOUNT_TRANSFER")
+# ...and MX's, which carry no detailed code: a row stored as a transfer in
+# whose own category, kept in raw, says transfer or deposit, or whose line
+# says contribution. A security sold inside the account is stored as a
+# transfer in too (sync/mx._category) and is no deposit.
+_MX_SAVING_SQL = """(starts_with(id, 'mx:') AND category_detailed IS NULL
+                   AND category_primary = 'TRANSFER_IN'
+                   AND (LOWER(BTRIM(COALESCE(raw ->> 'category', ''))) IN
+                          ('transfer', 'transfers', 'internal transfer',
+                           'deposit')
+                        OR name ~* 'contribution'))"""
 SAVING_MIN_MONTHS = 3
 # a deposit that names itself as money already in a retirement plan
 _NOT_NEW_MONEY = re.compile(r"roll\s*-?\s*over|conver(sion|t)", re.I)
+# ...and the other names for such a move, which a contribution can carry too
+# ("Recharacterized contribution"): that one stays saving
+_MOVED_HERE = re.compile(r"\bacats?\b|transfer of assets|recharacteri[sz]"
+                         r"|trustee[ -]to[ -]trustee", re.I)
+_CONTRIBUTION = re.compile(r"contrib", re.I)
+# an outflow that stayed in its account as a fund, or paid a fee, is not the
+# other leg of a move. A feed files a buy under investments with only the
+# fund's name, and a rollover there too, with a name that says it left
+_BUY_OR_FEE = re.compile(r"\b(buys?|bought|purchased?|reinvest\w*|fees?)\b",
+                         re.I)
+_LEFT = re.compile(r"transfer|withdr|distribution|journal|roll\s*-?\s*over"
+                   r"|conver(sion|t)|\bacats?\b", re.I)
 
 
-def _own_transfer_partners(conn, account: str, since: dt.date,
-                           until: dt.date) -> dict[str, str]:
-    """`account`'s own-account transfer rows dated in (since, until], each
-    with the account its partner leg is on: the pairing
+def _named_as_moved(name: str | None) -> bool:
+    n = name or ""
+    return bool(_NOT_NEW_MONEY.search(n)
+                or (_MOVED_HERE.search(n) and not _CONTRIBUTION.search(n)))
+
+
+def _is_buy_or_fee(row) -> bool:
+    n, cat = row["name"] or "", str(row["mx_cat"] or "").strip().lower()
+    return bool(_BUY_OR_FEE.search(n) or cat == "buy" or (
+        (row["category_detailed"] == "TRANSFER_OUT_INVESTMENT_AND_RETIREMENT_FUNDS"
+         or cat == "investments") and not _LEFT.search(n)))
+
+
+def _moved_between_own_nest_egg(conn, ids: list[str], since: dt.date,
+                                until: dt.date) -> set[str]:
+    """The deposits into `ids`, the tax-deferred and Roth accounts, that
+    are the household's own money already inside them: each deposit's own
+    partner leg is on another of `ids`. The pairing is the one
     `forecast_score.own_transfer_ids` makes (both legs transfer-typed, the
     opposite amount, within OWN_TRANSFER_DAYS, one to one, the nearest day
-    first, then the partner's day and id), keeping the partner it chose."""
+    first, then the partner's day and id), over all of `ids` at once, so an
+    outflow explains one deposit. A buy or a fee is nobody's partner. Money
+    arriving from a bank account or from a brokerage is new retirement
+    saving (a deposit into a brokerage is never counted as saving) and is
+    not returned."""
     from .forecast_score import OWN_TRANSFER_DAYS, TRANSFERS
     pad = dt.timedelta(days=OWN_TRANSFER_DAYS)
-    legs = conn.execute(
-        """SELECT id, date, ROUND(amount * 100) AS c FROM transactions
-            WHERE account_id = %s AND removed = 0 AND pending = 0
-              AND category_primary = ANY(%s) AND date > %s AND date <= %s
-            ORDER BY date, id""",
-        (account, list(TRANSFERS), since, until)).fetchall()
-    if not legs:
-        return {}
-    others = conn.execute(
-        """SELECT id, account_id, date, ROUND(amount * 100) AS c
+    deposits = conn.execute(
+        """SELECT id, account_id, date, ROUND(-amount * 100) AS c
              FROM transactions
-            WHERE account_id <> %s AND removed = 0 AND pending = 0
-              AND category_primary = ANY(%s) AND date >= %s AND date <= %s
-            ORDER BY date, id""",
-        (account, list(TRANSFERS), since - pad, until + pad)).fetchall()
-    by_amount: dict[int, list] = {}
-    for o in others:
-        by_amount.setdefault(int(o["c"]), []).append(o)
+            WHERE account_id = ANY(%s) AND removed = 0 AND pending = 0
+              AND category_primary = ANY(%s) AND amount < 0
+              AND date > %s AND date <= %s""",
+        (ids, list(TRANSFERS), since, until)).fetchall()
+    outflows: dict[int, list] = {}
+    for o in conn.execute(
+            """SELECT id, account_id, date, ROUND(amount * 100) AS c, name,
+                      category_detailed,
+                      CASE WHEN starts_with(id, 'mx:')
+                           THEN raw ->> 'category' END AS mx_cat
+                 FROM transactions
+                WHERE removed = 0 AND pending = 0 AND amount > 0
+                  AND category_primary = ANY(%s) AND date >= %s
+                  AND date <= %s""",
+            (list(TRANSFERS), since - pad, until + pad)).fetchall():
+        if not _is_buy_or_fee(o):
+            outflows.setdefault(int(o["c"]), []).append(o)
     cands = []
-    for leg in legs:
-        d0 = as_date(leg["date"])
-        for o in by_amount.get(-int(leg["c"]), ()):
-            gap = abs((as_date(o["date"]) - d0).days)
-            if gap <= OWN_TRANSFER_DAYS:
-                cands.append((gap, as_date(o["date"]), str(o["id"]),
-                              d0, str(leg["id"]), o["account_id"]))
-    cands.sort()
+    for d in deposits:
+        d0 = as_date(d["date"])
+        for o in outflows.get(int(d["c"]), ()):
+            day = as_date(o["date"])
+            gap = abs((day - d0).days)
+            if (o["account_id"] != d["account_id"]
+                    and gap <= OWN_TRANSFER_DAYS):
+                cands.append((gap, day, str(o["id"]), d0, str(d["id"]),
+                              o["account_id"]))
     used: set[str] = set()
-    out: dict[str, str] = {}
-    for _g, _d, oid, _d0, lid, acct in cands:
-        if oid in used or lid in out:
-            continue
-        used.add(oid)
-        out[lid] = acct
-    return out
-
-
-def _moved_between_own_nest_egg(conn, ids: list[str], counted: list[str],
-                                since: dt.date, until: dt.date) -> set[str]:
-    """The deposits into `ids` that are the household's own money already
-    inside the counted retirement money: each deposit's own paired partner
-    leg (`_own_transfer_partners`) is on another of `counted`, the
-    tax-deferred and Roth accounts. Money arriving from a bank account or
-    from a brokerage is new retirement saving (a deposit into a brokerage
-    is never counted as saving) and is not returned."""
-    moved: set[str] = set()
-    counted_set = set(counted)
-    for acct in ids:
-        for lid, partner in _own_transfer_partners(
-                conn, acct, since, until).items():
-            if partner != acct and partner in counted_set:
-                moved.add(lid)
-    return moved
+    partner: dict[str, str] = {}
+    for _g, _d, oid, _d0, did, acct in sorted(cands):
+        if oid not in used and did not in partner:
+            used.add(oid)
+            partner[did] = acct
+    return {did for did, acct in partner.items() if acct in set(ids)}
 
 
 def ledger_saving(conn, today: dt.date | None = None) -> dict | None:
@@ -790,17 +814,17 @@ def ledger_saving(conn, today: dt.date | None = None) -> dict | None:
     if first is None:
         return None
     deposits = conn.execute(
-        """SELECT id, account_id, amount, name FROM transactions
+        f"""SELECT id, account_id, amount, name FROM transactions
             WHERE removed = 0 AND pending = 0 AND account_id = ANY(%s)
               AND date > %s AND date <= %s AND amount < 0
-              AND category_detailed = ANY(%s)""",
+              AND (category_detailed = ANY(%s) OR {_MX_SAVING_SQL})""",
         (ids, since, today, list(_SAVING_DETAILED))).fetchall()
-    moved = (_moved_between_own_nest_egg(conn, ids, ids, since, today)
+    moved = (_moved_between_own_nest_egg(conn, ids, since, today)
              if deposits else set())
     by_kind = {"td": 0.0, "roth": 0.0}
     for r in deposits:
         if (str(r["id"]) not in moved
-                and not _NOT_NEW_MONEY.search(r["name"] or "")):
+                and not _named_as_moved(r["name"])):
             by_kind[kinds[r["account_id"]]] += -float(r["amount"])
     total = by_kind["td"] + by_kind["roth"]
     if total <= 0:

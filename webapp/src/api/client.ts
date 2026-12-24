@@ -1,7 +1,9 @@
 import type { components } from "./api.generated";
+import { FOOD_CATEGORY, foodFirstCategories } from "../moneymath";
 import { busyText, failCause, fetchRead, readFinished, restartingText,
          UNKNOWN_FIGURE } from "../moneymath";
-import type { EmailKind } from "../recipients";
+import type { EmailKind, PLAIN_KIND } from "../recipients";
+import type { PayeeVerdict } from "../payeecheck";
 import type { AnswerBlock } from "../components/AssistantBlocks";
 // the server's documented shapes (api.generated.ts, specs/api-types.md)
 type S = components["schemas"];
@@ -23,6 +25,34 @@ export class AuthError extends Error {
 // "recovery+password"]: its lost-key fallback is a recovery code sent WITH
 // the password
 export type Elevation = S["Elevation"];
+
+// What a dismissed pill showed, as the hint door keeps it: the bill's
+// health and its suggestion's action for a health pill, its ledger fit
+// for a fit hint. The door keeps THIS rather than re-reading the finding
+// at the press, so a finding that changed since the page was read shows
+// again. Nothing of that kind on the row sends nothing (the door then
+// reads the finding, as for an older client). `row` is a Bills list row
+// or a history page's `health`: both carry health, suggestion and fit.
+export type BillHintShown = {
+  health?: string | null; action?: string | null;
+  kind?: string | null; cadence?: string | null;
+  by_month_day?: number[] | null; amount?: number | null;
+};
+export function billHintShown(
+  row: { health?: string | null; suggestion?: { action?: string | null } | null;
+         fit?: { kind?: string | null; cadence?: string | null;
+                 by_month_day?: number[] | null; amount?: number | null }
+           | null } | null | undefined,
+  target: "fit" | "health"): BillHintShown | undefined {
+  if (!row) return undefined;
+  if (target === "health")
+    return row.health ? { health: row.health,
+                          action: row.suggestion?.action ?? null } : undefined;
+  const f = row.fit;
+  return f ? { kind: f.kind ?? null, cadence: f.cadence ?? null,
+               by_month_day: f.by_month_day ?? null,
+               amount: f.amount ?? null } : undefined;
+}
 type Elevator = (fresh: boolean) => Promise<void>;
 let elevator: Elevator | null = null;
 /** The provider registers itself here; with none mounted the 403 surfaces
@@ -509,7 +539,7 @@ export type WizardStep =
 export type TokenScope = S["ApiToken"]["scope"];
 export type ApiToken = S["ApiToken"];
 
-// outbound webhooks (Settings → Integrations) — the secret appears only
+// outbound webhooks (Settings → Advanced → Webhooks) — the secret appears only
 // in the create and rotate responses
 export type Webhook = S["Webhook"];
 export type WebhookEvent = S["IntegrationEvent"];
@@ -621,6 +651,7 @@ export type MileageTrip = S["MileageTrip"];
 export type Vendor = S["Vendor"];
 export type BusinessSummary = S["BusinessSummary"];
 export type Connection = S["Connection"];
+export type KeptOutBank = S["KeptOutBank"];
 export type Holding = S["Holding"];
 // config manual_assets[] — property/vehicle/mortgage entries, valued by
 // hand on Net Worth
@@ -681,7 +712,9 @@ export function releasedHoldDays(): number {
  *  by the reason it was removed. A removal whose reason the server did
  *  not send names no cause rather than guessing one. */
 export function removedConnectionNote(
-    c: { archived_reason?: string | null }): string {
+    c: { archived_reason?: string | null; status?: string | null }): string {
+  // an export brought it back without its bank sign-in
+  if (c.status === "restored") return "restored from an export";
   switch (c.archived_reason) {
     case "plaid-gone": return "connection no longer exists at Plaid";
     case "sub-ended": return "connection removed when the subscription ended";
@@ -732,18 +765,22 @@ export const api = {
   budgetBackfill: () =>
     req<S["SnapshotsBackfilled"]>("/api/budget/snapshots/backfill",
                                 { method: "POST" }),
+  // "Looks right": keep the starting budget as the household's own
+  budgetStartingAccept: () =>
+    req<S["StartingBudgetAccepted"]>("/api/budget/starting/accept",
+                                   { method: "POST" }),
   // A selection larger than one request (past the server's cap) goes in
   // pieces of at most BULK_CHUNK, one after another, with the tallies added
   // up. A piece that fails stops the walk and the error says how many were
   // already written, because the pieces before it stay applied.
   txnBulkChunked: async (ids: string[], action: string, category?: string,
                          onProgress?: (done: number, total: number) => void) => {
-    const tally = { applied: 0, missing: 0, flow: 0 };
+    const tally = { applied: 0, missing: 0, flow: 0, card_payments: 0 };
     let done = 0;
     onProgress?.(0, ids.length);
     for (let i = 0; i < ids.length; i += BULK_CHUNK) {
       const piece = ids.slice(i, i + BULK_CHUNK);
-      let r: { applied: number; missing: number; flow: number };
+      let r: S["TxnBulkDone"];
       try {
         r = await api.txnBulk(piece, action, category);
       } catch (e) {
@@ -753,6 +790,7 @@ export const api = {
       tally.applied += r.applied ?? 0;
       tally.missing += r.missing ?? 0;
       tally.flow += r.flow ?? 0;
+      tally.card_payments += r.card_payments ?? 0;
       done += piece.length;
       onProgress?.(done, ids.length);
     }
@@ -979,8 +1017,9 @@ export const api = {
   // this login's own daily-email delivery (viewers may)
   meEmail: (muted: boolean) =>
     json<S["MeEmailChanged"]>("/api/me/email", { muted }),
-  // one kind of the household's mail on or off for my own inbox
-  meEmailPref: (kind: EmailKind, on: boolean) =>
+  // one kind of the household's mail on or off for my own inbox, or
+  // "plain": my mail as plain text
+  meEmailPref: (kind: EmailKind | typeof PLAIN_KIND, on: boolean) =>
     json<S["MeEmailChanged"]>("/api/me/email", { kind, on }),
   // this login's own switch for the household's push notices (every role);
   // the devices stay registered, account notices still arrive
@@ -990,14 +1029,15 @@ export const api = {
   // own doors write, so the roster and their screen agree
   memberNotify: (id: string, body: { push_muted?: boolean;
                                      email_muted?: boolean;
-                                     email_pref?: { kind: EmailKind;
-                                                    on: boolean } }) =>
+                                     email_pref?: {
+                                       kind: EmailKind | typeof PLAIN_KIND;
+                                       on: boolean } }) =>
     json<S["UserNotifyChanged"]>(
       `/api/users/${encodeURIComponent(id)}/notify`, body),
   // full erasure — FRESH elevation (the sheet asks again even inside an
   // open window; Form endpoint)
   accountDelete: () =>
-    req<S["Ok"]>("/api/account/delete", form({})),
+    req<S["AccountDeleted"]>("/api/account/delete", form({})),
   // re-send the email-verification link (hosted)
   verifyResend: () =>
     json<S["VerifyResent"]>("/api/verify-email/resend", {}),
@@ -1046,7 +1086,7 @@ export const api = {
     const r = await rawFetch("/api/receipts",
       { method: "POST", body: fd, credentials: "same-origin" });
     if (!r.ok) await settle<never>(r);
-    return (await r.json()) as WaitingReceipts & { id: string };
+    return (await r.json()) as S["ReceiptSnapped"];
   },
   receiptsWaiting: (offset = 0) => req<S["WaitingReceipts"]>(
       "/api/receipts/waiting" + (offset > 0 ? `?offset=${offset}` : "")),
@@ -1073,12 +1113,15 @@ export const api = {
   // (stored category keys + cent-exact amounts summing to the charge). PUT
   // replaces the whole split; the server answers 400 with the reason in
   // words when the parts do not add up or one is a flow category.
-  txnSplitSet: (txnId: string, parts: SplitPart[]) =>
+  // `check` is the one the dry run returned: the server refuses the save
+  // (409) when the split's lines changed since. An older server returns
+  // none, and none is sent.
+  txnSplitSet: (txnId: string, parts: SplitPart[], check?: string | null) =>
     req<S["SplitSaved"]>(
       `/api/transactions/${encodeURIComponent(txnId)}/split`, {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ parts }),
+        body: JSON.stringify(check ? { parts, check } : { parts }),
       }),
   // the same door with dry_run: the server checks the parts and names the
   // lines whose people the save would drop, saving nothing
@@ -1173,8 +1216,10 @@ export const api = {
   // history window. It stays live until the new link of the same bank is
   // saved, and is released only then; a sign-in at another bank just adds
   // it. A second relink of a bank already being relinked is refused (409).
+  // replace_item_id: the removed connection a reconnect stands on; the new
+  // link takes over the place it may still hold under the allowance.
   plaidLinkStart: (item_id = "", manage_accounts = false,
-                   relink_item_id = "") =>
+                   relink_item_id = "", replace_item_id = "") =>
     req<{ link_token: string; hosted_link_url: string;
           kind: string; institution: string | null }>(
       "/accounts/plaid/link", {
@@ -1187,6 +1232,7 @@ export const api = {
           ...(item_id ? { item_id } : {}),
           ...(manage_accounts ? { manage_accounts: "1" } : {}),
           ...(relink_item_id ? { relink_item_id } : {}),
+          ...(replace_item_id ? { replace_item_id } : {}),
         }).toString(),
       }),
   plaidLinkStatus: (link_token: string) =>
@@ -1554,6 +1600,14 @@ export const api = {
   connectionReconnect: (id: string) =>
     json<{ ok: boolean; resync_from: string }>(
       `/api/connections/${encodeURIComponent(id)}/reconnect`, {}),
+  // bring in again a SimpleFIN bank deleted here that the bridge still
+  // sends; it arrives as a new connection with the next sync.
+  // `secondCopy`: the owner's yes after the server asked about a bank
+  // that is also connected another way
+  connectionAddBack: (id: string, secondCopy = false) =>
+    json<S["ConnectionAddedBack"]>(
+      `/api/connections/${encodeURIComponent(id)}/add-back`,
+      secondCopy ? { second_copy: true } : {}),
   // wizard Sync step — background sweep + polled progress
   jobsSyncStart: () =>
     json<S["SyncStarted"]>(
@@ -1614,6 +1668,14 @@ export const api = {
   checkPayee: (id: string, payee: string) =>
     json<S["CheckPayeeSaved"]>(
       `/api/transactions/${encodeURIComponent(id)}/check-payee`, { payee }),
+  // "Which payee is this?" answered: `other` files the charge under the
+  // payee the server offered, `bank` keeps the bank's. `fp` is the one
+  // the row's payee_check carried; a charge that changed since is refused
+  // 409 with its current payee_check (payeecheck.ts reads it)
+  payeeAnswer: (id: string, verdict: PayeeVerdict, fp: string) =>
+    json<S["PayeeAnswered"]>(
+      `/api/transactions/${encodeURIComponent(id)}/payee-answer`,
+      { verdict, fp }),
   setTxnNote: (id: string, note: string) =>
     json<S["TxnNoteSaved"]>(
       `/api/transactions/${encodeURIComponent(id)}/note`, { note }),
@@ -1725,9 +1787,11 @@ export const api = {
           offset?: number }>(
       `/api/business/entities/${encodeURIComponent(id)}/transactions` +
       `?limit=${limit}&offset=${offset}` + (year ? `&year=${year}` : "")),
-  // `sched_c_line` null clears the line; leaving it out keeps the stored one
+  // `sched_c_line` null clears the line; leaving it out keeps the stored
+  // one. `interest_amount` goes as typed (the server reads it): "" clears
+  // it, leaving it out keeps it.
   bizClassify: (id: string, txnId: string, body: { bucket: string;
-                sched_c_line?: string | null }) =>
+                sched_c_line?: string | null; interest_amount?: string }) =>
     json(`/api/business/entities/${encodeURIComponent(id)}/transactions/` +
       `${encodeURIComponent(txnId)}/class`, body),
   entityPnl: (id: string, year?: number) =>
@@ -1768,9 +1832,9 @@ export const api = {
     req<{ vendors: Vendor[]; threshold?: number }>(
       `/api/business/entities/${encodeURIComponent(id)}/vendors` +
       (year ? `?year=${year}` : "")),
-  // the door stores the TIN it is sent and an omitted one clears it, so a
-  // caller toggling `reportable` sends the TIN already on file back
-  vendorMark: (id: string, body: { merchant: string; reportable: boolean;
+  // the door keeps whichever of the mark and the TIN is left out, so a
+  // caller sends only the one it changes
+  vendorMark: (id: string, body: { merchant: string; reportable?: boolean;
                                    tin_last4?: string | null }) =>
     json(`/api/business/entities/${encodeURIComponent(id)}/vendors`, body),
   accountAssignEntity: (accountId: string, entityId: string | null) =>
@@ -1901,12 +1965,14 @@ export const api = {
     }),
   // the offers on screen in one click (the wizard's bills step, the Bills
   // page): `pids` are the ones shown, so an offer a scan files after the
-  // page loaded is never approved unseen
+  // page loaded is never approved unseen. `reads_left_out` says this
+  // client shows the reply's `left_out` (the everyday-shopping offers the
+  // server skipped); without it the server reports them as failed too
   billsApproveAll: (pids: string[]) =>
     req<S["ProposalsApproved"]>("/api/bills/proposals/approve-all", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ pids }),
+      body: JSON.stringify({ pids, reads_left_out: true }),
     }),
   // reports — the four analytics payloads
   reportNetworth: () => req<NetWorthReport>("/api/reports/networth"),
@@ -1941,8 +2007,10 @@ export const api = {
   // bill CRUD (/api/bills/*)
   billsBill: (payee: string) =>
     req<BillDetail>(`/api/bills/bill?payee=${encodeURIComponent(payee)}`),
-  billsSave: (body: { payee: string; amount: string | number;
-                          // absent keeps the bill's stored cadence
+  billsSave: (body: { payee: string;
+                          // absent on an edit (orig_payee) keeps the
+                          // bill's stored amount and cadence
+                          amount?: string | number;
                           cadence?: string; by_month_day?: number[];
                           next_due?: string; income?: boolean;
                           orig_payee?: string; cap?: string | number | null;
@@ -1992,9 +2060,10 @@ export const api = {
     json<S["BillToggled"]>(
       "/api/bills/toggle", { payee, disabled }),
   billsHint: (payee: string, action: "dismiss" | "restore" = "dismiss",
-              target: "fit" | "health" = "fit") =>
+              target: "fit" | "health" = "fit", shown?: BillHintShown) =>
     json<S["BillHinted"]>(
-      "/api/bills/hint", { payee, action, target }),
+      "/api/bills/hint", { payee, action, target,
+                           ...(shown ? { shown } : {}) }),
   billsHistory: (payee: string, window: string = "all") =>
     req<BillsHistoryData>(
       `/api/bills/history?payee=${encodeURIComponent(payee)}&window=${encodeURIComponent(window)}`),
@@ -2012,7 +2081,8 @@ export const api = {
   // bulk category override for a whole (canonical) merchant. The preview
   // names what the write does beyond the count: `flow_rows` are rows the
   // bank labelled transfer/income/loan that a merchant rule WILL move into
-  // spend; `skipped_override` are hand-set rows it leaves alone.
+  // spend; `card_payments` are rows it moves that stay out of spending
+  // all the same; `skipped_override` are hand-set rows it leaves alone.
   // `family: false` sends `?canon_only=1` (the server's flag), scoping the preview to the single
   // canonical merchant with no family expansion — the scope the row-menu
   // "All <payee>" write uses. The query-arg name is the server contract;
@@ -2187,8 +2257,14 @@ export const CATEGORY_MAX = 64;
 
 /** Ask for a custom category name. The browser's prompt cannot cap what
  *  is typed, so a name past the server's limit is refused here with the
- *  same reason, instead of after a round trip. */
-export function promptCategoryName(): string | null {
+ *  same reason, instead of after a round trip.
+ *
+ *  A name that means food ("Groceries") offers Food and Drink first: a
+ *  new category of that name would take the purchase out of the Food
+ *  budget. Declining still creates the name as typed. `own` are the
+ *  household's own categories — one that is exactly the typed name is
+ *  simply used (foodFirstCategories). */
+export function promptCategoryName(own: readonly string[] = []): string | null {
   const name = window.prompt(
     `Custom category name (up to ${CATEGORY_MAX} characters):`)?.trim();
   if (!name) return null;
@@ -2196,6 +2272,12 @@ export function promptCategoryName(): string | null {
     toast(`Category names can be at most ${CATEGORY_MAX} characters.`);
     return null;
   }
+  if (foodFirstCategories(name, own)[0] === FOOD_CATEGORY
+      && window.confirm(
+        `"Food and Drink" already counts toward your Food budget. Use it `
+        + `instead of creating "${name}"?\n\nOK uses Food and Drink. `
+        + `Cancel creates "${name}".`))
+    return FOOD_CATEGORY;
   return name;
 }
 
@@ -2240,6 +2322,28 @@ export const rowCategoryLabel = (t: { category: string;
                                       category_detailed?: string | null }) =>
   t.category_detailed === CARD_PAYMENT_DETAILED
     ? "Card payment" : catLabel(t.category);
+
+/** Said where a category is picked for a card payment, null anywhere else.
+ *  The category is saved, and the row still never counts as spending: the
+ *  purchases on the card are the spending, and counting the payment too
+ *  would count them twice. Nothing to say when the pick is itself money
+ *  moved or earned. */
+export const cardPaymentNote = (detailed: string | null | undefined,
+                                category: string) =>
+  detailed === CARD_PAYMENT_DETAILED
+    && !/^(TRANSFER_|INCOME$|LOAN_PAYMENTS$)/.test(category)
+    ? "This is a card payment, so it stays out of your spending whatever "
+      + "its category: the purchases on the card already count."
+    : null;
+
+/** The same, for a merchant's or a selection's rows: `n` of them are card
+ *  payments. An older server sends no count, and nothing is said. */
+export const cardPaymentsNote = (n: number | null | undefined) =>
+  n ? `${n} of these ${n === 1 ? "is a card payment and stays"
+                               : "are card payments and stay"} out of your `
+      + "spending whatever the category: the purchases on the card already "
+      + "count."
+    : null;
 
 // the joining words a category title leaves small ("Food and Drink")
 const CAT_SMALL_WORDS = new Set(["and", "or", "of", "the", "to", "in", "for",
@@ -2310,7 +2414,8 @@ export const money = (v: number | null | undefined, cents = false) => {
 // connection, a funding gap); a queue waiting on a yes or no is reviewed,
 // not fixed, and calling it broken makes routine review sound like a fault.
 const ALERT_REVIEW = new Set(["proposals", "drift", "merges", "anomaly",
-                              "bonus", "reimb", "transfer"]);
+                              "bonus", "reimb", "transfer", "payee",
+                              "vendor-mark"]);
 // The alert log stores no link, so an alert's own target (a drift alert's
 // /bills/history?payee=…) exists only on the live alert Today carries. An
 // active log row takes the link of the live alert with the same kind and

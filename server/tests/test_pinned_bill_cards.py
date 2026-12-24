@@ -221,7 +221,7 @@ class EmailMirrorTests(unittest.TestCase):
 
     def test_plain_has_the_card(self):
         _, plain, _ = report.build(self.d)
-        self.assertIn("Pinned:", plain)
+        self.assertIn("Pinned bills:", plain)
         self.assertIn("Pet Care $900 left", plain)
 
     def test_no_pins_no_section(self):

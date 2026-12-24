@@ -5,6 +5,13 @@
 // are the app's own palettes (theme.ts), light and dark, and the
 // launcher picks which. Every string comes from glance-pure — the widget
 // composes nothing.
+//
+// The widget library calls these components as plain functions, outside
+// any React render, so a component the compiler has memoised (it inserts
+// a hook call) throws there and the widget draws nothing. This file opts
+// out of the compiler; the tree is built once per update and has nothing
+// to memoise.
+"use no memo";
 import React from "react";
 import { FlexWidget, TextWidget } from "react-native-android-widget";
 
@@ -55,7 +62,8 @@ function Face({ face, p, scheme, wide }:
       </FlexWidget>
     );
   }
-  const tone = face.stale ? p.mut : face.tone === "bad" ? p.bad : p.good;
+  const tone = face.stale || face.tone === "plain" ? p.mut
+    : face.tone === "bad" ? p.bad : p.good;
   const left = (
     <FlexWidget style={{ flex: 1, flexDirection: "column",
                          height: "match_parent" }}>

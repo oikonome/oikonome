@@ -19,8 +19,11 @@ before the users row, so it never waits on the settings row while holding
 the users row a settings save's step-up needs.
 """
 
+import os
 import threading
 import time
+import uuid
+from unittest import mock
 
 from oikonome.auth import device_tokens, passwords
 from oikonome.auth import reset as reset_mod
@@ -80,6 +83,40 @@ class SignInAndRotationTakeOneOrder(_Base):
         self.assertEqual(self._count(
             "SELECT count(*) AS n FROM webauthn_challenges "
             "WHERE purpose='device-mint-ticket' AND user_id=%s"), 0)
+
+    def test_a_password_sign_in_overtaken_by_a_first_passkey_gets_no_session(
+            self):
+        """Hosted, an account whose only factor is a passkey takes no bare
+        password. One that verified just before the key was stored must
+        not come out holding a session the key's rotation never saw."""
+        def enrol(**_):
+            admin = tenancy.admin_connect()
+            try:
+                with admin.transaction():
+                    reset_mod.lock_user_factors(admin, self.uid)
+                    admin.execute("DELETE FROM sessions WHERE user_id=%s",
+                                  (self.uid,))
+                    admin.execute(
+                        "INSERT INTO passkeys (user_id, credential_id, "
+                        "public_key, sign_count) VALUES (%s, %s, %s, 0)",
+                        (self.uid, uuid.uuid4().bytes, b"\x05\x06"))
+            finally:
+                admin.close()
+        for hosted, status, left in (("1", 401, 0), ("", 200, 1)):
+            with self.subTest(hosted=hosted), \
+                    mock.patch.dict(os.environ, {"OIKONOME_HOSTED": hosted}), \
+                    mock.patch.object(self, "_rotate", enrol):
+                r = self._login_with_rotation_in_the_gap()
+                self.assertEqual(r.status_code, status, r.text)
+                self.assertEqual(self._count(
+                    "SELECT count(*) AS n FROM sessions WHERE user_id=%s"),
+                    left)
+            admin = tenancy.admin_connect()
+            try:
+                admin.execute("DELETE FROM passkeys WHERE user_id=%s",
+                              (self.uid,))
+            finally:
+                admin.close()
 
     def test_a_sign_in_with_nothing_rotated_still_works(self):
         c, ticket = self._login()

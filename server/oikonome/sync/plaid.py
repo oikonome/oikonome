@@ -25,12 +25,15 @@ from ..envnum import env_flag
 import time
 
 import httpx
+import psycopg
 
 from ..engine import budget
 from ..engine.compat import MAX_AMOUNT, as_date, jsonb
-from .base import HISTORY_MONTHS, RELINK_LEDGER_REASON, Account, \
-    ImportOverlapGuard, Transaction, check_institution_cap, \
-    filter_import_duplicates, get_access_token, log_sync, mark_removed, \
+from .base import GONE_LEDGER_REASON, HISTORY_MONTHS, RELEASED_HOLD_DAYS, \
+    RELINK_LEDGER_REASON, \
+    Account, ImportOverlapGuard, Transaction, check_institution_cap, \
+    filter_import_duplicates, get_access_token, instance_release_is_free, \
+    log_sync, mark_removed, \
     upsert_accounts, upsert_item, upsert_transactions
 
 log = logging.getLogger(__name__)
@@ -75,6 +78,31 @@ BILLED_PRODUCTS = ("liabilities", "investments")
 # the operator left commented out reaches the container as "" — empty and
 # absent are one state there, and only one of them can mean "off".
 PRODUCTS_OPT_OUT = "none"
+# The other settings beside this one are switched off with these words, so
+# an operator writes them here too; they mean the same.
+_OPT_OUT_WORDS = frozenset({PRODUCTS_OPT_OUT, "off", "0", "false", "no"})
+# the settings already warned about: every sync reads this one
+_products_warned: set[str] = set()
+
+
+def _env_products() -> list[str] | None:
+    """OIKONOME_PLAID_PRODUCTS_EXTRA as product names: None when it is not
+    set, [] when it opts out. A name that is no billed product is left out
+    and logged: sent on, Plaid would refuse every new bank link with an
+    error that never names the setting."""
+    raw = (os.environ.get("OIKONOME_PLAID_PRODUCTS_EXTRA") or "").strip()
+    if not raw:
+        return None
+    if raw.lower() in _OPT_OUT_WORDS:
+        return []
+    names = [p.strip().lower() for p in raw.split(",") if p.strip()]
+    unknown = [p for p in names if p not in BILLED_PRODUCTS]
+    if unknown and raw not in _products_warned:
+        _products_warned.add(raw)
+        log.warning("OIKONOME_PLAID_PRODUCTS_EXTRA: ignored %s (it takes %s, "
+                    "or %s)", ", ".join(unknown),
+                    " and ".join(BILLED_PRODUCTS), PRODUCTS_OPT_OUT)
+    return [p for p in BILLED_PRODUCTS if p in names]
 
 
 def extra_products(conn=None) -> list[str]:
@@ -112,12 +140,10 @@ def extra_products(conn=None) -> list[str]:
     # declares, so the documented self-host default — the variable left
     # commented out in the operator's .env — arrives as "". Same rule as
     # `envnum`: empty means "the code's default", and the opt-out is a word.
-    raw = (os.environ.get("OIKONOME_PLAID_PRODUCTS_EXTRA") or "").strip()
-    if not raw:
+    named = _env_products()
+    if named is None:
         return [] if env_flag("OIKONOME_HOSTED") else list(BILLED_PRODUCTS)
-    if raw.lower() == PRODUCTS_OPT_OUT:
-        return []
-    return [p.strip() for p in raw.split(",") if p.strip()]
+    return named
 
 
 # Billed per request rather than attached to the Item, so no link asks
@@ -141,7 +167,7 @@ def plaid_product_allowed(conn, product: str) -> bool:
         return product in extra_products(conn)
     if product in BILLED_PER_REQUEST:
         raw = (os.environ.get("OIKONOME_PLAID_PRODUCTS_EXTRA") or "").strip()
-        return raw.lower() != PRODUCTS_OPT_OUT
+        return raw.lower() not in _OPT_OUT_WORDS
     raise ValueError(f"unknown billed Plaid product {product!r}")
 
 
@@ -904,7 +930,7 @@ ALREADY_LINKED = ("this bank is already connected, with the same accounts — "
 # the cap like any refused link.
 TOO_MANY_REPEATS = ("this bank is already connected, and the second "
                     "connection was not kept — too many repeated bank links "
-                    "were made today, so linking it again today will not "
+                    "were made this month, so linking it again will not "
                     "help. To repair the one you have, use Reconnect on it")
 
 # The same two sentences for several banks at once (a session's summary
@@ -915,7 +941,7 @@ PLURAL_REASONS = {
                      "repair the ones you have, use Reconnect on them"),
     TOO_MANY_REPEATS: ("these banks are already connected, and the second "
                        "connections were not kept — too many repeated bank "
-                       "links were made today, so linking them again today "
+                       "links were made this month, so linking them again "
                        "will not help. To repair the ones you have, use "
                        "Reconnect on them"),
 }
@@ -961,39 +987,44 @@ REPEAT_LEDGER_REASON = "repeat"
 
 # How many refused repeats a household may make inside REPEAT_WINDOW_HOURS
 # that hold no place under the institution cap. Each refused repeat is an
-# Item Plaid created and bills for the month; past the limit a repeat is
+# Item Plaid created and bills for the month, so the window is the hold's
+# own (RELEASED_HOLD_DAYS): a day's window would refill every morning and
+# let a client a few repeats a day run a month's bill past the cap that
+# never moves. Past the limit a repeat is
 # still exchanged and handed back (an unexchanged token's Item could never
 # be removed), but it is ledgered as an ordinary refusal, which holds its
 # place for RELEASED_HOLD_DAYS — so a client stuck relinking the same login
 # runs into the cap instead of minting billed Items without end.
 REPEAT_LIMIT = 3
-REPEAT_WINDOW_HOURS = 24
+REPEAT_WINDOW_HOURS = RELEASED_HOLD_DAYS * 24
 
 # The ledger reason of a bank handed back because a several-bank session
 # went past the institution cap. Handed back within minutes and never
 # synced, it holds no place under the cap (base.released_count) — the
 # household did not churn a connection, it reached one bank too far in one
-# sitting. Bounded: past OVERSHOOT_FREE_PER_DAY such refusals in a day a
-# cap refusal is ledgered as an ordinary one again, so repeated sessions
-# past the cap cannot mint billed Items without holding places.
+# sitting. Bounded: past OVERSHOOT_FREE_LIMIT such refusals inside the
+# hold window (RELEASED_HOLD_DAYS) a cap refusal is ledgered as an
+# ordinary one again, so repeated sessions past the cap hold places.
 OVERSHOOT_LEDGER_REASON = "overshoot"
-OVERSHOOT_FREE_PER_DAY = 2
+OVERSHOOT_FREE_LIMIT = 2
 
 
 def _overshoot_free(conn, tenant_id: str) -> bool:
-    """True while the household has had fewer than OVERSHOOT_FREE_PER_DAY
-    banks handed back as a session's overshoot in the last day. A ledger
-    hiccup reads as no allowance: the ordinary hold is the safe side."""
+    """True while the household has had fewer than OVERSHOOT_FREE_LIMIT
+    banks handed back as a session's overshoot inside the hold window. A
+    ledger hiccup reads as no allowance: the ordinary hold is the safe
+    side."""
     try:
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM plaid_item_ledger WHERE tenant = %s "
             "AND removed_reason = %s "
-            "AND created_at >= now() - interval '24 hours'",
-            (tenant_id, OVERSHOOT_LEDGER_REASON)).fetchone()
+            "AND created_at >= now() - make_interval(days => %s)",
+            (tenant_id, OVERSHOOT_LEDGER_REASON,
+             RELEASED_HOLD_DAYS)).fetchone()
     except Exception as e:                                 # noqa: BLE001
         log.warning("plaid overshoot count failed: %s", e)
         return False
-    return int(row["n"]) < OVERSHOOT_FREE_PER_DAY
+    return int(row["n"]) < OVERSHOOT_FREE_LIMIT
 
 
 def repeats_exhausted(conn, tenant_id: str | None = None) -> bool:
@@ -1346,9 +1377,28 @@ def _moved_login(conn, client: "Client", access_token: str, inst_id: str,
     return matched[0]
 
 
+def _gone_at_plaid(conn, item_id: str) -> bool:
+    row = conn.execute(
+        "SELECT COALESCE(NULLIF(status, 'ok'), webhook_status) AS status "
+        "FROM items WHERE id=%s", (item_id,)).fetchone()
+    return row is not None and status_kind(row["status"]) == "gone"
+
+
+def place_freed(conn, item_id: str) -> int:
+    """How many places under the institution cap a link replacing this Item
+    frees: 1, except where the Item is gone at Plaid and the household has
+    had its full set of free replacements. Its release then holds the place
+    it gives up (base.released_count), as it would had the nightly pass
+    found the bank gone first."""
+    return int(not _gone_at_plaid(conn, item_id)
+               or instance_release_is_free(conn))
+
+
 def _settle_relink(conn, old_id: str, new_id: str, same_bank: bool) -> None:
     """The new Item is held: release the one it replaces (the same bank,
     or a login that moved banks — `_moved_login`) under the relink reason,
+    or under the nightly pass's own when it is gone at Plaid (that one is
+    bounded: a bank that dies again and again is billed again every time),
     or leave it live (another bank — an ordinary add).
     Either way the binding on the old row is spent. The old Item's
     accounts come across to the new one at its first pull (adopt), which
@@ -1357,24 +1407,28 @@ def _settle_relink(conn, old_id: str, new_id: str, same_bank: bool) -> None:
     and archives the row (disconnect_item), so no two Items sync at once.
     Best-effort: the new link is already live, nothing here may fail it."""
     from .base import disconnect_item
+    reason = RELINK_LEDGER_REASON
     try:
         if same_bank:
+            # read first: the release overwrites the status
+            if _gone_at_plaid(conn, old_id):
+                reason = GONE_LEDGER_REASON
             # the old Item names its replacement, so adoption at the new
             # Item's first pull takes from THIS archived donor even when
             # the release left it its token (adopt._candidates)
             conn.execute(
                 "UPDATE items SET raw = COALESCE(raw,'{}'::jsonb) || %s "
                 "WHERE id=%s", (jsonb({"relinked_by": new_id}), old_id))
-            r = disconnect_item(conn, old_id, reason=RELINK_LEDGER_REASON)
+            r = disconnect_item(conn, old_id, reason=reason)
             if r.get("release_failed"):
                 # archived locally with its token kept for the nightly
-                # retry (disconnect_item); the ledger says relink NOW, so
-                # the retry's own stamp keeps that reason and the slot is
-                # never held under the cap for a swap
+                # retry (disconnect_item); the ledger gets its reason NOW,
+                # so the retry's own stamp does not replace it and a swap
+                # is never counted as a disconnect
                 log.warning("relink: Plaid did not confirm the release of "
                             "item=%s (replaced by %s); retry queued",
                             old_id, new_id)
-                stamp_ledger_removed(old_id, RELINK_LEDGER_REASON)
+                stamp_ledger_removed(old_id, reason)
         else:
             log.info("relink of item=%s linked another bank (%s): the old "
                      "connection stays", old_id, new_id)
@@ -1394,7 +1448,7 @@ def _settle_relink(conn, old_id: str, new_id: str, same_bank: bool) -> None:
                     "archived_at=COALESCE(archived_at, now()), "
                     "raw = COALESCE(raw,'{}'::jsonb) - 'relink_session' "
                     "WHERE id=%s", (old_id,))
-                stamp_ledger_removed(old_id, RELINK_LEDGER_REASON)
+                stamp_ledger_removed(old_id, reason)
             except Exception as e2:                      # noqa: BLE001
                 log.warning("relink archive fallback failed old=%s: %s",
                             old_id, e2)
@@ -1613,7 +1667,9 @@ def link_item(conn, public_token: str, institution_name: str = "",
                     try:
                         # the Item being replaced frees its place as this
                         # one is saved, so it counts as free here
-                        check_institution_cap(conn, spare=1 if same_bank else 0)
+                        check_institution_cap(
+                            conn, spare=place_freed(conn, relink_of)
+                            if same_bank else 0)
                     except ValueError:
                         capped = True
                         # the cap's sentence is the one Settings shows;
@@ -1782,9 +1838,9 @@ def _record_slot(conn, item_id: str, client: "Client | None" = None,
     limited plans consume a slot per Item CREATED and deletion never
     refunds it, so the burn count must survive the item row vanishing
     (tenant deletion cascades). The ledger is append-only (app role has no
-    UPDATE/DELETE); the admin console counts it against
-    OIKONOME_PLAID_PLAN_ITEMS. Best-effort — ledger trouble must never
-    fail a link.
+    UPDATE/DELETE); no screen or setting counts it against a plan, so an
+    operator on a limited one reads the table. Best-effort — ledger
+    trouble must never fail a link.
 
     `client` is the one that minted the Item. When given, the credential
     source is read from it rather than re-derived from the household's
@@ -2180,7 +2236,7 @@ def _enrich_locked(conn, limit, transport, stats) -> dict:
                      en["location_city"], en["location_region"], en["location_address"],
                      en["location_postal"], en["location_lat"], en["location_lon"],
                      en["location_store"], r["id"]))
-            merchant_identity.resolve(conn, txn_ids=touched, only_unresolved=False)
+            merchant_identity.resolve_again(conn, touched)
     finally:
         # The spend was reserved up front; give back only what never went out.
         # A batch Plaid answers with no enrichments at all — the ordinary
@@ -2234,8 +2290,56 @@ def _institution_ids(client: Client, access_token: str) -> tuple[str, str]:
         return "", ""
 
 
-def _filter_adopted(conn, txns: list) -> tuple[list, int]:
-    """Per-account pass of the reconnect guard over one page of a sync.
+def _correct_copies(conn, txns: list) -> tuple[list, int]:
+    """`adopt.correct_copies` over one page's `modified` rows, account by
+    account."""
+    if not txns:
+        return txns, 0
+    from . import adopt as _adopt
+    by_account: dict = {}
+    for t in txns:
+        by_account.setdefault(t.account_id, []).append(t)
+    kept, dropped = [], 0
+    for aid, group in by_account.items():
+        k, n = _adopt.correct_copies(conn, aid, group)
+        kept.extend(k)
+        dropped += n
+    return kept, dropped
+
+
+# A sync of up to this many pages, storing up to this many rows, is stored
+# in one step with its place in the stream. Beyond it the household's locks
+# would be held for as long as thousands of rows take to write.
+_ONE_STEP_PAGES = 2
+_ONE_STEP_ROWS = 500
+
+
+def _ready_named(conn, item_id: str, txns: list, removed: list,
+                 removed_from: dict) -> list:
+    """Before a page is stored: a restored row that stands for a charge the
+    page takes back, or posts the hold of, takes that charge's id
+    (`adopt.withdraw_copies`). Returns the removals to apply."""
+    from . import adopt as _adopt
+    spared = _adopt.withdraw_copies(
+        conn, item_id, {i: removed_from.get(i) for i in removed},
+        posted={p for t in txns if isinstance(t.raw, dict)
+                and isinstance(p := t.raw.get("pending_transaction_id"),
+                               str)},
+        arriving={t.id for t in txns})
+    return [i for i in removed if i not in spared]
+
+
+def _reconnect_guard_open(conn, item_id: str) -> bool:
+    """Is the backfill of any of this item's accounts still being checked
+    against what a restore brought back?"""
+    from . import adopt as _adopt
+    return any(_adopt.pending(conn, r["id"]) for r in conn.execute(
+        "SELECT id FROM accounts WHERE item_id = %s", (item_id,)).fetchall())
+
+
+def _filter_adopted(conn, txns: list, *,
+                    withdrawn: bool = False) -> tuple[list, int]:
+    """Per-account pass of the reconnect guard over what one sync delivered.
 
     Grouped by account because the cutoff is a property of the account —
     one bank's chequing may have been restored to last Tuesday while its
@@ -2252,7 +2356,8 @@ def _filter_adopted(conn, txns: list) -> tuple[list, int]:
             kept.extend(group)
             continue
         try:
-            k, stats = _adopt.filter_incoming(conn, aid, group)
+            k, stats = _adopt.filter_incoming(conn, aid, group,
+                                              withdrawn=withdrawn)
         except Exception:                                # noqa: BLE001
             log.warning("reconnect guard failed account=%s", aid,
                         exc_info=True)
@@ -2343,6 +2448,24 @@ def sync(conn, item_id: str, transport=None) -> dict:
         # of legacy import rows must span the pages (see
         # filter_import_duplicates)
         overlap = ImportOverlapGuard(conn)
+        # Rows are held back, by id, until the last page is in, so that they
+        # and the cursor are stored in one step: a charge seen only in a
+        # sync that was cut short, and withdrawn at the bank before the
+        # next one, would otherwise stay here for good, since the bank
+        # never mentions it again. A long run is the exception: past
+        # _ONE_STEP_PAGES it goes page by page (None), because an import of
+        # years has to show its progress and cannot hold the household's
+        # locks for all of it.
+        #
+        # After a reconnect everything waits however long the run: the
+        # guard decides over the whole of it. Page by page, a
+        # new charge could be taken for a copy of yesterday's before the
+        # page with yesterday's own re-delivery came: the new one was lost
+        # and yesterday's kept twice.
+        guard_open = _reconnect_guard_open(conn, item_id)
+        held_back: dict | None = {}
+        held_removals: list[str] = []
+        removed_from: dict = {}       # removed id -> the account it names
         pages = 0
         while True:
             # bounded: a response that kept saying has_more would otherwise
@@ -2354,8 +2477,9 @@ def sync(conn, item_id: str, transport=None) -> dict:
                                   "error_type": "SYNC",
                                   "error_message": "sync did not converge"}, 0)
 
-            # 250 a page, applied PAGE BY PAGE. Plaid delivers the two-year
-            # backfill in one go, and applying it after the last page would
+            # 250 a page, a long run applied PAGE BY PAGE (but for a
+            # reconnect, whose rows are mostly dropped as already held: see
+            # held_back). Plaid delivers the two-year backfill in one go, and applying it after the last page would
             # land it as one silent jump — the setup wizard's import bar
             # sitting still and then filling, instead of the steady progression
             # an import should show. Each page is upserted as it
@@ -2374,10 +2498,27 @@ def sync(conn, item_id: str, transport=None) -> dict:
                              or update_status)
             page_txns = [_norm_txn(t, card_key)
                          for t in page.get("added") or []]
-            page_txns += [_norm_txn(t, card_key)
-                          for t in page.get("modified") or []]
+            # told apart from `added` while the page still says which is
+            # which: a correction to a charge the reconnect guard dropped
+            # belongs to the row that stands for it, and must not arrive
+            # as a new one, however long ago that was
+            corrections = [_norm_txn(t, card_key)
+                           for t in page.get("modified") or []]
+            if held_back:
+                # one restating a row still held back takes its place: the
+                # guard must see one row per charge, as last told
+                held_back.update({t.id: t for t in corrections
+                                  if t.id in held_back})
+                corrections = [t for t in corrections
+                               if t.id not in held_back]
+            corrections, adopted_skips = _correct_copies(
+                conn, corrections)
+            skipped_adopted += adopted_skips
+            page_txns += corrections
             page_removed = [r["transaction_id"]
                             for r in page.get("removed") or []]
+            removed_from.update({r["transaction_id"]: r.get("account_id")
+                                 for r in page.get("removed") or []})
             added += len(page.get("added") or [])
             modified += len(page.get("modified") or [])
             removed_n += len(page.get("removed") or [])
@@ -2391,14 +2532,53 @@ def sync(conn, item_id: str, transport=None) -> dict:
             # from a restore, the backfill replays charges the restored
             # history already holds under their old ids. Drop what we
             # already have rather than shipping the tenant two of it.
-            page_txns, adopted_skips = _filter_adopted(conn, page_txns)
-            skipped_adopted += adopted_skips
-            upsert_transactions(conn, page_txns)
-            mark_removed(conn, page_removed)
+            if held_back is not None:
+                now = {t.id: t for t in page_txns}
+                held_back.update(now)
+                # one delivered again after it was taken back is there
+                held_removals = [i for i in held_removals
+                                 if i not in now] + page_removed
+                if (guard_open or not page.get("has_more")
+                        or pages < _ONE_STEP_PAGES):
+                    page_txns, page_removed = [], []
+                else:
+                    page_txns, page_removed = (list(held_back.values()),
+                                               held_removals)
+                    held_back = None
+            if held_back is None:
+                page_removed = _ready_named(conn, item_id, page_txns,
+                                            page_removed, removed_from)
+                upsert_transactions(conn, page_txns)
+                mark_removed(conn, page_removed)
             next_cursor = page.get("next_cursor")
             last_request_id = page.get("request_id") or last_request_id
             if not page.get("has_more"):
                 break
+        rows = list((held_back or {}).values())
+        if guard_open:
+            # One the bank took back in this same run chooses last, and only
+            # among its own day's restored rows: taken for a neighbour, it
+            # would hand that row its id and its withdrawal would take the
+            # row off the ledger. A posted charge of the same day that no
+            # standing row repeats is the one withdrawn, and goes with it.
+            taken_back = set(held_removals)
+            gone = [t for t in rows if t.id in taken_back and not t.pending]
+            rows, adopted_skips = _filter_adopted(
+                conn, [t for t in rows if t.id not in taken_back])
+            skipped_adopted += adopted_skips
+            skipped_adopted += _filter_adopted(conn, gone, withdrawn=True)[1]
+        if held_back is None:
+            held_removals = []
+        held_removals = _ready_named(conn, item_id, rows, held_removals,
+                                     removed_from)
+
+        def store_rows():
+            # stored in pages when many: one commit holds the household's
+            # locks for as long as its rows take
+            for i in range(0, len(rows), 250):
+                upsert_transactions(conn, rows[i:i + 250])
+            if held_removals:
+                mark_removed(conn, held_removals)
         # the cursor is persisted ONLY after full pagination succeeded
         # A clean sync clears only the webhook flags a working pull
         # disproves — an ITEM ERROR or a revoked consent, and only one
@@ -2414,18 +2594,43 @@ def sync(conn, item_id: str, transport=None) -> dict:
         # error on the status rather than over that one-time flag; an error
         # it recorded after this run began is news this success cannot
         # speak to, the same rule as the flags above.
-        conn.execute(
-            "UPDATE items SET tx_cursor=%s, "
-            "status = CASE WHEN " + _ERROR_BESIDE_NEW_ACCOUNTS_SQL +
-            " THEN status ELSE 'ok' END, "
-            "tx_update_status=COALESCE(%s, tx_update_status), "
-            "webhook_status = CASE WHEN " + _DISPROVED_FLAG_SQL +
-            " THEN NULL ELSE webhook_status END, "
-            "webhook_status_at = CASE WHEN " + _DISPROVED_FLAG_SQL +
-            " THEN NULL ELSE webhook_status_at END "
-            "WHERE id=%s AND COALESCE(status,'') != 'archived'",
-            (next_cursor, started, update_status, started, started,
-             item_id))
+        def store_place():
+            conn.execute(
+                "UPDATE items SET tx_cursor=%s, "
+                "status = CASE WHEN " + _ERROR_BESIDE_NEW_ACCOUNTS_SQL +
+                " THEN status ELSE 'ok' END, "
+                "tx_update_status=COALESCE(%s, tx_update_status), "
+                "webhook_status = CASE WHEN " + _DISPROVED_FLAG_SQL +
+                " THEN NULL ELSE webhook_status END, "
+                "webhook_status_at = CASE WHEN " + _DISPROVED_FLAG_SQL +
+                " THEN NULL ELSE webhook_status_at END "
+                "WHERE id=%s AND COALESCE(status,'') != 'archived'",
+                (next_cursor, started, update_status, started, started,
+                 item_id))
+        if held_back is not None and len(rows) <= _ONE_STEP_ROWS:
+            from ..engine import merchant_identity, people as _people
+            from .reanchor import hold_pairing_lock
+            try:
+                with conn.transaction():
+                    if rows or held_removals:
+                        # every household lock a step below takes, in the
+                        # one order all writers keep, before any row
+                        hold_pairing_lock(conn)
+                        merchant_identity._lock_identity(conn)
+                        _people._lock(conn)
+                        store_rows()
+                    store_place()
+            except psycopg.errors.InFailedSqlTransaction:
+                # a best-effort step inside the store failed and was passed
+                # over; on its own it costs nothing, but it has spoiled the
+                # one step. Stored the long way rather than never.
+                log.warning("sync of item %s stored in steps", item_id,
+                            exc_info=True)
+                store_rows()
+                store_place()
+        else:
+            store_rows()
+            store_place()
         log_sync(conn, item_id, added, request_id=last_request_id,
                  modified=modified, removed=removed_n)
         # Close the reconnect-adoption guard on demonstrated success: the
@@ -2494,6 +2699,14 @@ TRANSIENT_CODES = frozenset({
     # no answer from Plaid at all (a timeout, a reset connection): the
     # next poll is the fix, never a re-link
     TRANSPORT_CODE,
+    # no Plaid code: a SimpleFIN or MX pull that got no usable answer is
+    # stored under the class of its error. HTTPStatusError is an answer
+    # that was no sign-in refusal (that one is stored as such): a 5xx or a
+    # rate limit nearly always. One that goes on for days is not left here
+    # (web/pages._feed_status_kind).
+    "ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout",
+    "ConnectError", "ReadError", "WriteError", "CloseError", "ProxyError",
+    "RemoteProtocolError", "HTTPStatusError",
 })
 
 # These end at Link's update mode (or, for a revoked consent, a fresh
@@ -2502,6 +2715,11 @@ REAUTH_CODES = frozenset({
     "ITEM_LOGIN_REQUIRED", "PENDING_EXPIRATION", "PENDING_DISCONNECT",
     "USER_PERMISSION_REVOKED", "ACCESS_NOT_GRANTED", "ITEM_LOCKED",
     "NEW_ACCOUNTS_AVAILABLE",
+    # no Plaid code: what an MX bank, a SimpleFIN token or a Coinbase key
+    # that was refused stores
+    "LoginRequired",
+    # MX refused the household's API key
+    "LOGIN_REQUIRED",
 })
 
 # The webhook receiver stores its own vocabulary on webhook_status; map
@@ -2524,8 +2742,8 @@ def status_kind(status: str | None) -> str:
                   button here: update mode cannot repair an institution
                   outage, and the click that appears to work is what
                   makes the next real warning ignorable.
-    'reauth'    — the person must sign in again (or share new accounts)
-                  through Link's update mode.
+    'reauth'    — the person must sign in again (or share new accounts),
+                  for a Plaid Item through Link's update mode.
     'gone'      — the Item no longer exists at Plaid; only a fresh link
                   brings it back.
     'attention' — an error we have not classified. Deliberately the

@@ -50,13 +50,19 @@ class EarlyAutopayKeepsThePlanBalanced(unittest.TestCase):
     def _chain(self, text, pat):
         m = re.search(pat, text, re.S)
         self.assertIsNotNone(m, text[:400])
-        return [_amount(g) for g in m.groups()]
+        # the line closes "$500 spare", or "$500 short" for a plan that
+        # assigns more than comes in: the negative figure, said in words
+        *figures, word = m.groups()
+        amounts = [_amount(g) for g in figures]
+        if word == "short":
+            amounts[-1] = -amounts[-1]
+        return amounts
 
     def test_the_email_plan_line_adds_up(self):
         income, bills, spend, excess = self._chain(
             self.plain,
             r"Plan: (\$[\d,.]+) in -> (\$[\d,.]+) bills .*?"
-            r"-> (\$[\d,.]+) to spend.*?-> (-?\$[\d,.]+) planned excess")
+            r"-> (\$[\d,.]+) to spend.*?-> (\$[\d,.]+) (spare|short)")
         self.assertAlmostEqual(bills, 1500.0, places=2)
         self.assertAlmostEqual(income - bills - spend, excess, delta=1.0)
 
@@ -64,7 +70,7 @@ class EarlyAutopayKeepsThePlanBalanced(unittest.TestCase):
         income, bills, spend, excess = self._chain(
             self.html,
             r"(\$[\d,.]+)</b> in</span>.*?(\$[\d,.]+)</b> bills"
-            r"</span>.*?(\$[\d,.]+)</b> to spend.*?(-?\$[\d,.]+)</b> planned excess")
+            r"</span>.*?(\$[\d,.]+)</b> to spend.*?(\$[\d,.]+)</b> (spare|short)")
         self.assertAlmostEqual(bills, 1500.0, places=2)
         self.assertAlmostEqual(income - bills - spend, excess, delta=1.0)
 
@@ -78,7 +84,7 @@ class EarlyAutopayKeepsThePlanBalanced(unittest.TestCase):
         income, bills, spend, excess = self._chain(
             plain,
             r"Plan: (\$[\d,.]+) in -> (\$[\d,.]+) bills .*?"
-            r"-> (\$[\d,.]+) to spend.*?-> (-?\$[\d,.]+) planned excess")
+            r"-> (\$[\d,.]+) to spend.*?-> (\$[\d,.]+) (spare|short)")
         self.assertAlmostEqual(bills, d["avg_bills"], delta=1.0)
         self.assertGreater(d["scheduled_month"], d["avg_bills"] + 500)
         self.assertAlmostEqual(income - bills - spend, excess, delta=1.0)
@@ -86,7 +92,7 @@ class EarlyAutopayKeepsThePlanBalanced(unittest.TestCase):
 
 class AnExcessUsedUpStillAddsUp(unittest.TestCase):
     """A month whose overrun has used up the excess ends its line in the
-    Budget summary's words — "planned excess · none this month" — and the
+    Budget summary's words — "spare · used up this month" — and the
     line still adds up as printed. Figures are invented."""
 
     def test_the_email_line_adds_up_with_none_this_month(self):
@@ -100,9 +106,9 @@ class AnExcessUsedUpStillAddsUp(unittest.TestCase):
         _, plain, html = report.build(report.gather(conn, DAY))
         m = re.search(
             r"Plan: (\$[\d,.]+) in -> (\$[\d,.]+) bills .*?"
-            r"-> (\$[\d,.]+) to spend.*?-> (-?\$[\d,.]+) "
-            r"planned excess · none this month", plain, re.S)
+            r"-> (\$[\d,.]+) to spend.*?-> (\$[\d,.]+) "
+            r"spare · used up this month", plain, re.S)
         self.assertIsNotNone(m, plain)
         income, bills, spend, excess = (_amount(g) for g in m.groups())
         self.assertEqual(income - bills - spend, excess)
-        self.assertIn("</b> planned excess · none this month</span>", html)
+        self.assertIn("</b> spare · used up this month</span>", html)

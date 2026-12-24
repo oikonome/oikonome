@@ -7,6 +7,7 @@ imports this module at a fixed point so the route order is preserved
 from __future__ import annotations
 
 import calendar
+import math
 import datetime as dt
 import psycopg
 import re
@@ -20,8 +21,8 @@ from ..sync.base import MAX_DESCRIPTOR
 from .api_common import (_category_long_ok, _category_name, _category_why,
                          _ck_ym, _conn, _log_proposal, _may_edit,
                          MERCHANT_NAME_MAX, _merchant_name_or_400, router,
-                         _ser, _stamp_people, _stamp_recurring, _today,
-                         _user)
+                         _ser, _stamp_payee, _stamp_people, _stamp_recurring,
+                         _today, _user)
 from .fields import Fields, json_fields, json_fields_or_empty
 from .schemas import documented
 from .schemas.bills import (BillDelete, BillDeleted, BillDetail, BillHint,
@@ -583,17 +584,17 @@ def bills_hero(st: dict | None, *, bills_monthly: float | None,
         if bills_monthly is not None:
             rows.append({"key": "bills", "label": _bills_label(st),
                          "amount": whole_dollars(abs(bills_monthly)),
-                         "note": "a month, evened out, as frozen when the "
+                         "note": "monthly average, as frozen when the "
                                  "month closed", "tone": ""})
     elif plan is not None:
         rows.append({"key": "bills",
                      "label": _bills_label(st),
                      "amount": plan["bills"],
-                     "note": "a month, evened out", "tone": ""})
+                     "note": "monthly average", "tone": ""})
     elif bills_monthly is not None:
         rows.append({"key": "bills", "label": _bills_label(st),
                      "amount": whole_dollars(abs(bills_monthly)),
-                     "note": "a month, evened out", "tone": ""})
+                     "note": "monthly average", "tone": ""})
     due = ([_due_row(still_due, envelopes_due)]
            if still_due is not None and not closed else [])
     if plan is None:
@@ -609,8 +610,12 @@ def bills_hero(st: dict | None, *, bills_monthly: float | None,
                            if plan.get("saved") is not None
                            else "Left after bills"),
                  "amount": left,
-                 "note": (f"to spend {_money(plan['to_spend'])} + excess "
-                          f"{_money(plan['excess'])}"),
+                 # a plan past its income is short, never negative spare
+                 "note": (f"to spend {_money(plan['to_spend'])} + spare "
+                          f"{_money(plan['excess'])}"
+                          if plan["excess"] >= 0 else
+                          f"to spend {_money(plan['to_spend'])}, short "
+                          f"{_money(abs(plan['excess']))}"),
                  "tone": "neg" if left < 0 else ""})
     return rows + due
 
@@ -1354,6 +1359,12 @@ def bills_proposal_api(user: dict = Depends(_user()),
     return out
 
 
+# what a client that does not read `left_out` prints for an offer the
+# bulk approve skipped (it sits inside "stayed pending (…)")
+EVERYDAY_LEFT_OUT_ERROR = ("Everyday shopping, usually not a bill. "
+                           "Approve it on its own.")
+
+
 @router.post("/bills/proposals/approve-all")
 @documented(response=ProposalsApproved, body=ProposalsApproveAll)
 def bills_proposals_approve_all(user: dict = Depends(_user()),
@@ -1365,13 +1376,27 @@ def bills_proposals_approve_all(user: dict = Depends(_user()),
     can file new offers (or change which twin is listed) between the
     page loading and the click, and the button approves what it counted,
     never those. A shown offer no longer listed is skipped. A client that
-    sends no `pids` (an older one) approves every listed offer, as it
-    always did. Each proposal goes through the same locked
+    sends no `pids` (an older one) is answered for every listed offer.
+
+    An offer that is everyday shopping rather than a bill
+    (bills.everyday_shopping_offer) is left out of every bulk approve,
+    with or without `pids`, unless the body says `include_everyday`: a
+    store the household shops at would otherwise become a bill in the
+    same click as the rent. The reply names them in `left_out`; each is
+    still approved through the single-offer door. A client that reads
+    `left_out` says so with `reads_left_out`. One that does not (an
+    older one) keeps on screen only the offers the reply lists in
+    `failed`, so for it each left-out offer is listed there as well,
+    with words that tell the person to approve it on its own: the offer
+    stays on its screen rather than vanishing as if approved.
+
+    Each proposal goes through the same locked
     apply as a single approve, so a twin click or a concurrent single
     approve cannot double-create; one that fails to apply (slug
     collision, bad amount) stays pending and is reported, the rest still
     land."""
     from ..engine import bills
+    from ..engine.compat import as_dict
     shown = body.list_of("pids", str, 2000)
     conn = _conn(user)
     try:
@@ -1386,10 +1411,20 @@ def bills_proposals_approve_all(user: dict = Depends(_user()),
         if shown is not None:
             keep = set(shown)
             listed = [p for p in listed if p["id"] in keep]
+        left_out = []
+        if not body.flag("include_everyday", False):
+            left_out = [p["id"] for p in listed
+                        if bills.everyday_shopping_offer(
+                            p, as_dict(p["evidence"]) or {})]
+            skip = set(left_out)
+            listed = [p for p in listed if p["id"] not in skip]
         pids = [p["id"] for p in sorted(
             listed, key=lambda p: (p["created_at"] or dt.datetime.min.replace(
                 tzinfo=dt.timezone.utc), p["id"]))]
         approved, failed, notes = [], [], []
+        if not body.flag("reads_left_out", False):
+            failed = [{"pid": pid, "error": EVERYDAY_LEFT_OUT_ERROR,
+                       "superseded": False} for pid in left_out]
         # each approval commits on its own (one that fails stays pending,
         # the rest land); the new bills' starts are read from the ledger
         # once, after the last
@@ -1409,7 +1444,7 @@ def bills_proposals_approve_all(user: dict = Depends(_user()),
     finally:
         conn.close()
     return {"ok": True, "approved": len(approved), "payees": approved,
-            "failed": failed, "notes": notes}
+            "failed": failed, "notes": notes, "left_out": left_out}
 
 
 # ---- recurring management (bill CRUD — /bills/{save,delete,restore,
@@ -1471,14 +1506,18 @@ def _parse_cadence(value: str) -> tuple[str, int]:
 
 
 def _bill_cadence(raw: dict) -> str:
-    """A bill's raw config → the CADENCES select value (edit-form prefill)."""
+    """A bill's raw config → the CADENCES select value (edit-form prefill).
+    The rule is read as the engine reads it (recurrence.of), so an interval
+    stored before the length bound is the longest the save accepts: a form
+    sends back what it was given, and the raw value would be refused."""
+    from ..engine import recurrence
     from ..engine.budget import envelope_months
     if raw.get("bill_type") == "envelope":
         return f"ENVELOPE:{envelope_months(raw)}"
-    rec = raw.get("recurrence")
-    if not isinstance(rec, dict) or not rec.get("frequency"):
+    rec = recurrence.of(raw)
+    if not rec.get("frequency"):
         return "ONE_TIME:1"
-    return f"{str(rec['frequency']).upper()}:{rec.get('interval') or 1}"
+    return f"{rec['frequency']}:{rec.get('interval') or 1}"
 
 
 def _save_payee_config(conn, mutate) -> None:
@@ -1617,16 +1656,19 @@ def bills_save_api(user: dict = Depends(_user()),
     payee = body.text("payee")
     if not payee:
         raise HTTPException(400, "payee required")
+    orig_payee = body.text("orig_payee")
+    # an edit that leaves the amount out keeps the stored one, read under
+    # the bill's lock below; a blank or null one is sent, and refused
+    keep_amount = bool(orig_payee) and not body.present("amount")
     amount = body.money("amount", default=0.0)
     # the money check only rejects NaN/Inf; save_bill separately requires a
     # POSITIVE amount, but it runs AFTER the rename/config migration commits
     # (autocommit connection, no transaction). Reject a non-positive amount
     # up front so a failing edit never leaves a half-applied rename behind.
-    if not amount > 0:
+    if not keep_amount and not amount > 0:
         raise HTTPException(400, "amount must be a positive dollar value")
     freq, interval = _parse_cadence(
         body.text("cadence", default="MONTHLY:1"))
-    orig_payee = body.text("orig_payee")
     # validated before any mutation. A cap is an occurrence COUNT; a
     # non-positive value is used as a Python slice bound in
     # budget._occurrences (expanded[:cap]), so a negative silently drops
@@ -1832,27 +1874,18 @@ def bills_save_api(user: dict = Depends(_user()),
                     raise HTTPException(
                         409, f"a bill named {payee!r} already exists")
             old = bills.get_bill(conn, payee)
+            if keep_amount and old is not None:
+                amount = abs(old["amount"] or 0)
             if not body.present("cadence") and old is not None:
-                # an amount-only edit (the attention queue's Accept from a
-                # client whose row lacks cadence_value) must not silently turn
-                # a yearly bill monthly through the default — keep its own
-                _f, _, _i = _bill_cadence(as_dict(old["raw"])).partition(":")
-                # raw can arrive verbatim from a restore ZIP: only a cadence
-                # that would have passed the explicit path's own checks is
-                # carried forward, else the parsed default stands
-                try:
-                    _n = int(_i or 1)
-                except (TypeError, ValueError):
-                    _n = 0
-                if (_f.upper() in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY",
-                                   "ENVELOPE", "ONE_TIME")
-                        and 1 <= _n <= 240
-                        # the count cap is not the length cap: a legacy
-                        # YEARLY:21+ would make save_bill refuse the Accept
-                        # until a new cadence was picked by hand
-                        and not bills.cadence_too_long(_f.upper(), _n)):
-                    freq, interval = _f.upper(), _n
-            if days_v and (freq, interval) != ("MONTHLY", 1):
+                # an edit that names no cadence keeps the bill's own, as the
+                # engine reads it (recurrence.clean): one stored before the
+                # length bound, or landed by a restore, comes back at the
+                # longest the save accepts, never as a monthly bill
+                freq, interval = _parse_cadence(_bill_cadence(
+                    as_dict(old["raw"])))
+            # one day anchors any monthly bill; two are a rule of every month
+            if days_v and (freq != "MONTHLY"
+                           or (len(days_v) > 1 and interval != 1)):
                 raise HTTPException(400, _DAYS_NEED_MONTHLY)
             # inside the transaction, so a refusal takes the rename with it
             off_rule = bills.due_off_rule(
@@ -2128,13 +2161,18 @@ def bills_hint_api(user: dict = Depends(_user()),
     """Dismiss (or restore) a bill's ledger-fit hint — or, with
     target="health", its health pill. Dismissal stores a signature —
     rejection memory: the hint stays hidden until the underlying finding
-    itself changes (a different fit, or a different health problem)."""
+    itself changes (a different fit, or a different health problem).
+    The signature is the finding the client says it showed (`shown`), so
+    a finding that moved between the list read and the press comes back;
+    a client that sends none gets the finding read now."""
     from ..engine import bills
     payee = body.text("payee")
     if not payee:
         raise HTTPException(400, "payee required")
     action = body.one_of("action", ("dismiss", "restore"), default="dismiss")
     target = body.one_of("target", ("fit", "health"), default="fit")
+    sent = body.sub("shown")
+    shown = _shown_finding(sent, target) if action == "dismiss" else None
     conn = _conn(user)
     try:
         # the SAME calendar day the list judged the row on — a UTC "today"
@@ -2168,17 +2206,24 @@ def bills_hint_api(user: dict = Depends(_user()),
                 # ONE bill's analysis — a whole-table pass would run inside
                 # the settings row lock and block every concurrent
                 # settings write for as long as the ledger took
-                h = bills.analyze_bills(conn, today, payee=payee
-                                        ).get(payee) or {}
-                if (h.get("health") or "") in ("stale", "mismatch",
-                                               "misdated", "drifting"):
+                if shown is not None:
+                    h = shown
+                else:
+                    h = bills.analyze_bills(conn, today, payee=payee
+                                            ).get(payee) or {}
+                    h = {"health": h.get("health"),
+                         "action": (h.get("suggestion") or {}).get("action")}
+                if (h.get("health") or "") in ATTENTION_HEALTH:
                     dismissed[payee] = {"health": h["health"],
-                                        "action": (h.get("suggestion")
-                                                   or {}).get("action"),
+                                        "action": h["action"],
                                         "dismissed": today.isoformat()}
             else:
-                h = bills.analyze_bills(conn, today, payee=payee).get(payee)
-                fit = h.get("fit") if h else None
+                if shown is not None:
+                    fit = shown
+                else:
+                    h = bills.analyze_bills(conn, today,
+                                            payee=payee).get(payee)
+                    fit = h.get("fit") if h else None
                 if fit:
                     dismissed[payee] = {"kind": fit.get("kind"),
                                         "cadence": fit.get("cadence"),
@@ -2195,6 +2240,28 @@ def bills_hint_api(user: dict = Depends(_user()),
                 "dismissed": action != "restore"}
     finally:
         conn.close()
+
+
+def _shown_finding(got: Fields | None, target: str) -> dict | None:
+    """The finding a dismissing client says its pill showed, in the shape
+    the dismissal keeps: {health, action} for a health pill, {kind,
+    cadence, by_month_day, amount} for a fit hint. None when the client
+    sent none (an older client): the door then reads the finding now."""
+    if got is None:
+        return None
+    if target == "health":
+        return {"health": got.text("health", 20) or None,
+                "action": got.text("action", 40) or None}
+    days = got.list_of("by_month_day", int, 31)
+    if days is not None and any(not (d == -1 or 1 <= d <= 31) for d in days):
+        raise HTTPException(400, "by_month_day must be days 1 to 31, or -1 "
+                                 "for the last day")
+    amount = got.number("amount")
+    if amount is not None and not math.isfinite(amount):
+        raise HTTPException(400, "amount must be a number")
+    return {"kind": got.text("kind", 40) or None,
+            "cadence": got.text("cadence", 40) or None,
+            "by_month_day": days, "amount": amount}
 
 
 # Two ledger scans and a fuzzy match per row, on a payee the caller names —
@@ -2309,6 +2376,7 @@ def bills_history_api(user: dict = Depends(_user()), payee: str = "",
             o["category_why"] = _category_why(o)
         _stamp_recurring(conn, txns)
         _stamp_people(conn, txns)
+        _stamp_payee(conn, txns)
     finally:
         conn.close()
     for row in txns:

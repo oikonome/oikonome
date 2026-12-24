@@ -159,8 +159,27 @@ and its indexes on every install.
 * **Nothing else.** A restore carries the column, because a restore
   reproduces a household rather than re-opening its decisions.
 
+* A row a person pinned to another payee (next section) is ended by the
+  restated line or name and by the person changing the answer, and never
+  by an entity id.
+
 The column is internal: no API response carries it, and no client type
 knows about it.
+
+## A person's answer for one charge
+
+A person may say a settled charge belongs to another payee than the feed
+names (specs/payee-answers.md). The answer moves the feed's name to
+`merchant_name_set_aside`, as an overruled name is moved, and writes the
+chosen payee's key into `merchant_name`. The row then answers to that key
+in every mechanism above. It is the one case where a set-aside row carries
+a name (`merchant_sql.PINNED`). Such a row is never resolved from its own
+raw record and is never evidence about its bank line or its key: it is one
+charge's exception. It is filed wherever its key's alias points.
+
+What ends it: the feed restating the line or the name, or the person
+changing the answer. An entity id does NOT end it; the entity is the thing
+the person overruled.
 
 ## When the string clean changes its mind
 
@@ -235,6 +254,138 @@ merchant they left do not live in the merchant tables:
   has a rule already, a person's outranks a machine's and otherwise the
   survivor's stays.
 
+When a clean splits a merchant, every part gets a copy of its bills, offers,
+category rules and person rule. **A 1099 mark is never copied**: it carries
+one payee's tax number and nothing says which part that payee is. It goes
+along only with the one part that took every charge of the payee it was made
+for (a mark a merge folded in is judged on its own strings). Otherwise it
+stays on the old merchant, held there with no charge left, and an alert
+(`selfemploy.marks_to_place`) asks the household to mark the right payee. It
+clears when one of the parts is marked, or the split is undone.
+
+**Undoing merges in another order than they were made.** Bills and 1099 marks
+come back right in any order, because both record which bank strings each payee
+had when it was merged or renamed, and an undo moves one string: a bill pays,
+and a mark stands with, whatever merchants those strings are filed under now.
+Nothing is worked out from names, which another payee may have taken since. A
+string that was already the target's when a merge was made is not one of them:
+it is not journalled and not recorded, so it never keeps the merged payee's
+mark or bill from going home. Two strings of one merchant are undone one at a
+time, and until both are back a bill pays both merchants.
+
+A bill's note that an older release wrote names every string of the merchant
+renamed, not the payee's own. Such notes (they have no `own`) are read back from
+the rename journal before an undo takes a change out of it: a string an earlier
+merge had brought in was another payee's. Where the journal no longer has a
+rename the notes speak of, nothing is guessed: the bill keeps its merchants and
+the undo's answer names it (`note`). It also names every bill of a chain that
+was undone in part before the update, for the older release could do that in an
+order that lost a payee and left no trace (`bills._journal_whole` reads the
+activity log, or the numbers of the journal rows, for that).
+
+A 1099 mark an older release noted (its notes have no `own`) is undone the way
+that release undid it, step for step (`selfemploy._undo_older`), and a rename
+made since adds a note of the same old kind to it. A mark and its number are
+never placed by working out afterwards whose they were. That is only used to
+hold a number back:
+
+* **A tax number never ends on a payee who did not have it.** At the first undo
+  the mark notes whose each number is, from the rename journal (`numbers`). If
+  an undo leaves a number with a payee none of whose strings were its owner's,
+  it comes off, and the answer names the contractor to check. It is back when a
+  string of his is.
+* Where the journal had already lost a change, or a payee merged into the marked
+  one left no note of its own mark, nobody can say whose the number is. It stays
+  where the older undo puts it, and the answer names everybody it can be.
+
+One order is refused: when a newer change of the same string stands, even one
+that gave it the same name, the older is not undone, and the answer names the
+change to undo first.
+
+A rename that kept the merchant leaves its mark in place; when undoing it takes
+the marked payee's last string away, the mark goes with that string, so none
+stays on a merchant nothing is filed under.
+
+## When a feed gives a merchant's charges to another
+
+Nobody has to merge anything for a merchant to lose its charges: Plaid
+Enrich names an imported line for the first time, a sync sends charges again
+with an identity they never had, or the bank corrects a line. Rows that may
+already have a merchant are resolved again only through
+`merchant_identity.resolve_again` (Enrich and every sync and import) or
+`re_resolve_recleaned` (the string clean); a bare `resolve` carries nothing.
+
+What the household said about the old merchant follows only when the feed
+put another name to the same payee, and then the old one is retired into the
+new, exactly as above. All of this has to hold:
+
+* the old merchant has no charge left, no identity from the feed and no
+  string a person or a reviewer mapped to it;
+* none of the charges changed its bank line, or a name the feed had already
+  given it;
+* every live charge under those lines, whichever pass moved it, is with one
+  merchant (a history enriched in batches is judged whole, by the last one);
+* that merchant is new: no charge under any other line, and nothing said
+  about it.
+
+Otherwise everything stays on the merchant it was said about, which is kept
+even with no charge left, and nothing is copied or deleted. A tax number on
+the wrong payee is worse than one that waits: the bank corrects a
+contractor's line to a store and back, and he has his mark, his person and
+his category as before.
+
+The one exception is a bill's link, which may name several merchants. When
+charges go to a new merchant under the same line, the bill that paid the old
+one, and a pending offer to add it to a bill, name the new one too, so a
+payment does not turn overdue because half its history was renamed.
+
+A mark whose payments a feed took to a new merchant under the same line, and
+which stayed behind because the heir is not clear (the feed had already named
+the payee otherwise, or one line turned out to be two businesses), notes
+where they went (`selfemploy.note_payments_moved`), and `marks_to_place` asks
+about it as it does after a split. A corrected line asks nothing.
+
+**A feed's write and a rename take turns.** A rename, a merge and an undo hold
+the household's identity lock exclusively, from reading which strings a
+merchant has to moving its rows. Every feed row is written under the same lock
+in shared mode (`merchant_identity.SHARED_IDENTITY_LOCK`), so syncs write
+beside each other and no charge changes its name while a rename runs. A sync
+that commits row by row takes it inside the statement that writes the row and
+holds nothing else while it waits; a settling page takes it after the pairing
+lock and before the people lock; a transaction that will also resolve takes the
+exclusive one before its first row (`before_feed`), since two that held the
+shared one and then asked for the other would wait on each other. A person's
+rename waits a few seconds for it and then answers busy, try again.
+
+**A merchant's strings are a stored fact.** Resolving a charge maps its string
+to the merchant. Between a sync's write and its resolve, and until the feed
+sends the charge again when the resolver failed, a corrected charge still shows
+its old merchant with another payee's string. What it reads decides nothing: a
+rename takes the strings mapped to the merchant (`merchant_dedup.mapped_strings`),
+also when no charge carries them any more, and never one mapped to another
+merchant, or to none (`raw_strings_for`, `merchant_sql.key_is_its_own`). The
+resolver places the charge. When nothing shows under the name any more, the
+rename answers what became of it (`why_not`). A charge sent again after a failed
+resolve no longer says what it read before (`before_feed` marks it stale): only
+a merchant known by that bank line alone is taken for the same payee, and
+otherwise a 1099 mark is asked about.
+
+A feed that writes inside one transaction (a pushed account, a locked
+import) locks those offers and bills before it writes a row
+(`before_feed`): an approval holds them while it stamps the charges.
+
+What hangs on a merchant, all of it moved by those steps and by a rename or
+merge:
+
+* by id: its charges and strings, its person rule (`person_rules`), its
+  1099 marks (`vendor_1099`, with their undo journal), the bills that pay
+  it (`merchant_refs`), the answered merge offers, an outlet's parent, the
+  pointer a merged merchant leaves;
+* by name: the category rules, and the pending offers to add it to a bill.
+
+As a last guard `prune_empty` never deletes a merchant that a person rule or
+a 1099 mark still names.
+
 ## A statement's lead-in is not the payee's name
 
 A bank's statement export may write its own word for the kind of entry
@@ -303,8 +454,8 @@ carried a lead-in — is re-resolved by `re_resolve_recleaned`, which runs
 `resolve` over its rows: they adopt the feed's merchant where the cleaned
 line answers, and otherwise join (or mint) the merchant the shorter name
 names. The merchant they left is retired into the one they went to, or its
-bill, rule and marks are copied to each part when it split, exactly as for
-any other change to the clean. A second run finds no clean that changed
+bill and rule are copied to each part when it split, exactly as for any
+other change to the clean. A second run finds no clean that changed
 and moves nothing: the pass is idempotent. An unnamed row whose clean did
 NOT change keeps the merchant it has until something re-resolves it; rows
 arriving from then on are decided by the rules above. No migration, no

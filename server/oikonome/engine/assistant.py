@@ -30,6 +30,10 @@ from . import llm_categorize as _llm
 # an answer may carry a chart or table spec beside its prose; a dozen
 # months in two series is ~150 tokens, a ten-row table ~200
 MAX_TOKENS = 1100
+# The longest question, in characters. The ask door refuses a longer one:
+# cutting it would drop its end, which is often the question itself. Both
+# apps hold the same number (QUESTION_MAX) and say so before sending.
+QUESTION_MAX = 1000
 MAX_TOOL_HOPS = 3
 # Hop budget spent and the model still asking for data: one more call with
 # tools withheld, so it answers from what it has (a thorough model asked
@@ -533,7 +537,7 @@ def _context_messages(context: list[dict]) -> list[dict]:
     model already quoted in the prose, and re-reading JSON helps nothing."""
     out = []
     for t in list(context)[-THREAD_CONTEXT_TURNS:]:
-        q = str(t.get("question") or "").strip()[:1000]
+        q = str(t.get("question") or "").strip()
         a = str(t.get("answer") or "").strip()
         if not q or not a:
             continue
@@ -555,7 +559,7 @@ def _ask(conn, question: str, be: dict, transport,
                  "content": _SYSTEM.format(today=today.isoformat(),
                                            charts=_blocks.guide())},
                 *_context_messages(context or []),
-                {"role": "user", "content": question[:1000]}]
+                {"role": "user", "content": question}]
     used: list[str] = []
     for hop in range(MAX_TOOL_HOPS + 1 + _FINAL_RETRIES):
         final = hop >= MAX_TOOL_HOPS
@@ -726,7 +730,7 @@ def record_turn(conn, user, question: str, result: dict,
                    (id, thread_id, asked_by_id, asked_by, question, answer,
                     blocks, tools_used)
                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s) RETURNING id""",
-            (row_id, thread, uid, who, question[:1000], answer,
+            (row_id, thread, uid, who, question, answer,
              json.dumps(result.get("blocks") or [], default=str),
              list(result.get("tools_used") or []))).fetchone()
         # the share is keyed as the rows spell their asker: the id as

@@ -24,7 +24,10 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import logging
 import secrets
+
+log = logging.getLogger("oikonome.auth")
 
 VERIFY_TTL = dt.timedelta(days=7)
 
@@ -117,3 +120,45 @@ def consume(admin_conn, verification_id, user_id) -> bool:
             from .. import ext
             ext.gate.on_email_verified(admin_conn, who["tenant_id"], user_id)
         return True
+
+
+def replay_owed() -> int:
+    """Ask the gate add-on about every address confirmed while it was not
+    loaded (`users.verify_hook_owed_at`, written by the stand-in gate), and
+    clear the mark. Nightly, only with the add-on loaded. Returns how many
+    were asked about.
+
+    One transaction per person, the account row locked first as in
+    `consume`, and the mark cleared after the hook so the hook can read it.
+    An address no longer confirmed (moved since) has nothing to judge: its
+    own confirmation asks. One that fails keeps its mark for tomorrow."""
+    from .. import ext
+    from ..db import tenancy
+    admin = tenancy.admin_connect()
+    done = 0
+    try:
+        owed = [r["id"] for r in admin.execute(
+            "SELECT id FROM users WHERE verify_hook_owed_at IS NOT NULL "
+            "ORDER BY verify_hook_owed_at").fetchall()]
+        for uid in owed:
+            try:
+                with admin.transaction():
+                    row = admin.execute(
+                        "SELECT tenant_id, verified_at FROM users "
+                        "WHERE id=%s AND verify_hook_owed_at IS NOT NULL "
+                        "FOR UPDATE", (uid,)).fetchone()
+                    if row is None:
+                        continue
+                    if row["verified_at"] is not None:
+                        ext.gate.on_email_verified(admin, row["tenant_id"],
+                                                   uid)
+                    admin.execute("UPDATE users SET verify_hook_owed_at="
+                                  "NULL WHERE id=%s", (uid,))
+                done += 1
+            except Exception:                            # noqa: BLE001
+                log.exception("confirmed address of user %s could not be "
+                              "put to the gate add-on; tried again tomorrow",
+                              uid)
+    finally:
+        admin.close()
+    return done

@@ -12,7 +12,7 @@ import LensSwitch from "../components/lens-switch";
 import { FailedLine, StaleLine } from "../components/loaded";
 import { Card, H, KV, Skeleton } from "../components/ui";
 import { useSession } from "../lib/session";
-import { VERDICT } from "../lib/verdict";
+import { verdictPill } from "../lib/verdict";
 import type { Change, YearLensData } from "../lib/api";
 import { C, money } from "../lib/theme";
 import { catLabel, changeLook, householdDay, netSign, routeInt,
@@ -127,8 +127,7 @@ export default function YearLens() {
                 const isNet = c.status === "net";
                 // a verdict this build does not know reads as on plan
                 // (the web's fallback to ON BUDGET)
-                const v = c.verdict
-                  ? VERDICT[c.verdict] ?? VERDICT["ON BUDGET"] : undefined;
+                const v = c.verdict ? verdictPill(c) : undefined;
                 const color = v?.color ?? C.hover;
                 const proj = c.status === "projected";
                 // the server's words for the cell (lenses.cell_words; web:

@@ -92,7 +92,7 @@ class DeductibleNowBelongsToTheYearTheBusinessBegan(unittest.TestCase):
         self.assertEqual(y26["immediate"], 5000.0)
         # the $1,000 remainder amortizes from Jan 2026: 12 months that year
         self.assertEqual(y26["amortization_this_year"],
-                         round(round(1000 / 180, 2) * 12, 2))
+                         round(1000 * 12 / 180, 2))
         self.assertEqual(y25["deductible_this_year"], 0.0)
 
     def test_all_years_view_keeps_the_lifetime_figure(self):

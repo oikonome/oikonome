@@ -15,10 +15,11 @@ CONSOLE = [APP / "server/oikonome/web/adminconsole.py",
 
 
 def _web_section_names() -> set[str]:
-    src = (APP / "webapp/src/pages/Settings.tsx").read_text()
-    secs = src[src.index("const SECS = ["):]
+    # the sections and their names are the table both clients draw from
+    src = (APP / "webapp/src/settingsIndex.ts").read_text()
+    secs = src[src.index("export const SCREENS"):]
     secs = secs[:secs.index("\n];")]
-    return set(re.findall(r'\b(?:label|title):\s*"([^"]+)"', secs))
+    return set(re.findall(r'\blabel:\s*"([^"]+)"', secs))
 
 
 def _directions(text: str) -> list[str]:
@@ -36,7 +37,7 @@ class ConsoleSettingsPathsExist(unittest.TestCase):
     def test_parser_sees_the_sections(self):
         names = _web_section_names()
         self.assertIn("Household", names)
-        self.assertIn("Security", names)
+        self.assertIn("Your account", names)
 
     def test_every_console_direction_names_a_real_section(self):
         names = _web_section_names()

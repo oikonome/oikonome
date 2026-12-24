@@ -11,6 +11,7 @@ ledger. Figures and names are invented."""
 
 import datetime as dt
 import unittest
+from unittest import mock
 
 from oikonome.engine import forecast, forecast_score as fs
 from oikonome.engine.compat import jsonb
@@ -325,6 +326,34 @@ class ANightRecordedDuringTheMoveLandsOnTheNewId(unittest.TestCase):
         self.assertEqual(done, [True])
         self.assertEqual([r["checking_id"] for r in conn.execute(
             "SELECT checking_id FROM forecast_nights")], ["chk-new"])
+
+    def test_a_card_moved_after_the_build_is_named_by_its_new_id(self):
+        # the second try reads the household again, past the answers this
+        # connection remembers: no write of its own dropped them
+        from .test_reconnect_onto_restored import _second_connection
+        from .test_the_forecast_keeps_what_it_said import _household
+        conn = _household(cards=2)
+        self.addCleanup(conn.close)
+        conn.execute("INSERT INTO items (id, aggregator) "
+                     "VALUES ('it-new', 'test')")
+        c2 = _second_connection(self, conn)
+        forecast.forget_learned()
+        real, builds = forecast.build, []
+
+        def build_then_move(*a, **k):
+            out = real(*a, **k)
+            builds.append(out)
+            if len(builds) == 1:
+                self.assertTrue(adopt._rewrite_account_id(
+                    conn, "card", "card-new", "it-new"))
+            return out
+        with mock.patch.object(forecast, "build", build_then_move):
+            self.assertTrue(fs.record(c2, TODAY))
+        self.assertEqual(len(builds), 2)
+        shares = conn.execute("SELECT pace->'shares' AS s FROM "
+                              "forecast_nights").fetchone()["s"]
+        self.assertIn("card-new", shares)
+        self.assertNotIn("card", shares)
 
 
 if __name__ == "__main__":

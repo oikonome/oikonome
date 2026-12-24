@@ -115,30 +115,33 @@ class HtmlMailEscapingTests(unittest.TestCase):
         self.assertEqual(_html_escape(None), "")
 
     def test_reset_and_invite_html_bodies_escape_the_address(self):
-        """Source-level: the HTML bodies must route the address through the
-        helper. Rendering them needs live SMTP, so assert the wiring.
-
-        Targets the HTML fragments specifically — the PLAIN-text twins next
-        to them must stay unescaped, or the recipient reads '&lt;' in a
-        text/plain mail.
+        """An address in a mail body is text in both parts: escaped in the
+        HTML part, and left exactly as written in the text part — or the
+        recipient reads '&lt;' in a text/plain mail.
         """
         import inspect
 
+        from oikonome.notify import mailkit
         from oikonome.web import app as appmod
         src = inspect.getsource(appmod)
-        # the reset and unlock mails no longer interpolate the address at
-        # all — the mail is a link and one caution, nothing else — like the
-        # welcome mail below, no user-supplied value reaches their HTML
-        for name in ("_deliver_reset", "_deliver_unlock"):
+        # the reset, unlock and account-ready mails do not interpolate the
+        # address at all — fixed sentences and the token link — which is
+        # stronger than escaping one. Guard against it quietly returning.
+        for name in ("_deliver_reset", "_deliver_unlock", "_deliver_welcome"):
             body = src.split(f"def {name}")[1].split("\ndef ")[0]
             self.assertNotIn("{email}", body)
             self.assertNotIn("{_html_escape(email)", body)
-        # the account-ready mail does not interpolate the address at all —
-        # it is three fixed sentences and the token link, so no
-        # user-supplied value reaches its HTML, which is stronger than
-        # escaping one. Guard against the address quietly returning raw.
-        welcome = src.split("def _deliver_welcome")[1].split("\ndef ")[0]
-        self.assertNotIn("{email}", welcome)
-        self.assertNotIn("{_html_escape(email)", welcome)
-        # and the plain-text bodies that DO carry an address stay unescaped
-        self.assertIn('14 days, one use):\\n\\n{url}', src)
+        # the mails that DO carry an address hand it to the mail kit as
+        # text; the kit escapes it for the HTML part only
+        nasty = 'x<img src=y onerror=alert(1)>@e.com'
+        for message in (
+                appmod._recipient_invite_message("https://oik.example/x",
+                                                 nasty),
+                appmod._household_invite_message("https://oik.example/x",
+                                                 nasty)):
+            plain, html = mailkit.render(message, "dark")
+            self.assertIn(nasty, plain)
+            self.assertNotIn("<img src=y", html)
+            self.assertIn("x&lt;img src=y onerror=alert(1)&gt;@e.com", html)
+        # and no mail body in this module is hand-built HTML any more
+        self.assertNotIn('<p><a href=', src)

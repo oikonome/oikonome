@@ -11,15 +11,31 @@ household."""
 
 # id -> what lives there (for the reader; the id is the contract)
 SECTIONS = {
-    "connections": "bank connections and collector script tokens",
-    "data": "export, import and maintenance",
+    "security": "the person's own sign-in: email, password, two-step",
+    "email": "notifications: the schedule and who receives what",
+    "household": "who signs in, whose money, the household's time zone",
+    "banks": "bank connections, sync, the export",
+    "display": "theme, the page each app opens on, wizards",
+    "advanced": "AI, script tokens, webhooks, a self-hosted server's keys",
     # only present when the installed add-on has an account section
     "billing": "the add-on's account section",
 }
 
 
-def settings_link(section: str) -> str:
-    """The web path of one Settings section."""
+# section -> the cards a link may open that section at (`?card=<id>`): the
+# web scrolls to the card and the phone opens the screen that holds it
+CARDS = {
+    "banks": ("conn", "export"),
+    "advanced": ("tokens", "ai"),
+}
+
+
+def settings_link(section: str, card: str | None = None) -> str:
+    """The web path of one Settings section, at one of its cards."""
     if section not in SECTIONS:
         raise KeyError(f"unknown Settings section: {section}")
-    return f"/settings/{section}"
+    if card is None:
+        return f"/settings/{section}"
+    if card not in CARDS.get(section, ()):
+        raise KeyError(f"unknown Settings card: {section}/{card}")
+    return f"/settings/{section}?card={card}"

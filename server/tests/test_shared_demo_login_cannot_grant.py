@@ -474,6 +474,7 @@ class SharedDemoLoginGrants(unittest.TestCase):
         for path, kw in (
                 ("/api/connections/bank1/disconnect", {}),
                 ("/api/connections/mx1/reconnect", {}),
+                ("/api/connections/mx1/add-back", {}),
                 ("/api/accounts/acct1/remove",
                  {"json": {"mode": "disconnect"}}),
                 ("/api/accounts/acct1/remove",
@@ -499,6 +500,7 @@ class SharedDemoLoginGrants(unittest.TestCase):
                 "second_factor_waived": True}
         for call in (lambda: api.connection_disconnect("bank1", user),
                      lambda: api.connection_reconnect("mx1", user),
+                     lambda: api.connection_add_back("mx1", user),
                      lambda: api.accounts_remove_api(
                          "acct1", user, Fields({"mode": "disconnect"}))):
             with self.assertRaises(HTTPException) as caught:
@@ -583,9 +585,15 @@ class SharedDemoLoginGrants(unittest.TestCase):
         c, _, _ = self._login(waived=False)
         r = c.post("/api/accounts/mx/connect")
         self.assertNotEqual(r.status_code, 403, r.text)
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        made_up = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption()).decode()
         r = c.post("/api/accounts/coinbase/link", json={
             "label": "mine", "key_name": "organizations/x/apiKeys/y",
-            "private_key": "not-a-real-key"})
+            "private_key": made_up})
         self.assertEqual(r.status_code, 200, r.text)
 
     def test_a_mute_delta_names_only_the_shared_logins_own_address(self):
@@ -725,6 +733,82 @@ class SharedDemoLoginGrants(unittest.TestCase):
         r = ordinary.post("/api/settings", json=self._sched(sms=True,
                                                             push=True))
         self.assertEqual(r.status_code, 200, r.text)
+
+    def test_a_webhook_url_reads_as_its_host_to_the_shared_login(self):
+        """A receiver URL is a credential: whoever holds it can post. The
+        shared login learns that a hook exists and where, not the rest."""
+        def hook(row):
+            conn = tenancy.tenant_connect(row["tenant_id"])
+            try:
+                conn.execute(
+                    "INSERT INTO webhooks (url, name, secret, events) VALUES "
+                    "('https://u:pw@chat.example.dev:8443/hooks/abc123?t=zz',"
+                    " 'chat', '', ARRAY['*'])")
+            finally:
+                conn.close()
+        c, _, row = self._login(waived=True)
+        hook(row)
+        r = c.get("/api/webhooks")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([h["url"] for h in r.json()["webhooks"]],
+                         ["https://chat.example.dev:8443"])
+        ordinary, _, row = self._login(waived=False)
+        hook(row)
+        self.assertIn("/hooks/abc123?t=zz", ordinary.get("/api/webhooks").text)
+
+    def test_no_webhook_door_spells_the_receivers_path_to_the_shared_login(
+            self):
+        """Receivers echo the path they were asked for when they refuse, and
+        that reply is stored: beside the host, it is the whole address."""
+        said = "HTTP 404: Cannot POST /hooks/abc123"
+
+        def hook(row):
+            conn = tenancy.tenant_connect(row["tenant_id"])
+            try:
+                hid = conn.execute(
+                    "INSERT INTO webhooks (url, name, secret, events, "
+                    "last_status, last_error, enabled, disabled_reason) "
+                    "VALUES ('https://chat.example.dev/hooks/abc123', "
+                    "'chat', '', ARRAY['*'], 404, %s, FALSE, %s) "
+                    "RETURNING id", (said, "switched off after 30 failed "
+                                     f"attempts in a row (last: {said})")
+                ).fetchone()["id"]
+                for err in (said, "ConnectError: no route to /hooks/abc123"):
+                    conn.execute(
+                        "INSERT INTO webhook_deliveries (webhook_id, event, "
+                        "payload, state, last_error) VALUES "
+                        "(%s, 'test.ping', '{}', 'failed', %s)", (hid, err))
+                conn.execute(
+                    "INSERT INTO webhooks (url, secret, enabled, "
+                    "disabled_reason) VALUES ('https://b.example.dev/x', '',"
+                    " FALSE, 'paused for a reason of our own')")
+                return hid
+            finally:
+                conn.close()
+
+        def doors(c, hid):
+            return {"list": c.get("/api/webhooks"),
+                    "deliveries": c.get(f"/api/webhooks/{hid}/deliveries")}
+        c, _, row = self._login(waived=True)
+        got = doors(c, hook(row))
+        for name, r in got.items():
+            with self.subTest(name):
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertNotIn("abc123", r.text)
+        # what went wrong is still said, without the receiver's words
+        first, other = got["list"].json()["webhooks"]
+        self.assertEqual(first["last_error"], "HTTP 404")
+        self.assertEqual(first["disabled_reason"],
+                         "switched off after 30 failed attempts in a row")
+        self.assertEqual(other["disabled_reason"],
+                         "paused for a reason of our own")
+        self.assertEqual(
+            {d["last_error"] for d in got["deliveries"].json()["deliveries"]},
+            {"HTTP 404", "not delivered"})
+        ordinary, _, row = self._login(waived=False)
+        for name, r in doors(ordinary, hook(row)).items():
+            with self.subTest(f"ordinary {name}"):
+                self.assertIn("/hooks/abc123", r.text)
 
     def test_an_ordinary_owner_still_mints_invites(self):
         c, _, _ = self._login(waived=False)

@@ -4,9 +4,10 @@ import { type Onboarding as OnboardingData } from "../api/client";
 import { checklistSteps } from "../checklist";
 import PrimaryCheckingPick from "../components/PrimaryCheckingPick";
 
-/** Guided first-run checklist, shown by Today while the ledger is empty. */
-export default function Onboarding({ data, hosted }:
-                                   { data: OnboardingData; hosted?: boolean }) {
+/** The first-run checklist. `whole` is the What needs you page: the full
+ *  card, never folded to its one-line summary. */
+export default function Onboarding({ data, hosted, whole }:
+    { data: OnboardingData; hosted?: boolean; whole?: boolean }) {
   const steps = checklistSteps(data, hosted);
   const doneCount = steps.filter((s) => s.done).length;
   const left = steps.filter((s) => !s.done);
@@ -14,7 +15,7 @@ export default function Onboarding({ data, hosted }:
   // verdict the page exists to show: it folds to one line naming what is
   // left, and opens again on request (or to make the checking choice).
   const [open, setOpen] = useState(false);
-  if (!open && left.length > 0 && left.length <= 2) {
+  if (!whole && !open && left.length > 0 && left.length <= 2) {
     return (
       // the slim needs-you anatomy (one line, the steps ellipsized on a
       // phone) — a card here sat ~90px tall above the day's number

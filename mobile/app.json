@@ -2,7 +2,7 @@
   "expo": {
     "name": "Oikonome",
     "slug": "oikonome",
-    "version": "1.2.179",
+    "version": "1.2.197",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "oikonome",
@@ -30,7 +30,9 @@
       "allowBackup": false,
       "blockedPermissions": [
         "android.permission.READ_MEDIA_IMAGES",
-        "android.permission.READ_MEDIA_VIDEO"
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.SYSTEM_ALERT_WINDOW"
       ],
       "package": "org.example.oikonome",
       "versionCode": 1
@@ -46,10 +48,15 @@
         {
           "ios": {
             "enableSceneSupport": true
+          },
+          "android": {
+            "enableMinifyInReleaseBuilds": true,
+            "enableShrinkResourcesInReleaseBuilds": true
           }
         }
       ],
       "./plugins/with-android-hardening.js",
+      "./plugins/with-android-r8-optimize.js",
       [
         "expo-splash-screen",
         {

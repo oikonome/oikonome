@@ -12,6 +12,9 @@ const HELP_TOPIC_BY_ROUTE: [string, string][] = [
   ["/reimburse", "reimbursements"], ["/import", "import-history"],
   ["/business", "business"],
   ["/settings", "security"], ["/doctor", "troubleshooting"],
+  // the pages Today opens are part of Today
+  ["/needs-you", "today"], ["/goals-progress", "today"],
+  ["/month-budget", "today"], ["/cash-timeline", "today"],
   ["/", "today"],   // last: matches everything (the home lenses)
 ];
 

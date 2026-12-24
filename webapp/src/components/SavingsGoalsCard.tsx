@@ -131,7 +131,7 @@ export default function SavingsGoalsCard({ data, onSaved, onDirtyChange,
         <span className="mut" style={{ fontSize: 13, fontWeight: 400 }}>
           — trip fund, emergency fund; progress comes from real transfers</span></h2>
       <p className="mut">A goal tracks transfers into its account; its
-        monthly plan comes out of excess cash.{" "}
+        monthly plan comes out of what&apos;s spare.{" "}
         <Link to="/help?topic=budget">How this works</Link></p>
       {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}
       {rows.map((r, i) => {
@@ -181,8 +181,8 @@ export default function SavingsGoalsCard({ data, onSaved, onDirtyChange,
               <label>Contribute
                 <select value={r.mode}
                         onChange={(e) => upd(i, { mode: e.target.value })}>
-                  <option value="monthly">every month (fixed plan)</option>
-                  <option value="sweep">only when the month worked out (sweep)</option>
+                  <option value="monthly">every month</option>
+                  <option value="sweep">From what&apos;s spare at month end</option>
                 </select></label>
               {/* an unread account list is not "no account": the failed
                   line in the picker's place */}
@@ -234,8 +234,8 @@ export default function SavingsGoalsCard({ data, onSaved, onDirtyChange,
                       ? ` — swept ${money(p.swept_this_month)} this month`
                       : ` — swept ${money(p.swept_this_month)} of `
                         + `${money(p.monthly_plan)} this month`)
-                  : p.on_pace === false ? " — off pace" :
-                 p.on_pace ? " — on pace" :
+                  : p.on_pace === false ? " — behind schedule" :
+                 p.on_pace ? " — on track" :
                  p.eta && p.pct < 100 ? ` — ~${mmdd(p.eta)}` : ""}
               </div>
             )}

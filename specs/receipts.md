@@ -40,13 +40,24 @@ rule, and a better rule later re-reads every receipt at once.
 
 - **Payment lines are not purchases.** A line that names how the
   receipt was paid (a card, "payment", tender, change, a total or tax
-  listed as an item: `is_tender_line`) is not counted.
+  listed as an item: `is_tender_line`) is not counted. The exception is a
+  short list of things sold (`_GOODS`: "Credit card reader", "Cash box",
+  "Tax return preparation"); anything not on it stays a payment, because a
+  payment counted as a purchase doubles the receipt. A card number or a
+  terminal's own word (approved, tend, AID) makes it a payment whatever
+  else is on it. A line that speaks of paying and is **exactly the total
+  or the amount paid**, beside other lines, is the payment too; alone on
+  its slip it is the purchase. "Visa gift card" stays a payment: people
+  pay with one and buy one, and the line reads the same.
 - **Signs.** The slip's net sign decides, never its smallest line's: the
   counted lines are read so they net positive — a slip netting negative is
   the model's sign, not a refund, and is flipped whole; a coupon beside its
   item stays negative. **A slip on a refund counts negative**: those lines
   are then negated, however the slip printed them, so an item bought and
-  returned nets to nothing on the Receipts page and on a tag report.
+  returned nets to nothing on the Receipts page and on a tag report. **A
+  waiting slip whose printed total is negative is a return** and counts
+  the same way before its refund posts; negative lines under a positive
+  total are still the model's sign.
 - **Quantity.** Where the lines × their quantities, plus tax and tip,
   match the printed total (or the charge) and the lines as read do not,
   each amount was a unit price and the line counts amount × quantity.
@@ -73,6 +84,46 @@ bound. The store the form was filled with, saved back untouched, is kept
 as stored (no `merchant` sent from the clients; the door treats one equal
 to the stored store the same way), so a longer name read before the bound
 never blocks a save.
+
+## Which charge a receipt takes
+
+`receipt_match.decide` holds the rules (its module docstring lists them).
+The one about days:
+
+- A charge is **before** the receipt when the day it was bought
+  (`authorized_date` where the feed says one, else the posting day) is
+  earlier than the day the receipt printed. A card charge posts on its day
+  or after (`sync/reanchor.py` has the one feed exception, a hold dated on
+  the UTC calendar, and that one reads late, not early), so such a charge
+  is an earlier purchase, most often yesterday's of the same thing.
+- It never rivals a charge from the day or after: today's receipt takes
+  today's charge, with no tie. Alone, it is `early` until
+  `OWN_CHARGE_DAYS` (2) after the receipt's day, then taken: the paper may
+  be misread. It is on offer to a person the whole time.
+- The store's **only charge of those cents in reach, dated the day
+  before**, waits just the receipt's own day (`own_charge_due`). A bank
+  that dates every charge a day early looks like this at each visit, and a
+  longer wait would hand the receipt the next visit's charge. For someone
+  who buys the same thing at the same price *every day* at such a bank the
+  rules pair wrongly more often than right: nothing in the ledger tells
+  that apart from yesterday's purchase at a bank that dates correctly,
+  which is the far commoner case.
+- A charge with **no store to compare** (none read or typed) waits as
+  long, unless it is of the receipt's own day.
+- **Money moving is never taken by the rules**: a transfer, a loan or card
+  payment, a row of a loan, investment or crypto account
+  (`_MONEY_MOVING_SQL`). It is offered, after the purchases. A row that
+  names the receipt's own store is its charge all the same, except a loan
+  or card payment (`_REPAYING_SQL`): a store's own card is paid to the
+  store by name, so the name proves nothing.
+- **A return slip** (negative total, read or typed) is offered refunds of
+  its amount, a currency conversion either way, and never paired by the
+  rules.
+- A receipt whose date was **not read** stands on its photo's day, which
+  can be days after the purchase: no charge is "before" it, and it pairs
+  as it always did.
+- **An attached receipt stays** unless a person moves it. A later charge
+  at the same price is as likely the next visit as this one.
 
 ## A receipt outlives the row it was put on
 
@@ -152,6 +203,42 @@ read as, or when anything happened.
   measured locally, so the upgrade's lock time grows with the table. The label is not a foreign key: deleting the receipt whose id it
   is leaves the rest of the slip together, and a label no other receipt
   shares is a slip of one.
+- **The phone keeps a photo until its fate is known.** A camera shot exists
+  nowhere else, so the app deletes its copy only when the server stored it,
+  or named a fault of the file (400, 404, 413, 415 or 422 in
+  the server's own words), or the person let it go, or the session ended.
+  Every other answer offers "Try again": no answer, a proxy's page, a lock
+  another change held (503), a role. Full storage is a 413 marked
+  `storage_full`, and offers it too, because room can be made. **Older
+  phones** delete it on any error, so an upload is never answered with one
+  that a wait would have avoided: the locks its store needs are waited for
+  with no limit, a store rolled back by a deadlock is made again, and the
+  "last used" stamp of the credential is skipped when its row is busy
+  (`device_tokens.lookup`). Do not put a bound on those waits.
+- **An app closed mid-upload offers the photo again.** The app writes the
+  file's name and destination down before it sends (`mobile/src/lib/
+  unsent.ts`), and every sweep of the picker's folder leaves a written-down
+  file alone. The next launch asks, once unlocked: "A photo wasn't sent",
+  Send or Discard. A photo whose charge has left the ledger meanwhile (a 400
+  marked `no_transaction`) is offered as a receipt with no charge, never
+  deleted. The note carries a digest of the sign-in that made it: a
+  sign-out clears note and file, and another sign-in deletes them unseen. An
+  upload with no answer in ten minutes is given up on with the photo kept.
+- **A file sent again is not a second receipt.** The upload doors
+  (`receipts.add_once`) answer with the receipt already stored when the
+  same bytes and kind are on that charge, or, snapped with no charge, were
+  stored in the last hour and are waiting or were paired off the waiting
+  list (`txn_id` in the answer says which, and the clients' words follow
+  it). An older match may be another purchase's, so that snap is stored.
+  An app whose answer was lost
+  sends the file again, and must not leave two. Decided under the pairing
+  lock, so two at once land one. On another charge, or after a delete, the
+  file is stored. **The phone's own id decides first**: each photo gets an
+  id when it is picked and sends it with every try (`send_id`), so a try at
+  any age, from a later launch too, finds what an earlier one stored,
+  wherever that receipt sits now; and one picture snapped twice on purpose
+  stays two. An older phone and the web send none, and the rules above
+  answer them. An archive leaves the id out.
 - **The two rules**, in `receipt_identity`:
   1. **The same image** (equal `image_sha256`, same kind) is one slip,
      wherever each copy sits — the same file on two live charges is one

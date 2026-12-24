@@ -43,8 +43,9 @@ class OnlyAFeedSettlesItsOwnHolds(unittest.TestCase):
         self._row("feed:p1", "chk", pending=True)
         self._note("feed:p1", "team lunch")
         self._row("feed:s1", "chk", raw={"pending_transaction_id": "feed:p1"})
-        # retired, and the note copied onto the posted row
-        self.assertEqual(self._state("feed:p1"), (1, "team lunch"))
+        # retired, and the note moved onto the posted row: a copy left behind
+        # would come back after a person cleared it there
+        self.assertEqual(self._state("feed:p1"), (1, None))
         self.assertEqual(self._state("feed:s1"), (0, "team lunch"))
 
     def test_a_row_on_another_account_cannot_settle_a_hold(self):

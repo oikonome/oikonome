@@ -4,7 +4,7 @@
 // decision. The iOS widget is Swift (targets/glance) and mirrors these
 // rules line for line; the strings it composes are the server's.
 // (.ts on purpose: node runs this file in the pure tests)
-import { heroLabel } from "./pure.ts";
+import { heroLabel, verdictShown } from "./pure.ts";
 
 /** GET /api/today/glance — the Today hero's simple face and nothing
  *  past it. Every string is composed server-side so the widget can never
@@ -13,6 +13,10 @@ export interface Glance {
   date: string;
   budgets_set: boolean;
   verdict?: string;
+  /** the verdict in the server's words, and their tone; absent from a
+   *  server before the fields */
+  verdict_label?: string | null;
+  verdict_tone?: string | null;
   left_today?: number;
   day_spent?: number;
   day_allow?: number;
@@ -58,9 +62,11 @@ export type GlanceFace =
       stale: boolean;
       /** "$47" — whole dollars, like the hero */
       number: string;
-      /** "On budget" / "Over budget" / "Under budget" */
+      /** the server's words: "On plan" / "Over plan so far" / "Over
+       *  budget" / "Starting budget" (an older server: the old three) */
       verdict: string;
-      tone: "good" | "bad";
+      /** `plain` is a starting budget: named, not judged */
+      tone: "good" | "bad" | "plain";
       /** "$12/day ahead" — the hero's pace phrase, may be empty */
       pace: string;
       /** "$29 of $76 spent" or "$18 over · 9 days left" */
@@ -108,13 +114,15 @@ export function glanceFace(cache: GlanceCache | null, signedIn: boolean,
     : over
       ? `${dollars(spent - allow)} over · ${g.days_left ?? 0} days left`
       : `${dollars(spent)} of ${dollars(allow)} spent`;
+  const shown = verdictShown(g, heroLabel(g.verdict ?? "ON BUDGET"));
   return {
     kind: "verdict",
     stale: now - cache.fetched_at > STALE_AFTER_MS
       || !sameLocalDay(cache.fetched_at, now),
     number: dollars(g.left_today ?? 0),
-    verdict: heroLabel(g.verdict ?? "ON BUDGET"),
-    tone: g.verdict === "OVER BUDGET" ? "bad" : "good",
+    verdict: shown.label,
+    tone: shown.tone === "over" ? "bad"
+      : shown.tone === "neutral" ? "plain" : "good",
     pace: g.pace_line ?? "",
     sub, fill, over,
     chips: (g.chips ?? []).map((c) => ({ text: c.text,

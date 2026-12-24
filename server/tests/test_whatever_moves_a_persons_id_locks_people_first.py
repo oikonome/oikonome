@@ -223,7 +223,7 @@ class ADoorHoldsTheBoundedLockBeforeAHelperTakesIt(unittest.TestCase):
                 "parts": [{"category": "PERSONAL_CARE", "amount": 20},
                           {"category": "TRAVEL", "amount": 10}]})
             took = time.monotonic() - t0
-        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.status_code, 503, r.text)
         self.assertEqual(r.json().get("error"), "busy")
         self.assertLess(took, DOOR_BOUND_S)
         self.assertFalse(self.conn.execute(
@@ -248,7 +248,7 @@ class ADoorHoldsTheBoundedLockBeforeAHelperTakesIt(unittest.TestCase):
                 t0 = time.monotonic()
                 r = door()
                 took = time.monotonic() - t0
-                self.assertEqual(r.status_code, 409, (label, r.text))
+                self.assertEqual(r.status_code, 503, (label, r.text))
                 self.assertEqual(r.json().get("error"), "busy", label)
                 self.assertLess(took, DOOR_BOUND_S, (label, took))
 

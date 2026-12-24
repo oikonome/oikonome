@@ -295,6 +295,6 @@ the past works.
 - Seeing the same merchant twice in Top merchants means the canonical map
   hasn't merged those variants; the nightly cleanup only handles
   recognizable descriptor junk, not genuinely different names. Merge them
-  yourself on the **Merchants** page (Settings → Merchants) — your answer
+  yourself on the **Merchants** page (Settings → App & display) — your answer
   outranks every automatic rule and can be undone (see the merchants
   guide).

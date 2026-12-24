@@ -93,7 +93,7 @@ class MxTests(unittest.TestCase):
         self.assertEqual(rows["mx:TRN-1"]["amount"], 12.5)      # DEBIT = out
         self.assertEqual(rows["mx:TRN-2"]["amount"], -500.0)    # CREDIT = in
         self.assertEqual(rows["mx:TRN-1"]["category_primary"],
-                         "FOOD_&_DINING")
+                         "FOOD_AND_DRINK")
         mask = self.conn.execute(
             "SELECT mask, type FROM accounts WHERE id='mx-ACT-1'").fetchone()
         self.assertEqual((mask["mask"], mask["type"]), ("1234", "depository"))

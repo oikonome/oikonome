@@ -65,12 +65,15 @@ def lookup_session(conn, token: str) -> dict | None:
     if row is not None:
         # coarse activity stamp + SLIDING idle renewal (never past the
         # absolute cap); throttled to one write per minute per session so
-        # hot paths stay read-mostly
+        # hot paths stay read-mostly. Bookkeeping: a row another change
+        # holds is skipped, never waited for (device_tokens.lookup)
         conn.execute(
             """UPDATE sessions SET last_seen = now(),
                    expires_at = LEAST(now() + %s, created_at + %s)
-               WHERE token_hash = %s AND (last_seen IS NULL
-                     OR last_seen < now() - interval '60 seconds')""",
+               WHERE id = (SELECT id FROM sessions
+                            WHERE token_hash = %s AND (last_seen IS NULL
+                              OR last_seen < now() - interval '60 seconds')
+                              FOR NO KEY UPDATE SKIP LOCKED)""",
             (IDLE_TTL, ABSOLUTE_TTL, _h(token)))
     return row
 

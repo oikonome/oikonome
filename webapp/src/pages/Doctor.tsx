@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Navigate } from "react-router";
 import { api, errText, mmdd, money, req, toast,
          type ScriptHeartbeat } from "../api/client";
 import { patchList, removeFromList } from "../api/cache";
 import { isOwner } from "../role";
+import { WATCH_HOURS_MAX, watchHours } from "../settingsIndex";
+import Note from "../components/Note";
 import { FailedLine, StaleLine } from "../components/Loaded";
 
 function age(hours: number): string {
@@ -16,6 +18,13 @@ function age(hours: number): string {
 function ScriptRow({ s, viewer }: { s: ScriptHeartbeat; viewer: boolean }) {
   const qc = useQueryClient();
   type Scripts = { scripts: ScriptHeartbeat[] };
+  const box = useRef<HTMLInputElement>(null);
+  // why the last change was not saved; the box then shows the setting
+  // that stands, never the number that was refused
+  const [failed, setFailed] = useState<string | null>(null);
+  const showSaved = (hours: number | null | undefined) => {
+    if (box.current) box.current.value = String(hours ?? 0);
+  };
   const save = useMutation({
     mutationFn: (body: { expected_hours?: number; alerts?: boolean }) =>
       api.doctorScriptUpdate(s.source, body),
@@ -23,6 +32,7 @@ function ScriptRow({ s, viewer }: { s: ScriptHeartbeat; viewer: boolean }) {
     // until the refetch landed — write the new value there first, and
     // restore the old one only if the server refuses
     onMutate: async (body) => {
+      setFailed(null);
       await qc.cancelQueries({ queryKey: ["doctor-scripts"] });
       const prev = qc.getQueryData<Scripts>(["doctor-scripts"]);
       patchList<Scripts, ScriptHeartbeat>(qc, ["doctor-scripts"], "scripts",
@@ -33,14 +43,17 @@ function ScriptRow({ s, viewer }: { s: ScriptHeartbeat; viewer: boolean }) {
               ? { expected_hours: body.expected_hours } : {}) }));
       return { prev };
     },
-    onError: (_e, _v, ctx) => {
+    onError: (e, _v, ctx) => {
       if (ctx?.prev) qc.setQueryData(["doctor-scripts"], ctx.prev);
+      showSaved(ctx?.prev?.scripts.find((r) => r.source === s.source)
+        ?.expected_hours);
+      setFailed(`Not saved. ${errText(e)}`);
     },
     // only the scripts view can have moved (status is derived from the
     // expectation); the full health run polls on its own every 10s
     onSuccess: () => qc.invalidateQueries({ queryKey: ["doctor-scripts"] }),
   });
-  return (
+  return (<>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}>
         <span className={"pill " + (s.status === "fresh" ? "g"
@@ -58,14 +71,19 @@ function ScriptRow({ s, viewer }: { s: ScriptHeartbeat; viewer: boolean }) {
       </td>
       <td style={{ whiteSpace: "nowrap" }}>
         every{" "}
-        <input aria-label={`${s.label ?? s.source}: expected every how many hours`}
-               type="number" min={0} max={2160} style={{ width: "4.5em" }}
+        <input ref={box} aria-label={`${s.label ?? s.source}: expected every how many hours`}
+               type="number" min={0} max={WATCH_HOURS_MAX} style={{ width: "4.5em" }}
           defaultValue={s.expected_hours ?? 0}
           disabled={save.isPending || viewer}
           onBlur={(e) => {
-            const h = Math.max(0, Math.floor(Number(e.target.value) || 0));
-            if (h !== (s.expected_hours ?? 0))
-              save.mutate({ expected_hours: h });
+            // a number box hands over text it cannot read as ""
+            const r = watchHours(e.target.validity.badInput ? "?"
+                                                            : e.target.value);
+            if ("refused" in r) {
+              showSaved(s.expected_hours);
+              setFailed(r.refused);
+            } else if (r.hours !== (s.expected_hours ?? 0))
+              save.mutate({ expected_hours: r.hours });
           }} />{" "}
         <span className="mut">h (0 = don't warn)</span>
       </td>
@@ -78,6 +96,32 @@ function ScriptRow({ s, viewer }: { s: ScriptHeartbeat; viewer: boolean }) {
         </label>
       </td>
     </tr>
+    {/* a row of its own, no wider than the screen: the table scrolls
+        sideways on a phone and would hide it */}
+    {failed && (
+      <tr><td colSpan={5}>
+        <Note tone="bad" onDismiss={() => setFailed(null)}
+              style={{ margin: 0, maxWidth: "calc(100vw - 4rem)" }}>
+          {failed}</Note>
+      </td></tr>)}
+  </>);
+}
+
+function Collectors({ rows, viewer }:
+                    { rows: ScriptHeartbeat[]; viewer: boolean }) {
+  if (!rows.length) return null;
+  return (
+    <div className="card">
+      <h2>Data collectors</h2>
+      <p className="mut">Every script or import that pushed data into
+        this instance, freshest first. A watched source goes stale after
+        missing two expected intervals.</p>
+      <table>
+        <tbody>
+          {rows.map((s) => <ScriptRow key={s.source} s={s} viewer={viewer} />)}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -159,8 +203,8 @@ export default function Doctor({ embedded = false }:
   // is the owner's — members and viewers alike see them disabled-in-place
   // (the values are still informative)
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
-  // Hosted never runs the checks: the page says so below and the queries
-  // do not fire, let alone poll. The polls themselves only run while this
+  // Hosted never runs the checks: their query does not fire, let alone
+  // poll. The polls themselves only run while this
   // component is mounted and the tab visible (react-query stops the
   // interval for a hidden tab) — Settings mounts it only while its System
   // section is open for exactly that reason.
@@ -169,31 +213,44 @@ export default function Doctor({ embedded = false }:
                        enabled: relevant, refetchInterval: 10_000 });
   const scripts = useQuery({
     queryKey: ["doctor-scripts"], queryFn: api.doctorScripts,
-    enabled: relevant, refetchInterval: 30_000 });
+    enabled: !!me.data && !(me.data.hosted && embedded),
+    refetchInterval: 30_000 });
   const viewer = !isOwner(me);
   // the same cache entry the list reads, so a hosted page knows whether
   // the list is all it has — the Business page links here when it has rows
   const unlinked = useQuery({ queryKey: UNLINKED,
     queryFn: () => req<Unlinked>("/api/doctor/unlinked-movements"),
     enabled: !!me.data?.hosted && !embedded });
-  // Hosted: instance health is the operator's job — hide entirely
-  // the household's own records, so they show on hosted too
-  if (me.data?.hosted && !embedded
-      && (unlinked.data?.movements.length ?? 0) > 0)
-    return <UnlinkedCapital viewer={viewer} asPage />;
-  // With nothing of the household's to show, a hosted /doctor has no page
-  // at all — the host runs the box, and a one-sentence "managed by the
-  // host" was a dead end. Old links, alerts and bookmarks land on Settings.
-  // Only a list that ANSWERED empty sends the page away: a failed read is
-  // not "nothing of the household's here", so it says so in place.
+  // Hosted: instance health is the operator's job, so none of the checks
+  // show. The household's own records do: its unlinked capital, and the
+  // scripts that push into its ledger — a watch starts by itself, and this
+  // is the only place to stop it or ask for the stale email.
   if (me.data?.hosted) {
-    if (embedded || unlinked.isPending) return null;
-    if (unlinked.data === undefined)
+    if (embedded || unlinked.isPending || scripts.isPending) return null;
+    const moves = unlinked.data?.movements.length ?? 0;
+    const rows = scripts.data?.scripts ?? [];
+    if (moves > 0 && scripts.data !== undefined && rows.length === 0)
+      return <UnlinkedCapital viewer={viewer} asPage />;
+    // Only lists that ANSWERED empty send the page away: a failed read is
+    // not "nothing of the household's here", so it says so in place.
+    if (moves > 0 || rows.length > 0 || unlinked.data === undefined
+        || scripts.data === undefined)
       return (<>
         <h1>System health</h1>
-        <FailedLine q={unlinked} what="the unlinked records" />
+        {unlinked.data === undefined && (
+          <FailedLine q={unlinked} what="the unlinked records" />)}
+        <UnlinkedCapital viewer={viewer} />
+        {scripts.data === undefined && (
+          <FailedLine q={scripts} what="the data collectors" />)}
+        <Collectors rows={rows} viewer={viewer} />
       </>);
-    return <Navigate to="/settings" replace />;
+    // With nothing of the household's to show, a hosted /doctor has no
+    // page at all — the host runs the box, and a one-sentence "managed by
+    // the host" was a dead end. Old links and bookmarks land on Settings.
+    // a stored link here is the AI model's alert, which an owner fixes on
+    // the AI card (the phone's hostedHealthLanding)
+    return <Navigate to={viewer ? "/settings" : "/settings/advanced?card=ai"}
+                     replace />;
   }
 
   if (q.isPending)
@@ -274,21 +331,7 @@ export default function Doctor({ embedded = false }:
 
       <UnlinkedCapital viewer={viewer} />
 
-      {(scripts.data?.scripts.length ?? 0) > 0 && (
-        <div className="card">
-          <h2>Data collectors</h2>
-          <p className="mut">Every script or import that pushed data into
-            this instance, freshest first. A watched source goes stale after
-            missing two expected intervals.</p>
-          <table>
-            <tbody>
-              {scripts.data!.scripts.map((s) => (
-                <ScriptRow key={s.source} s={s} viewer={viewer} />
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <Collectors rows={scripts.data?.scripts ?? []} viewer={viewer} />
 
       <div className="card">
         <div style={{ display: "flex", gap: "1rem", alignItems: "center" }}>

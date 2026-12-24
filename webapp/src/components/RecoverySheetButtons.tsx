@@ -4,6 +4,8 @@
 // clipboard never traps the page. (The phone app's SecretCopyButtons does
 // the same.)
 
+import { useReloadHold } from "../useReloadHold";
+
 /** Puts `text` on the clipboard; false when the browser has no clipboard
  *  or refuses the write (an insecure context, a denied permission). */
 export async function copyText(text: string): Promise<boolean> {
@@ -22,6 +24,8 @@ export function RecoverySheetButtons({ codes, onDone, onErr,
   codes: string[]; onDone: () => void; onErr: (text: string) => void;
   copyLabel?: string; doneLabel?: string;
 }) {
+  // up exactly as long as the codes are
+  useReloadHold();
   return (
     <div style={{ display: "flex", gap: ".5rem", marginTop: ".4rem" }}>
       <button className="pri" onClick={async () => {

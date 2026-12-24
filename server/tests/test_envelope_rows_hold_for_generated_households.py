@@ -145,7 +145,7 @@ class EnvelopeRowsHoldTests(unittest.TestCase):
                                      (e["actual"], e["budget"]))
                     if e["status"]:
                         self.assertEqual(bar["note"], e["status"]["text"])
-                    self.assertEqual(bar["bar"] == "#e0695d",
+                    self.assertEqual(bar["bar"] == "var(--red)",
                                      e["breakdown"]["overflow"] > 0)
                 if env is not None:
                     _s, plain, _h = report.build(st)

@@ -128,6 +128,12 @@ figure reads:
   brokerage (the investment providers `_NOT_OWN_MONEY_SQL` already knew,
   plus brokerage words and further broker names).
 
+Money borrowed is not income either: a deposit the aggregator files as a
+loan's proceeds (LOAN_DISBURSEMENTS: a loan, a cash advance) is left out
+the way a transfer in is (`categories.NOT_EARNED_SQL`), and a merchant
+rule on the lender does not change that. A person who sets the deposit
+itself to Income is believed.
+
 A deposit tagged as wages, or whose description names payroll, is pay
 whoever sends it (an employer can share a broker's name) and is never
 taken out. Refunds from a shop stay income.

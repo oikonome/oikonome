@@ -61,14 +61,17 @@ export const moneyParam = (v: string, whole = false) => {
 
 /** A what-if form as query params: a blank box means "the server's
  *  default" and stays off the query, the money boxes go through
- *  moneyParam, and anything else rides as typed (trimmed). */
+ *  moneyParam, a rate with a comma or a "%" goes as the number it reads
+ *  as (percentDraft), and anything else rides as typed (trimmed). */
 export function whatIfQuery(fields: Record<string, string>,
                             moneyKeys: readonly string[], whole = false):
     Record<string, string> {
   return Object.fromEntries(Object.entries(fields)
     .filter(([, v]) => v.trim() !== "")
     .map(([k, v]) => [k, moneyKeys.includes(k)
-      ? moneyParam(v, whole) : v.trim()]));
+      ? moneyParam(v, whole)
+      : RET_PERCENT.has(k as RetBox) && /[,%]/.test(v)
+        ? String(percentDraft(v) ?? v.trim()) : v.trim()]));
 }
 
 // Python-style banker's rounding on the SIGNED value — the server,
@@ -477,6 +480,28 @@ export const rowCategoryLabel = (t: { category: string;
                                       category_detailed?: string | null }) =>
   t.category_detailed === CARD_PAYMENT_DETAILED
     ? "Card payment" : catLabel(t.category);
+
+/** Said where a category is picked for a card payment, null anywhere else.
+ *  The category is saved, and the row still never counts as spending: the
+ *  purchases on the card are the spending, and counting the payment too
+ *  would count them twice. Nothing to say when the pick is itself money
+ *  moved or earned. */
+export const cardPaymentNote = (detailed: string | null | undefined,
+                                category: string) =>
+  detailed === CARD_PAYMENT_DETAILED
+    && !/^(TRANSFER_|INCOME$|LOAN_PAYMENTS$)/.test(category)
+    ? "This is a card payment, so it stays out of your spending whatever "
+      + "its category: the purchases on the card already count."
+    : null;
+
+/** The same, for a merchant's or a selection's rows: `n` of them are card
+ *  payments. An older server sends no count, and nothing is said. */
+export const cardPaymentsNote = (n: number | null | undefined) =>
+  n ? `${n} of these ${n === 1 ? "is a card payment and stays"
+                               : "are card payments and stay"} out of your `
+      + "spending whatever the category: the purchases on the card already "
+      + "count."
+    : null;
 
 // the joining words a category title leaves small ("Food and Drink")
 const CAT_SMALL_WORDS = new Set(["and", "or", "of", "the", "to", "in", "for",
@@ -1079,10 +1104,21 @@ export function accountRemoveNote(r: {
  *  `force_kept`. Structural, so node can pin it without the API module.
  *  The web twin is in webapp/src/components/RemoveAccountPanel.tsx. */
 export function keptRowsQuestion(e: unknown): string | null {
+  return askedFirst(e, "kept_rows_unconfirmed");
+}
+
+/** The question adding a deleted bank back asks when the same bank is
+ *  connected another way, or null for any other error; a yes re-sends with
+ *  `second_copy`. The web twin is in
+ *  webapp/src/components/RemoveAccountPanel.tsx. */
+export function secondCopyQuestion(e: unknown): string | null {
+  return askedFirst(e, "bank_already_connected");
+}
+
+function askedFirst(e: unknown, error: string): string | null {
   const x = e as { status?: unknown; detail?: unknown; body?: unknown };
   const body = x?.body as { error?: unknown; detail?: unknown } | undefined;
-  if (x?.status !== 409 || body?.error !== "kept_rows_unconfirmed")
-    return null;
+  if (x?.status !== 409 || body?.error !== error) return null;
   return typeof body.detail === "string" && body.detail ? body.detail
     : typeof x.detail === "string" ? x.detail : null;
 }
@@ -1355,8 +1391,8 @@ export function splitDraftCheck(charge: number,
 
 /** A receipt's total, date and store as typed on a waiting receipt, ready
  *  for POST /api/receipts/{id}/details — or the reason it is not yet.
- *  The total is money in: positive, rounded to the cent ("$27.35",
- *  "1,204.5"). The date is a real calendar day, YYYY-MM-DD. The store is
+ *  The total is rounded to the cent ("$27.35", "1,204.5"), and negative
+ *  on a return slip ("-27.35", money back); never zero. The date is a real calendar day, YYYY-MM-DD. The store is
  *  optional, trimmed, 80 characters at most; blank sends "" (clears the
  *  store read off the slip), and none passed — or the `stored` one,
  *  untouched — sends none (keeps it). */
@@ -1372,7 +1408,7 @@ export function receiptDetailsDraft(total: string, date: string,
   // half the wrong way, so the product is squared up to four decimals
   // before the half is judged
   const cents = pyround(Number((n * 100).toFixed(4)));
-  if (cents <= 0) return { ok: false, error: "The total must be more than zero" };
+  if (cents === 0) return { ok: false, error: "The total can't be zero" };
   const d = (date ?? "").trim();
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d);
   const real = m && (() => {
@@ -1433,8 +1469,33 @@ export function connectionStateWords(c: { status?: string | null;
   return kind === "ok" ? "ok"
     : kind === "retrying" ? "bank having trouble — retrying"
     : kind === "reauth" ? "sign-in expired"
-    : kind === "gone" ? "connection removed"
+    : kind === "gone" ? (c.status === "restored"
+        ? "restored from an export — link it again" : "connection removed")
     : "needs attention";
+}
+
+/** An account a collector script pushes to: nothing here stops the script.
+ *  Web twin: SCRIPT_FED in webapp/src/components/RemoveAccountPanel.tsx. */
+export const SCRIPT_FED = "A script feeds this account and creates it again "
+  + "on its next run. To delete it for good, stop the script or revoke its "
+  + "token first.";
+
+/** What a person can do about a bank link that is not working: "fix"
+ *  (sign in again), "share" (new accounts at the bank to let through) or
+ *  "reconnect" (the link was removed, so only a fresh one brings it back).
+ *  Null when there is nothing to press: it works, the bank is down and
+ *  clears by itself, the bank has been linked again since, or it is not a
+ *  Plaid link. The web's rule is HubFixButton's (components/ConnectHub). */
+export function bankFix(c: { aggregator?: string; status?: string | null;
+                             status_kind?: string; replaced?: boolean }):
+    "fix" | "share" | "reconnect" | null {
+  if (c.aggregator !== "plaid" || c.replaced) return null;
+  // older-server path: stands in for `status_kind`
+  const kind = c.status_kind
+    ?? (c.status && c.status !== "ok" ? "attention" : "ok");
+  if (kind === "gone" || c.status === "reaped") return "reconnect";
+  if (kind !== "reauth" && kind !== "attention") return null;
+  return c.status === "new_accounts" ? "share" : "fix";
 }
 
 /** Which of the account editor's two budget switches an account is
@@ -1674,6 +1735,13 @@ export const RECEIPT_MAX_BYTES = 5 * 1024 * 1024;
  *  legible well below that, and the server reads its own optimized copy. */
 export const RECEIPT_PHOTO_QUALITY = 0.5;
 
+/** What a stored snap tells the person. `txnId`: the charge a file sent
+ *  before has already met; none while it waits. */
+export const snapSavedText = (txnId: string | null | undefined): string =>
+  txnId ? "This receipt was saved before and is already on its charge."
+    : "It's being read now and waits under More → Receipts until its charge "
+      + "reaches the ledger.";
+
 /** What the phone says, before uploading, about a receipt file larger
  *  than the server takes — or null when it fits or its size is unknown
  *  (the server then judges it). */
@@ -1881,7 +1949,7 @@ export function rebaseNamedSave<T extends { name: string }>(
 export const WHOLE_LIST_KEYS = ["savings_goals", "custom_buckets",
                                 "income_scenarios", "email_schedule",
                                 "llm_backends", "llm_roles",
-                                "manual_assets"] as const;
+                                "manual_assets", "ss_estimates"] as const;
 
 /** What a second refusal tells the person: the screen now holds the
  *  stored copy, and their change did not land. */
@@ -1926,7 +1994,8 @@ const keyedRows = <T>(rows: unknown, key: (r: T) => string) => {
  *  everything the other device changed or added stands. Goals and buckets
  *  are identified by name, and so are hand-valued assets; scenarios by
  *  name compared as the server compares them (trimmed, any case); AI
- *  backends by id, and the AI routing per task; the email schedule per
+ *  backends by id, and the AI routing per task; the Social Security
+ *  estimates per claim age; the email schedule per
  *  cadence, and only the cadences this save names are sent, since the
  *  server keeps the ones a body leaves out. */
 export function remergeWholeList(
@@ -1943,11 +2012,11 @@ export function remergeWholeList(
     return Object.values(rebaseKeyed(keyedRows(mine, k), keyedRows(base, k),
                                      keyedRows(theirs, k)));
   }
-  if (key === "llm_roles") {
+  if (key === "llm_roles" || key === "ss_estimates") {
     const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v)
       ? v : {}) as Record<string, unknown>;
-    // one task's route is one field: a task re-routed or unrouted here
-    // moves, every other task keeps what is stored
+    // one task's route (one age's estimate) is one field: a task
+    // re-routed or unrouted here moves, every other keeps what is stored
     return mine && typeof mine === "object"
       ? rebaseFields(obj(mine), obj(base), obj(theirs)) : mine;
   }
@@ -2172,6 +2241,51 @@ export function noAnswer(e: unknown): boolean {
   return e instanceof Error && e.name === "Error"
     && e.message.startsWith("fetch failed: ")
     && !FETCH_ERROR_ANSWERED.test(e.message);
+}
+
+/** Whether a request may have been carried out although no answer came
+ *  back: the connection dropped, or the server restarted under it. A
+ *  refusal (a wrong code) is an answer, and so is the app's own 503: it
+ *  was too busy to begin and wrote nothing. The proxy's 503 for a server
+ *  that went away is marked `restarting` and is a lost one. */
+export function answerLost(e: unknown): boolean {
+  const status = failureStatus(e);
+  if (status === 503
+      && (e as { restarting?: unknown }).restarting !== true) return false;
+  return noAnswer(e) || (status ?? 0) >= 500;
+}
+
+/** What a door that replaces the recovery codes says when its answer was
+ *  lost: the codes are shown once, in that answer, so a plain failure would
+ *  leave someone keeping a sheet that no longer works. */
+export const SHEET_ANSWER_LOST =
+  "The server's answer didn't arrive, so this may have gone through. If it "
+  + "did, the recovery codes you saved no longer work and the new ones were "
+  + "never shown. Look at what this page says now, then press regenerate "
+  + "beside Recovery codes to get a set you can save.";
+
+/** The same for an account with no sheet yet, whose first factor this was:
+ *  nothing saved has stopped working, and the first codes went unseen. */
+export const FIRST_SHEET_ANSWER_LOST =
+  "The server's answer didn't arrive, so your second factor may already be "
+  + "set up without your recovery codes having been shown. If this page now "
+  + "says it is on, press regenerate beside Recovery codes to get a set to "
+  + "keep.";
+
+/** Whether the account has a recovery sheet a change would replace: codes
+ *  left on it, or a second factor (which had one, now used up). The server
+ *  sends the count as 0 for an account that never had any. */
+export function holdsSheet(
+  me: { totp_enabled?: boolean; recovery_codes_left?: number } | undefined,
+): boolean {
+  return !!me?.totp_enabled || (me?.recovery_codes_left ?? 0) > 0;
+}
+
+/** Which of the two fits the account as it was before the change. */
+export function sheetAnswerLost(
+  me: { totp_enabled?: boolean; recovery_codes_left?: number } | undefined,
+): string {
+  return holdsSheet(me) ? SHEET_ANSWER_LOST : FIRST_SHEET_ANSWER_LOST;
 }
 
 /** The server's own sentence in a refusal, or "" when it sent none: the
@@ -2526,6 +2640,15 @@ export function firstSyncPending(c: {
     && c.status !== "reaped";
 }
 
+/** When a listed bank was last read: its first pull is only "running" for
+ *  one freshly linked, never for one with nothing on the way (the web's
+ *  lastPullWords). `ago` words the stamp. */
+export function lastPullWords(c: Parameters<typeof firstSyncPending>[0],
+                              ago: (iso: string) => string): string {
+  return c.last_ok ? `synced ${ago(c.last_ok)}`
+    : firstSyncPending(c) ? FIRST_SYNC_RUNNING : "not synced yet";
+}
+
 /** The line a successful add earns: "Linked Chase ✓", and while its
  *  first pull is queued on the worker, what happens next. */
 export function linkedLine(institution: string | undefined,
@@ -2605,19 +2728,75 @@ export function bizNeedsLine(
   return t.amount > 0 && t.bucket === "operating" && !t.sched_c_line;
 }
 
-/** A typed number for a field that is not money (a tax rate, a floor
- *  area, an ownership share, miles). Blank is null, the field cleared;
- *  "1,200" reads as 1200. Anything else that is not a plain number
- *  ("22,5", "22%") is undefined, refused: sent as Number() it would be
- *  NaN, which JSON writes as null, and the server takes null as "clear"
- *  and wipes the stored value. */
+/** What a Books row says about a loan payment's split, or null for a row
+ *  that is not one: counted whole ("includes principal"), or the two parts
+ *  the server sends once the interest was entered. `fmt` prints an amount
+ *  with its cents. An older server sends none of it, and nothing is said. */
+export function bizLoanWords(
+  t: { includes_principal?: boolean; cost_amount?: number | null;
+       principal_amount?: number | null },
+  fmt: (v: number) => string,
+): string | null {
+  if (t.includes_principal) return "includes principal";
+  if (t.principal_amount == null || t.cost_amount == null) return null;
+  return `${fmt(t.cost_amount)} interest, ${fmt(t.principal_amount)} principal`;
+}
+
+/** The lines under the Overview's figures while one of them counts loan
+ *  payments whole: the server's sentence for each (principal_note), named
+ *  by the figure it is about; the year's profit and the tax estimate say
+ *  it once when they say the same. */
+export function bizPrincipalLines(
+  pnl: { principal_note?: string | null;
+         this_month?: { principal_note?: string | null } | null } | undefined,
+  est: { principal_note?: string | null } | undefined,
+): string[] {
+  const year = pnl?.principal_note, month = pnl?.this_month?.principal_note;
+  const tax = est?.principal_note;
+  const same = !!year && year === tax;
+  return [
+    year && `${same ? "Profit this year and estimated tax"
+      : "Profit this year"}: ${year}`,
+    month && `Profit this month: ${month}`,
+    tax && !same && `Estimated tax: ${tax}`,
+  ].filter((x): x is string => !!x);
+}
+
+/** A typed number for a field that is not money (a rate, a floor area, an
+ *  ownership share, miles). Blank is null, the field cleared. Its
+ *  separators are read as an amount's are (parseMoneyDraft): "6,5" is
+ *  6.5 and "1,200" is 1200; after a lone zero nothing is grouped, so
+ *  "0,125" is an eighth. Anything else that is not a plain number ("22%",
+ *  "6 5") is undefined, refused: sent as Number() it would be NaN, which
+ *  JSON writes as null, and the server takes null as "clear" and wipes
+ *  the stored value. */
 export function numberDraft(v: string): number | null | undefined {
   const t = (v ?? "").trim();
   if (!t) return null;
-  const plain = /^\d{1,3}(,\d{3})+(\.\d+)?$/.test(t) ? t.replace(/,/g, "") : t;
-  if (!/^-?(\d+\.?\d*|\.\d+)$/.test(plain)) return undefined;
-  const n = Number(plain);
-  return Number.isFinite(n) ? n : undefined;
+  if (/[$\s]/.test(t)) return undefined;
+  const plain = /^-?0,\d+$/.test(t) ? t.replace(",", ".") : t;
+  return parseMoneyDraft(plain) ?? undefined;
+}
+
+/** A typed percent, the one reading every percent box uses: numberDraft's,
+ *  with an optional "%" after it, except that a lone comma is always the
+ *  decimal mark: no rate runs to thousands, so "6,125" is 6.125. Blank is
+ *  null, unreadable is undefined. */
+export function percentDraft(v: string): number | null | undefined {
+  const t = (v ?? "").trim();
+  if (t === "%") return undefined;
+  const n = t.replace(/%$/, "").trim();
+  return numberDraft(/^-?\d*,\d+$/.test(n) ? n.replace(",", ".") : n);
+}
+
+/** A typed percent as a save sends it: blank is null (back to the
+ *  default); text that is not a percent throws, naming `what`. */
+export function savedPercent(text: string, what: string): number | null {
+  const n = percentDraft(text);
+  if (n === undefined)
+    throw new Error(`${what}: "${text.trim()}" is not a percent — `
+                    + "type it like 6.5.");
+  return n;
 }
 
 /** The number fields a save sends: only those whose text differs from
@@ -2625,16 +2804,64 @@ export function numberDraft(v: string): number | null | undefined {
  *  a stale copy of another that changed elsewhere since. Throws, naming
  *  the field, when its text is not a number (see numberDraft). */
 export function numberFieldsPatch(
-  fields: Record<string, { draft: string; loaded: string; label: string }>,
+  fields: Record<string, { draft: string; loaded: string; label: string;
+                           percent?: boolean }>,
 ): Record<string, number | null> {
   const out: Record<string, number | null> = {};
   for (const [key, f] of Object.entries(fields)) {
     if (f.draft.trim() === f.loaded.trim()) continue;
-    const n = numberDraft(f.draft);
+    const n = f.percent ? percentDraft(f.draft) : numberDraft(f.draft);
     if (n === undefined) throw new Error(`The ${f.label} is not a number`);
     out[key] = n;
   }
   return out;
+}
+
+/** The text fields a save sends: only those that differ from what the
+ *  form was opened with, so a form left open never undoes a change made to
+ *  another field elsewhere since. A field emptied is sent as null. */
+export function changedText(
+  draft: Record<string, string>, loaded: Record<string, string>,
+): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const [key, v] of Object.entries(draft))
+    if (v.trim() !== (loaded[key] ?? "").trim()) out[key] = v.trim() || null;
+  return out;
+}
+
+/** What a member save sends: only the fields that differ from what the
+ *  edit was opened with, so a rename never puts back a share or a "this is
+ *  us" mark changed elsewhere since. A cleared share is sent as null.
+ *  Throws the sentence to show when the name is blank or the share is not
+ *  a number. */
+export function memberPatch(
+  draft: { name: string; pct: string; manager: boolean; household: boolean },
+  loaded: { name: string; pct: string; manager: boolean; household: boolean },
+): { member_name?: string; ownership_pct?: number | null;
+     is_manager?: boolean; is_household?: boolean } {
+  const share = percentDraft(draft.pct);
+  if (share === undefined)
+    throw new Error("The ownership share is not a number");
+  if (!draft.name.trim()) throw new Error("A member needs a name");
+  return {
+    ...(draft.name.trim() !== loaded.name.trim()
+      ? { member_name: draft.name.trim() } : {}),
+    ...(draft.pct.trim() !== loaded.pct.trim()
+      ? { ownership_pct: share } : {}),
+    ...(draft.manager !== loaded.manager
+      ? { is_manager: draft.manager } : {}),
+    ...(draft.household !== loaded.household
+      ? { is_household: draft.household } : {}),
+  };
+}
+
+/** The accounts guided setup may offer a business: its own and the
+ *  unassigned ones. One that belongs to another business is left out,
+ *  because assigning it would take all its transactions from there. */
+export function bizSetupAccounts<A extends { entity_id?: string | null }>(
+  accounts: readonly A[], entityId: string | null,
+): A[] {
+  return accounts.filter((a) => !a.entity_id || a.entity_id === entityId);
 }
 
 /** Whether a refused member edit or removal means the server has no such
@@ -2805,14 +3032,17 @@ export function localDayOf(ts: string): string {
  *  Not while the account still has to enrol a second factor either: the
  *  server refuses every settings write until it has one, so an attempt
  *  then is spent on a certain refusal. Answering false keeps the attempt
- *  unspent, and the /api/me that follows enrolment says yes. */
+ *  unspent, and the /api/me that follows enrolment says yes.
+ *
+ *  Never once the owner chose "follow the instance" by hand either
+ *  (`timezone_declined`): that is a choice, not a zone still missing. */
 export function adoptsDeviceZone(m: {
   role: string; demo?: boolean; hosted?: boolean; needs_2fa?: boolean;
-  timezone?: string; timezone_source?: string;
+  timezone?: string; timezone_source?: string; timezone_declined?: boolean;
 } | undefined, device: string): boolean {
   if (!m || m.role !== "owner" || m.demo || !m.hosted) return false;
   if (m.needs_2fa) return false;
-  if (m.timezone_source !== "instance") return false;
+  if (m.timezone_source !== "instance" || m.timezone_declined) return false;
   if (!device || device === m.timezone) return false;
   return !/^(Etc\/|UTC$|GMT$|Universal$|Zulu$)/.test(device);
 }
@@ -3092,18 +3322,6 @@ export function accountTheme(
     ? stored : null;
 }
 
-/** Whether this login's theme is the household's (settings.theme, saved
- *  from the picker and adopted at launch) rather than this phone's alone.
- *  The web's rule (App.tsx perDeviceTheme): anyone who may change data,
- *  owner or member, follows the household; a viewer's save would be
- *  refused and the demo refuses every settings write, so both keep a
- *  per-device choice, as does a login not yet known. */
-export function themeFollowsHousehold(
-    me: { role?: string | null; demo?: boolean | null } | null | undefined,
-): boolean {
-  return !!me && !!me.role && me.role !== "viewer" && !me.demo;
-}
-
 // Bill cadence words and the edit picker's option list. The web keeps an
 // identical copy in webapp/src/cadence.ts; the pure-logic suite runs both
 // and checks the two are the same text.
@@ -3296,6 +3514,8 @@ export function myDailyLine(x: {
              mailed?: boolean | null; not_mailed?: string | null }[]
            | null;
   needBaseUrl?: boolean;
+  /** the account owner is asking about their own inbox */
+  owner?: boolean;
 }): { receiving: boolean; text: string } {
   const no = (text: string) => ({ receiving: false, text });
   if (x.muted) return no("You've muted all household mail for yourself.");
@@ -3305,6 +3525,15 @@ export function myDailyLine(x: {
   const row = x.status?.find((r) => r.email.toLowerCase() === low);
   if (row?.delivery === "bouncing" || row?.delivery === "complained")
     return no("Held — mail to your address isn't being delivered.");
+  // The owner is mailed by construction: no list leaves them off it and
+  // no invitation stands between them and their own household's mail, so
+  // none of the sentences about either is theirs to read. What can hold
+  // their copy is their own mute (above), a bounce (above) or, where mail
+  // goes to confirmed addresses only, an address not yet confirmed.
+  if (x.owner)
+    return x.verified === false && x.hosted
+      ? no("Confirm your email address to receive it.")
+      : { receiving: true, text: "You receive it." };
   const listed = x.listConfigured != null ? x.listConfigured
     : !!x.recipients?.length;
   if (x.status && listed) {
@@ -3524,7 +3753,7 @@ export function pendingRecoveryLine(lands: string | null | undefined,
   if (!lands) return null;
   return "Someone asked for a recovery that removes this account's "
     + `two-factor methods. It lands ${fmt(localDayOf(lands))}. Not you? `
-    + "Cancel it in Security.";
+    + "Cancel it under Your account.";
 }
 
 // ---- who receives which kind of email ----
@@ -3533,7 +3762,8 @@ export function pendingRecoveryLine(lands: string | null | undefined,
 // (notify/email_prefs.py), in the grid's column order.
 export const EMAIL_KINDS = ["daily", "monthly", "yearly", "alerts"] as const;
 export const EMAIL_KIND_LABEL: Record<string, string> = {
-  daily: "Daily", monthly: "Monthly", yearly: "Yearly", alerts: "Alerts",
+  daily: "Daily email", monthly: "Monthly report", yearly: "Yearly report",
+  alerts: "Alerts",
 };
 
 /** Whether this address receives this kind; a row from a server that
@@ -3544,6 +3774,27 @@ export function prefOn(
   return prefs?.[kind] !== false;
 }
 
+/** The format switch beside the kinds: this address gets its mail as
+ *  plain text. Not a kind (it never decides whether a message is sent),
+ *  so it reads the other way round: off unless the server says on. */
+export const PLAIN_KIND = "plain";
+export const PLAIN_LABEL = "Plain-text email";
+export function plainOn(
+  prefs: Partial<Record<string, boolean>> | null | undefined,
+): boolean {
+  return prefs?.[PLAIN_KIND] === true;
+}
+
+/** Whether the server this phone talks to knows the format switch at
+ *  all. A server that does always sends the field, on or off; one that
+ *  predates it sends nothing and refuses the save, so the switch is not
+ *  drawn there rather than drawn dead. */
+export function plainOffered(
+  prefs: Partial<Record<string, boolean>> | null | undefined,
+): boolean {
+  return typeof prefs?.[PLAIN_KIND] === "boolean";
+}
+
 /** Why a column is dimmed: the household does not send that kind at all
  *  right now, so the boxes under it decide nothing until it is on.
  *  Alerts have no schedule and are never dimmed. */
@@ -3552,7 +3803,7 @@ export function kindOffNote(
 ): string | null {
   if (kind === "alerts" || sending?.[kind]) return null;
   return kind === "daily" ? "daily email is off"
-    : kind === "yearly" ? "year in review is off"
+    : kind === "yearly" ? "yearly report is off"
     : `${kind} report is off`;
 }
 
@@ -3582,6 +3833,14 @@ export function routeInt(v: unknown, lo: number, hi: number): number | null {
   return n >= lo && n <= hi ? n : null;
 }
 
+/** A text parameter of the route, "" when absent. A parameter a link
+ *  repeats arrives as a list, whatever the screen's type says; the first
+ *  is taken, as routeInt takes it. */
+export function routeText(v: unknown): string {
+  const raw = Array.isArray(v) ? v[0] : v;
+  return typeof raw === "string" ? raw : "";
+}
+
 /** The year and month a screen opens on: the route's own, each falling
  *  back to the current one when absent or out of range. */
 export function routeYm(
@@ -3599,7 +3858,21 @@ export function smsPauseSentence(
 ): string {
   return r?.sms_number_needs_verify
     ? " Texts to the household's number are paused until you confirm it "
-      + "again (More → Email & Push)."
+      + "again (Settings → Notifications → Text messages)."
+    : "";
+}
+
+/** The sentence a credential change adds when it ended a sign-in email
+ *  change still waiting for its new mailbox (the reply's
+ *  `email_change_withdrawn`, the address it waited on), or "". The web
+ *  twin is emailWithdrawnNote in webapp/src/api/cache.ts. */
+export function emailWithdrawnSentence(
+  r: { email_change_withdrawn?: string | null } | null | undefined,
+): string {
+  return r?.email_change_withdrawn
+    ? ` The sign-in email change to ${r.email_change_withdrawn} was `
+      + "withdrawn, so the link mailed there no longer works. Ask for it "
+      + "again in Settings."
     : "";
 }
 
@@ -3620,7 +3893,10 @@ export function chunkIds<T>(ids: readonly T[], size: number = BULK_CHUNK): T[][]
   for (let i = 0; i < ids.length; i += n) out.push(ids.slice(i, i + n));
   return out;
 }
-export type BulkTally = { applied: number; missing: number; flow: number };
+export type BulkTally = { applied: number; missing: number; flow: number;
+  // card payments among them, which take the category and stay out of
+  // spending; absent from an older server
+  card_payments?: number };
 // Sends each piece in turn and adds up what the server reports. A piece
 // that fails stops the walk, and the error says how many were already
 // written, because the pieces before it stay applied.
@@ -3644,6 +3920,8 @@ export async function runChunked(
     tally.applied += r.applied ?? 0;
     tally.missing += r.missing ?? 0;
     tally.flow += r.flow ?? 0;
+    if (r.card_payments)
+      tally.card_payments = (tally.card_payments ?? 0) + r.card_payments;
     done += piece.length;
     onProgress?.(done, ids.length);
   }
@@ -4010,6 +4288,14 @@ export function twoFactorRecheck(r: {
   return r.me.needs_2fa ? "set-up-here" : "cleared";
 }
 
+/** What each budget style does, one line each, by the same words on the
+ *  phone and the web: printed under the style switch. (web: moneymath.BUDGET_STYLE_LINES) */
+export const BUDGET_STYLE_LINES = {
+  one_number: "Income less bills and savings is the one figure to stay "
+    + "under.",
+  categories: "A budget for each kind of spending.",
+} as const;
+
 /** The planner's line under suggestions taken from under a month of
  *  history: how many days the figures come from, and that they were
  *  scaled to a month. Under the server's settled threshold
@@ -4024,7 +4310,7 @@ export function historyBasisNote(s: {
 } | null | undefined): string | null {
   // not one finished day of ledger: the server offers no suggestion
   if (s?.not_enough_history)
-    return "Not enough history yet — come back tomorrow.";
+    return "No history yet — type your own figures.";
   if (!s || !s.history_scaled || !s.history_days) return null;
   const n = s.history_days;
   const head = `Based on ${n} day${n === 1 ? "" : "s"} of history — scaled to a month`;
@@ -4281,11 +4567,110 @@ export function retWizardMidway(marks: RetWizardMarks): boolean {
     && RET_WIZARD_STEPS.some((k) => k !== "done" && !!marks[k]);
 }
 
+// ---- the retirement boxes, read and checked: the walkthrough's and the
+// what-if panel's. The phone and the web carry the same text.
+
+/** Every box: the walkthrough's answers and the panel's three more. */
+export type RetBox = RetWizardKey | "cash" | "stockpct" | "resume";
+
+/** The boxes that take a percent; the rest that are not money are ages. */
+const RET_PERCENT = new Set<RetBox>(["ret", "infl", "cash", "stockpct"]);
+/** The boxes the projection takes whole numbers in. */
+const RET_WHOLE = new Set<RetBox>(["age", "end", "ssage", "stockpct",
+                                   "resume"]);
+
+/** What the projection holds the panel's own boxes to. */
+const RET_PANEL_BOUNDS: Record<string, [number, number]> = {
+  cash: RET_WIZARD_BOUNDS.ret, stockpct: [0, 100], resume: [1, 110],
+};
+
+/** Each box as the server's refusal names it. */
+const RET_LABELS: Record<RetBox, string> = {
+  age: "Current age", end: "Plan to age", spend: "Target spend $/year",
+  employer_mo: "Employer retirement $/mo", roth_mo: "Roth retirement $/mo",
+  taxable_mo: "Taxable saving $/mo", ret: "Expected return",
+  infl: "Inflation", ssage: "Social Security claim age",
+  cash: "Cash yield", stockpct: "Stock share", resume: "Resume saving at",
+};
+
+/** One box as a number: null when blank, undefined when the text cannot
+ *  be read. */
+function retAnswer(k: RetBox, text: string): number | null | undefined {
+  if (RET_PERCENT.has(k)) return percentDraft(text);
+  if (!RET_MONEY.has(k as RetWizardKey)) return numberDraft(text);
+  if (text.replace(/[$\s]/g, "") === "") return null;
+  return parseMoneyDraft(text) ?? undefined;
+}
+
+/** What is wrong with one box's text, in words; null when it is blank or
+ *  a number the server takes. */
+function retBoxProblem(k: RetBox, text: string): string | null {
+  const n = retAnswer(k, text);
+  if (n === null) return null;
+  const money = RET_MONEY.has(k as RetWizardKey);
+  if (n === undefined) {
+    if (k === "ret") return "Enter the return as a percent, like 6.5.";
+    if (k === "infl") return "Enter inflation as a percent, like 2.5.";
+    if (k === "cash") return "Enter the cash yield as a percent, like 3.5.";
+    if (k === "stockpct") return "Enter the stock share as a percent, like 80.";
+    if (money) return "Enter an amount, like 500.";
+    return k === "ssage" ? "Enter the claim age as a number, like 67."
+      : "Enter the age as a number, like 65.";
+  }
+  const [lo, hi] = RET_WIZARD_BOUNDS[k] ?? RET_PANEL_BOUNDS[k];
+  const whole = RET_WHOLE.has(k);
+  if (n >= lo && n <= hi && (!whole || Number.isInteger(n))) return null;
+  const say = (v: number) => (money ? "$" : "")
+    + v.toLocaleString("en-US").replace("-", "\u2212")
+    + (RET_PERCENT.has(k) ? "%" : "");
+  return whole
+    ? `${RET_LABELS[k]} must be a whole number from ${say(lo)} to ${say(hi)}.`
+    : `${RET_LABELS[k]} must be between ${say(lo)} and ${say(hi)}.`;
+}
+
+/** Why a step cannot be saved yet, in words; null when every box on it is
+ *  blank or a number the server takes. The step waits on it: moving on
+ *  would leave an answer on screen that was never saved, or hand the
+ *  projection one it would hold to its limits unsaid. */
+export function retWizardProblem(
+  step: RetWizardStep, draft: Partial<Record<RetWizardKey, string>>,
+): string | null {
+  for (const k of RET_STEP_ANSWERS[step]) {
+    const problem = retBoxProblem(k, draft[k] ?? "");
+    if (problem) return problem;
+  }
+  return null;
+}
+
+/** The first of the what-if panel's boxes the projection would not run on
+ *  as typed, and why; null when it runs on every one. The server holds a
+ *  what-if to its limits without a word, so an answer past one would be
+ *  computed on a figure the box does not show. */
+export function retWhatIfProblem(
+  fields: Record<string, string>,
+): { key: RetBox; text: string } | null {
+  for (const k of Object.keys(RET_LABELS) as RetBox[]) {
+    const text = retBoxProblem(k, fields[k] ?? "");
+    if (text) return { key: k, text };
+  }
+  // a spend of 0 is read as none, and the plan runs past today's age
+  if (retAnswer("spend", fields.spend ?? "") === 0)
+    return { key: "spend", text: "Enter a spend above $0, or leave it blank." };
+  const age = retAnswer("age", fields.age ?? "");
+  const end = retAnswer("end", fields.end ?? "");
+  if (age != null && end != null && end <= age)
+    return { key: "end", text: `Plan to age must be above ${age}.` };
+  return null;
+}
+
+// ---- end of the shared checks
+
 /** One step's save: its mark and EVERY box on it, as the person's answers
  *  (walking the wizard is answering it; each box shows what the projection
  *  would use, so leaving it as it is confirms it). A cleared box is the
- *  server's default, so it clears the saved answer (null); text that is not
- *  a number does the same instead of being stored as $0. `ret_answers_v: 2`
+ *  server's default, so it clears the saved answer (null); text that cannot
+ *  be read is left out, so the earlier answer stands (retWizardProblem
+ *  stops the step before that). `ret_answers_v: 2`
  *  marks the answers as typed into this walkthrough, so the projection may
  *  read them; it, the claim age and the Roth saving ride BESIDE
  *  `ret_wizard_answers`, as top-level fields an older server ignores (it
@@ -4297,9 +4682,8 @@ export function retWizardStepBody(
   let ssage: number | null | undefined;
   let roth: number | null | undefined;
   for (const k of RET_STEP_ANSWERS[step]) {
-    const t = (draft[k] ?? "").trim();
-    const n = t === "" ? null : RET_MONEY.has(k) ? parseMoneyDraft(t) : Number(t);
-    const v = n !== null && Number.isFinite(n) ? n : null;
+    const v = retAnswer(k, draft[k] ?? "");
+    if (v === undefined) continue;
     if (k === "ssage") ssage = v;
     // a draft with no Roth box (a phone on an older server) leaves the
     // stored Roth answer alone; a blank Roth box is an answered $0, so
@@ -4365,9 +4749,12 @@ export function droppedCredentialsNote(dropped: unknown): string | null {
   if (!Array.isArray(dropped)) return null;
   const says: [string, string][] = [
     ["ai_key", "The AI service's address changed, so its key was not "
-      + "kept. Enter it again under Settings → AI."],
+      + "kept. Enter it again under Settings → Advanced → AI."],
+    ["document_consent", "The AI service's address changed, so sending tax "
+      + "documents and checks to it is off. Allow it again under "
+      + "Settings → Advanced → AI."],
     ["mail_password", "The mail server changed, so its password was not "
-      + "kept. Enter it again under Settings → Email & Push."]];
+      + "kept. Enter it again under Settings → Advanced → Email server."]];
   const out = says.filter(([k]) => dropped.includes(k)).map(([, t]) => t);
   return out.length ? out.join(" ") : null;
 }
@@ -4988,4 +5375,679 @@ export function singleFlight(): (start: () => Promise<unknown>) => boolean {
     catch (e) { busy = false; throw e; }
     return true;
   };
+}
+
+// ---- names, pointers and first-run sentences ----
+
+/** The bill-history screen's header: whose history it is, in the web
+ *  page's words; with no payee it keeps the page's own name. */
+export function billHistoryTitle(payee: string | null | undefined): string {
+  const p = (payee ?? "").trim();
+  return p ? `History — ${p}` : "Bill history";
+}
+
+/** A category picker's rows in two groups: the standard categories, then
+ *  the ones the household named itself, under the web's heading.
+ *
+ *  A custom "Entertainment" and the standard ENTERTAINMENT are two stored
+ *  values that print as one word; in one flat list the picker showed the
+ *  word twice with nothing to tell the rows apart. Both stay pickable and
+ *  each writes its own key — the list adds, never removes — and the
+ *  heading says which is which. Two names of the household's own that
+ *  differ only by case are two keys too, and both are kept. Order within
+ *  a group is the order given. */
+export const OWN_CATEGORIES = "Your own categories";
+export function categoryPickerGroups(all: readonly string[],
+                                     standard: readonly string[] = []):
+    { standard: string[]; own: string[] } {
+  const std = new Set(standard);
+  const seen = new Set<string>();
+  const out = { standard: [] as string[], own: [] as string[] };
+  for (const c of all) {
+    if (seen.has(c)) continue;
+    seen.add(c);
+    (std.has(c) ? out.standard : out.own).push(c);
+  }
+  return out;
+}
+
+/** Under Today's main number: what it covers, in one sentence. */
+export const LEFT_TODAY_COVERS = "What you can still spend today on "
+  + "everyday things like food, gas and shopping. Bills and savings are "
+  + "already set aside.";
+
+/** Today for someone who cannot run setup (a member or viewer) while the
+ *  household has no budget: the reason the page has no numbers yet. */
+export const PLAN_NOT_SET_UP = "This household's budget isn't set up "
+  + "yet. Today's numbers appear here once the owner finishes setup.";
+
+/** Does Today have a plan to report on? False only once the setup state
+ *  has ANSWERED that no budget is set — unread, the page keeps what it
+ *  has, so nothing flashes away. A one-number month reports without
+ *  category budgets, so it counts as a plan. */
+export function noPlanYet(ob: { budgets_set?: boolean } | null | undefined,
+                          oneNumber: boolean): boolean {
+  return !!ob && !ob.budgets_set && !oneNumber;
+}
+
+/** Where a hosted household lands when a link opens System health, which
+ *  only a self-hosted server has: the one alert that points there is the
+ *  AI model failing, and the owner fixes that under Settings → Advanced.
+ *  Anyone else gets Settings itself. */
+export function hostedHealthLanding(owner: boolean): string {
+  return owner ? "/settings-advanced?card=ai" : "/settings";
+}
+
+/** Help's wording about running a server (the docs folder line, the
+ *  "Self-hosting & developers" group) is for the people who run one. A
+ *  hosted household sees that group only when a search or an opened
+ *  topic lands in it, so links into it keep working. */
+export function helpGroupShown(group: string, o: {
+  hosted: boolean; searching: boolean; holdsOpenTopic: boolean }): boolean {
+  if (group !== "selfhost" || !o.hosted) return true;
+  return o.searching || o.holdsOpenTopic;
+}
+
+/** The More tab: every destination that is not a tab, under plain
+ *  headings. Labels are the web's page names, and each is the title of
+ *  the screen it opens. Month and Year are not here: the Today | Month |
+ *  Year switch on the first tab opens them. */
+export type MoreRow = { label: string; href: string; sub: string;
+                        icon: string };
+export const MORE_SECTIONS: { title: string; rows: MoreRow[] }[] = [
+  { title: "Your money", rows: [
+    { label: "Budget", href: "/budget",
+      sub: "your monthly plan: income, bills, spending, savings",
+      icon: "pie-chart-outline" },
+    { label: "Spending", href: "/spending",
+      sub: "where the money went, by month, store and category",
+      icon: "bar-chart-outline" },
+    { label: "Net Worth", href: "/networth",
+      sub: "what you own minus what you owe",
+      icon: "trending-up-outline" },
+    { label: "Cash Flow", href: "/cashflow",
+      sub: "money in, money out, and what was left",
+      icon: "stats-chart-outline" },
+    { label: "Debt", href: "/debt",
+      sub: "what you owe and when it could be paid off",
+      icon: "trending-down-outline" },
+    { label: "Retirement", href: "/retire",
+      sub: "whether your savings will last",
+      icon: "hourglass-outline" },
+    { label: "Business", href: "/business",
+      sub: "your business's income, expenses and taxes",
+      icon: "briefcase-outline" },
+    { label: "Assistant", href: "/assistant",
+      sub: "ask a question about your money",
+      icon: "chatbubble-ellipses-outline" },
+  ] },
+  { title: "Keep it tidy", rows: [
+    { label: "Alerts", href: "/alerts",
+      sub: "things the app noticed that need a look",
+      icon: "notifications-outline" },
+    { label: "Receipts", href: "/items",
+      sub: "photograph a receipt and match it to its charge",
+      icon: "receipt-outline" },
+    { label: "Reimbursements", href: "/reimburse",
+      sub: "money you're owed back, and when it arrives",
+      icon: "swap-horizontal-outline" },
+    { label: "Rules", href: "/rules",
+      sub: "how charges get their categories",
+      icon: "funnel-outline" },
+    { label: "Import & sync", href: "/imports",
+      sub: "refresh your banks or bring in a file",
+      icon: "cloud-download-outline" },
+    { label: "Activity", href: "/activity",
+      sub: "who changed what, and when",
+      icon: "footsteps-outline" },
+  ] },
+  { title: "Account & help", rows: [
+    { label: "Settings", href: "/settings",
+      sub: "your account, notifications, household, banks, display",
+      icon: "settings-outline" },
+    { label: "System health", href: "/doctor",
+      sub: "checks that this server is running well",
+      icon: "medkit-outline" },
+    { label: "Help", href: "/help",
+      sub: "guides and common questions",
+      icon: "help-circle-outline" },
+    { label: "Feedback & bug reports", href: "/feedback",
+      sub: "report a problem or suggest a change",
+      icon: "megaphone-outline" },
+  ] },
+];
+
+/** The More tab's sections without the destinations that do not apply
+ *  to this household; a section left empty is dropped with its heading. */
+export function moreSections(hidden: ReadonlySet<string>):
+    { title: string; rows: MoreRow[] }[] {
+  return MORE_SECTIONS
+    .map((sec) => ({ title: sec.title,
+                     rows: sec.rows.filter((r) => !hidden.has(r.href)) }))
+    .filter((sec) => sec.rows.length > 0);
+}
+
+// ---- Today's layout, decided without a screen: the order of the page's
+// blocks, the one next-thing row, and Detail's three rows
+// (specs/today-layout.md). The web keeps the same rules in
+// webapp/src/todaylayout.ts; the pure-logic suite runs every case
+// against both copies. ----
+
+/** Where each Today screen lives on the phone. */
+export const TODAY_SCREENS = {
+  needs: "/needs-you", goals: "/today-goals",
+  budget: "/today-budget", cash: "/today-cash" } as const;
+
+/** One block of the Today page, in the order it is drawn. */
+export type TodayBlock = "recovery" | "past-day" | "label" | "number"
+  | "sentence" | "old-lines" | "set-budget" | "no-plan" | "next-thing"
+  | "meter" | "bucket-rows" | "view-toggle" | "supporting" | "goals-row"
+  | "budget-row" | "cash-row" | "help";
+
+/** Today's blocks, top to bottom. The number comes first: above it sit
+ *  only the lines that say whether it can be trusted or the account is
+ *  safe (a pending two-factor recovery, the past-day banner) and its own
+ *  label. Everything a reader does next — the one next-thing row, the
+ *  day's meter or per-budget rows, the view toggle, the supporting
+ *  lines, the rows that open Savings goals, Monthly budget and Cash
+ *  timeline (each only when it has something behind it) — follows it.
+ *
+ *  `view.headline` is whether the server sent its one sentence; without
+ *  it (an older server, or a month with nothing to say) the verdict,
+ *  pace and month lines stand in its place. `view.noPlan` is a household
+ *  with no budget saved: no hero, one line into setup for whoever runs
+ *  it and the reason for everyone else. */
+export function todayBlocks(
+  view: { isToday: boolean; recovery: boolean; face: "summary" | "detail";
+          oneNumber: boolean; noPlan: boolean; headline: boolean;
+          nextThing: boolean; goalsRow: boolean; cashRow: boolean },
+  role: { owner: boolean; viewer: boolean },
+): TodayBlock[] {
+  const out: TodayBlock[] = [];
+  if (view.recovery) out.push("recovery");
+  if (!view.isToday) out.push("past-day");
+  if (view.noPlan) out.push(role.owner ? "set-budget" : "no-plan");
+  else out.push("label", "number", view.headline ? "sentence" : "old-lines");
+  if (view.nextThing) out.push("next-thing");
+  // a one-number month has no budgets to meter or list
+  if (!view.noPlan && !view.oneNumber)
+    out.push(view.face === "detail" ? "bucket-rows" : "meter");
+  // the face is saved to the household's settings, which a viewer may not
+  if (!role.viewer) out.push("view-toggle");
+  if (!view.noPlan) out.push("supporting");
+  if (view.face === "detail") {
+    if (view.goalsRow) out.push("goals-row");
+    if (!view.noPlan) out.push("budget-row");
+    if (view.cashRow) out.push("cash-row");
+  }
+  out.push("help");
+  return out;
+}
+
+/** Who the reader is to Today: `owner` runs setup (the wizard connects
+ *  banks and configures the household, and turns anyone else away), and
+ *  `viewer` may change nothing. A member is neither. An unknown role is
+ *  nobody's setup and changes nothing, so a control never flashes for
+ *  someone it would refuse. (web: todaylayout.todayRole) */
+export function todayRole(role: string | null | undefined):
+    { owner: boolean; viewer: boolean } {
+  return { owner: role === "owner",
+           viewer: role !== "owner" && role !== "member" };
+}
+
+/** The hero slot of an owner with no budget saved. */
+export const SET_BUDGET_LINE = "Set your budget to see today's number";
+
+/** The planner, by the same path on the phone and the web: where a
+ *  budget is reviewed and set. */
+export const PLANNER_SCREEN = "/budget";
+
+/** The two things a reader can do with a starting budget, by the same
+ *  words on the phone and the web. */
+export const STARTING_BUDGET_REVIEW = "Review";
+export const STARTING_BUDGET_ACCEPT = "Looks right";
+
+/** The verdict's words and the tone they are coloured by, as the server
+ *  decided them (`verdict_label` / `verdict_tone`,
+ *  todayview.verdict_words). A server from before those fields sends
+ *  neither: then `old` — the words this screen printed before — and the
+ *  stored verdict's own tone stand in. `neutral` is a starting budget,
+ *  which is named and not judged; it only ever comes from the server.
+ *  (web: todaylayout.verdictShown) */
+export type VerdictTone = "over" | "under" | "on" | "neutral";
+export function verdictShown(
+  d: { verdict?: string | null; verdict_label?: string | null;
+       verdict_tone?: string | null } | null | undefined,
+  old: string,
+): { label: string; tone: VerdictTone } {
+  const enumTone: VerdictTone = d?.verdict === "OVER BUDGET" ? "over"
+    : d?.verdict === "UNDER BUDGET" ? "under" : "on";
+  const label = d?.verdict_label;
+  if (!label) return { label: old, tone: enumTone };
+  const t = d?.verdict_tone;
+  return { label,
+           tone: t === "over" || t === "under" || t === "on"
+             || t === "neutral" ? t : enumTone };
+}
+
+/** The line under Today's sentence when the budget is the app's guess
+ *  (the server's `budget_origin` and its own words, `starting_budget`):
+ *  null for any other budget, and whenever the server sent no words (an
+ *  older server sends neither field, so nothing new is drawn). `links`
+ *  is whether Review and Looks right ride the line: someone who may
+ *  change nothing, and the shared demonstration household, read the
+ *  sentence only. (web: todaylayout.startingBudgetLine) */
+export function startingBudgetLine(
+  d: { budget_origin?: string | null;
+       starting_budget?: { text?: string | null } | null } | null | undefined,
+  who: { viewer: boolean; demo: boolean },
+): { text: string; links: boolean } | null {
+  if (!d || d.budget_origin !== "starting") return null;
+  const text = d.starting_budget?.text;
+  if (!text) return null;
+  return { text, links: !who.viewer && !who.demo };
+}
+
+/** The one row under the number: the single most important thing to do. */
+export type TodayNext = {
+  kind: "alerts" | "cash" | "setup";
+  /** the row's bold lead; empty when the message stands alone */
+  lead: string;
+  text: string;
+  /** the left edge's colour, as the Alerts rows carry it */
+  severity: string;
+  /** how many other things wait behind this one */
+  more: number;
+  to: string;
+};
+
+// the most serious alert leads the row (the Alerts page's order)
+const NEXT_SEV: Record<string, number> = { bad: 3, warn: 2, info: 1, good: 0 };
+
+/** What Today asks for next, as ONE row; null when nothing waits. First
+ *  that applies: an alert that is a warning or worse (the most serious
+ *  one's message), a cash ask whose notice is critical, any other
+ *  alert, any other cash ask (a balance to set, a checking account to
+ *  link, or the server's own ask), setup still open. Cash about to run
+ *  out is more urgent than news, so it is not queued behind it; the
+ *  row's edge takes the colour of what it says. Setup is a now-fact, so
+ *  a past day shows none.
+ *
+ *  Alone, a thing opens where it always did: Alerts, Accounts or Bills,
+ *  the wizard while it is unfinished, the checklist's screen after.
+ *  With more than one waiting the row is the first one's message with a
+ *  single count of the rest, and the whole row opens What needs you,
+ *  where all of them are listed. */
+export function todayNextThing(o: {
+  isToday: boolean;
+  alerts: { severity: string; message: string }[];
+  cashAsk: { kind: "balance" | "checking" | "ask"; text?: string;
+             /** the cash notice's state behind a server ask */
+             state?: string | null } | null;
+  /** setup the reader may run and has open; null otherwise */
+  setup: { wizardDone: boolean; left: number } | null;
+}): TodayNext | null {
+  const setup = o.isToday ? o.setup : null;
+  const things = o.alerts.length + (o.cashAsk ? 1 : 0) + (setup ? 1 : 0);
+  if (things === 0) return null;
+  const kinds = (o.alerts.length ? 1 : 0) + (o.cashAsk ? 1 : 0)
+    + (setup ? 1 : 0);
+  const several = kinds > 1;
+  const rest = { more: several ? things - 1 : 0 };
+  const worst = [...o.alerts].sort((x, y) =>
+    (NEXT_SEV[y.severity] ?? 2) - (NEXT_SEV[x.severity] ?? 2))[0] ?? null;
+  const cashState = o.cashAsk?.state ?? null;
+  const cashUrgent = cashState === "critical" || cashState === "bad";
+  // an unknown severity counts as a warning, as the sort above has it
+  const alertsLead = !!worst
+    && (!cashUrgent || (NEXT_SEV[worst.severity] ?? 2) >= 2);
+  if (worst && alertsLead) {
+    const n = o.alerts.length;
+    return { kind: "alerts",
+             // the rest are counted once, at the row's end
+             lead: several ? ""
+               : n === 1 ? "1 thing needs you" : `${n} things need you`,
+             text: worst.message, severity: worst.severity, ...rest,
+             to: several ? TODAY_SCREENS.needs : "/alerts" };
+  }
+  if (o.cashAsk) {
+    const c = o.cashAsk;
+    const words = c.kind === "balance"
+      ? { lead: "Cash forecast is waiting on your balance",
+          text: "Set today's checking balance on Accounts", to: "/accounts" }
+      : c.kind === "checking"
+      ? { lead: "No checking account linked",
+          text: "Link your checking account on Accounts", to: "/accounts" }
+      : { lead: "", text: c.text ?? "", to: "/bills" };
+    return { kind: "cash", lead: words.lead, text: words.text,
+             severity: cashUrgent ? "bad"
+               : cashState === "tight" || cashState === "warn" ? "warn"
+               : "info",
+             ...rest, to: several ? TODAY_SCREENS.needs : words.to };
+  }
+  // setup is last, so nothing else waits behind it
+  const s = setup!;
+  return s.wizardDone
+    ? { kind: "setup", severity: "info", text: "", more: 0,
+        lead: `${s.left} setup step${s.left === 1 ? "" : "s"} left`,
+        to: TODAY_SCREENS.needs }
+    : { kind: "setup", severity: "info", text: "", more: 0,
+        // no arrow of its own: the row ends in one
+        lead: "Resume setup", to: "/welcome" };
+}
+
+/** The next-thing row's one count: "· 3 more", or nothing. */
+export function nextThingMore(more: number): string {
+  return more > 0 ? `· ${more} more` : "";
+}
+
+/** The four screens Today opens, by the same name on the phone and the
+ *  web. */
+export const TODAY_SCREEN_TITLES = {
+  needs: "What needs you", goals: "Savings goals",
+  budget: "Monthly budget", cash: "Cash timeline" } as const;
+
+/** A Today screen's address for the day on view: a past day rides along
+ *  as `date`, so the screen shows that day's card. */
+export function todayScreenHref(screen: keyof typeof TODAY_SCREENS,
+                                date: string | null): string {
+  return TODAY_SCREENS[screen] + (date ? `?date=${date}` : "");
+}
+
+export type TodayDetailRow = {
+  key: "goals" | "budget" | "cash"; title: string; detail: string;
+  to: string };
+
+/** The goals Today's Savings goals card speaks for: one with a
+ *  destination to measure, or one asking for an account. A household
+ *  whose goals are all plan-only markers never had the card, so it gets
+ *  no row and no screen of them either. */
+export function goalsCardShown(
+  goals: { plan_only?: boolean; needs_account?: boolean }[],
+): boolean {
+  return goals.some((g) => !g.plan_only || !!g.needs_account);
+}
+
+/** Detail's three rows, each one line with one figure, each opening the
+ *  card it stands for on its own screen, for the day on view. Every
+ *  figure is one the server sent; `money` and `mmdd` are the client's own formatters.
+ *
+ *  - Savings goals: shown when the card would be (goalsCardShown): how
+ *    many of the goals with a target date are on pace (a funded one
+ *    is); just the name when none has a date. With no goals at all,
+ *    whoever may add one gets an invitation that opens Budget; anyone
+ *    else gets no row.
+ *  - Monthly budget: what is left of the month, in the words the hero's
+ *    month line used; a one-number month in its own sentence. Absent
+ *    while no budget is saved.
+ *  - Cash timeline: the usual card payments' low point, or why there is
+ *    none yet. A past day has no cash ahead, so its row names the
+ *    card's recent window for that day instead. Absent when the card
+ *    would have nothing to show. */
+export function todayDetailRows(
+  o: {
+    isToday: boolean; noPlan: boolean;
+    /** may this reader add a goal (an editor)? */
+    mayEdit: boolean;
+    /** the past day on view; null or absent for the live day */
+    date?: string | null;
+    goals: { plan_only?: boolean; needs_account?: boolean;
+             monthly_plan?: number | null;
+             target?: number | null; target_date?: string | null;
+             on_pace?: boolean | null; pct?: number | null }[];
+    budget: { remaining: number | null | undefined;
+              monthWords: string | null | undefined;
+              oneHeadline: string | null | undefined };
+    cash: { shown: boolean; balanceUnreliable: boolean; noChecking: boolean;
+            low: { min: number; min_date: string } | null;
+            /** the first day of the card's recent window */
+            recentFrom?: string | null };
+  },
+  money: (n: number) => string,
+  mmdd: (iso: string) => string,
+): TodayDetailRow[] {
+  const rows: TodayDetailRow[] = [];
+  if (goalsCardShown(o.goals)) {
+    const dated = o.goals.filter((g) => !g.plan_only && !!g.target_date);
+    const onPace = dated.filter((g) =>
+      (g.pct != null && g.pct >= 100) || g.on_pace === true).length;
+    rows.push({ key: "goals", title: TODAY_SCREEN_TITLES.goals,
+                detail: dated.length
+                  ? `${onPace} of ${dated.length} on track` : "",
+                to: todayScreenHref("goals", o.date ?? null) });
+  } else if (o.goals.length === 0 && o.mayEdit) {
+    rows.push({ key: "goals", title: TODAY_SCREEN_TITLES.goals,
+                detail: "none yet, add one", to: "/budget" });
+  }
+  if (!o.noPlan) {
+    const b = o.budget;
+    rows.push({ key: "budget", title: TODAY_SCREEN_TITLES.budget,
+                detail: b.oneHeadline ? b.oneHeadline
+                  : b.remaining != null && b.monthWords
+                    ? `${money(Math.abs(b.remaining))} ${b.monthWords}` : "",
+                to: todayScreenHref("budget", o.date ?? null) });
+  }
+  if (o.cash.shown) {
+    const c = o.cash;
+    const day = o.date ?? null;
+    rows.push({ key: "cash", title: TODAY_SCREEN_TITLES.cash,
+                detail: !o.isToday
+                  ? (day ? `activity ${mmdd(c.recentFrom ?? day)}–${
+                      mmdd(day)}` : "")
+                  : c.balanceUnreliable ? "waiting on your balance"
+                  : c.noChecking ? "link checking to see it"
+                  : c.low ? `low point ${money(c.low.min)} on ${
+                      mmdd(c.low.min_date)}` : "",
+                to: todayScreenHref("cash", o.date ?? null) });
+  }
+  return rows;
+}
+
+// ---- budgets say what they count; food words in the category picker;
+// everyday shopping among the bill offers. Web twin: the same names in webapp/src/moneymath.ts; one test runs every case on both. ----
+
+/** The planner's button that adds a budget row, and what a new row asks. */
+export const BUDGET_ADD = "+ Add a budget";
+export const BUDGET_ASKS_PURCHASES = "Which purchases count here?";
+/** The card that edits what each budget counts, and its empty states. */
+export const BUDGET_COUNTS_TITLE = "What each budget counts";
+export const BUDGET_COUNTS_NONE = "No purchases count here yet";
+export const BUDGET_COUNTS_CHOOSE = "No purchases count here yet — choose ✎";
+
+/** Asked before the Food row is removed. With no Food figure, food
+ *  purchases are still counted — against a budget of nothing — so they
+ *  read as over, and the question says so. */
+export const FOOD_REMOVE_CONFIRM = "Remove the Food budget? Food and Drink "
+  + "purchases will then have no budget of their own and will show as "
+  + "over budget.";
+
+/** Why a save is refused: a budget ADDED here that names no purchases —
+ *  no category and no merchant — would collect nothing while its money
+ *  left Everything else. A budget already stored that way is kept as it
+ *  is (an older app or a restore made it) and is never refused here; its
+ *  row carries the warning instead (budgetCountsLine). null: nothing to
+ *  refuse. */
+export function newBudgetRefusal(rows: readonly {
+  name: string; isNew: boolean; purchases: number;
+}[]): string | null {
+  for (const r of rows) {
+    const name = r.name.trim();
+    if (r.isNew && name && r.purchases === 0)
+      return `Choose which purchases count in "${name}".`;
+  }
+  return null;
+}
+
+/** The line under a budget's row: the server's words after "Counts:",
+ *  or — for a stored budget of the household's own with no category and
+ *  no merchant — the warning that it counts nothing yet. Never a list
+ *  composed here; with no words and nothing known to be empty, no line. */
+export function budgetCountsLine(
+  words: string | null | undefined,
+  stored: { purchases: number } | null,
+): { text: string; warn: boolean } | null {
+  if (words) return { text: `Counts: ${words}`, warn: false };
+  if (stored && stored.purchases === 0)
+    return { text: BUDGET_COUNTS_CHOOSE, warn: true };
+  return null;
+}
+
+/** The category food spending is counted by. */
+export const FOOD_CATEGORY = "FOOD_AND_DRINK";
+/** Words people type when they mean food. Typing one into a category
+ *  picker offers Food and Drink first: a new category of that name would
+ *  take the purchase OUT of the Food budget, the opposite of what was
+ *  meant. */
+export const FOOD_WORDS = ["grocery", "groceries", "supermarket", "food",
+  "restaurant", "dining", "eat", "takeout", "take-out", "coffee", "cafe",
+  "fast food", "lunch", "dinner"] as const;
+/** …unless the text is about an animal's food. */
+export const NOT_FOOD_WORDS = ["pet", "pets", "dog", "dogs", "cat",
+  "cats"] as const;
+
+/** The categories a picker lists first for the typed text, above its
+ *  "Create" row: Food and Drink when the text is, or holds as a whole
+ *  word, one of FOOD_WORDS and names no animal; before it, a category of
+ *  the household's own whose name is exactly the typed text (ignoring
+ *  case), which stays first. Empty when the text is not about food —
+ *  the picker is then as it always was. Create stays available. */
+export function foodFirstCategories(typed: string,
+                                    own: readonly string[] = []): string[] {
+  const t = typed.trim().toLowerCase().replace(/[\s_]+/g, " ");
+  if (!t) return [];
+  const padded = ` ${t.replace(/[^a-z0-9-]+/g, " ")} `;
+  const holds = (w: string) => padded.includes(` ${w} `);
+  if (NOT_FOOD_WORDS.some(holds)) return [];
+  if (!FOOD_WORDS.some((w) => t === w || holds(w))) return [];
+  const exact = own.filter((c) => c !== FOOD_CATEGORY
+    && c.trim().toLowerCase().replace(/[\s_]+/g, " ") === t);
+  return [...exact.slice(0, 1), FOOD_CATEGORY];
+}
+
+/** The offers "Approve all N" counts: an everyday-shopping envelope is
+ *  left for the person to decide one at a time (the server leaves it out
+ *  of every bulk approve), so the button does not count it. */
+export function bulkApprovable<T extends { everyday_shopping?: boolean }>(
+  offers: readonly T[]): T[] {
+  return offers.filter((p) => !p.everyday_shopping);
+}
+
+/** Approve-all's words once the server has said which offers it left
+ *  out as everyday shopping; with none left out, approveAllWords as it
+ *  was. */
+export function approveAllLeftWords(r: {
+  approved: number;
+  failed: { pid: string; error: string; superseded?: boolean }[];
+  left_out?: string[];
+}): string {
+  const m = r.left_out?.length ?? 0;
+  const base = approveAllWords({ approved: r.approved,
+    failed: r.failed.map((f) => ({ ...f, superseded: !!f.superseded })) });
+  if (!m) return base;
+  const left = `${m} everyday-shopping offer${m === 1 ? " was" : "s were"} `
+    + "left for you to decide.";
+  return r.failed.length ? `${base}. ${left}`
+    : `Approved ${r.approved}. ${left}`;
+}
+
+/** Shown when an envelope's category is Food and Drink. */
+export const ENVELOPE_FOOD_WARNING = "All food spending would then count "
+  + "as this bill instead of your Food budget.";
+
+const catNorm = (c: string | null | undefined) =>
+  (c ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+export function envelopeCategoryIsFood(c: string | null | undefined): boolean {
+  return catNorm(c) === "food and drink";
+}
+
+/** An envelope's category choices: "none", then each known category by
+ *  its stored key (the value the server matches on), printed by `label`.
+ *  A stored value that is not in the list — typed in an earlier version —
+ *  is kept as its own choice, "Custom: …", so opening and saving the bill
+ *  never loses it. */
+export function envelopeCategoryChoices(
+  known: readonly string[], stored: string | null | undefined,
+  label: (c: string) => string,
+): { value: string; label: string }[] {
+  const out = [{ value: "", label: "none" }];
+  const seen = new Set<string>([""]);
+  for (const c of known) {
+    if (seen.has(c)) continue;
+    seen.add(c);
+    out.push({ value: c, label: label(c) });
+  }
+  const kept = (stored ?? "").trim();
+  if (kept && !seen.has(kept))
+    out.push({ value: kept, label: `Custom: ${kept}` });
+  return out;
+}
+
+/** What an envelope edit sends about its category: nothing when neither
+ *  the category nor its "count all … spending" switch was changed, so a
+ *  save of something else never re-sends (and re-normalises) the stored
+ *  value. */
+export function envelopeCategoryBody(
+  stored: { category?: string | null; match_category?: boolean },
+  draft: { category: string; matchCat: boolean },
+): { category?: string | null; match_category?: boolean } {
+  const was = (stored.category ?? "").trim();
+  const now = draft.category.trim();
+  const want = draft.matchCat && !!now;
+  const out: { category?: string | null; match_category?: boolean } = {};
+  if (now !== was) out.category = now || null;
+  if (now !== was || want !== !!stored.match_category)
+    out.match_category = want;
+  return out;
+}
+
+/** Under the budget on the Monthly budget screen: the money that moves
+ *  without being spent, and how to count one that was. */
+export const TRANSFERS_NOT_COUNTED = "Money sent by Venmo or Zelle and "
+  + "cash withdrawals are usually not counted as spending. To count one, "
+  + "open it and give it a spending category.";
+
+// ---- plain words on rows (specs/plain-words.md). A row's `label` is what
+// readers have always switched on and keeps its values; the server sends
+// `title` (what a person reads) and `key` (what to switch on) beside it,
+// and a server from before them sends neither. (web: moneymath.ts) ----
+
+/** What a plan row is called: the server's `title`, else its `label`. */
+export function planRowTitle(
+  r: { label: string; title?: string | null }): string {
+  return r.title || r.label;
+}
+
+/** Is this the row for the money the plan leaves unassigned? By `key`
+ *  when the server sent one, by the old label when it did not. */
+export function isSpareRow(
+  r: { label: string; rowKey?: string | null }): boolean {
+  return r.rowKey ? r.rowKey === "row:spare" : r.label === "Excess cash";
+}
+
+/** The figure and the words that close the plan line — "$900 spare",
+ *  "$200 short" — as the server wrote them (`plan_excess_words`): the
+ *  unsigned `figure` and its `word`. `text` is kept for a reader that
+ *  prints the SIGNED figure before it, so it never follows the unsigned
+ *  one when `word` is there. An older server sends no `word` (its
+ *  `text` then goes with its `figure`), no `figure` (the line's own
+ *  signed figure stands in), or no words at all (the word this build
+ *  printed before). */
+export function planSpare(
+  words: { text: string; figure?: string | null; word?: string | null }
+    | null | undefined,
+  signedFigure: string,
+): { figure: string; text: string } {
+  return { figure: words?.figure || signedFigure,
+           text: words?.word || words?.text || "excess" };
+}
+
+/** The sentence for a month whose budgets were shrunk: the server's,
+ *  else (an older server) the words this build printed before. */
+export function tightMonthLine(
+  scale: { text?: string | null } | null | undefined,
+  oldWords: string,
+): string | null {
+  if (!scale) return null;
+  return scale.text || oldWords;
 }

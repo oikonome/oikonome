@@ -1,6 +1,7 @@
 # Oikonome → Prometheus. Replace money.example.lan and oik_… — the token is
-# an INTEGRATION token (read scope) from Settings → Integrations. Any
-# interval from 15 s up is fine; a read token allows 600 requests an hour.
+# an INTEGRATION token (read scope) from Settings → Advanced → Integration
+# tokens. Any interval from 15 s up is fine; a read token allows 600
+# requests an hour.
 scrape_configs:
   - job_name: oikonome
     scheme: https

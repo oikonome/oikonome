@@ -23,7 +23,9 @@ SURFACES = ("server/oikonome/web/todayview.py",
             "server/oikonome/web/report.py",
             "server/oikonome/web/templates/today_body.html",
             "webapp/src/pages/Today.tsx",
-            "mobile/src/app/(tabs)/index.tsx")
+            "webapp/src/components/TodayCards.tsx",
+            "mobile/src/app/(tabs)/index.tsx",
+            "mobile/src/components/today-cards.tsx")
 OLD = ("last 90 days", "in 90 days")
 
 

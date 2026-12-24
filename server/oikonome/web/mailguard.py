@@ -337,7 +337,8 @@ def invite_added(user: dict, emails: list[str]) -> None:
     The slice is a backstop, not the policy: both settings doors already cap
     at MAX_RECIPIENTS."""
     from ..notify import recipient_invites
-    from .app import _deliver_recipient_invite, _tenant_smtp
+    from .app import (_deliver_recipient_invite, _tenant_face,
+                      _tenant_smtp)
     import threading
     minted: list[tuple[str, str]] = []
     # the doors refuse an owner's address as an addition; this covers every
@@ -373,10 +374,12 @@ def invite_added(user: dict, emails: list[str]) -> None:
     def _send_all() -> None:
         # resolve once for the tenant, then walk the batch
         smtp = _tenant_smtp(tenant_id)
+        face = _tenant_face(tenant_id)
         for email, token in minted:
             try:
                 _deliver_recipient_invite(email, token, tenant_id, inviter,
-                                          smtp=smtp, resolved=True)
+                                          smtp=smtp, resolved=True,
+                                          face=face)
             except Exception:                            # noqa: BLE001
                 log.exception("recipient invite delivery failed for %s",
                               email)

@@ -2,14 +2,15 @@
 
 What breaks if these fail: a folder of statements usually holds pictures
 too — a W-2 photographed on a phone among a hundred holiday snaps. The
-plan lists each photo as its own kind so both apps can offer "Read as tax
-document" on it. Nothing about a photo is opened to build the plan, and
-neither app hands one to the tax reader until that button is pressed on
-that row: a reader that ran unasked would send every picture in the folder
-to the vision model and spend the hour's analyses on them.
+plan door lists each photo it is sent as its own kind, so an older app
+that still uploads photos gets a greyed row and sends nothing on. Nothing
+about a photo is opened to build the plan: a reader that ran unasked would
+send every picture in the folder to the vision model and spend the hour's
+analyses on them.
 
-The client half is source-shaped, like the other client-shape tests here:
-what is protected is where in the markup the hand-off is made.
+Current apps no longer send a photo to the plan door at all; how they draw
+its row and hand it to the reader only on a press is driven under node in
+test_a_folder_drop_acts_only_on_its_own_files.
 """
 
 import pathlib
@@ -17,13 +18,11 @@ import re
 import unittest
 from unittest import mock
 
-import oikonome
 from oikonome.web import bulk_import
 from oikonome.web.schemas.imports import BulkAnalysis
 
 from .util import make_db, write_config
 
-ROOT = pathlib.Path(oikonome.__file__).parent.parent.parent
 PHOTOS = ["IMG_20240102_101500.jpg", "1000012345.JPEG", "scan.png",
           "page.webp", "moving.gif", "IMG_0042.HEIC", "trip/beach.jpg"]
 CSV = (b"Date,Description,Amount\n2021-03-01,COFFEE SHOP,-4.50\n"
@@ -98,98 +97,6 @@ class PlanListsPhotosWithoutReadingThem(unittest.TestCase):
         BulkAnalysis.model_validate(plan)
 
 
-def _read(rel: str) -> str:
-    return (ROOT / rel).read_text()
-
-
-def _block(src: str, start: str, end: str) -> str:
-    i = src.index(start)
-    return src[i:src.index(end, i)]
-
-
-class ClientsReadAPhotoOnlyOnThePress:
-    """Shared by the web page and the phone screen."""
-    path = ""
-    press = ""            # the attribute a press is wired with
-
-    def setUp(self):
-        try:
-            self.src = _read(self.path)
-        except FileNotFoundError:
-            self.skipTest(f"{self.path} not present")
-        self.review = _block(self.src, "function PlanReview(",
-                             "\n}\n")
-
-    def test_the_row_offers_the_button(self):
-        self.assertIn('f.kind === "photo"', self.src)
-        self.assertIn("Read as tax document", self.review)
-
-    def test_the_arriving_plan_hands_no_photo_over(self):
-        """What runs when the plan arrives — and anything else that runs
-        without a press — never names a photo row."""
-        arrived = _block(self.review, "bulkAnalyze(files)", "onError")
-        self.assertNotIn("isPlanPhoto", arrived)
-        self.assertNotIn("readPhoto", arrived)
-        self.assertNotIn('"photo"', arrived)
-        for effect in re.findall(r"useEffect\(\(\) => \{.*?\n  \}, \[",
-                                 self.review, re.S):
-            self.assertNotIn("readPhoto", effect)
-            self.assertNotIn("onTaxDocs", effect)
-
-    def test_only_the_press_hands_a_photo_to_the_tax_card(self):
-        uses = [m.start() for m in re.finditer(r"readPhoto\(", self.review)]
-        self.assertEqual(len(uses), 1, "one place reads a photo: the press")
-        before = self.review[:uses[0]].rstrip()
-        self.assertTrue(before.endswith(f"{self.press}={{() =>"),
-                        "the photo is read from a press handler")
-        # and the hand-off sends that one row's file, once
-        body = _block(self.review, "const readPhoto = (i: number) => {",
-                      "\n  };")
-        self.assertIn("photosRead.includes(i)", body)
-        self.assertIn("onTaxDocs([analysed[i]])", body)
-
-    def test_a_row_acts_on_the_file_its_plan_was_analysed_from(self):
-        """A plan left on screen while a later drop is analysed, or after
-        that analysis fails, must not reach into the later drop's files by
-        its own row numbers: the rows index the array the plan came from,
-        and act only while that array is still the current drop."""
-        arrived = _block(self.review, "bulkAnalyze(files)", "onError")
-        self.assertIn("onSuccess: (p, files) =>", arrived)
-        self.assertIn("setAnalysed(files)", arrived)
-        self.assertIn("const current = analysed === files;", self.review)
-        body = _block(self.review, "const readPhoto = (i: number) => {",
-                      "\n  };")
-        self.assertIn("!current", body)
-        # nothing a row shows or presses reads the live drop by index
-        rows = self.review[self.review.index("isPlanPhoto(f) && current"):]
-        self.assertNotIn("files[f.index]", rows)
-        self.assertIn("onRestore(analysed[f.index])", rows)
-        self.assertRegex(rows, r"isRestoreRow\(f\) && onRestore && current")
-
-    def test_a_replaced_or_failed_analysis_forgets_what_was_read(self):
-        ok = _block(self.review, "onSuccess: (p, files) =>", "onError")
-        self.assertIn("setPhotosRead([])", ok)
-        failed = _block(self.review, "onError: (e, files) =>", "\n  });")
-        self.assertIn("setPhotosRead([])", failed)
-
-    def test_a_photo_cannot_be_ticked_into_the_import(self):
-        self.assertRegex(self.review,
-                         r'f\.kind === "unsupported" \|\| f\.oversized\s+'
-                         r'\|\| isPlanPhoto\(f\)')
-
-
-class WebReadsAPhotoOnlyOnThePress(ClientsReadAPhotoOnlyOnThePress,
-                                   unittest.TestCase):
-    path = "webapp/src/pages/Import.tsx"
-    press = "onClick"
-
-
-class PhoneReadsAPhotoOnlyOnThePress(ClientsReadAPhotoOnlyOnThePress,
-                                     unittest.TestCase):
-    path = "mobile/src/app/imports.tsx"
-    press = "onPress"
-
-
 class APhotoIsNeverRoutedByItsName(unittest.TestCase):
     """A camera file named "IMG_1040.JPG" is a photo, not a Form 1040:
     neither screen hands a photo to the tax card by its file name."""
@@ -199,11 +106,25 @@ class APhotoIsNeverRoutedByItsName(unittest.TestCase):
         for rel in ("webapp/src/pages/Import.tsx",
                     "mobile/src/app/imports.tsx"):
             src = (root / rel).read_text()
-            self.assertIn("PHOTO_NAME_RE = /\\.(jpe?g|png|webp|gif|heic)$/i",
-                          src, rel)
             self.assertRegex(
                 src, r"isTaxDoc = \(f: \w+\) => !PHOTO_NAME_RE\.test\(f\.name\)",
                 rel)
+
+    def test_the_clients_photo_extensions_are_the_servers(self):
+        """A photo the client keeps back is exactly one the server would
+        list as a photo row."""
+        root = pathlib.Path(__file__).resolve().parents[2]
+        for rel in ("webapp/src/lib/importDrop.ts",
+                    "mobile/src/lib/importDrop.ts"):
+            src = (root / rel).read_text()
+            m = re.search(r"PHOTO_NAME_RE = /(.+)/i;", src)
+            self.assertIsNotNone(m, rel)
+            rx = re.compile(m.group(1), re.I)
+            for ext in bulk_import.PHOTO_EXTS:
+                self.assertTrue(rx.search("x" + ext), (rel, ext))
+            for ext in (".pdf", ".csv", ".zip", ".mov"):
+                self.assertFalse(rx.search("x" + ext), (rel, ext))
+            self.assertIn(bulk_import.PHOTO_NOTE, src, rel)
 
 
 if __name__ == "__main__":

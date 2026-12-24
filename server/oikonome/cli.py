@@ -337,10 +337,45 @@ def card_user_history_cmd(tenant: str, *, dry_run: bool = False) -> int:
     finally:
         if locked and tenancy.release_lock(conn, key):
             conn = None
-        if conn is not None:
-            conn.close()
+        try:
+            if locked:
+                _answer_turned_away_sync(conn, tenant)
+        finally:
+            if conn is not None:
+                conn.close()
     print(json.dumps(st))
     return 1 if st["errors"] else 0
+
+
+def _answer_turned_away_sync(conn, tenant: str) -> None:
+    """Queue the sync that was turned away while a command held the
+    household's sync lock: its caller left a nudge and trusted the holder
+    to answer it (worker.answer_sync_nudge). Called after the release;
+    `conn` is None when the release dropped the connection.
+
+    The worker queues from a daemon thread, which the end of this process
+    would kill with the nudge already consumed, so it is waited for. A
+    failure is logged: the hourly sync is the floor."""
+    import logging
+    import threading
+
+    from .db import tenancy
+    from .jobs import worker
+    before = set(threading.enumerate())
+    own = None
+    try:
+        if conn is None:
+            conn = own = tenancy.tenant_connect(tenant)
+        worker.answer_sync_nudge(conn, tenant)
+    except Exception as e:                                   # noqa: BLE001
+        logging.getLogger("oikonome.cli").warning(
+            "post-release nudge check failed: %s", e)
+    finally:
+        if own is not None:
+            own.close()
+    for t in set(threading.enumerate()) - before:
+        if t.name.startswith("queue-"):
+            t.join(timeout=30)
 
 
 def repair_pairs_cmd(tenant: str | None = None, *,
@@ -884,7 +919,7 @@ def clear_2fa_preview(email: str) -> None:
         if u is None:
             print(f"no user with email {email!r}", file=sys.stderr)
             raise SystemExit(1)
-        for m in reset_mod._recent_invitees(admin, u["id"]):
+        for m in reset_mod._recovery_invitees(admin, u["id"]):
             print(f"{m['email']} ({m['role']}, joined {m['joined'][:10]})")
         admin.rollback()
     finally:

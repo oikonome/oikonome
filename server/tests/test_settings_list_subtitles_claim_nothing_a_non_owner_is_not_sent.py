@@ -4,7 +4,7 @@ to someone who is not sent that setup.
 Some settings are the owner's alone to read (web/settings_exposure.py), so
 a member's or a viewer's settings read simply lacks them. A subtitle that
 is built from such a key and falls back to a default when it is absent
-("no endpoint — built-in only" for a missing llm_model) would tell a
+("web opens on Today" for a missing home page) would tell a
 non-owner something false. Pinned here, on the real source of the list's
 subtitles in webapp/src/pages/Settings.tsx: every subtitle that reads an
 owner-only key off the settings read is the owner's alone, and anyone else
@@ -44,7 +44,7 @@ class OwnerOnlySubtitles(unittest.TestCase):
         self.entries = _summary_entries()
 
     def test_the_list_was_read(self):
-        for sec in ("email", "ai", "prefs", "security"):
+        for sec in ("email", "banks", "display", "security"):
             self.assertIn(sec, self.entries)
 
     def test_a_subtitle_from_an_owner_only_key_is_the_owners_alone(self):
@@ -55,11 +55,11 @@ class OwnerOnlySubtitles(unittest.TestCase):
                 wrong.append(f"{sec}: reads {sorted(keys)} for everyone")
         self.assertEqual(wrong, [])
 
-    def test_the_ai_subtitle_says_nothing_to_a_non_owner(self):
-        ai = self.entries["ai"]
-        self.assertIn("llm_effective", ai)
-        self.assertTrue(ai.lstrip().startswith("owner ?"))
-        self.assertTrue(ai.rstrip().rstrip(",").endswith(": undefined"))
+    def test_no_subtitle_reads_the_ai_endpoint(self):
+        # the endpoint is the owner's to read, on the AI card itself; the
+        # list says nothing about it to anyone
+        for sec, code in self.entries.items():
+            self.assertNotIn("llm_", code, sec)
 
 
 if __name__ == "__main__":

@@ -15,8 +15,11 @@ split is never mixed with, or replaced by, the retired row's."""
 
 import unittest
 
+from psycopg.types.json import Jsonb
+
 from oikonome.engine import splits
 from oikonome.sync import base as sync_base
+from oikonome.sync import reanchor
 from oikonome.sync.base import Transaction
 
 from .util import TODAY, add_txn, make_db, write_config
@@ -73,6 +76,86 @@ class MoveSplitTests(unittest.TestCase):
         self.assertEqual(splits.move_split(self.conn, self.old, self.new), 0)
         self.assertEqual([p[1] for p in _parts(self.conn, self.new)],
                          [50.0, 50.0])
+
+
+    def _lines(self, txn):
+        return [(r["category"], r["people"]) for r in self.conn.execute(
+            "SELECT category, people FROM transaction_splits "
+            "WHERE txn_id=%s ORDER BY line", (txn,)).fetchall()]
+
+    def _name(self, txn, line, people):
+        self.conn.execute(
+            "UPDATE transaction_splits SET people=%s WHERE txn_id=%s "
+            "AND line=%s", (Jsonb(people), txn, line))
+
+    def test_the_same_split_with_people_named_on_it_hands_them_over(self):
+        for t in (self.old, self.new):
+            splits.set_split(self.conn, t, MINE)
+        self._name(self.old, 2, {"m": 1})
+        splits.move_split(self.conn, self.old, self.new)
+        self.assertEqual(self._lines(self.new), [(FOOD, None),
+                                                 (HOME, {"m": 1})])
+        self.assertEqual(self._lines(self.old), [])
+
+    def test_people_the_live_split_answers_otherwise_stay_where_they_are(self):
+        for t in (self.old, self.new):
+            splits.set_split(self.conn, t, MINE)
+        self._name(self.old, 2, {"m": 1})
+        self._name(self.new, 2, {"m": 2})
+        splits.move_split(self.conn, self.old, self.new)
+        self.assertEqual(self._lines(self.new)[1], (HOME, {"m": 2}))
+        self.assertEqual(self._lines(self.old)[1], (HOME, {"m": 1}))
+
+    def test_people_named_on_the_live_charge_are_not_overruled(self):
+        for t in (self.old, self.new):
+            splits.set_split(self.conn, t, MINE)
+        self._name(self.old, 2, {"m": 1})
+        self.conn.execute("UPDATE transactions SET people_override=%s "
+                          "WHERE id=%s", (Jsonb({"m": 2}), self.new))
+        splits.move_split(self.conn, self.old, self.new)
+        self.assertEqual(self._lines(self.new)[1], (HOME, None))
+        self.assertEqual(self._lines(self.old)[1], (HOME, {"m": 1}))
+
+    def _clear_and_sweep(self, line):
+        """A person clears one live line, then the night passes twice."""
+        self.conn.execute("UPDATE transactions SET removed=1 WHERE id=%s",
+                          (self.old,))
+        reanchor.reanchor_stranded(self.conn)
+        self.conn.execute("UPDATE transaction_splits SET people=NULL "
+                          "WHERE txn_id=%s AND line=%s", (self.new, line))
+        for _ in range(2):
+            reanchor.reanchor_stranded(self.conn)
+        return self._lines(self.new)
+
+    def test_a_cleared_line_stays_cleared_while_another_differs(self):
+        for t in (self.old, self.new):
+            splits.set_split(self.conn, t, MINE)
+        self._name(self.old, 1, {"m": 1})
+        self._name(self.old, 2, {"m": 1})
+        self._name(self.new, 1, {"m": 2})
+        self.assertEqual(self._clear_and_sweep(2), [(FOOD, {"m": 2}),
+                                                    (HOME, None)])
+
+    def test_a_split_of_other_parts_hands_over_nobody(self):
+        splits.set_split(self.conn, self.old, MINE)
+        splits.set_split(self.conn, self.new, [
+            MINE[0], {"category": OTHER, "amount": 30.0}])
+        self._name(self.old, 1, {"m": 1})
+        splits.move_split(self.conn, self.old, self.new)
+        self.assertEqual(self._lines(self.new), [(FOOD, None), (OTHER, None)])
+        self.assertEqual(self._lines(self.old), [(FOOD, {"m": 1}),
+                                                 (HOME, None)])
+        self._name(self.new, 1, {"m": 1})
+        self.assertEqual(self._clear_and_sweep(1), [(FOOD, None),
+                                                    (OTHER, None)])
+
+    def test_nobody_named_on_the_retired_split_leaves_nothing_behind(self):
+        for t in (self.old, self.new):
+            splits.set_split(self.conn, t, MINE)
+        self._name(self.new, 1, {"m": 1})
+        splits.move_split(self.conn, self.old, self.new)
+        self.assertEqual(self._lines(self.old), [])
+        self.assertEqual(self._lines(self.new)[0], (FOOD, {"m": 1}))
 
 
 class SettlementCarryTests(unittest.TestCase):

@@ -39,6 +39,27 @@ def _flat(v):
     return v
 
 
+class _HealthLine(logging.Filter):
+    """Drops the job library's periodic "recording health" line. The worker
+    refreshes its health key every minute and the library logs a line each
+    time its counters have moved, which on a busy instance is a line a
+    minute into a container log nobody rotates. The same figures are in the
+    key itself for whoever wants them; every other line of that logger —
+    job starts, failures, retries — passes."""
+
+    def filter(self, record):
+        return not (isinstance(record.msg, str)
+                    and record.msg.startswith("recording health"))
+
+
+def quiet_worker_health() -> None:
+    """Idempotent. A filter on the logger itself survives the library
+    reconfiguring its handlers."""
+    logger = logging.getLogger("arq.worker")
+    if not any(isinstance(f, _HealthLine) for f in logger.filters):
+        logger.addFilter(_HealthLine())
+
+
 def install() -> None:
     """Idempotent; safe to call from the app and the worker alike."""
     current = logging.getLogRecordFactory()

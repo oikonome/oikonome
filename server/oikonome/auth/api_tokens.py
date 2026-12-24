@@ -19,6 +19,16 @@ PREFIX = "oik_"
 SCOPES = ("push", "read")
 
 
+def carries_script_token(authorization) -> bool:
+    """Whether an Authorization header value claims a script token: the
+    scheme and the prefix, spelled exactly. The one reading of the header,
+    shared by the token check and by the Origin check's exemption for the
+    store-orders door, so a request the one lets through is always a
+    request the other judges as a token and never by its cookie."""
+    return (isinstance(authorization, str)
+            and authorization.startswith("Bearer " + PREFIX))
+
+
 def _h(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -51,10 +61,13 @@ def lookup(conn, token: str) -> dict | None:
            WHERE token_hash = %s AND revoked_at IS NULL""",
         (_h(token),)).fetchone()
     if row is not None:
+        # bookkeeping: a busy row is skipped (device_tokens.lookup)
         conn.execute(
             """UPDATE api_tokens SET last_used_at = now()
-               WHERE token_hash = %s AND (last_used_at IS NULL
-                     OR last_used_at < now() - interval '60 seconds')""",
+               WHERE id = (SELECT id FROM api_tokens
+                            WHERE token_hash = %s AND (last_used_at IS NULL
+                              OR last_used_at < now() - interval '60 seconds')
+                              FOR NO KEY UPDATE SKIP LOCKED)""",
             (_h(token),))
     return row
 

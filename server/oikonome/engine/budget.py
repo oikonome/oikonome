@@ -266,6 +266,14 @@ def _load_config(conn) -> dict:
                 "SELECT config FROM tenant_settings FOR UPDATE").fetchone()
             fresh = dict(row["config"]) if row else {}
             merged = {**seed, **fresh}
+            # the seed says so itself, on the day it is stored — and only
+            # when it really supplied a figure: a document another writer
+            # filled meanwhile holds that writer's figures, not a guess.
+            # Written here and nowhere else (never part of `seed`, which
+            # also rides a provisional load an unrelated save could store)
+            if "food_monthly" not in fresh or "other_monthly" not in fresh:
+                merged[SEEDED_ON_KEY] = localtime.now_local(
+                    merged).date().isoformat()
             save_config(conn, merged)
         return merged
     return cfg
@@ -318,6 +326,9 @@ def config_txn(conn, *, skip_unchanged: bool = True):
     row lock and also locks an `accounts` row takes THIS row first and the
     account after (the classify doors and `entities.assign_account` open
     the block, then `SELECT ... FROM accounts ... FOR UPDATE` inside it).
+    Such a write opens the block through `account_config_txn`, which takes
+    the pairing lock before both: a restore holds that lock throughout and
+    takes the two rows the other way round.
     Two writers taking the pair in opposite orders deadlock, and PostgreSQL
     aborts one of them. A writer that has to reach the document after an
     account row — the reconnect adoption, `sync.adopt._adopt_one` — may
@@ -377,6 +388,27 @@ def config_txn(conn, *, skip_unchanged: bool = True):
                    if not (k in seeded and v == seeded[k])}
         _refuse_oversized(cfg, stored)
         save_config(conn, cfg)
+
+
+@contextlib.contextmanager
+def account_config_txn(conn):
+    """`config_txn` for a person's door that also locks or writes an
+    `accounts` row inside the block: the household's pairing lock first
+    (waited on at most the request bound, then busy), then the settings
+    row, then the account.
+
+    A full-export restore is one long transaction that takes the pairing
+    lock before anything, then holds account rows as its rows land, and
+    reaches the settings row last. Without the lock such a door held the
+    settings row while it waited for an account the restore had, the
+    restore then waited for the settings row, and Postgres ended the
+    deadlock by killing the restore, after minutes of work. With it the door
+    waits, or answers busy, holding nothing the restore will ask for."""
+    from ..sync.reanchor import hold_pairing_lock_for_request
+    with conn.transaction():
+        hold_pairing_lock_for_request(conn)
+        with config_txn(conn) as cfg:
+            yield cfg
 
 
 # The settings blob is read whole on nearly every request, so a door that
@@ -2031,6 +2063,28 @@ def custom_bucket_specs(cfg: dict) -> list[dict]:
     return out
 
 
+# what the two built-in budgets count, in the words every surface prints
+FOOD_COUNTS_WORDS = ("Food and Drink purchases, and the food on itemised "
+                     "receipts")
+OTHER_COUNTS_WORDS = "Everyday spending not counted in another budget"
+
+
+def budget_counts_words(cfg: dict) -> dict[str, str | None]:
+    """Which purchases each budget counts, said once for the page and the
+    phone, keyed the way a plan row names its budget (`food`, `other`, a
+    budget's own name). A budget of the household's own lists its
+    categories as people read them and its merchants as typed; one with
+    neither counts nothing yet and has no words (None) — clients say that
+    in their own warning row and never compose a list themselves."""
+    out: dict[str, str | None] = {"food": FOOD_COUNTS_WORDS,
+                                  "other": OTHER_COUNTS_WORDS}
+    for s in custom_bucket_specs(cfg):
+        parts = ([_cats.display_label(c) for c in s["categories"]]
+                 + list(s["merchants"]))
+        out[s["name"]] = ", ".join(parts) or None
+    return out
+
+
 def _compiled_buckets(specs: list[dict]) -> list[dict]:
     return [{**s,
              "_cats": {_cat_norm(c) for c in s["categories"]},
@@ -2348,7 +2402,9 @@ def suggest_budgets(conn, today: dt.date, *,
         # Same sparse-month logic as food/other — don't zero a real category
         med = _suggest_covered(per_month)
         if med >= 75:
-            candidates.append({"name": cat.title(),
+            # named as the category pickers name it ("Rent and Utilities",
+            # a name somebody typed left as typed)
+            candidates.append({"name": _cats.display_label(cat),
                                "category": cat.replace(" ", "_").upper(),
                                "monthly": med})
     candidates.sort(key=lambda c: -c["monthly"])
@@ -2410,7 +2466,7 @@ def suggest_budgets(conn, today: dt.date, *,
     history_days = sum(cover.values())
     # not one finished day of ledger (it began today): every rate would
     # be $0 over nothing, so there is no suggestion at all — the planner
-    # says to come back tomorrow rather than offer $0 as a budget
+    # says to type figures in rather than offer $0 as a budget
     thin = history_days < 1
     if thin:
         suggestions = {"buckets": {}, **({"income_monthly":
@@ -3915,8 +3971,8 @@ def _inflow_rows(conn, since: dt.date, until: dt.date,
     """Deposit-side twin of _spend_rows for INCOME occurrence matching:
     posted inflows on depository accounts, amounts flipped positive
     (match_occurrences compares against the bill's positive dollars).
-    Transfers are excluded — a savings→checking move that happens to be
-    paycheck-sized must not mark the paycheck received. `memo`: the
+    Transfers and loan proceeds are excluded — a savings→checking move that
+    happens to be paycheck-sized must not mark the paycheck received. `memo`: the
     request-scoped cache, as on _spend_rows. `include_pending` also
     admits deposits the feed still shows as pending — only for asking
     whether a paycheck is already in the AVAILABLE balance, never as
@@ -3942,7 +3998,7 @@ def _inflow_rows(conn, since: dt.date, until: dt.date,
             WHERE t.removed = 0 {pending_sql} AND t.amount < 0
               AND a.type = 'depository'
               AND COALESCE(t.category_override, t.category_primary, '')
-                  NOT IN ('TRANSFER_OUT','TRANSFER_IN')
+                  NOT IN {_cats.NOT_EARNED_SQL}
               AND t.date >= %s AND t.date < %s
               -- Inflow is money arriving in a PERSONAL account. Without this
               -- the sibling of every outflow query, a deposit into a business
@@ -4849,7 +4905,10 @@ def regular_check_amount(conn, today: dt.date, bill: dict, *,
     because a bonus paid with (or inside) the last check is not coming
     again in the next one.
 
-    What is a bonus is forecast.check_overages' answer and no other rule:
+    What is a bonus is forecast.check_overages' answer and no other rule
+    (next_check_overages: without its steadiness test — a check that
+    varies carries no bonus to expect again, but its strong check is not
+    the next one's size either):
     the series' days (same-day deposits merged, within the half-to-twice
     band latest_deposit_amount accepts) are its checks, and the newest
     one's part beyond the checks before it is left out. A raise is told
@@ -4873,8 +4932,7 @@ def regular_check_amount(conn, today: dt.date, bill: dict, *,
               or 0.5 * planned <= e["amount"] <= 2 * planned]
     if not checks:
         return last
-    over = _forecast.check_overages(
-        checks, {c["id"]: c["date"] for c in checks}, [], lambda _d: True)
+    over = _forecast.next_check_overages(checks)
     return round(last - over.get(checks[-1]["id"], 0.0), 2)
 
 
@@ -6267,7 +6325,7 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
                                                     key=lambda kv: -kv[1])]
                 # custom buckets are the WHY: name each child running over
                 # its own pace (additive — absent without custom buckets)
-                detail += [f"{c['name']} bucket +${c['variance']:,.0f} over pace"
+                detail += [f"{c['name']}: ${c['variance']:,.0f} over plan so far"
                            for c in sorted(v.get("children") or [],
                                            key=lambda c: -c["variance"])
                            if c["variance"] > 0.5]
@@ -6359,7 +6417,7 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
                     + (f". Biggest: {_top_text(top[:2])}." if top else "."))
         else:
             tone = "on"
-            text = (f"is on pace — ${max(0.0, left):,.0f} left, "
+            text = (f"is on plan — ${max(0.0, left):,.0f} left, "
                     f"${shown_daily(rate):,}/day keeps it green"
                     + (f". Biggest: {_top_text(top[:2])}." if top else "."))
         return {"name": name, "tone": tone, "text": text,
@@ -6382,13 +6440,15 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
         budget_ = v["remaining_budget"] if kids else v["month_budget"]
         expected_ = v["display_expected"] if kids else v["expected"]
         if budget_ > 0 or spent > 0:
-            why_entries.append(
-                _why_entry(plabel, spent, budget_, expected_, parent_rows))
+            why_entries.append(dict(
+                _why_entry(plabel, spent, budget_, expected_, parent_rows),
+                key=bucket_key(pname)))
         for c in kids:
             if c["month_budget"] > 0 or c["actual"] > 0:
-                why_entries.append(_why_entry(
+                why_entries.append(dict(_why_entry(
                     c["name"], c["actual"], c["month_budget"],
-                    c["expected"], c["rows"]))
+                    c["expected"], c["rows"]),
+                    key=bucket_key(c["name"], custom=True)))
     _tone_rank = {"over": 0, "on": 1, "under": 2}
     why_entries.sort(key=lambda e: (_tone_rank[e["tone"]], -e["variance"]))
 
@@ -6408,7 +6468,7 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
         # headline would fall through to "On pace" beside a red OVER pill.
         # The headline must never contradict the badge above it.
         worst = max(why_entries, key=lambda e: e["variance"], default=None)
-        head = (f"Over pace overall (+${variance:,.0f}) — spread across "
+        head = (f"Over plan so far (+${variance:,.0f}) — spread across "
                 "buckets"
                 + (f"; {worst['name']} is the biggest driver."
                    if worst and worst["variance"] > 0 else "."))
@@ -6422,7 +6482,7 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
                       key=lambda e: (e["budget"] - e["spent"])
                                     / max(1.0, e["budget"]),
                       default=None)
-        head = ("On pace"
+        head = ("On plan"
                 + (f" — closest to the line: {nearest['name']}."
                    if nearest else "."))
 
@@ -6565,7 +6625,13 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
     # posted evidence for the sweep line and the satisfied-month check —
     # the same matched-transfer evidence goal progress runs on
     sweep_posted = 0.0
+    # everything that went to those goals this month, whole, and what went
+    # to a fixed goal over its plan: what an over-funded goal took is gone
+    # from the surplus all the same
+    sweep_moved = 0.0
     if sweep_plan > 0.005:
+        sweep_moved = _savings.beyond_fixed_plans(
+            conn, cfg, since=month_start, until=today, memo=memo)
         for g in _savings.household_goals(conn, cfg):
             if (_savings.goal_mode(g) == "sweep"
                     and float(g.get("monthly_plan") or 0) > 0
@@ -6574,12 +6640,16 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
                 # over-funding one goal must not stand in for a sibling
                 # that received nothing, or the sweep line reports the
                 # whole plan swept while a goal sits at zero
-                sweep_posted += min(
-                    float(g["monthly_plan"]),
-                    max(0.0, _savings.posted_for_plan(
-                        conn, cfg, g, since=month_start, until=today,
-                        memo=memo)))
+                went = max(0.0, _savings.posted_for_plan(
+                    conn, cfg, g, since=month_start, until=today,
+                    memo=memo))
+                sweep_moved += went
+                sweep_posted += min(float(g["monthly_plan"]), went)
         sweep_posted = round(sweep_posted, 2)
+        sweep_moved = round(sweep_moved, 2)
+    # what already went is not available again (the forecast's rule too)
+    if sweep_available is not None:
+        sweep_available = round(max(0.0, sweep_available - sweep_moved), 2)
 
     # overdue bills listed by name, then due day, then the bill's stable
     # id — never the order the bills were read in
@@ -6674,6 +6744,7 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
         "sweep_plan": sweep_plan,
         "sweep_available": sweep_available,
         "sweep_posted": sweep_posted,
+        "sweep_moved": sweep_moved,
         "variable_actual": variable_actual, "variable_expected": variable_expected,
         # the verdict's pace (pace_window), for every other surface that
         # paces the month: the whole window, and its figures by name — the
@@ -6797,7 +6868,7 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
                 if is_over else
                 (f"has ${block['left']:,} of ${block['allowed']:,} left"
                  + (f". Biggest: {_top_text(top[:2])}." if top else ".")))
-        entries = [{"name": ONE_NUMBER_LABEL,
+        entries = [{"name": ONE_NUMBER_LABEL, "key": bucket_key("variable"),
                     "tone": "over" if is_over else "on", "text": text,
                     "spent": round(variable_actual, 2),
                     "budget": round(month_allowed, 2),
@@ -6818,7 +6889,8 @@ def month_status(conn, today: dt.date, *, historical: bool = False,
                       "bills": block["legs"]["bills"],
                       "to_spend": block["legs"]["allowed"],
                       "saved": block["legs"]["saved"], "excess": None},
-        "sweep_available": (round(max(0.0, -pace_variance), 2)
+        "sweep_available": (round(max(0.0, -pace_variance
+                                      - out["sweep_moved"]), 2)
                             if in_use and sweep_plan > 0.005 else None),
         "reasons": ([{"bucket": "variable", "variance": v_var,
                       "pace": (f"spent ${variable_actual:,.0f} of "
@@ -6867,6 +6939,19 @@ def paced_daily(st: dict) -> float | None:
 # behind this number" therefore cannot re-derive the set from a category
 # name; it has to ask the same pass that produced the number.
 BUCKET_LABELS = {"food": "Food", "other": "Everything else"}
+_BUCKET_KEYS = ("food", "other", "variable", "fixed")
+
+
+def bucket_key(bucket: str, *, custom: bool = False) -> str:
+    """A budget's stable key for a reader to switch on: `bucket:food`,
+    `bucket:other`, `bucket:variable`, `bucket:fixed`, and
+    `bucket:custom:<name>` for a budget of the household's own —
+    lower-cased, as names match without case, and in its own namespace,
+    so a budget a household names "food" never collides with the
+    built-in one (specs/plain-words.md)."""
+    if custom or bucket not in _BUCKET_KEYS:
+        return f"bucket:custom:{str(bucket).strip().lower()}"
+    return f"bucket:{bucket}"
 # ...and the one-number plan's single row: all of the month's everyday
 # spending (bucket "variable")
 ONE_NUMBER_LABEL = "Everything else"
@@ -6969,6 +7054,97 @@ def mark_saved_by_user(cfg: dict) -> None:
     """Stamp the document: the household saved a plan of its own. Called by
     every door through which a person saves budgets, never by the seed."""
     cfg[SAVED_BY_USER_KEY] = True
+
+
+# The day the first-run seed was stored (YYYY-MM-DD), written by the load
+# that persisted it (_load_config) and by nothing else. A household whose
+# figures were seeded before the key existed carries none.
+SEEDED_ON_KEY = "budget_seeded_on"
+
+
+def _seeded_on(cfg: dict) -> dt.date | None:
+    v = cfg.get(SEEDED_ON_KEY)
+    if not isinstance(v, str):
+        return None
+    try:
+        return dt.date.fromisoformat(v)
+    except ValueError:
+        return None
+
+
+def budget_origin(conn, *, memo: dict | None = None) -> str:
+    """Whose budget is the stored one? The ONE answer every surface reads
+    (specs/wizard-budgets-refine.md, "A starting budget is called one"):
+
+      none      no budget is stored (`budgets_set` is false)
+      starting  the app's first-run guess, which nobody has saved or
+                accepted since
+      yours     anything else
+
+    `starting` needs all of: the seed's own mark (SEEDED_ON_KEY), no
+    saved-by-user mark, nothing in the document only a person writes (a
+    budget of their own, a planned income), and the by-category style —
+    one number is a style a person chose. A skipped wizard step changes
+    nothing here: skipping is not accepting. Figures seeded before the
+    mark existed never read `starting`."""
+    if not budgets_set(conn, memo=memo):
+        return "none"
+    row = conn.execute("SELECT config FROM tenant_settings").fetchone()
+    cfg = (row["config"] if row else None) or {}
+    if not isinstance(cfg, dict) or _seeded_on(cfg) is None:
+        return "yours"
+    if cfg.get(SAVED_BY_USER_KEY) is True:
+        return "yours"
+    if budget_mode(cfg) == "one_number":
+        return "yours"
+    buckets = cfg.get("custom_buckets")
+    if isinstance(buckets, list) and buckets:
+        return "yours"
+    income = cfg.get("budgeted_income_monthly")
+    try:
+        if (not isinstance(income, bool)) and float(income or 0) > 0:
+            return "yours"
+    except (TypeError, ValueError):
+        pass
+    return "starting"
+
+
+def starting_budget(conn, *, memo: dict | None = None) -> dict | None:
+    """The sentences that name a starting budget for what it is, or None
+    when the budget is not one. Composed here once: the Today page, the
+    phone, the Monthly budget screen and both renders of the daily email
+    print these words and work out none of their own.
+
+    The seed is frozen the day it is stored and reads the months before
+    the one then in progress, so it is dated by that month."""
+    if budget_origin(conn, memo=memo) != "starting":
+        return None
+    row = conn.execute(
+        f"SELECT config->>'{SEEDED_ON_KEY}' AS d FROM tenant_settings"
+    ).fetchone()
+    day = _seeded_on({SEEDED_ON_KEY: row["d"] if row else None})
+    if day is None:
+        return None
+    before = f"{calendar.month_name[day.month]} {day.year}"
+    return {
+        "seeded_on": day.isoformat(),
+        "text": ("Starting budget, guessed from your spending before "
+                 f"{before}."),
+        "email": ("This is a starting budget guessed from your spending "
+                  f"before {before} — review it in the app."),
+    }
+
+
+def accept_starting_budget(conn) -> bool:
+    """The household looked at the starting budget and kept it: stamp the
+    saved-by-user mark, the same one a planner save leaves. True when
+    this call changed the answer; a repeat, or a budget that was never a
+    starting one, changes nothing and says so."""
+    with config_txn(conn) as cfg:
+        if budget_origin(conn) != "starting":
+            return False
+        mark_saved_by_user(cfg)
+    return True
 
 
 def budgets_saved_by_user(conn) -> bool:

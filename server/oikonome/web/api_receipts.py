@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from typing import Annotated
+
 from fastapi import (Depends, File, Form, HTTPException, Query, Request,
                      UploadFile)
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import data, demoguard
@@ -85,7 +88,8 @@ def _parse_receipt_async(tenant_id: str, receipt_id: str) -> None:
 @documented(response=ReceiptAttached)
 async def receipt_upload(txn_id: str, user: dict = Depends(_user()),
                          file: UploadFile = File(...),
-                         kind: str = Form("receipt")):
+                         kind: str = Form("receipt"),
+                         send_id: Annotated[str | None, Form()] = None):
     """Attach a receipt (kind='receipt') or a check image (kind='check');
     kicks the vision parse in the background when an LLM is configured
     (failure leaves 'failed' with a reason — the nightly sweep and the
@@ -109,18 +113,48 @@ async def receipt_upload(txn_id: str, user: dict = Depends(_user()),
     # threadpool call, so neither a starved pool nor a large upload stalls
     # the event loop the whole worker serves.
     return await run_in_threadpool(
-        _receipt_attach, user, txn_id, data, mime, kind)
+        _receipt_attach, user, txn_id, data, mime, kind, _send_id(send_id))
+
+
+def _send_id(raw: str | None) -> str | None:
+    """The phone's id for the photo, or None. One that is no id is ignored,
+    never refused: a refusal can cost an older phone its only copy."""
+    try:
+        return str(uuid.UUID(raw)) if raw else None
+    except ValueError:
+        return None
+
+
+def _charge_gone(e: Exception) -> JSONResponse:
+    """The charge a photo was for is off the ledger: a 400, as any fault of
+    the request is, but marked, so the phone offers to keep the photo as a
+    receipt with no charge rather than delete it."""
+    return JSONResponse({"error": "no_transaction", "detail": str(e)},
+                        status_code=400)
+
+
+def _storage_full(e: Exception) -> JSONResponse:
+    """The household's file storage is full: a 413, as a file over the size
+    limit is, but marked `storage_full`. Room can be made and the same photo
+    sent again, so the phone keeps its copy; one over the limit never goes
+    through."""
+    return JSONResponse({"error": "storage_full", "detail": str(e)},
+                        status_code=413)
 
 
 def _receipt_attach(user: dict, txn_id: str, data: bytes, mime: str,
-                    kind: str) -> dict:
+                    kind: str,
+                    send_id: str | None = None) -> dict | JSONResponse:
     from ..engine import llm_categorize, receipts
     conn = _conn(user)
     try:
         try:
-            rid = receipts.add(conn, txn_id, data, mime, kind)
+            rid, fresh = receipts.add_once(conn, txn_id, data, mime, kind,
+                                           send_id)
         except storage_quota.StorageQuotaExceeded as e:
-            raise HTTPException(413, str(e))
+            return _storage_full(e)
+        except receipts.NoSuchTransaction as e:
+            return _charge_gone(e)
         except ValueError as e:
             raise HTTPException(400, str(e))
         # add attaches to the row the charge stands as NOW: a pending hold
@@ -132,10 +166,14 @@ def _receipt_attach(user: dict, txn_id: str, data: bytes, mime: str,
                               (rid,)).fetchone()
         if landed and landed["txn_id"]:
             txn_id = landed["txn_id"]
-        _activity.record(conn, user, "receipt", "attached", target=txn_id,
-                         label=_activity.txn_label(conn, txn_id),
-                         detail={"receipt_kind": kind, "receipt_id": rid})
-        if llm_categorize.configured(conn, role="vision") and receipts.claim(conn, rid):
+        if fresh:
+            _activity.record(conn, user, "receipt", "attached", target=txn_id,
+                             label=_activity.txn_label(conn, txn_id),
+                             detail={"receipt_kind": kind, "receipt_id": rid})
+        # a file sent again is read only if it still needs a read
+        if ((fresh or receipts.to_read(conn, rid))
+                and llm_categorize.configured(conn, role="vision")
+                and receipts.claim(conn, rid)):
             # claim before responding so the first poll already shows
             # 'parsing' — and so a racing retry can't double-parse
             _parse_receipt_async(str(user["tenant_id"]), rid)
@@ -149,7 +187,8 @@ def _receipt_attach(user: dict, txn_id: str, data: bytes, mime: str,
              dependencies=[Depends(limit("receipt", 60, 3600))])
 @documented(response=ReceiptSnapped)
 async def receipt_snap(user: dict = Depends(_user()),
-                       file: UploadFile = File(...)):
+                       file: UploadFile = File(...),
+                       send_id: Annotated[str | None, Form()] = None):
     """Snap a receipt before its transaction reaches the ledger. Stored as
     WAITING (no transaction), parsed in the background like any receipt,
     and paired with its charge by engine/receipt_match — when the parse
@@ -165,26 +204,36 @@ async def receipt_snap(user: dict = Depends(_user()),
         raise HTTPException(413, "receipt too large (5 MB max)")
     mime = file.content_type or "application/octet-stream"
     # every database step in one threadpool call, as the attach door does
-    return await run_in_threadpool(_receipt_snap_store, user, data, mime)
+    return await run_in_threadpool(_receipt_snap_store, user, data, mime,
+                                   _send_id(send_id))
 
 
-def _receipt_snap_store(user: dict, data: bytes, mime: str) -> dict:
+def _receipt_snap_store(user: dict, data: bytes,
+                        mime: str,
+                        send_id: str | None = None) -> dict | JSONResponse:
     from ..engine import llm_categorize, receipt_match, receipts
     conn = _conn(user)
     try:
         try:
-            rid = receipts.add(conn, None, data, mime, "receipt")
+            rid, fresh = receipts.add_once(conn, None, data, mime, "receipt",
+                                           send_id)
         except storage_quota.StorageQuotaExceeded as e:
-            raise HTTPException(413, str(e))
+            return _storage_full(e)
         except ValueError as e:
             raise HTTPException(400, str(e))
-        _activity.record(conn, user, "receipt", "snapped",
-                         label="a waiting receipt",
-                         detail={"receipt_kind": "receipt",
-                                 "receipt_id": rid})
-        if llm_categorize.configured(conn, role="vision") and receipts.claim(conn, rid):
+        if fresh:
+            _activity.record(conn, user, "receipt", "snapped",
+                             label="a waiting receipt",
+                             detail={"receipt_kind": "receipt",
+                                     "receipt_id": rid})
+        if ((fresh or receipts.to_read(conn, rid))
+                and llm_categorize.configured(conn, role="vision")
+                and receipts.claim(conn, rid)):
             _parse_receipt_async(str(user["tenant_id"]), rid)
-        return {"id": rid,
+        # a file sent again may have met its charge since the first try
+        at = conn.execute("SELECT txn_id FROM receipts WHERE id = %s",
+                          (rid,)).fetchone()
+        return {"id": rid, "txn_id": at["txn_id"] if at else None,
                 **_ser(receipt_match.waiting(conn, today=_today(conn)))}
     finally:
         conn.close()
@@ -320,7 +369,8 @@ def receipt_two_purchases(rid: str, user: dict = Depends(_user()),
 @documented(response=ReceiptDetailsSaved, body=ReceiptDetails)
 def receipt_details(rid: str, user: dict = Depends(_user()),
                     body: Fields = Depends(json_fields)):
-    """Type in a receipt's total, date and (optionally) store — for an
+    """Type in a receipt's total (negative on a return slip), date and
+    (optionally) store — for an
     instance with no AI to read it, a parse that failed, or a total read
     wrong. Stored as the receipt's parsed fields, marked as entered by hand
     so no later parse writes over them; a waiting receipt then looks for
@@ -331,11 +381,12 @@ def receipt_details(rid: str, user: dict = Depends(_user()),
     if total is None:
         raise HTTPException(400, "total required")
     total = round(total, 2)
-    if total <= 0:
-        raise HTTPException(400, "total must be more than zero")
+    # a return slip's total is negative: money back
+    if total == 0:
+        raise HTTPException(400, "total must not be zero")
     # the matcher reads a total past its ceiling as unknown; a person
     # typing one would save details that silently never match
-    if total > receipt_match.MAX_TOTAL:
+    if abs(total) > receipt_match.MAX_TOTAL:
         raise HTTPException(400, "total is too large")
     day = body.date("date", msg="date must be YYYY-MM-DD")
     if day is None:
@@ -502,7 +553,7 @@ def receipt_parse(rid: str, user: dict = Depends(_user())):
             raise HTTPException(404, "no such receipt")
         if not llm_categorize.configured(conn, role="vision"):
             raise HTTPException(
-                400, "no LLM configured — Settings → AI")
+                400, "no LLM configured — Settings → Advanced → AI")
         if receipts.is_manual(conn, rid):
             raise HTTPException(
                 409, "its total and date were entered by hand")
@@ -578,7 +629,8 @@ def receipt_report(request: Request, user: dict = Depends(_user()),
         for r in rep["rows"]:
             w.writerow([r["date"], _csv_safe(r["payee"]),
                         _csv_safe(r["description"]), r["qty"], r["amount"],
-                        _csv_safe(r["tag"]), r["txn_id"], r["receipt_id"]])
+                        _csv_safe(r["tag"]), _csv_safe(r["txn_id"]),
+                        r["receipt_id"]])
         w.writerow([])
         w.writerow(["total", "", "", "", rep["total"]])
         return _Resp(buf.getvalue(), media_type="text/csv", headers={

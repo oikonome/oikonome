@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import re
 
 from .money_households import Household
 from .util import TODAY, add_bill, add_txn, freeze_month, write_config
@@ -340,4 +341,40 @@ def figures(conn, today: dt.date = TODAY) -> dict:
     # the budget style is a setting the reply names, not a figure: these
     # households all budget by category, as the reference code's did
     assert out.pop("budget_mode", "categories") == "categories"
-    return out
+    return _no_words(out)
+
+
+# Words the reply gained beside its figures since the reference was
+# recorded: the verdict's words and tone, a row's title and key, and the
+# budget style each month ran under (every household here budgets by
+# category, as the reference code's did).
+_WORD_FIELDS = frozenset({"counts_words", "verdict_label", "verdict_tone",
+                          "title", "key"})
+# Sentences reworded since: the recorded words are put back, so the
+# figures inside them are still compared.
+_REWORDED = (
+    (re.compile(r" over plan so far$"), " over pace so far"),
+    (re.compile(r"^(\$[\d,]+) a month your plan doesn't assign — it "
+                r"(?:stays in checking|goes to .+ at month end)$"),
+     r"\1 planned excess (the plan's, with bills evened out)"),
+    (re.compile(r"^(\$[\d,]+) spare · used up this month by overspending$"),
+     r"\1 planned excess (the plan's, with bills evened out) · none this "
+     r"month: spending past the month's budget has used it up"),
+)
+
+
+def _no_words(x, cell=False):
+    """A budget row's "what it counts" words, the verdict's words and a
+    row's title and key are sentences beside the figures, not figures;
+    a reworded sentence is compared in the words it was recorded in."""
+    if isinstance(x, dict):
+        return {k: _no_words(v, cell=(k == "cells"))
+                for k, v in x.items()
+                if k not in _WORD_FIELDS
+                and not (cell and k == "budget_mode")}
+    if isinstance(x, list):
+        return [_no_words(v, cell=cell) for v in x]
+    if isinstance(x, str):
+        for pat, old in _REWORDED:
+            x = pat.sub(old, x)
+    return x

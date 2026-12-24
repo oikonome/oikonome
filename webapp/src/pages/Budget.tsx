@@ -20,7 +20,9 @@ import ViewerLock from "../components/ViewerLock";
 import { FailedLine, StaleLine } from "../components/Loaded";
 import { api, errText, mmdd, money, type BudgetPerson,
          type TodayFull } from "../api/client";
-import { parseMoneyDraft } from "../moneymath";
+import { BUDGET_STYLE_LINES, parseMoneyDraft, planSpare, tightMonthLine }
+  from "../moneymath";
+import { startingBudgetLine } from "../todaylayout";
 import { saveSettings } from "../api/cache";
 import PersonPicker, { PersonDot, partKey } from "../components/PersonPicker";
 import { canEdit } from "../role";
@@ -131,6 +133,11 @@ export default function Budget() {
   // server's sentence under the control.
   const one = d?.one_number ?? null;
   const oneMode = d?.budget_mode === "one_number";
+  const starting = startingBudgetLine(d, { viewer: true, demo: false });
+  // the budget whose "which purchases count" editor the planner's ✎ asked
+  // for
+  const [openCounts, setOpenCounts] = useState<
+    { name: string; n: number } | null>(null);
   const [styleBusy, setStyleBusy] = useState(false);
   const [styleErr, setStyleErr] = useState("");
   const setStyle = async (mode: string) => {
@@ -166,28 +173,10 @@ export default function Budget() {
   return (
     <>
       <h1>Budget</h1>
-      {d && (
-        <div className="card" style={{ marginTop: 0 }}>
-          <div style={{ display: "flex", gap: ".8rem", flexWrap: "wrap",
-                        alignItems: "center" }}>
-            <b id="budget-style-label">Budget style</b>
-            <ViewerLock on={me.data && !mayEdit}>
-              <SegmentedControl labelledBy="budget-style-label" size="sm"
-                value={oneMode ? "one_number" : "categories"}
-                onChange={(v) => void setStyle(v)}
-                options={[{ value: "one_number", label: "One number" },
-                          { value: "categories", label: "By category" }]} />
-            </ViewerLock>
-            <span className="sub">{oneMode
-              ? "income − bills − savings is the one figure to stay under"
-              : "a budget for each category"}</span>
-          </div>
-          {styleErr && (
-            <div className="neg" role="alert" style={{ marginTop: ".4rem" }}>
-              {styleErr}{" "}
-              <Link to="/bills">Bills &amp; Income ›</Link></div>)}
-        </div>
-      )}
+      {/* a budget the app guessed says so, in the server's words; saving
+          the plan below makes it the household's */}
+      {starting && <p className="sub" style={{ marginTop: 0 }}>
+        {starting.text}</p>}
       {/* ONE NUMBER: the month in the server's words — the same headline
           and sum Today and the email print (budget.one_number_month) */}
       {d && oneMode && one && (
@@ -267,8 +256,10 @@ export default function Budget() {
               <span className="mut" aria-hidden="true">→</span>
               <span><b style={{ fontSize: "1.25rem" }}
                        className={d.plan_excess_words.tone}>
-                {money(d.plan_legs.excess)}</b>
-                <span className="sub"> {d.plan_excess_words.text}</span></span>
+                {planSpare(d.plan_excess_words,
+                           money(d.plan_legs.excess)).figure}</b>
+                <span className="sub"> {planSpare(d.plan_excess_words,
+                           money(d.plan_legs.excess)).text}</span></span>
             </>)}
           </div>
           {/* "variable spending $0 of $0" is arithmetic, not news, and it
@@ -279,7 +270,7 @@ export default function Budget() {
           <div className="sub" style={{ marginTop: ".2rem", display: "flex",
                                         gap: ".9rem", flexWrap: "wrap" }}>
             {!(ob.data && !ob.data.budgets_set) && (
-              <span>day {d.day_of_month} of {d.days_in_month} · variable spending{" "}
+              <span>day {d.day_of_month} of {d.days_in_month} · everyday spending{" "}
                 <b style={{ color: "var(--ink)" }}>{money(d.variable_actual)}</b>{" "}
                 of {money(d.variable_budget_paced ?? d.variable_budget)}
                 {/* the progress reads the month's spendable share; when
@@ -300,8 +291,8 @@ export default function Budget() {
           </div>
           {d.variable_scale && (
             <div className="sub" style={{ marginTop: ".4rem", color: "var(--amber)" }}>
-              Variable budgets auto-scaled from {money(d.variable_scale.static_total)} to
-              fit this month's bills.</div>
+              {tightMonthLine(d.variable_scale,
+              `Variable budgets auto-scaled from ${money(d.variable_scale.static_total)} to fit this month's bills.`)}</div>
           )}
         </div>
       )}
@@ -338,6 +329,9 @@ export default function Budget() {
         <ViewerLock on={me.data && !mayEdit}>
           <BudgetPlanner key={plannerKey} standalone byPerson={byPerson}
             onDirtyChange={mark("planner")}
+            onEditCounts={mayEdit ? (name) =>
+              setOpenCounts((o) => ({ name, n: (o?.n ?? 0) + 1 }))
+              : undefined}
             onSaved={async () => {
               toast("Plan saved.");
               await refresh();
@@ -347,6 +341,31 @@ export default function Budget() {
       </div>
       )}
 
+      {/* how the household budgets: below the figures it changes, each
+          choice with the line that says what it does */}
+      {d && (
+        <div className="card">
+          <div style={{ display: "flex", gap: ".8rem", flexWrap: "wrap",
+                        alignItems: "center" }}>
+            <b id="budget-style-label">Budget style</b>
+            <ViewerLock on={me.data && !mayEdit}>
+              <SegmentedControl labelledBy="budget-style-label" size="sm"
+                value={oneMode ? "one_number" : "categories"}
+                onChange={(v) => void setStyle(v)}
+                options={[{ value: "one_number", label: "One number" },
+                          { value: "categories", label: "By category" }]} />
+            </ViewerLock>
+          </div>
+          {/* what each choice does, one line each */}
+          <div className="sub" style={{ marginTop: ".4rem" }}>
+            <b>One number</b> — {BUDGET_STYLE_LINES.one_number}<br />
+            <b>By category</b> — {BUDGET_STYLE_LINES.categories}</div>
+          {styleErr && (
+            <div className="neg" role="alert" style={{ marginTop: ".4rem" }}>
+              {styleErr}{" "}
+              <Link to="/bills">Bills &amp; Income ›</Link></div>)}
+        </div>
+      )}
       {/* the fine-tune, scenario, goals and bill cards edit settings: a
           failed read says so in their place */}
       {mayEdit && s.data === undefined && s.isError && (
@@ -354,10 +373,10 @@ export default function Budget() {
       {mayEdit && s.data && (
         <>
           {!oneMode && (
-          <BudgetFineTune key={tuneKey} data={s.data}
+          <BudgetFineTune key={tuneKey} data={s.data} open={openCounts}
             onDirtyChange={mark("tune")}
             onSaved={async () => {
-              toast("Bucket rules saved.");
+              toast("Budget rules saved.");
               await refresh();
               remount("planner", "goals");
             }} />)}
@@ -424,14 +443,14 @@ function SpentByPerson({ d, parts }: { d: TodayFull; parts: BudgetPerson[] }) {
                     {" "}— {p.note}</span>}</td>
                 <td className="num">{money(p.total)}</td>
                 <td className="num mut" style={{ fontSize: 12 }}>
-                  of {money(d.variable_actual)} variable spending</td>
+                  of {money(d.variable_actual)} everyday spending</td>
               </tr>))}
           </tbody>
         </table>
       ) : (
         <>
           <p className="sub" style={{ margin: ".4rem 0" }}>
-            {one.name}'s variable spending <b style={{ color: "var(--ink)" }}>
+            {one.name}'s everyday spending <b style={{ color: "var(--ink)" }}>
               {money(one.total)}</b> of {money(d.variable_actual)}
             {one.note && <> — {one.note}</>}</p>
           <table>

@@ -82,11 +82,18 @@ class CsvImportTests(unittest.TestCase):
         # the second import added nothing: all four lines were stored
         self.assertEqual((r2["imported"], r2["matched"]), (0, 4))
 
+    def _feed_goes_on_around_the_file(self):
+        """The feed holds days well before and after the file's, so it
+        covers them: a copy a day away is then a copy."""
+        for day in (dt.date(2026, 6, 20), dt.date(2026, 7, 30)):
+            add_txn(self.conn, day, 9.25, "LIBRARY CAFE", account="chk")
+
     def test_cross_source_dedup_is_one_to_one(self):
         """ONE aggregator row at the same amount within ±3 days claims ONE
         csv row — it must not absorb both same-day grocer charges (the
         old LIMIT-1-never-consumed rule dropped the second, legitimate
         charge)."""
+        self._feed_goes_on_around_the_file()
         add_txn(self.conn, dt.date(2026, 7, 9), 42.50, "CORNER GROCER", account="chk")
         r = csvimport.import_csv(self.conn, "chk", CSV, MAPPING)
         self.assertEqual(r["skipped_duplicates"], 1)   # one absorbed…
@@ -94,6 +101,7 @@ class CsvImportTests(unittest.TestCase):
 
     def test_cross_source_dedup_two_existing_claim_two(self):
         """Two aggregator rows → both csv rows are covered."""
+        self._feed_goes_on_around_the_file()
         add_txn(self.conn, dt.date(2026, 7, 9), 42.50, "CORNER GROCER", account="chk")
         add_txn(self.conn, dt.date(2026, 7, 10), 42.50, "CORNER GROCER", account="chk")
         r = csvimport.import_csv(self.conn, "chk", CSV, MAPPING)

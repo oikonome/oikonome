@@ -3,8 +3,10 @@
    anatomy at two scales: a pane with the verdict, two net tiles and the
    period month by month (and, in the yearly, every year's net); the
    budget as bars; spending by category as a ring chart. Rendered through
-   todayview.render_mail, which bakes the dark theme into style=
-   attributes; the classes below are the ones the inliner knows.
+   todayview.render_mail, which bakes the stylesheet into style=
+   attributes in the colours of the mail's face (dark or light), so a
+   colour here is a var(--…), never a hex; the classes below are the ones
+   the inliner knows.
 
    Everything here is PRESENTATION of `ctx` (web/lens_email.month_mail_context
    / year_mail_context); no number is derived in the template, so the

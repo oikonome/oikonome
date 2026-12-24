@@ -118,7 +118,9 @@ provider with a blended **Total**, and the headline gain rides the
 title row. A Coinbase connection gets its own table — **Cash in
 (bank)**, **Cash out**, **Value now**, **P/L**, **Return** — anchored to
 the money that actually left and returned to your bank, so transfers
-between wallets do not count as new money. In both, **Value now** is the
+between wallets do not count as new money. Cash Coinbase holds in
+another currency than the dollar is converted at Coinbase's rate, and a
+transfer that failed or was canceled is not listed. In both, **Value now** is the
 account's balance — the same figure the net-worth total counts — not a
 sum of positions the feed may have priced on another day. A brokerage
 account's gain is still taken at one moment — its holdings' value
@@ -212,7 +214,7 @@ The estimate is folded into the yearly bars and the total. It exists
 only for the institutions you name; nothing is assumed about any other
 platform, even ones that also don't itemize their fees.
 
-Set it up under **Settings → Connections → Investment fees & basis** (the
+Set it up under **Settings → Banks & data → Investment fees** (the
 same card is in the mobile app's Settings, under Connections):
 
 - **Advisory fees** — one row per institution: a piece of its name (any

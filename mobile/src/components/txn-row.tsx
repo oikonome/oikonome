@@ -8,6 +8,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Txn } from "../lib/api";
 import { C, mmddyy, money } from "../lib/theme";
 import { isMovedMoney, rowCategoryLabel } from "../lib/pure";
+import { PAYEE_CHIP, payeeAsked } from "../lib/payee-check";
 import MerchantAvatar from "./merchant-avatar";
 
 function TxnRow({ t, onPress, onLongPress, selected }:
@@ -24,6 +25,10 @@ function TxnRow({ t, onPress, onLongPress, selected }:
   // colour there; here it carries the same colour so a bill's row stands
   // out from the muted marks around it
   const marks: { text: string; color?: string }[] = [
+    // the bank files the charge under one payee while something says
+    // another: asked until answered, on the opened charge (the web's
+    // amber chip; nothing on an answered row)
+    { text: payeeAsked(t.payee_check) ? PAYEE_CHIP : "", color: C.warn },
     { text: t.check_number ? `#${t.check_number}` : "" },
     { text: t.payment_processor ? `via ${t.payment_processor}` : "" },
     { text: t.payment_channel === "online" ? "online" : "" },

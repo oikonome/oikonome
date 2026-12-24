@@ -74,26 +74,46 @@ ONE function decides the figure: `retirement.ledger_saving`.
   left was already in the retirement money. Such a deposit is paired as
   `forecast_score.own_transfer_ids` pairs (one to one, the opposite
   amount, within its days, the nearest day first), and the deposit's OWN
-  partner leg decides (`retirement._own_transfer_partners` keeps the
-  partner the pairing chose): it is dropped when that leg is on another
-  tax-deferred or Roth account (`bucket_of`). A partner on checking,
+  partner leg decides (`retirement._moved_between_own_nest_egg`): it is
+  dropped when that leg is on another tax-deferred or Roth account
+  (`bucket_of`). Each outflow explains one deposit, and one that is a buy
+  or a fee explains none. A partner on checking,
   savings or a brokerage stays: a deposit into a brokerage is never
   counted as saving, so money routed checking → brokerage → Roth IRA is
   counted once, at the Roth. An unrelated transfer of the same amount out
   of some other account the same week is not the deposit's partner and
   cancels nothing. A deposit whose name says rollover or conversion is
-  dropped even when the account it came from is not linked.
+  dropped even when the account it came from is not linked; so is one that
+  says ACAT, transfer of assets, trustee to trustee or recharacterization,
+  unless it also says contribution.
+- Nothing else is ever taken out. Rules that guessed from the size, the
+  rhythm or the wording of a deposit read ordinary savers as saving
+  nothing, which is worse than a figure that is too high.
+- MX sends no detailed code. Its row is a deposit when it is stored as a
+  transfer in and MX's own category is a transfer or a deposit, or its line
+  says contribution; the rest of the rule is the same.
 - The average divides by the TIME the accounts' ledger covers, in days
   (`days × 12 ÷ 365` months, at most 12, never fewer than three), as
   `default_spend` annualizes the spend: a partial first month and the
   month in progress are not whole months of saving. `months` in the
   result is that figure to one decimal, always a float (the three-month
   floor included).
-- Known limits, left as they are: an unlinked rollover or transfer of
-  assets whose name says neither rollover nor conversion counts as
-  saving; a single lump-sum contribution is averaged over the months
-  covered like any other deposit, so a young ledger with one annual
-  contribution reads high.
+- **What stays too high.** These count as saving though the money is not
+  new, because nothing in the rows says so for certain:
+  - a rollover from an account that is not linked, when its line says only
+    deposit, transfer or journal, once or every month;
+  - a move between two linked accounts that takes more than three days,
+    arrives in parts, or arrives less a fee;
+  - a move whose line says contribution beside one of the four names above,
+    when its other leg is not found;
+  - a 401(k) loan repaid from each paycheck;
+  - cash swept out of an account and back into it;
+  - a sale or a dividend that Plaid files as a deposit (MX names its own),
+    or a dividend MX files as a transfer.
+
+  The household can type its own monthly figure over it. A single lump-sum
+  contribution is averaged over the months covered like any other deposit,
+  so a young ledger with one annual contribution reads high.
 
 How an existing household moves: one with an IRA→Roth conversion or a
 linked rollover in the last year sees its ledger saving fall by that

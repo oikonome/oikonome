@@ -43,7 +43,7 @@ import math
 import re
 from collections import defaultdict
 
-from ..engine.compat import MAX_AMOUNT, as_date, jsonb, strip_nul
+from ..engine.compat import MAX_AMOUNT, as_date, jsonb, key_fits, strip_nul
 from . import heartbeat
 from .base import MAX_DESCRIPTOR, MERCHANT_NAME_ON_CONFLICT
 
@@ -52,6 +52,12 @@ AGGREGATOR = "plan_csv"
 DEFAULT_PROVIDER = "plan"
 DEFAULT_INSTITUTION = "Workplace plan"
 _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+# The slug is the item's id, so one naming an item another part of the app
+# makes under a fixed id would file the plan inside that connection — or,
+# pushed first, take the id before the connection exists: the hand-made
+# accounts' item, the SimpleFIN bridge, and the Coinbase door's namespace.
+_RESERVED_PROVIDER_RE = re.compile(r"^(manual|sfin-main|coinbase(-.*)?)$")
 
 # Same DoS cap as the coinbase push door — this endpoint takes
 # script-token input, and a real plan CSV is a few hundred rows, so 20k is
@@ -82,6 +88,9 @@ def provider_slug(value) -> str:
     if not _PROVIDER_RE.match(slug):
         raise ValueError("provider must be a short lowercase slug "
                          "(letters, digits, - or _)")
+    if _RESERVED_PROVIDER_RE.match(slug):
+        raise ValueError(f"provider {slug!r} is a name the app uses itself; "
+                         "choose another")
     return slug
 
 
@@ -117,6 +126,21 @@ def _ensure_item_account(conn, provider: str, institution: str, plan: str,
     lets the owner confirm the two as one account instead of the plan
     counting twice in net worth."""
     aid = account_id(provider, plan)
+    # An id can already belong to another source: its connection, or an
+    # account a bank feeds. A push may only touch what this door made
+    # ('csv' is what a plan's item was filed as before it had a name of
+    # its own), or it would write its balance over somebody else's.
+    foreign = conn.execute(
+        "SELECT aggregator FROM items WHERE id=%s"
+        " AND NOT aggregator = ANY(%s)"
+        " UNION ALL "
+        "SELECT i.aggregator FROM accounts a JOIN items i ON i.id=a.item_id"
+        " WHERE a.id=%s AND NOT i.aggregator = ANY(%s)",
+        (provider, [AGGREGATOR, "csv"], aid, [AGGREGATOR, "csv"])).fetchone()
+    if foreign:
+        raise ValueError(f"provider {provider!r} names a connection of "
+                         f"another source ({foreign['aggregator']}); "
+                         "choose another")
     # aggregator='plan_csv': the honest source, not 'csv'; status
     # 'archived' keeps the item out of the hourly pull loop and the
     # stale-connection checks (script heartbeats own its freshness)
@@ -191,9 +215,15 @@ def _parse(text: str) -> list[dict]:
                 (cell.get("date") or "").strip(), "%m/%d/%Y").date().isoformat()
         except ValueError:
             continue
+        fund = (cell.get("fund") or "").strip()
+        symbol = (cell.get("symbol") or "").strip()
+        if not key_fits(symbol or fund):
+            # a holding is keyed by its symbol, or its fund's name when it
+            # has none (_recompute_holdings)
+            raise ValueError("a fund's symbol or name is too long: "
+                             f"{(symbol or fund)[:32]!r}…")
         rows.append({
-            "date": date, "fund": (cell.get("fund") or "").strip(),
-            "symbol": (cell.get("symbol") or "").strip(),
+            "date": date, "fund": fund, "symbol": symbol,
             "type": (cell.get("type") or "").strip(),
             "amount": _num(cell.get("amount")), "price": _num(cell.get("price")),
             "shares": _num(cell.get("shares"), MAX_SHARES),
@@ -208,6 +238,19 @@ def _txn_id(provider: str, plan: str, row: dict, occ: int) -> str:
     return f"{provider}:" + hashlib.sha1(key.encode()).hexdigest()[:20]
 
 
+def _stored(x, limit: float) -> float | None:
+    """A figure out of a stored row, or None when it is no number this
+    door would have stored: a restored archive's row can hold anything, and
+    every import re-reads them all."""
+    if isinstance(x, bool):
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) and abs(v) <= limit else None
+
+
 def _recompute_holdings(conn, provider: str, plan: str) -> float:
     """Derive per-fund net shares + last price from ALL of this plan's
     imported transactions in the DB, and rewrite the holdings rows."""
@@ -220,19 +263,24 @@ def _recompute_holdings(conn, provider: str, plan: str) -> float:
     # neither feed nor crash the recomputation.
     for r in conn.execute(
             "SELECT date, raw FROM transactions WHERE account_id=%s"
-            " AND id LIKE %s AND removed=0",
-            (aid, f"{provider}:%")):
+            " AND starts_with(id, %s) AND removed=0",
+            (aid, f"{provider}:")):
         raw = r["raw"] if isinstance(r["raw"], dict) else json.loads(r["raw"] or "{}")
-        sym = raw.get("symbol") or raw.get("fund")
-        if not sym:
+        # read by type, like the figures: a key that is no text, or is too
+        # long to be one, would fail this and every later import of the plan
+        fund = raw.get("fund") if isinstance(raw.get("fund"), str) else ""
+        sym = raw.get("symbol") or fund
+        if not sym or not isinstance(sym, str) or not key_fits(sym):
             continue
-        names[sym] = raw.get("fund") or sym
-        if raw.get("shares") is not None:
-            net_shares[sym] += raw["shares"]
-        if raw.get("price") is not None:
+        names[sym] = fund or sym
+        shares = _stored(raw.get("shares"), MAX_SHARES)
+        if shares is not None:
+            net_shares[sym] += shares
+        price = _stored(raw.get("price"), MAX_AMOUNT)
+        if price is not None:
             prev = last_px.get(sym)
             if prev is None or as_date(r["date"]) >= prev[0]:
-                last_px[sym] = (as_date(r["date"]), raw["price"])
+                last_px[sym] = (as_date(r["date"]), price)
     conn.execute("DELETE FROM holdings WHERE account_id=%s", (aid,))
     total = 0.0
     now = dt.datetime.now(dt.timezone.utc)
@@ -384,9 +432,9 @@ def import_csv(conn, plan: str, text: str, balance: float | None = None,
         # already namespaces its prune the same way.
         conn.execute(
             "UPDATE transactions SET removed=1 WHERE account_id=%s"
-            " AND id LIKE %s"
+            " AND starts_with(id, %s)"
             " AND date = ANY(%s) AND NOT (id = ANY(%s))",
-            (aid, f"{provider}:%", sorted({as_date(r["date"]) for r in rows}),
+            (aid, f"{provider}:", sorted({as_date(r["date"]) for r in rows}),
              pushed_ids))
         holdings_val = _recompute_holdings(conn, provider, plan)
         bal = balance if balance is not None else holdings_val

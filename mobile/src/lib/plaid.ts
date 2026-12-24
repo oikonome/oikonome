@@ -8,7 +8,7 @@ import * as WebBrowser from "expo-web-browser";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { AppState } from "react-native";
 
-import { Client, type Connection } from "./api";
+import type { Client, Connection } from "./api";
 import { addedLine, firstSyncPending, LINK_BURST_MS, linkPollMayRetry,
          linkPollWait, linkWindowAnswer } from "./pure";
 
@@ -66,10 +66,12 @@ export async function plaidHostedLink(
   // of the same bank is saved; a sign-in at another bank just adds that
   relinkItemId = "",
 ): Promise<PlaidLinkOutcome> {
+  const gen = generation;
   const started = await client.plaidLinkStart(itemId, manageAccounts,
                                               relinkItemId);
   if (!/^https:/i.test(started.hosted_link_url))
     throw new Error("Plaid returned a non-https link URL");
+  if (gen !== generation) return { kind: "cancelled" };
   // closedAt is stamped only from a real close: iOS resolving the
   // browser, or (Android, whose browser resolves "opened" at once) the app
   // coming back to the foreground after the tab was shown. Only the iOS
@@ -107,9 +109,14 @@ async function pollLink(
   // person may still add another: if the window closes, they are the
   // answer (the server keeps finishing the session either way)
   let sofar: PlaidLinkOutcome | null = null;
+  const gen = generation;
   while (Date.now() < deadline) {
+    // the household that started this has signed out of the phone
+    if (gen !== generation) return { kind: "cancelled" };
     if (cancelled()) {
-      if (!itemId && mayReleaseSlot()) void setPlaidLinkAside(client, linkToken);
+      // the person says the window is closed, which is certain whatever
+      // the browser could tell: mayReleaseSlot is for the guesses below
+      if (!itemId) void setPlaidLinkAside(client, linkToken);
       return sofar ?? { kind: "cancelled" };
     }
     let s: Awaited<ReturnType<Client["plaidLinkStatus"]>>;
@@ -230,6 +237,21 @@ export function isPendingCancelled(token: string): boolean {
   return !!pending.get(token)?.cancelled;
 }
 
+// moves on at every sign-out and sign-in; a poll started under an earlier
+// value ends without a word
+let generation = 0;
+/** Forget every link this phone is waiting on: called as a person signs
+ *  out, or in, so the next household on this phone is never shown the last
+ *  one's banks and no poll goes on with the last one's token. The server
+ *  finishes those links itself. */
+export function resetPendingLinks(): void {
+  generation += 1;
+  pending.clear();
+  outcomes = [];
+  emit();
+  for (const w of [...wakers]) w();
+}
+
 export function cancelPendingLink(token: string): void {
   const p = pending.get(token);
   if (!p) return;
@@ -238,8 +260,8 @@ export function cancelPendingLink(token: string): void {
   nudgePolls();
 }
 function finishPending(token: string, out?: { ok: boolean; text: string }) {
-  pending.delete(token);
-  if (out) {
+  // a row dropped at a sign-out (resetPendingLinks) has no answer to show
+  if (pending.delete(token) && out) {
     const o = { id: nextId++, at: Date.now(), ...out };
     outcomes = [...outcomes, o];
     setTimeout(() => { outcomes = outcomes.filter((x) => x.id !== o.id); emit(); },
@@ -276,6 +298,12 @@ function installWaker() {
   });
 }
 
+/** A bank disconnected (from another device, say) while its sign-in was
+ *  open: signing in brought nothing back. The web's words
+ *  (components/ConnectHub). */
+export const DISCONNECTED_MEANWHILE = "This bank was disconnected while its "
+  + "sign-in was open — connect it again to bring it back.";
+
 /** The outcome's words under the button; `relink` reads as an add. */
 export function linkOutcomeLine(r: PlaidLinkOutcome, kind: PendingLinkKind
 ): { ok: boolean; text: string } {
@@ -286,6 +314,8 @@ export function linkOutcomeLine(r: PlaidLinkOutcome, kind: PendingLinkKind
   // several banks, none kept: the server says which and why
   if (r.kind === "add_failed" && r.summary)
     return { ok: false, text: r.summary };
+  if (r.kind === "update_failed" && r.error === "archived")
+    return { ok: false, text: DISCONNECTED_MEANWHILE };
   if (r.kind === "add_failed" || r.kind === "update_failed")
     return { ok: false, text: `Link failed: ${r.error ?? "unknown"}` };
   if (r.kind === "update") return { ok: true, text: "Reconnected." };
@@ -297,20 +327,24 @@ export function linkOutcomeLine(r: PlaidLinkOutcome, kind: PendingLinkKind
  *  and `onDone` gets its answer whenever it lands. `relinkItemId` = the
  *  same bank linked afresh for a wider history window; the old link is
  *  released only once the new one of that bank is saved.
+ *  `againFor` = the removed connection a reconnect replaces.
  *  What a new bank changes (connections, accounts, the wizard) is for
  *  `onDone` to refresh — the screens differ in what they show. */
 export async function startPlaidLink(
   // unused: each caller's onDone refreshes what its screen shows
   client: Client, _qc: QueryClient,
-  opts: { kind: PendingLinkKind; relinkItemId?: string },
+  opts: { kind: PendingLinkKind; relinkItemId?: string; againFor?: string },
   onDone: (r: PlaidLinkOutcome) => void,
 ): Promise<string> {
   installWaker();
+  const gen = generation;
   const started = await client.plaidLinkStart("", false,
-                                              opts.relinkItemId ?? "");
+                                              opts.relinkItemId ?? "",
+                                              opts.againFor ?? "");
   if (!/^https:/i.test(started.hosted_link_url))
     throw new Error("Plaid returned a non-https link URL");
   const token = started.link_token;
+  if (gen !== generation) return token;
   pending.set(token, { token, kind: opts.kind, startedAt: Date.now(),
                        cancelled: false,
                        ...(opts.relinkItemId ? { itemId: opts.relinkItemId }
@@ -331,11 +365,13 @@ export async function startPlaidLink(
   void pollLink(client, token, "", () => closedAt, () => mayReleaseSlot,
                 () => !!pending.get(token)?.cancelled)
     .then((r) => {
+      if (gen !== generation) return;
       finishPending(token, r.kind === "cancelled" ? undefined
                                                   : linkOutcomeLine(r, opts.kind));
       onDone(r);
     })
     .catch((e) => {
+      if (gen !== generation) return;
       finishPending(token, { ok: false, text: String((e as Error)?.message ?? e) });
     })
     .finally(() => { appState.remove(); });

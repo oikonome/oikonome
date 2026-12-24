@@ -1,6 +1,7 @@
 // Browser (Web Push) registration, shared by Settings and the setup
 // wizard so the two doors cannot drift: same permission handling, same
 // subscription shape, same reasons when it cannot happen.
+import { forgetThemeChoice } from "./components/themeChoice";
 import { api } from "./api/client";
 import { forgetLaunchHome } from "./launchhome";
 
@@ -43,6 +44,9 @@ export async function ownPushEndpoint(): Promise<string | undefined> {
  *  Every sign-out button goes through here. */
 export async function signOut(): Promise<void> {
   forgetLaunchHome();
+  // a theme someone picked for this browser was theirs: the next person
+  // to sign in here follows their household until they pick
+  forgetThemeChoice();
   const sub = await ownPushSubscription();
   try { await api.logout(sub?.endpoint); }
   finally {

@@ -271,6 +271,11 @@ class Connection(Shape):
     removed_text: str | None
     """"removed by the bank feed on 06/03/26 — replaced", on a replaced
     connection only."""
+    repair_text: str | None
+    """What brings a broken or restored connection back when no button on its
+    row can: every feed but Plaid. On any connection, changes its bank made
+    to older charges that matched nothing here after a restore. Null where
+    nothing is wrong."""
 
 
 class SyncProgressCount(Shape):
@@ -279,9 +284,22 @@ class SyncProgressCount(Shape):
     phase: str | None
 
 
+class KeptOutBank(Shape):
+    id: str
+    institution_name: str | None
+    already_connected: str | None
+    """The same bank is live through another connection, or may be under
+    another name: what adding this one back would do, said on its line. Null
+    when no bank is connected another way."""
+
+
 class Connections(Shape):
     """GET /api/connections."""
     connections: list[Connection]
+    kept_out: list[KeptOutBank]
+    """Banks SimpleFIN still sends that stay out because the owner deleted
+    them here; the add-back door brings one in again. Empty for anyone but
+    the owner."""
     last_sync: str | None
     syncing: bool
     sync_progress: SyncProgressCount | None
@@ -383,6 +401,16 @@ class ConnectionDisconnected(Shape):
     ok: Literal[True]
     plaid_released: bool
     note: str
+
+
+class ConnectionAddBack(Shape):
+    second_copy: bool = False
+    """The owner's answer to a refusal with "bank_already_connected": bring
+    it in beside the live connection."""
+
+
+class ConnectionAddedBack(Shape):
+    ok: Literal[True]
 
 
 class ConnectionReconnect(Shape):

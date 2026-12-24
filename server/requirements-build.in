@@ -1,0 +1,3 @@
+# The build backend server/pyproject.toml names, resolved and hashed like
+# the runtime lock: the image builds ./server with exactly these.
+hatchling

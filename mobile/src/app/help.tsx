@@ -9,7 +9,9 @@ import PullRefresh from "../components/pull-refresh";
 
 import { FailedLine, StaleLine } from "../components/loaded";
 import { Card, Skeleton } from "../components/ui";
+import { helpGroupShown } from "../lib/pure";
 import { useSession } from "../lib/session";
+import { useMe } from "../lib/viewer";
 import { C } from "../lib/theme";
 import { disclosure } from "../lib/a11y";
 import { fieldA11y } from "../components/field";
@@ -92,6 +94,11 @@ export default function Help() {
   // ?topic= deep link — the web's contextual ? lands on the right
   // page's guide; mobile screens link here the same way
   const p = useLocalSearchParams<{ topic?: string }>();
+  // self-host wording stays out of sight while /api/me is on its way (a
+  // line that appears late beats one that flashes); a read that FAILED
+  // hides nothing, so a self-hoster never loses it to an error
+  const me = useMe();
+  const hosted = me.data ? !!me.data.hosted : me.isPending;
   const [open, setOpen] = useState<string | null>(p.topic ?? null);
   const [q, setQ] = useState("");
   // folded groups the reader opened
@@ -138,12 +145,20 @@ export default function Help() {
       {!!query.data && topics.length === 0 && (
         <Text style={s.center}>No topics match “{q.trim()}”.</Text>
       )}
-      {!query.isPending && topics.length > 0 && (
+      {/* where the files live matters to whoever runs the server; a
+          hosted household has no docs folder to look in */}
+      {!query.isPending && topics.length > 0 && !hosted && (
         <Text style={[s.center, { fontSize: 11, paddingVertical: 4 }]}>
           The same pages live in the repo&apos;s docs/ folder.
         </Text>
       )}
-      {order.map((g) => (
+      {order.filter((g) => helpGroupShown(g, {
+          hosted, searching: !!needle,
+          // the topic this visit was opened on keeps its group, open or
+          // closed, so closing it does not make the group vanish
+          holdsOpenTopic: (groups.get(g) ?? []).some(
+            (t) => t.id === open || t.id === p.topic),
+        })).map((g) => (
         <View key={g}>
           {FOLDED.has(g) ? (
             <Pressable {...disclosure(shown(g), GROUP_LABEL[g] ?? g)}

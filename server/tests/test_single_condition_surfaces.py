@@ -76,15 +76,16 @@ class UnknownSettingsSectionTests(unittest.TestCase):
         self.assertIn("{missingNote}", self.src)
 
     def test_an_old_deep_link_still_redirects_rather_than_erroring(self):
-        """OLD_SEC exists so links minted in old emails still land
-        somewhere real — those must NOT be reported as missing."""
+        """Older section ids are kept so links minted in old emails still
+        land somewhere real — those must NOT be reported as missing."""
         i = self.src.index("const missingSec =")
-        self.assertIn("!OLD_SEC[secParam]", self.src[i:i + 220])
+        self.assertIn("!oldSec(secParam)", self.src[i:i + 220])
 
     def test_it_names_which_setup_the_section_belongs_to(self):
         i = self.src.index("const missingNote = missingSec && (")
-        self.assertIn("self-hosted", self.src[i:i + 500])
-        self.assertIn("hosted", self.src[i:i + 500])
+        # a section this person lacks is the owner's, or not on this server
+        self.assertIn("the owner manages them", self.src[i:i + 500])
+        self.assertIn("this server has none", self.src[i:i + 500])
 
 
 class EnvNumHasOneHomeTests(unittest.TestCase):

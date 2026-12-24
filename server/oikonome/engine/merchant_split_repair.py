@@ -176,13 +176,17 @@ def _candidates(conn, scan_limit: int) -> list[dict]:
     Grouped on the bank's own descriptor because that is the one string
     both halves of a split share — the decision key is exactly the string
     that differs. Removed rows are ignored: they are not displayed, and a
-    retired lineage would otherwise keep proposing a merge forever."""
+    retired lineage would otherwise keep proposing a merge forever. So is
+    a row a person pinned to another payee (merchant_sql.PINNED): its line
+    sits under two merchants because a person said so, which is not a
+    split to repair."""
     rows = conn.execute(
         f"""WITH split AS (
                SELECT t.name AS descriptor
                  FROM transactions t
                 WHERE t.removed = 0 AND t.merchant_id IS NOT NULL
                   AND coalesce(t.name, '') <> ''
+                  AND {merchant_sql.NOT_PINNED}
                 GROUP BY t.name
                HAVING count(DISTINCT t.merchant_id) > 1
                 ORDER BY t.name
@@ -193,6 +197,7 @@ def _candidates(conn, scan_limit: int) -> list[dict]:
              FROM transactions t
              JOIN split s ON s.descriptor = t.name
             WHERE t.removed = 0 AND t.merchant_id IS NOT NULL
+              AND {merchant_sql.NOT_PINNED}
             GROUP BY t.name, t.merchant_id
             ORDER BY t.name""",
         (scan_limit, f"%{_COUNTERPARTY_MARK}%")).fetchall()
@@ -241,15 +246,17 @@ def _candidates(conn, scan_limit: int) -> list[dict]:
 def _descriptors_of(conn, mid) -> set[str]:
     """Every bank descriptor with a live row on this merchant — rows still
     pointing at a merchant that was merged into it included, since the
-    rename moves those too."""
+    rename moves those too. Not the line of a row a person pinned here:
+    that line is another payee's."""
     return {r["name"] for r in conn.execute(
-        """WITH RECURSIVE chain AS (
+        f"""WITH RECURSIVE chain AS (
                SELECT id FROM merchants WHERE id = %s
                UNION
                SELECT m.id FROM merchants m JOIN chain c ON m.merged_into = c.id)
            SELECT DISTINCT t.name FROM transactions t
              JOIN chain c ON c.id = t.merchant_id
-            WHERE t.removed = 0 AND coalesce(t.name, '') <> ''""",
+            WHERE t.removed = 0 AND coalesce(t.name, '') <> ''
+              AND {merchant_sql.NOT_PINNED}""",
         (mid,)).fetchall()}
 
 
@@ -273,9 +280,13 @@ def _renamed_feed_twins(conn, scan_limit: int) -> list[dict]:
     of its own is a payee with a history, and it is never offered. The
     ledger's answer for every one of those rows must be the same single
     merchant, other than itself and older than it: the twin is the
-    newcomer. The merchant itself is not allowed to vote."""
+    newcomer. The merchant itself is not allowed to vote.
+
+    A merchant holding a row a person pinned to it is never a candidate: a
+    person filed a charge there, and the twin test would ask that row's
+    line, which is another payee's."""
     cands = conn.execute(
-        """SELECT m.id, m.name, m.created_at FROM merchants m
+        f"""SELECT m.id, m.name, m.created_at FROM merchants m
             WHERE m.name_source = 'layer1' AND m.plaid_entity_id IS NULL
               AND m.merged_into IS NULL AND m.parent_id IS NULL
               AND coalesce(m.kind, 'merchant') = 'merchant'
@@ -285,6 +296,9 @@ def _renamed_feed_twins(conn, scan_limit: int) -> list[dict]:
                                WHERE t.merchant_id = m.id AND t.removed = 0
                                  AND t.pending = 0
                                  AND t.pending_transaction_id IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM transactions t
+                               WHERE t.merchant_id = m.id AND t.removed = 0
+                                 AND {merchant_sql.PINNED})
               AND NOT EXISTS (SELECT 1 FROM merchant_canonical a
                                WHERE a.merchant_id = m.id
                                  AND a.method <> 'layer1')
@@ -304,7 +318,8 @@ def _renamed_feed_twins(conn, scan_limit: int) -> list[dict]:
                        {merchant_sql.RAW_KEY} AS raw_key, t.name,
                        (t.pending = 1) AS is_pending
                   FROM transactions t
-                 WHERE t.merchant_id = ANY(%s) AND t.removed = 0""",
+                 WHERE t.merchant_id = ANY(%s) AND t.removed = 0
+                   AND {merchant_sql.NOT_PINNED}""",
             ([c["id"] for c in cands],)).fetchall():
         by_mid.setdefault(r["mid"], []).append(r)
     judged = []
@@ -394,9 +409,10 @@ def _first_entity_twins(conn, scan_limit: int) -> list[dict]:
     line, and that line answers — by the resolver's own test
     (`_line_holder`), on the evidence of the line's other rows only — to a
     single merchant older than the twin. A pair a person has called two
-    businesses is never a candidate."""
+    businesses is never a candidate, and neither is a merchant holding a
+    row a person pinned to it."""
     cands = conn.execute(
-        """SELECT m.id, m.name, m.created_at,
+        f"""SELECT m.id, m.name, m.created_at,
                   min(t.name) AS line, count(*) AS rows,
                   array_agg(t.id) AS ids
              FROM merchants m
@@ -409,6 +425,9 @@ def _first_entity_twins(conn, scan_limit: int) -> list[dict]:
                                  AND a.method <> 'layer1')
               AND NOT EXISTS (SELECT 1 FROM merchants c
                                WHERE c.parent_id = m.id OR c.merged_into = m.id)
+              AND NOT EXISTS (SELECT 1 FROM transactions p
+                               WHERE p.merchant_id = m.id AND p.removed = 0
+                                 AND {merchant_sql.pinned("p")})
             GROUP BY m.id, m.name, m.created_at
            HAVING count(DISTINCT t.name) = 1
               AND bool_and(btrim(coalesce(t.name, '')) <> '')

@@ -30,9 +30,9 @@ class HeroWordsTests(unittest.TestCase):
         # budget: "over budget" beside the hero's own "over" figure would
         # print two different over-budget amounts
         w = lenses.hero_words(_month(variance=320.4))["variance_text"]
-        self.assertEqual(w, {"text": "$320 over pace so far", "tone": "neg"})
+        self.assertEqual(w, {"text": "$320 over plan so far", "tone": "neg"})
         w = lenses.hero_words(_month(variance=-90))["variance_text"]
-        self.assertEqual(w, {"text": "$90 under pace so far", "tone": "pos"})
+        self.assertEqual(w, {"text": "$90 under plan so far", "tone": "pos"})
         w = lenses.hero_words(_month(variance=-80, status="final"))
         self.assertEqual(w["variance_text"],
                          {"text": "$80 under budget", "tone": "pos"})

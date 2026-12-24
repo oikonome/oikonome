@@ -11,7 +11,11 @@ import BudgetPlanner from "../components/BudgetPlanner";
 import ConnectHub, { FIRST_SYNC_RUNNING } from "../components/ConnectHub";
 import HistoryChoice, { historyLabel } from "../components/HistoryChoice";
 import PrimaryCheckingPick from "../components/PrimaryCheckingPick";
-import { billsContinue, budgetsStepKept, checklistSummary, connectDoneHint }
+import { BILLS_STEP_LABEL, BILLS_STEP_QUESTION, type BudgetsContinue,
+         budgetsStepBlurb, planSaved,
+         billsContinue, billsQuestionBlurb, budgetsStepKept, checklistLeft,
+         checklistSummary, connectDoneHint, finishLead, finishTitle,
+         wizardDot }
   from "../checklist";
 import ManualBudgets from "../components/ManualBudgets";
 import { chooseTheme, type Theme } from "../components/themeChoice";
@@ -28,7 +32,7 @@ import { reducedMotion } from "../motion";
 
 /** strict linear guided setup. One step at a time, one clear
  *  primary action per step; the dots are a passive progress indicator.
- *  Steps: Appearance → Connect → Bills & budgets (a question, then the
+ *  Steps: Appearance → Connect → Bills & paychecks (a question, then the
  *  finder's proposals or a hand-entry form) → Budgets → Email & push →
  *  Done (summary). The same six on every instance: what differs between a
  *  hosted and a self-hosted one (bank linking, the outbound mail account)
@@ -41,8 +45,6 @@ import { reducedMotion } from "../motion";
 const STEP_KEYS: WizardStep[] =
   ["appearance", "connect", "bills", "budgets", "email", "finish"];
 
-// why Continue waits on the budgets step while the planner holds edits
-const BUDGET_UNSAVED = "save or discard the changes first";
 
 // prominent forward/primary button in the wizard footer
 const fwdBtn: CSSProperties = {
@@ -374,7 +376,7 @@ function recipientRows(st: Settings | undefined) {
 }
 
 /** "Who gets the email": the household's addresses with their on/off and
- *  an add box. The same doors Settings → Email & Push uses — the mute
+ *  an add box. The same doors Settings → Notifications uses — the mute
  *  lists and email_recipients_added — so an address added here is invited
  *  exactly as one added there. The owner's own row has no switch here:
  *  turning yourself off belongs in Settings, not in a first run. */
@@ -476,7 +478,7 @@ function RecipientsBlock() {
  *  email is on by default (the worker's behaviour), so a lone "Enable"
  *  button would be both redundant and, once pressed, irreversible from
  *  here. Choosing push also registers THIS browser, the same door
- *  Settings → Email & Push opens, so the choice is not a promise the
+ *  Settings → Notifications opens, so the choice is not a promise the
  *  browser has not agreed to. */
 function EmailPushStep() {
   const me = useQuery({ queryKey: ["me"], queryFn: api.me });
@@ -652,7 +654,8 @@ function EmailPushStep() {
         <p className="wiz-sub" style={{ fontSize: 14 }}>
           Outbound mail account —{" "}
           <b>{smtpSet ? "set up" : "not set up yet"}</b> ·{" "}
-          <Link to="/settings/email">Open email settings</Link></p>
+          <Link to="/settings/advanced?card=smtp">Open email server
+            settings</Link></p>
       )}
     </div>
   );
@@ -742,10 +745,15 @@ export default function Welcome() {
   // the bills step opens on its question; Continue there shows the pane
   // the answer picked, inside the same step
   const [billsPane, setBillsPane] = useState<"ask" | "work">("ask");
-  // the planner holds typed figures it has not saved: Continue would keep
-  // the stored plan and Done would report a figure this step did not show
-  // last, so the step is left only once they are saved or discarded
-  const [budgetDirty, setBudgetDirty] = useState(false);
+  // what Continue does on the budgets step, as the form on screen (the
+  // planner or the hand-entry form) reports it: leave on a kept plan
+  // nobody changed, else save first (checklist.plannerContinue /
+  // manualContinue). null until the form has opened.
+  const [budgetCont, setBudgetCont] = useState<BudgetsContinue | null>(null);
+  const budgetSave = useRef<(() => Promise<boolean>) | null>(null);
+  const [budgetSaving, setBudgetSaving] = useState(false);
+  const budgetHistory = useQuery({ queryKey: ["budgets-suggest"],
+                                   queryFn: api.budgetsSuggest });
   // a scan the person asked for: Continue on "find them for me" is that
   // ask. Opening the pane again (Back, a resume) only shows the offers the
   // last scan left — the nightly finder keeps them current
@@ -872,8 +880,8 @@ export default function Welcome() {
     // walking forward into the bills step opens its question; Back from
     // budgets returns to the pane that was left
     if (keys[i] === "bills" && i > idx) setBillsPane("ask");
-    // a planner left by another door re-seeds from what is saved
-    setBudgetDirty(false);
+    // a form left by another door reports afresh when it opens again
+    setBudgetCont(null);
     setStep(i);
   };
   const advance = (state: "done" | "skipped") => {
@@ -899,11 +907,9 @@ export default function Welcome() {
   const askChecking = connectDoneHint(d?.checking_candidates?.length ?? 0,
                                       !!d?.primary_checking_id);
   const billsStep: StepView = billsPane === "ask" ? {
-    key: "bills", label: "Bills & budgets",
-    title: "Bills & budgets — how do you want to set them up?",
-    blurb: "Your history is in. Oikonome can read it and propose your " +
-           "recurring bills, paychecks and a starting budget — or you can " +
-           "enter them yourself.",
+    key: "bills", label: BILLS_STEP_LABEL,
+    title: BILLS_STEP_QUESTION,
+    blurb: billsQuestionBlurb(d?.transactions),
     primary: { label: "Continue →",
                disabled: pickMode.isPending || mode === null,
                hint: modeWaits ?? undefined,
@@ -990,33 +996,49 @@ export default function Welcome() {
       ) },
     billsStep,
     { key: "budgets", label: "Set your budgets",
-      blurb: mode === "manual"
-        ? "Your monthly plan: income and bills from the last step, a " +
-          "number for each kind of spending, and what's left as savings. " +
-          "The figures start blank — tap a suggestion from your history to " +
-          "use it. The daily verdict only judges the variable spending."
-        : "Your monthly plan, pre-filled from your real data: income " +
-          "and bills from the last step, spending budgets from your " +
-          "history, and what's left as savings. The daily verdict only " +
-          "judges the variable spending.",
-      primary: { label: "Continue →",
-                 disabled: !d || !budgetsStepKept(d) || budgetDirty,
-                 hint: !d || !budgetsStepKept(d) ? "save budgets first"
-                   : budgetDirty ? BUDGET_UNSAVED : undefined },
+      // the words follow what is really there: nothing connected, early
+      // figures, or whole months behind a pre-filled plan
+      blurb: budgetsStepBlurb({
+        mode, kept: !!d && planSaved(d),
+        connected: d ? (d.connections ?? 0) > 0 || (d.transactions ?? 0) > 0
+          : null,
+        history: budgetHistory.data }),
+      // Continue saves what the form holds, then leaves; on a kept plan
+      // nobody changed it leaves and writes nothing. A save that stored
+      // no budget, or failed, keeps the step open with the form's own
+      // message.
+      primary: { label: budgetSaving ? "saving…" : "Continue →",
+                 disabled: !budgetCont || budgetCont.disabled || budgetSaving,
+                 hint: !budgetCont ? "Loading…" : budgetCont.hint,
+                 onClick: () => {
+                   if (!budgetCont || budgetCont.disabled) return;
+                   if (budgetCont.action === "advance") {
+                     advance("done"); return;
+                   }
+                   const run = budgetSave.current;
+                   if (!run) return;
+                   setBudgetSaving(true);
+                   run().then((ok) => { if (ok) advance("done"); })
+                     .catch(() => { /* the form shows its own refusal */ })
+                     .finally(() => setBudgetSaving(false));
+                 } },
       skippable: true,
       body: mode === null ? <p className="mut">{modeWaits}</p>
-        : mode === "manual" ? <ManualBudgets onSaved={refreshBadges} />
+        : mode === "manual"
+          ? <ManualBudgets onSaved={refreshBadges}
+                           onContinue={setBudgetCont} saveRef={budgetSave} />
         : <BudgetPlanner onSaved={refreshBadges}
-                         onDirtyChange={setBudgetDirty} /> },
+                         onContinue={setBudgetCont} saveRef={budgetSave} /> },
     { key: "email", label: "Email & push",
       blurb: "One message a day with your verdict, and alerts when " +
              "something needs you. Choose how it reaches you, when, and who " +
              "else in the household gets it.",
       primary: { label: "Continue →" }, skippable: true,
       body: <EmailPushStep /> },
-    { key: "finish", label: "Done",
-      blurb: "That's everything. The Today page carries your daily verdict " +
-             `from here on${firstSend}.`,
+    // "Done" and "that's everything" only when the Today checklist has
+    // nothing open; with steps left the heading counts them
+    { key: "finish", label: "Done", title: finishTitle(checklistLeft(d)),
+      blurb: `${finishLead(checklistLeft(d))}${firstSend}.`,
       primary: null, skippable: false,
       body: <DoneStep d={d} /> },
   ];
@@ -1036,10 +1058,14 @@ export default function Welcome() {
         <div className="wiz">
           <span className="wiz-dots">
             {steps.map((x, i) => {
-              const done = !!d?.wizard_steps?.[x.key];
+              // a skipped step is a hollow ring, never the green of a
+              // finished one
+              const mark = d?.wizard_steps?.[x.key];
               return (
-                <i key={x.key} title={`${i + 1}. ${x.label}`}
-                   className={i === idx ? "on" : done ? "done" : ""} />
+                <i key={x.key}
+                   title={`${i + 1}. ${x.label}`
+                          + (mark === "skipped" ? " (skipped)" : "")}
+                   className={wizardDot(mark, i === idx)} />
               );
             })}
           </span>

@@ -857,6 +857,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/budget/starting/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["budget_starting_accept_api_budget_starting_accept_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/budgets/suggest": {
         parameters: {
             query?: never;
@@ -1539,6 +1555,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["connections_import_api_connections_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/connections/{item_id}/add-back": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["connection_add_back_api_connections__item_id__add_back_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4457,6 +4489,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/transactions/{txn_id}/payee-answer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["set_payee_answer_api_transactions__txn_id__payee_answer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/transactions/{txn_id}/people": {
         parameters: {
             query?: never;
@@ -4874,6 +4922,41 @@ export interface components {
              * @default null
              */
             primary_checking?: boolean | null;
+        };
+        /**
+         * AccountDeleted
+         * @description POST /api/account/delete. `pending`: the deletion is recorded and
+         *     the household locked, but it could not be carried out this minute; the
+         *     nightly run finishes it with nothing more to do.
+         */
+        AccountDeleted: {
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /**
+             * Pending
+             * @default false
+             */
+            pending?: boolean;
+        };
+        /**
+         * AccountEntityAssign
+         * @description `move` true takes the account out of the business that has it now;
+         *     without it, an account another business has is refused (409).
+         */
+        AccountEntityAssign: {
+            /**
+             * Entity Id
+             * @default null
+             */
+            entity_id?: string | null;
+            /**
+             * Move
+             * @default false
+             */
+            move?: boolean;
         };
         /** AccountEntitySet */
         AccountEntitySet: {
@@ -5406,6 +5489,12 @@ export interface components {
             /** Empty */
             empty: boolean;
             /**
+             * Key
+             * @description the budget's stable key (budget.bucket_key)
+             * @default null
+             */
+            key?: string | null;
+            /**
              * Left Dollars
              * @description what is left of today in printed whole dollars (floored; $0 once
              *     over) — the tile's figure
@@ -5434,6 +5523,13 @@ export interface components {
             recover_note: string | null;
             /** Spent Today */
             spent_today: number;
+            /**
+             * Title
+             * @description what a person reads for it; `name`/the tile's label keeps its
+             *     value
+             * @default null
+             */
+            title?: string | null;
             /** Today Allowance */
             today_allowance: number;
             /**
@@ -5549,10 +5645,30 @@ export interface components {
         /** AmazonPush */
         AmazonPush: {
             /**
+             * By Order
+             * @description Add rows order by order and change nothing stored. Without it the
+             *     push is the ordinary one; `source` and `new_account` are not read.
+             * @default false
+             */
+            by_order?: boolean;
+            /**
+             * Dry Run
+             * @description Decide everything, write nothing; the answer is the same. Refused
+             *     without `by_order`: the ordinary push has no dry run.
+             * @default false
+             */
+            dry_run?: boolean;
+            /**
              * Kind
              * @default null
              */
             kind?: string | null;
+            /**
+             * New Account
+             * @description The one account label of this push that is new to the household.
+             * @default null
+             */
+            new_account?: string | null;
             /**
              * Orders
              * @default []
@@ -5560,25 +5676,88 @@ export interface components {
             orders?: {
                 [key: string]: unknown;
             }[];
+            /**
+             * Source
+             * @description Who is pushing; it only names the heartbeat. Absent: export.
+             * @default null
+             */
+            source?: ("plugin" | "export") | null;
         } & {
             [key: string]: unknown;
         };
-        /** AmazonPushed */
+        /**
+         * AmazonPushed
+         * @description The ordinary push answers `pushed`, `new`, `date_drift_refreshed`,
+         *     `items_patched`, `orders` and `amazon_match`. A push by order answers
+         *     `by_order` and everything from `dry_run` down instead, with `pushed`,
+         *     `new` and `amazon_match`.
+         */
         AmazonPushed: {
-            /** @default null */
+            /**
+             * Account Known
+             * @description Every account label in the push is one the household already uses.
+             * @default false
+             */
+            account_known?: boolean;
+            /**
+             * Added
+             * @description The keys of the rows added (on a dry run: that would be).
+             * @default []
+             */
+            added?: string[];
+            /**
+             * Already Stored
+             * @description Orders stored in a shape the pushed rows could not be mapped onto;
+             *     nothing was added to that side of them.
+             * @default []
+             */
+            already_stored?: string[];
+            /**
+             * @description Null on a dry run.
+             * @default null
+             */
             amazon_match?: components["schemas"]["AmazonMatch"] | null;
+            /**
+             * By Order
+             * @default false
+             */
+            by_order?: boolean;
             /**
              * Date Drift Refreshed
              * @default 0
              */
             date_drift_refreshed?: number;
             /**
+             * Dry Run
+             * @default false
+             */
+            dry_run?: boolean;
+            /**
+             * Grew
+             * @description Orders already stored that gained rows.
+             * @default 0
+             */
+            grew?: number;
+            /**
+             * Groups
+             * @description Orders received (a row that names no order counts as one).
+             * @default 0
+             */
+            groups?: number;
+            /**
              * Items Patched
              * @default 0
              */
             items_patched?: number;
             /**
+             * Known Accounts
+             * @default []
+             */
+            known_accounts?: string[];
+            /**
              * New
+             * @description Ordinary push: rows added. By order: orders that had nothing
+             *     stored before.
              * @default 0
              */
             new?: number;
@@ -5589,8 +5768,42 @@ export interface components {
             ok: true;
             /** @default null */
             orders?: components["schemas"]["CountMove"] | null;
+            /**
+             * Other Account
+             * @default []
+             */
+            other_account?: string[];
             /** Pushed */
             pushed: number;
+            /**
+             * Refused
+             * @default []
+             */
+            refused?: components["schemas"]["AmazonRefused"][];
+            /**
+             * Same
+             * @description Orders whose every row was already stored.
+             * @default 0
+             */
+            same?: number;
+            /**
+             * Unknown Account
+             * @default []
+             */
+            unknown_account?: string[];
+        };
+        /** AmazonRefused */
+        AmazonRefused: {
+            /**
+             * Order
+             * @description The order number; empty for a row that named none.
+             */
+            order: string;
+            /**
+             * Why
+             * @enum {string}
+             */
+            why: "bad_row" | "no_order_number" | "key_mismatch" | "mixed_account" | "mixed_total" | "mixed_reading" | "no_total" | "unknown_reading" | "identical_charges" | "total_only_shape" | "sum";
         };
         /** AnnualBucket */
         AnnualBucket: {
@@ -5951,6 +6164,12 @@ export interface components {
             liabilities: components["schemas"]["NamedAmount"][];
             /** Net */
             net: number;
+            /**
+             * Principal Note
+             * @description Capital.principal_note, printed beside the capital account
+             * @default null
+             */
+            principal_note?: string | null;
             /**
              * Questions
              * @description owner transfers waiting for the person to say whether a movement
@@ -6414,11 +6633,57 @@ export interface components {
             /** Payee */
             payee: string;
             /**
+             * @description What the dismissed pill showed. The dismissal keeps it, so a
+             *     finding that changed since the list was read is shown again. Without
+             *     it the finding is read at the press.
+             * @default null
+             */
+            shown?: components["schemas"]["BillHintShown"] | null;
+            /**
              * Target
              * @default fit
              * @enum {string}
              */
             target?: "fit" | "health";
+        };
+        /**
+         * BillHintShown
+         * @description The finding a pill showed when it was dismissed: `health` and
+         *     `action` (the row's `suggestion.action`) for a health pill; `kind`,
+         *     `cadence`, `by_month_day` and `amount` (the row's `fit`) for a fit
+         *     hint.
+         */
+        BillHintShown: {
+            /**
+             * Action
+             * @default null
+             */
+            action?: string | null;
+            /**
+             * Amount
+             * @default null
+             */
+            amount?: number | null;
+            /**
+             * By Month Day
+             * @default null
+             */
+            by_month_day?: number[] | null;
+            /**
+             * Cadence
+             * @default null
+             */
+            cadence?: string | null;
+            /**
+             * Health
+             * @default null
+             */
+            health?: string | null;
+            /**
+             * Kind
+             * @default null
+             */
+            kind?: string | null;
         };
         /** BillHinted */
         BillHinted: {
@@ -6493,6 +6758,21 @@ export interface components {
              * @default null
              */
             change_text?: string | null;
+            /**
+             * Everyday Shopping
+             * @description an envelope offered for a shop the household buys everyday things
+             *     at (bills.everyday_shopping_offer): "Approve all" leaves it for the
+             *     person to decide, one at a time
+             * @default false
+             */
+            everyday_shopping?: boolean;
+            /**
+             * Everyday Text
+             * @description the words beside such an offer ("Everyday shopping — usually not a
+             *     bill"), else null
+             * @default null
+             */
+            everyday_text?: string | null;
             /** Frequency */
             frequency: string | null;
             /** Id */
@@ -7170,6 +7450,21 @@ export interface components {
             cat_original: string | null;
             /** Category */
             category: string | null;
+            /**
+             * Cost Amount
+             * @description how much of a cost the P&L counts (negative: how much a refund
+             *     reverses); null on a row that is neither
+             * @default null
+             */
+            cost_amount?: number | null;
+            /**
+             * Counted Line
+             * @description the Schedule C line an operating cost or refund counts on in
+             *     `operating_by_line`, or that total's key for a row with no line; null
+             *     on every other row
+             * @default null
+             */
+            counted_line?: string | null;
             /** Date */
             date: string | null;
             /** Effective Bucket */
@@ -7177,11 +7472,30 @@ export interface components {
             /** Id */
             id: string;
             /**
+             * Includes Principal
+             * @description a loan payment counted whole because its interest was not entered
+             * @default false
+             */
+            includes_principal?: boolean;
+            /**
+             * Interest Amount
+             * @description the interest the person entered for this payment; null: not said
+             * @default null
+             */
+            interest_amount?: number | null;
+            /**
              * Ledger Line
              * @description what the downloads print in their Schedule C line column
              * @default null
              */
             ledger_line?: string | null;
+            /**
+             * Loan Payment
+             * @description a cost that is a payment on a loan: the row takes an interest
+             *     amount (TxnClass.interest_amount)
+             * @default false
+             */
+            loan_payment?: boolean;
             /** Merchant Logo */
             merchant_logo: string | null;
             /**
@@ -7227,12 +7541,25 @@ export interface components {
             /** Payee */
             payee: string;
             /**
+             * Principal Amount
+             * @description the rest of a payment whose interest was entered, which is no cost;
+             *     null when it was not
+             * @default null
+             */
+            principal_amount?: number | null;
+            /**
+             * Returned Payments
+             * @description on a refund that is loan payments coming back: which, latest first
+             * @default null
+             */
+            returned_payments?: components["schemas"]["ReturnedPayment"][] | null;
+            /**
              * Role
              * @description what the row is on the books (books.row_roles): the Books list shows
              *     `cost` rows; owner_in / owner_out are offered as a contribution / draw
              * @default null
              */
-            role?: ("cost" | "revenue" | "refund" | "owner_in" | "owner_out" | "owner_side" | "internal" | "card_payment" | "owner_tax") | null;
+            role?: ("cost" | "revenue" | "refund" | "owner_in" | "owner_out" | "owner_side" | "internal" | "card_payment" | "owner_tax" | "loan_in") | null;
             /** Sched C Line */
             sched_c_line: string | null;
             /**
@@ -7244,6 +7571,20 @@ export interface components {
              * @default false
              */
             undecided?: boolean;
+            /**
+             * Unfiled Return
+             * @description a refund that equals a loan payment and may be it coming back, but
+             *     is not filed as one: taken off in full, and `principal_note` asks
+             * @default false
+             */
+            unfiled_return?: boolean;
+            /**
+             * Unmatched Return
+             * @description the part of a returned loan payment that no payment in the books has
+             *     room for, taken off in full (in `cost_amount`)
+             * @default null
+             */
+            unmatched_return?: number | null;
         };
         /** BizTxns */
         BizTxns: {
@@ -7437,6 +7778,8 @@ export interface components {
         Body_receipt_snap_api_receipts_post: {
             /** File */
             file: string;
+            /** Send Id */
+            send_id?: string | null;
         };
         /** Body_receipt_upload_api_transactions__txn_id__receipt_post */
         Body_receipt_upload_api_transactions__txn_id__receipt_post: {
@@ -7447,6 +7790,8 @@ export interface components {
              * @default receipt
              */
             kind?: string;
+            /** Send Id */
+            send_id?: string | null;
         };
         /** Body_recovery_regenerate_api_totp_recovery_regenerate_post */
         Body_recovery_regenerate_api_totp_recovery_regenerate_post: {
@@ -8178,6 +8523,13 @@ export interface components {
              */
             paid_personally?: number;
             /**
+             * Principal Note
+             * @description the sentence printed beside the balance while its net income counts
+             *     loan payments whole, principal included; null when it does not
+             * @default null
+             */
+            principal_note?: string | null;
+            /**
              * Questions
              * @description owner transfers waiting for the person to say whether a movement
              *     recorded by hand is the same money; the figures already count each
@@ -8187,6 +8539,20 @@ export interface components {
             questions?: number;
             /** Reimbursements */
             reimbursements: number;
+            /**
+             * Withdrawn
+             * @description records of owner money left out of capital because the bank
+             *     withdrew their transfer; no question asks about them
+             * @default 0
+             */
+            withdrawn?: number;
+            /**
+             * Withdrawn Note
+             * @description the sentence the page and the phone print beside the questions
+             *     while `withdrawn` is not zero: what settles them; null when none
+             * @default null
+             */
+            withdrawn_note?: string | null;
         };
         /**
          * CardUserInput
@@ -8348,6 +8714,11 @@ export interface components {
             shown: components["schemas"]["CashCostTilesShown"];
             /** Vs Earned Ytd */
             vs_earned_ytd: number;
+            /**
+             * Year
+             * @description The year `paid_ytd` and `earned_ytd` are for, charged or not.
+             */
+            year: string;
             ytd: components["schemas"]["CashCostYear"] | null;
         };
         /**
@@ -9171,6 +9542,14 @@ export interface components {
              */
             removed_text: string | null;
             /**
+             * Repair Text
+             * @description What brings a broken or restored connection back when no button on its
+             *     row can: every feed but Plaid. On any connection, changes its bank made
+             *     to older charges that matched nothing here after a restore. Null where
+             *     nothing is wrong.
+             */
+            repair_text: string | null;
+            /**
              * Replaced
              * @description Removed by the bank feed, and a live link to the same institution
              *     exists: history, not work. Forget it through the disconnect door.
@@ -9183,6 +9562,24 @@ export interface components {
              * @enum {string}
              */
             status_kind: "ok" | "retrying" | "reauth" | "gone" | "attention";
+        };
+        /** ConnectionAddBack */
+        ConnectionAddBack: {
+            /**
+             * Second Copy
+             * @description The owner's answer to a refusal with "bank_already_connected": bring
+             *     it in beside the live connection.
+             * @default false
+             */
+            second_copy?: boolean;
+        };
+        /** ConnectionAddedBack */
+        ConnectionAddedBack: {
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
         };
         /** ConnectionDisconnected */
         ConnectionDisconnected: {
@@ -9218,6 +9615,13 @@ export interface components {
             attention: number;
             /** Connections */
             connections: components["schemas"]["Connection"][];
+            /**
+             * Kept Out
+             * @description Banks SimpleFIN still sends that stay out because the owner deleted
+             *     them here; the add-back door brings one in again. Empty for anyone but
+             *     the owner.
+             */
+            kept_out: components["schemas"]["KeptOutBank"][];
             /** Last Sync */
             last_sync: string | null;
             sync_progress: components["schemas"]["SyncProgressCount"] | null;
@@ -10206,6 +10610,12 @@ export interface components {
             /** Email */
             email: string;
             /**
+             * Email Change Withdrawn
+             * @description Always null here: the change that replaced it is the answer.
+             * @default null
+             */
+            email_change_withdrawn?: string | null;
+            /**
              * Hint
              * @description A "did you mean" for an address that looks like a typo.
              * @default null
@@ -10984,6 +11394,18 @@ export interface components {
              */
             paycheck_series?: components["schemas"]["PaycheckSeries"][];
             /**
+             * Principal Note
+             * @description the sentence that says so, which the clients print beside the figure
+             *     exactly as sent; null when none
+             * @default null
+             */
+            principal_note?: string | null;
+            /**
+             * @description the loan payments this figure counts whole; null when none
+             * @default null
+             */
+            principal_unknown?: components["schemas"]["PrincipalUnknown"] | null;
+            /**
              * Profit Before Floor
              * @description net profit less the deductions the line prints, before the floor at
              *     0 that makes `taxable_profit`: negative is a loss, which the clients
@@ -11663,6 +12085,19 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /**
+         * Headline
+         * @description Today's one sentence and the tone it is coloured by.
+         */
+        Headline: {
+            /** Text */
+            text: string;
+            /**
+             * Tone
+             * @enum {string}
+             */
+            tone: "over" | "under" | "on";
+        };
         /** HelpTopic */
         HelpTopic: {
             /**
@@ -12010,6 +12445,12 @@ export interface components {
              *     raw)
              */
             payee: string;
+            /**
+             * @description the question "which payee is this?" about the charge, or the answer
+             *     a person gave it; null for every other charge (specs/payee-answers.md)
+             * @default null
+             */
+            payee_check?: components["schemas"]["PayeeCheck"] | null;
             /**
              * Payment Channel
              * @description in store | online | other
@@ -12967,6 +13408,13 @@ export interface components {
             transactions: components["schemas"]["IntegrationCounts"];
             /** Verdict */
             verdict: string;
+            /**
+             * Verdict Label
+             * @description `verdict` in the words Today prints ("On plan", "Over plan so
+             *     far", "Over budget", …); `verdict` itself keeps its three values
+             * @default null
+             */
+            verdict_label?: string | null;
             /** Version */
             version: string;
         };
@@ -13273,6 +13721,20 @@ export interface components {
             /** Payee */
             payee: string;
         };
+        /** KeptOutBank */
+        KeptOutBank: {
+            /**
+             * Already Connected
+             * @description The same bank is live through another connection, or may be under
+             *     another name: what adding this one back would do, said on its line. Null
+             *     when no bank is connected another way.
+             */
+            already_connected: string | null;
+            /** Id */
+            id: string;
+            /** Institution Name */
+            institution_name: string | null;
+        };
         /** KeysSaved */
         KeysSaved: {
             /** Env */
@@ -13294,6 +13756,12 @@ export interface components {
             daily_note_tone: string | null;
             /** Day Line */
             day_line: string;
+            /**
+             * Key
+             * @description the budget's stable key (budget.bucket_key)
+             * @default null
+             */
+            key?: string | null;
             /**
              * Left Dollars
              * @description what is left of today in printed whole dollars (floored; $0 once
@@ -13327,6 +13795,13 @@ export interface components {
             recover_note: string | null;
             /** Spent Today */
             spent_today: number;
+            /**
+             * Title
+             * @description what a person reads for it; `name`/the tile's label keeps its
+             *     value
+             * @default null
+             */
+            title?: string | null;
             /** To */
             to: string;
             /** Today Allowance */
@@ -14014,6 +14489,13 @@ export interface components {
             /** Timezone */
             timezone: string;
             /**
+             * Timezone Declined
+             * @description The owner chose to follow the instance's zone by hand; no client
+             *     adopts its device's zone over that.
+             * @default false
+             */
+            timezone_declined?: boolean;
+            /**
              * Timezone Source
              * @enum {string}
              */
@@ -14152,8 +14634,8 @@ export interface components {
         };
         /**
          * MeEmailSet
-         * @description POST /api/me/email: either `muted`, or one kind of mail on or off
-         *     (`kind` + `on`).
+         * @description POST /api/me/email: either `muted`, or one switch on or off
+         *     (`kind` + `on`): a kind of mail, or `plain` for plain-text mail.
          */
         MeEmailSet: {
             /**
@@ -14362,6 +14844,8 @@ export interface components {
         };
         /** MerchantCategoryPreviewed */
         MerchantCategoryPreviewed: {
+            /** Card Payments */
+            card_payments: number;
             /** Count */
             count: number;
             /** Flow Rows */
@@ -14590,6 +15074,13 @@ export interface components {
         };
         /** MerchantUndone */
         MerchantUndone: {
+            /**
+             * Note
+             * @description What the person should look at, in words to show: the bills an older
+             *     release's record of the rename no longer explains. Null when all of it
+             *     went back.
+             */
+            note: string | null;
             /** Raw Merchant */
             raw_merchant: string;
             /** Restored */
@@ -14881,7 +15372,7 @@ export interface components {
             pace_expected?: number | null;
             /**
              * Pace Label
-             * @description The hero bar tick's label: "today's pace" on the month in progress,
+             * @description The hero bar tick's label: "planned by today" on the month in progress,
              *     null on a closed or future month (no label printed).
              * @default null
              */
@@ -14948,13 +15439,29 @@ export interface components {
             /** Variance */
             variance: number;
             /**
-             * @description the verdict line: "$300 over pace so far", "within tolerance
+             * @description the verdict line: "$300 over plan so far", "within tolerance
              *     ($50)"
              * @default null
              */
             variance_text?: components["schemas"]["HeroWords"] | null;
             /** Verdict */
             verdict: string | null;
+            /**
+             * Verdict Label
+             * @description the verdict in the words a person reads (todayview.verdict_words):
+             *     "On plan", "Over plan so far", "Over budget", "Starting budget", …;
+             *     null where there is no verdict to word, and absent from a server
+             *     before the field, when a client prints its own words for `verdict`
+             * @default null
+             */
+            verdict_label?: string | null;
+            /**
+             * Verdict Tone
+             * @description the tone to colour `verdict_label` by; neutral is a starting
+             *     budget, which is named and not judged
+             * @default null
+             */
+            verdict_tone?: ("over" | "under" | "on" | "neutral") | null;
             /** Y */
             y: number;
         };
@@ -15884,6 +16391,11 @@ export interface components {
              * @default 0
              */
             devices_revoked?: number;
+            /**
+             * Email Change Withdrawn
+             * @default null
+             */
+            email_change_withdrawn?: string | null;
             /** Id */
             id: string;
             /**
@@ -16048,6 +16560,12 @@ export interface components {
         PasskeyRemoved: {
             /** Devices Revoked */
             devices_revoked: number;
+            /**
+             * Email Change Withdrawn
+             * @description The address a sign-in email change was waiting on, when the
+             *     rotation ended it: the link mailed there no longer works.
+             */
+            email_change_withdrawn: string | null;
             /** Invites Removed */
             invites_removed: number;
             /** Members Removed */
@@ -16143,6 +16661,12 @@ export interface components {
         PasswordChanged: {
             /** Devices Revoked */
             devices_revoked: number;
+            /**
+             * Email Change Withdrawn
+             * @description The address a sign-in email change was waiting on, when the
+             *     rotation ended it: the link mailed there no longer works.
+             */
+            email_change_withdrawn: string | null;
             /** Invites Removed */
             invites_removed: number;
             /** Members Removed */
@@ -16395,6 +16919,80 @@ export interface components {
              * @constant
              */
             ok: true;
+        };
+        /**
+         * PayeeAnswer
+         * @description Accept or refuse the payee the server offered for one charge. The
+         *     client never names a payee.
+         */
+        PayeeAnswer: {
+            /**
+             * Fp
+             * @description the `fp` of the `payee_check` the answer was read from
+             */
+            fp: string;
+            /**
+             * Verdict
+             * @description other: the charge is the offered payee's; bank: the bank is right
+             * @enum {string}
+             */
+            verdict: "other" | "bank";
+        };
+        /** PayeeAnswered */
+        PayeeAnswered: {
+            /**
+             * Changed
+             * @description false when the charge already carried this answer
+             */
+            changed: boolean;
+            /**
+             * Ok
+             * @constant
+             */
+            ok: true;
+            /**
+             * Payee
+             * @description the merchant the charge is filed under now
+             */
+            payee: string | null;
+            payee_check: components["schemas"]["PayeeCheck"] | null;
+        };
+        /**
+         * PayeeCheck
+         * @description A charge the bank files under one payee while something says
+         *     another, and what a person said about it (specs/payee-answers.md).
+         */
+        PayeeCheck: {
+            /**
+             * Bank Payee
+             * @description the merchant the bank's own name files the charge under
+             */
+            bank_payee: string;
+            /**
+             * Fp
+             * @description what the answer door takes back; null when the answer shows and
+             *     cannot be changed here
+             */
+            fp: string | null;
+            /**
+             * Offered Payee
+             * @description the other payee
+             */
+            offered_payee: string;
+            /**
+             * Rule
+             * @description hold: the charge's own pending hold named the offered payee;
+             *     repeat: the household said an earlier charge like it was that payee
+             * @enum {string}
+             */
+            rule: "hold" | "repeat";
+            /**
+             * State
+             * @description ask: nobody answered yet; other: a person said it is the offered
+             *     payee; bank: a person said the bank is right
+             * @enum {string}
+             */
+            state: "ask" | "other" | "bank";
         };
         /**
          * PendingReimb
@@ -17055,6 +17653,18 @@ export interface components {
             net_operating: number;
             /** Period */
             period: string;
+            /**
+             * Principal Note
+             * @description the sentence that says so, which the clients print beside the figure
+             *     exactly as sent; null when none
+             * @default null
+             */
+            principal_note?: string | null;
+            /**
+             * @description the loan payments this figure counts whole; null when none
+             * @default null
+             */
+            principal_unknown?: components["schemas"]["PrincipalUnknown"] | null;
         };
         /**
          * Person
@@ -17241,9 +17851,20 @@ export interface components {
         /** PlanExcessWords */
         PlanExcessWords: {
             /**
+             * Figure
+             * @description the amount as the words print it, without a sign: "$900" before
+             *     "spare", "$200" before "short"; absent from a server before it,
+             *     when the plan line's own figure is printed
+             * @default null
+             */
+            figure?: string | null;
+            /**
              * Text
-             * @description "planned excess", or "planned excess · none this month" once the
-             *     month's spending is past its budget
+             * @description the words an older reader prints after the plan line's SIGNED
+             *     figure: "spare"; "spare · used up this month" once the month's
+             *     spending is past its budget; "planned excess" for a plan that assigns
+             *     more than comes in (a signed figure before "short" would read as not
+             *     short)
              */
             text: string;
             /**
@@ -17251,6 +17872,14 @@ export interface components {
              * @enum {string}
              */
             tone: "pos" | "mut" | "neg";
+            /**
+             * Word
+             * @description what follows `figure`: "spare"; "spare · used up this month";
+             *     "short" for a plan that assigns more than comes in; absent from a
+             *     server before it, when `text` is printed
+             * @default null
+             */
+            word?: string | null;
         };
         /** PlanGoal */
         PlanGoal: {
@@ -17345,6 +17974,18 @@ export interface components {
             /** Organizational */
             organizational: number;
             organizational_deduction: components["schemas"]["Deduction"];
+            /**
+             * Principal Note
+             * @description the sentence that says so, which the clients print beside the figure
+             *     exactly as sent; null when none
+             * @default null
+             */
+            principal_note?: string | null;
+            /**
+             * @description the loan payments this figure counts whole; null when none
+             * @default null
+             */
+            principal_unknown?: components["schemas"]["PrincipalUnknown"] | null;
             /** Revenue */
             revenue: number;
             /** Startup 195 */
@@ -17356,6 +17997,39 @@ export interface components {
             vehicle_expenses: number;
             /** Year */
             year: number | null;
+        };
+        /**
+         * PrincipalUnknown
+         * @description books.principal_unknown: the loan payments a figure counts whole,
+         *     principal included, because nobody has entered their interest; net of
+         *     the ones that came back.
+         */
+        PrincipalUnknown: {
+            /**
+             * Amount
+             * @description in operating expenses
+             */
+            amount: number;
+            /**
+             * Capitalized Amount
+             * @description in organizational and start-up costs
+             */
+            capitalized_amount: number;
+            /** Count */
+            count: number;
+            /**
+             * Unfiled Returns
+             * @description refunds that equal a loan payment but are not filed as one, taken
+             *     off in full
+             * @default 0
+             */
+            unfiled_returns?: number;
+            /**
+             * Unmatched Returns
+             * @description returned loan payments with no payment in the books to match, taken
+             *     off in full
+             */
+            unmatched_returns: number;
         };
         /** ProductIssue */
         ProductIssue: {
@@ -17483,14 +18157,30 @@ export interface components {
          * ProposalsApproveAll
          * @description POST /api/bills/proposals/approve-all: `pids` are the offers the
          *     client showed; only those still listed are approved. Left out (an
-         *     older client), every listed offer is approved.
+         *     older client), every listed offer is considered.
          */
         ProposalsApproveAll: {
+            /**
+             * Include Everyday
+             * @description true approves the everyday-shopping offers among them too; left
+             *     out (every client today), those are skipped and named in `left_out`
+             * @default null
+             */
+            include_everyday?: boolean | null;
             /**
              * Pids
              * @default null
              */
             pids?: string[] | null;
+            /**
+             * Reads Left Out
+             * @description true from a client that reads `left_out`. Left out (an older
+             *     client), each skipped offer is also listed in `failed`, still
+             *     pending, so a client that keeps only the failed offers on screen
+             *     keeps it
+             * @default null
+             */
+            reads_left_out?: boolean | null;
         };
         /** ProposalsApproved */
         ProposalsApproved: {
@@ -17498,6 +18188,14 @@ export interface components {
             approved: number;
             /** Failed */
             failed: components["schemas"]["ApproveFailure"][];
+            /**
+             * Left Out
+             * @description the offers the bulk approve skipped because they are everyday
+             *     shopping (BillProposal.everyday_shopping): still pending, for the
+             *     person to decide one by one
+             * @default []
+             */
+            left_out?: string[];
             /** Notes */
             notes: components["schemas"]["ApproveNote"][];
             /**
@@ -17700,7 +18398,8 @@ export interface components {
         };
         /**
          * ReceiptDetails
-         * @description The total and date a person typed in; a null merchant clears it.
+         * @description The total and date a person typed in; a return slip's total is
+         *     negative; a null merchant clears it.
          */
         ReceiptDetails: {
             /** Date */
@@ -18011,7 +18710,9 @@ export interface components {
         };
         /**
          * ReceiptSnapped
-         * @description POST /api/receipts: the new receipt's id and the waiting list.
+         * @description POST /api/receipts: the receipt's id, the charge it is already on when
+         *     the file was sent before and has met it (null: it waits), and the
+         *     waiting list.
          */
         ReceiptSnapped: {
             /** Ai Available */
@@ -18028,6 +18729,8 @@ export interface components {
             recent: components["schemas"]["RecentMatch"][];
             /** Stale Days */
             stale_days: number;
+            /** Txn Id */
+            txn_id: string | null;
             /** Waiting */
             waiting: components["schemas"]["WaitingReceipt"][];
         };
@@ -18124,6 +18827,13 @@ export interface components {
              */
             monthly?: boolean;
             /**
+             * Plain
+             * @description This address gets its mail as plain text. A format, not a kind:
+             *     it never decides whether a message is sent.
+             * @default false
+             */
+            plain?: boolean;
+            /**
              * Yearly
              * @default true
              */
@@ -18219,6 +18929,12 @@ export interface components {
         RecoveryRegenerated: {
             /** Devices Revoked */
             devices_revoked: number;
+            /**
+             * Email Change Withdrawn
+             * @description The address a sign-in email change was waiting on, when the
+             *     rotation ended it: the link mailed there no longer works.
+             */
+            email_change_withdrawn: string | null;
             /** Invites Removed */
             invites_removed: number;
             /** Members Removed */
@@ -18966,6 +19682,24 @@ export interface components {
             tone: "good" | "bad";
         };
         /**
+         * ReturnedPayment
+         * @description One loan payment (or part of it) a refund gives back.
+         */
+        ReturnedPayment: {
+            /**
+             * Amount
+             * @description how much of the payment came back
+             */
+            amount: number;
+            /**
+             * Cost Amount
+             * @description how much of its cost that reverses (zero or negative)
+             */
+            cost_amount: number;
+            /** Txn Id */
+            txn_id: string;
+        };
+        /**
          * RingFigures
          * @description A breakdown ring: what it draws (owned), what is listed under it as
          *     owed, and the net.
@@ -19600,15 +20334,45 @@ export interface components {
             budget: number;
             /** Caption */
             caption: string | null;
+            /**
+             * Counts Words
+             * @description which purchases a budget's row counts, in words ("Food and Drink
+             *     purchases, and the food on itemised receipts"; a budget of the
+             *     household's own lists its categories and merchants). Null on a row
+             *     that is not a budget, on a budget with nothing chosen yet, and on the
+             *     lenses' rows; clients print it after "Counts:" and compose none
+             * @default null
+             */
+            counts_words?: string | null;
             /** Expected */
             expected: number;
             /** Judged */
             judged: boolean;
-            /** Label */
+            /**
+             * Key
+             * @description the row's stable key: `bucket:food`, `bucket:other`,
+             *     `bucket:variable`, `bucket:fixed`, `bucket:custom:<lower-cased
+             *     name>`, `row:envelopes`, `row:savings`, `row:spare`; null on a row
+             *     that is none of these
+             * @default null
+             */
+            key?: string | null;
+            /**
+             * Label
+             * @description the row's name as readers have always switched on it ("Bills",
+             *     "Excess cash", "Everything else", …); it keeps these values
+             */
             label: string;
             /** Pending */
             pending: number;
             status: components["schemas"]["RowStatus"] | null;
+            /**
+             * Title
+             * @description what a person reads for the row ("Spare", "Everyday spending");
+             *     absent from a server before the field, when `label` is printed
+             * @default null
+             */
+            title?: string | null;
             /** To */
             to: string | null;
         };
@@ -20418,6 +21182,13 @@ export interface components {
         /** SplitInput */
         SplitInput: {
             /**
+             * Check
+             * @description the `check` a dry run returned: the save is refused (409) when the
+             *     charge's split lines changed since; without it the save goes ahead
+             * @default null
+             */
+            check?: string | null;
+            /**
              * Dry Run
              * @description check the parts and say whose lines the split would drop; save
              *     nothing
@@ -20441,6 +21212,13 @@ export interface components {
         /** SplitSaved */
         SplitSaved: {
             /**
+             * Check
+             * @description with dry_run: send it back with the save, so a change to the lines
+             *     in between refuses the save instead of dropping it unseen
+             * @default null
+             */
+            check?: string | null;
+            /**
              * Drops
              * @description with dry_run: the lines whose people the split would drop
              * @default null
@@ -20453,6 +21231,42 @@ export interface components {
             ok: true;
             /** Split */
             split: components["schemas"]["SplitPart"][] | null;
+        };
+        /**
+         * StartingBudget
+         * @description A starting budget named for what it is (budget.starting_budget).
+         */
+        StartingBudget: {
+            /**
+             * Email
+             * @description the daily email's line
+             */
+            email: string;
+            /**
+             * Seeded On
+             * @description the day the app stored its guess (YYYY-MM-DD)
+             */
+            seeded_on: string;
+            /**
+             * Text
+             * @description the sentence the page, the phone and the Monthly budget screen
+             *     print
+             */
+            text: string;
+        };
+        /**
+         * StartingBudgetAccepted
+         * @description POST /api/budget/starting/accept.
+         */
+        StartingBudgetAccepted: {
+            /**
+             * Budget Origin
+             * @description whose the stored budget is after the call (budget.budget_origin)
+             * @enum {string}
+             */
+            budget_origin: "none" | "starting" | "yours";
+            /** Ok */
+            ok: boolean;
         };
         /**
          * StepUp
@@ -20798,9 +21612,12 @@ export interface components {
         };
         /**
          * SupportAccess
-         * @description GET /api/support-access: the live grant, if any.
+         * @description GET /api/support-access: the live grant, if any, and whether the
+         *     caller is the one who may end it.
          */
         SupportAccess: {
+            /** Can Revoke */
+            can_revoke: boolean;
             /** Expires At */
             expires_at: string | null;
             /** Granted */
@@ -21252,6 +22069,15 @@ export interface components {
              */
             budget_mode?: "categories" | "one_number";
             /**
+             * Budget Origin
+             * @description whose the stored budget is (budget.budget_origin): none stored, the
+             *     app's first-run guess nobody has saved or accepted, or the
+             *     household's. Absent from an older server: a client then prints
+             *     nothing about it.
+             * @default null
+             */
+            budget_origin?: ("none" | "starting" | "yours") | null;
+            /**
              * By Person
              * @description With ?by=person while two or more people are listed: each person's
              *     part (and Shared's) of what the month spent. Absent otherwise.
@@ -21279,6 +22105,13 @@ export interface components {
             forecast: components["schemas"]["Forecast"] | null;
             /** Forecast Rows */
             forecast_rows: components["schemas"]["ForecastRow"][];
+            /**
+             * @description how the month is going in one sentence (todayview.headline); null
+             *     when there is none to say, and then the clients print `verdict`,
+             *     `pace_line` and `month_words` as before
+             * @default null
+             */
+            headline?: components["schemas"]["Headline"] | null;
             /** Headroom */
             headroom: number | null;
             /** Income */
@@ -21429,6 +22262,12 @@ export interface components {
             /** Scheduled Month */
             scheduled_month: number;
             simple: components["schemas"]["SimpleFace"];
+            /**
+             * @description the words that name a starting budget, on the live day only; null
+             *     whenever `budget_origin` is anything but starting
+             * @default null
+             */
+            starting_budget?: components["schemas"]["StartingBudget"] | null;
             /** Sweep Available */
             sweep_available: number | null;
             /** Sweep Line */
@@ -21453,6 +22292,22 @@ export interface components {
             variance: number;
             /** Verdict */
             verdict: string;
+            /**
+             * Verdict Label
+             * @description the verdict in the words a person reads (todayview.verdict_words):
+             *     "On plan", "Over plan so far", "Over budget", "Starting budget", …;
+             *     null where there is no verdict to word, and absent from a server
+             *     before the field, when a client prints its own words for `verdict`
+             * @default null
+             */
+            verdict_label?: string | null;
+            /**
+             * Verdict Tone
+             * @description the tone to colour `verdict_label` by; neutral is a starting
+             *     budget, which is named and not judged
+             * @default null
+             */
+            verdict_tone?: ("over" | "under" | "on" | "neutral") | null;
             why: components["schemas"]["Why"] | null;
             /** Why Chips */
             why_chips: components["schemas"]["WhyChip"][];
@@ -21521,6 +22376,22 @@ export interface components {
              * @default
              */
             verdict?: string;
+            /**
+             * Verdict Label
+             * @description the verdict in the words a person reads (todayview.verdict_words):
+             *     "On plan", "Over plan so far", "Over budget", "Starting budget", …;
+             *     null where there is no verdict to word, and absent from a server
+             *     before the field, when a client prints its own words for `verdict`
+             * @default null
+             */
+            verdict_label?: string | null;
+            /**
+             * Verdict Tone
+             * @description the tone to colour `verdict_label` by; neutral is a starting
+             *     budget, which is named and not judged
+             * @default null
+             */
+            verdict_tone?: ("over" | "under" | "on" | "neutral") | null;
         };
         /** TodayVariableBucket */
         TodayVariableBucket: {
@@ -21547,6 +22418,12 @@ export interface components {
         TotpConfirmed: {
             /** Devices Revoked */
             devices_revoked: number;
+            /**
+             * Email Change Withdrawn
+             * @description The address a sign-in email change was waiting on, when the
+             *     rotation ended it: the link mailed there no longer works.
+             */
+            email_change_withdrawn: string | null;
             /** Invites Removed */
             invites_removed: number;
             /** Members Removed */
@@ -21587,6 +22464,11 @@ export interface components {
              * @default 0
              */
             devices_revoked?: number;
+            /**
+             * Email Change Withdrawn
+             * @default null
+             */
+            email_change_withdrawn?: string | null;
             /**
              * Invites Removed
              * @default 0
@@ -21936,6 +22818,12 @@ export interface components {
              */
             payee: string;
             /**
+             * @description the question "which payee is this?" about the charge, or the answer
+             *     a person gave it; null for every other charge (specs/payee-answers.md)
+             * @default null
+             */
+            payee_check?: components["schemas"]["PayeeCheck"] | null;
+            /**
              * Payment Channel
              * @description in store | online | other
              * @default null
@@ -22028,6 +22916,8 @@ export interface components {
         TxnBulkDone: {
             /** Applied */
             applied: number;
+            /** Card Payments */
+            card_payments: number;
             /** Flow */
             flow: number;
             /** Missing */
@@ -22075,6 +22965,14 @@ export interface components {
              * @default null
              */
             bucket?: string | null;
+            /**
+             * Interest Amount
+             * @description the interest part of a loan payment, 0 to its amount; null or ""
+             *     forgets it, absent keeps it. The stored bucket then stays, and a row
+             *     with no line lands on Interest
+             * @default null
+             */
+            interest_amount?: number | string | null;
             /**
              * Note
              * @default null
@@ -22528,6 +23426,13 @@ export interface components {
             factor: number;
             /** Static Total */
             static_total: number;
+            /**
+             * Text
+             * @description the sentence every face prints for a month whose budgets were
+             *     shrunk (todayview.tight_month_text)
+             * @default null
+             */
+            text?: string | null;
         };
         /** Vendor */
         Vendor: {
@@ -22547,7 +23452,8 @@ export interface components {
         /**
          * VendorMark
          * @description Left out, `reportable` is true and the TIN on file is kept; a TIN
-         *     sent ("" or null clears it) keeps only its digits.
+         *     sent ("" or null clears it) keeps only its digits, and sent alone it
+         *     leaves the mark on file as it is.
          */
         VendorMark: {
             /** Merchant */
@@ -23169,6 +24075,12 @@ export interface components {
         WhyEntry: {
             /** Budget */
             budget: number;
+            /**
+             * Key
+             * @description the budget's stable key (budget.bucket_key)
+             * @default null
+             */
+            key?: string | null;
             /** Name */
             name: string;
             /** Rate */
@@ -23181,6 +24093,13 @@ export interface components {
             spent: number;
             /** Text */
             text: string;
+            /**
+             * Title
+             * @description what a person reads for it; `name`/the tile's label keeps its
+             *     value
+             * @default null
+             */
+            title?: string | null;
             /** To */
             to: string;
             /**
@@ -23217,6 +24136,12 @@ export interface components {
          *     before the ledger only its money in and out.
          */
         YearCell: {
+            /**
+             * Budget Mode
+             * @description how this month was budgeted; null on a cell with no verdict
+             * @default null
+             */
+            budget_mode?: ("categories" | "one_number") | null;
             /**
              * Figure
              * @description ...and the figure under it, as printed ("+$1,200", "−$300",
@@ -23272,6 +24197,22 @@ export interface components {
             variance: number | null;
             /** Verdict */
             verdict: string | null;
+            /**
+             * Verdict Label
+             * @description the verdict in the words a person reads (todayview.verdict_words):
+             *     "On plan", "Over plan so far", "Over budget", "Starting budget", …;
+             *     null where there is no verdict to word, and absent from a server
+             *     before the field, when a client prints its own words for `verdict`
+             * @default null
+             */
+            verdict_label?: string | null;
+            /**
+             * Verdict Tone
+             * @description the tone to colour `verdict_label` by; neutral is a starting
+             *     budget, which is named and not judged
+             * @default null
+             */
+            verdict_tone?: ("over" | "under" | "on" | "neutral") | null;
         };
         /**
          * YearChanges
@@ -23549,7 +24490,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Ok"];
+                    "application/json": components["schemas"]["AccountDeleted"];
                 };
             };
             /** @description Validation Error */
@@ -24222,7 +25163,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["EntityAssign"];
+                "application/json": components["schemas"]["AccountEntityAssign"];
             };
         };
         responses: {
@@ -25245,6 +26186,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SnapshotsBackfilled"];
+                };
+            };
+        };
+    };
+    budget_starting_accept_api_budget_starting_accept_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StartingBudgetAccepted"];
                 };
             };
         };
@@ -26862,6 +27823,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConnectionsImported"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    connection_add_back_api_connections__item_id__add_back_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ConnectionAddBack"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionAddedBack"];
                 };
             };
             /** @description Validation Error */
@@ -32630,6 +33626,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TxnOwnerSet"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_payee_answer_api_transactions__txn_id__payee_answer_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                txn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PayeeAnswer"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayeeAnswered"];
                 };
             };
             /** @description Validation Error */

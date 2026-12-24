@@ -5,6 +5,8 @@
 // the wizard on a different business. The page's figures (this month's
 // profit, the cash in the business, the tax set-aside) are the server's.
 
+import { parseMoneyDraft } from "./moneymath.ts";
+
 /** An account's balance belongs in a money aggregate.
  *
  *  Two kinds of row carry a balance that is not money to add up:
@@ -113,19 +115,75 @@ export function bizNeedsLine(
   return t.amount > 0 && t.bucket === "operating" && !t.sched_c_line;
 }
 
-/** A typed number for a field that is not money (a tax rate, a floor
- *  area, an ownership share, miles). Blank is null, the field cleared;
- *  "1,200" reads as 1200. Anything else that is not a plain number
- *  ("22,5", "22%") is undefined, refused: sent as Number() it would be
- *  NaN, which JSON writes as null, and the server takes null as "clear"
- *  and wipes the stored value. */
+/** What a Books row says about a loan payment's split, or null for a row
+ *  that is not one: counted whole ("includes principal"), or the two parts
+ *  the server sends once the interest was entered. `fmt` prints an amount
+ *  with its cents. An older server sends none of it, and nothing is said. */
+export function bizLoanWords(
+  t: { includes_principal?: boolean; cost_amount?: number | null;
+       principal_amount?: number | null },
+  fmt: (v: number) => string,
+): string | null {
+  if (t.includes_principal) return "includes principal";
+  if (t.principal_amount == null || t.cost_amount == null) return null;
+  return `${fmt(t.cost_amount)} interest, ${fmt(t.principal_amount)} principal`;
+}
+
+/** The lines under the Overview's figures while one of them counts loan
+ *  payments whole: the server's sentence for each (principal_note), named
+ *  by the figure it is about; the year's profit and the tax estimate say
+ *  it once when they say the same. */
+export function bizPrincipalLines(
+  pnl: { principal_note?: string | null;
+         this_month?: { principal_note?: string | null } | null } | undefined,
+  est: { principal_note?: string | null } | undefined,
+): string[] {
+  const year = pnl?.principal_note, month = pnl?.this_month?.principal_note;
+  const tax = est?.principal_note;
+  const same = !!year && year === tax;
+  return [
+    year && `${same ? "Profit this year and estimated tax"
+      : "Profit this year"}: ${year}`,
+    month && `Profit this month: ${month}`,
+    tax && !same && `Estimated tax: ${tax}`,
+  ].filter((x): x is string => !!x);
+}
+
+/** A typed number for a field that is not money (a rate, a floor area, an
+ *  ownership share, miles). Blank is null, the field cleared. Its
+ *  separators are read as an amount's are (parseMoneyDraft): "6,5" is
+ *  6.5 and "1,200" is 1200; after a lone zero nothing is grouped, so
+ *  "0,125" is an eighth. Anything else that is not a plain number ("22%",
+ *  "6 5") is undefined, refused: sent as Number() it would be NaN, which
+ *  JSON writes as null, and the server takes null as "clear" and wipes
+ *  the stored value. */
 export function numberDraft(v: string): number | null | undefined {
   const t = (v ?? "").trim();
   if (!t) return null;
-  const plain = /^\d{1,3}(,\d{3})+(\.\d+)?$/.test(t) ? t.replace(/,/g, "") : t;
-  if (!/^-?(\d+\.?\d*|\.\d+)$/.test(plain)) return undefined;
-  const n = Number(plain);
-  return Number.isFinite(n) ? n : undefined;
+  if (/[$\s]/.test(t)) return undefined;
+  const plain = /^-?0,\d+$/.test(t) ? t.replace(",", ".") : t;
+  return parseMoneyDraft(plain) ?? undefined;
+}
+
+/** A typed percent, the one reading every percent box uses: numberDraft's,
+ *  with an optional "%" after it, except that a lone comma is always the
+ *  decimal mark: no rate runs to thousands, so "6,125" is 6.125. Blank is
+ *  null, unreadable is undefined. */
+export function percentDraft(v: string): number | null | undefined {
+  const t = (v ?? "").trim();
+  if (t === "%") return undefined;
+  const n = t.replace(/%$/, "").trim();
+  return numberDraft(/^-?\d*,\d+$/.test(n) ? n.replace(",", ".") : n);
+}
+
+/** A typed percent as a save sends it: blank is null (back to the
+ *  default); text that is not a percent throws, naming `what`. */
+export function savedPercent(text: string, what: string): number | null {
+  const n = percentDraft(text);
+  if (n === undefined)
+    throw new Error(`${what}: "${text.trim()}" is not a percent — `
+                    + "type it like 6.5.");
+  return n;
 }
 
 /** The number fields a save sends: only those whose text differs from
@@ -133,16 +191,64 @@ export function numberDraft(v: string): number | null | undefined {
  *  a stale copy of another that changed elsewhere since. Throws, naming
  *  the field, when its text is not a number (see numberDraft). */
 export function numberFieldsPatch(
-  fields: Record<string, { draft: string; loaded: string; label: string }>,
+  fields: Record<string, { draft: string; loaded: string; label: string;
+                           percent?: boolean }>,
 ): Record<string, number | null> {
   const out: Record<string, number | null> = {};
   for (const [key, f] of Object.entries(fields)) {
     if (f.draft.trim() === f.loaded.trim()) continue;
-    const n = numberDraft(f.draft);
+    const n = f.percent ? percentDraft(f.draft) : numberDraft(f.draft);
     if (n === undefined) throw new Error(`The ${f.label} is not a number`);
     out[key] = n;
   }
   return out;
+}
+
+/** The text fields a save sends: only those that differ from what the
+ *  form was opened with, so a form left open never undoes a change made to
+ *  another field elsewhere since. A field emptied is sent as null. */
+export function changedText(
+  draft: Record<string, string>, loaded: Record<string, string>,
+): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const [key, v] of Object.entries(draft))
+    if (v.trim() !== (loaded[key] ?? "").trim()) out[key] = v.trim() || null;
+  return out;
+}
+
+/** What a member save sends: only the fields that differ from what the
+ *  edit was opened with, so a rename never puts back a share or a "this is
+ *  us" mark changed elsewhere since. A cleared share is sent as null.
+ *  Throws the sentence to show when the name is blank or the share is not
+ *  a number. */
+export function memberPatch(
+  draft: { name: string; pct: string; manager: boolean; household: boolean },
+  loaded: { name: string; pct: string; manager: boolean; household: boolean },
+): { member_name?: string; ownership_pct?: number | null;
+     is_manager?: boolean; is_household?: boolean } {
+  const share = percentDraft(draft.pct);
+  if (share === undefined)
+    throw new Error("The ownership share is not a number");
+  if (!draft.name.trim()) throw new Error("A member needs a name");
+  return {
+    ...(draft.name.trim() !== loaded.name.trim()
+      ? { member_name: draft.name.trim() } : {}),
+    ...(draft.pct.trim() !== loaded.pct.trim()
+      ? { ownership_pct: share } : {}),
+    ...(draft.manager !== loaded.manager
+      ? { is_manager: draft.manager } : {}),
+    ...(draft.household !== loaded.household
+      ? { is_household: draft.household } : {}),
+  };
+}
+
+/** The accounts guided setup may offer a business: its own and the
+ *  unassigned ones. One that belongs to another business is left out,
+ *  because assigning it would take all its transactions from there. */
+export function bizSetupAccounts<A extends { entity_id?: string | null }>(
+  accounts: readonly A[], entityId: string | null,
+): A[] {
+  return accounts.filter((a) => !a.entity_id || a.entity_id === entityId);
 }
 
 /** Whether a refused member edit or removal means the server has no such

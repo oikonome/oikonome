@@ -88,6 +88,12 @@ class BusinessListsReachEveryRow(unittest.TestCase):
             self.assertNotRegex(sec, r"tin_last4\s*:\s*v\.tin_last4", rel)
             self.assertIn("tin_last4 === undefined", sec, rel)
 
+    def test_a_tin_save_leaves_the_contractor_mark_to_the_server(self):
+        """The row's mark is as old as the page: a TIN goes out alone."""
+        for rel, sec in ((WEB, self.web_vendors), (MOBILE, self.mob_tax)):
+            self.assertNotIn("v.reportable,", sec, rel)
+            self.assertIn("reportable === undefined", sec, rel)
+
     def test_a_pasted_full_tin_keeps_its_last_four(self):
         for rel, sec in ((WEB, self.web_vendors), (MOBILE, self.mob_tax)):
             self.assertIn('.replace(/\\D/g, "").slice(-4)', sec, rel)

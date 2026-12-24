@@ -72,14 +72,16 @@ class MigrationTextTests(unittest.TestCase):
                          migrate.SKIP_UNLESS.search(stmts[2]).group(1).strip())
 
     def test_ordinary_migrations_are_untouched_by_the_marker(self):
-        # only the files building a ledger index concurrently opt in;
+        # only the files building an index concurrently opt in;
         # everything else still goes to the server whole, inside its
         # transaction
         marked = sorted(
             f.name for f in (migrate.HERE / "migrations").glob("*.sql")
             if f.read_text().lstrip().startswith(migrate.NO_TRANSACTION))
         self.assertEqual(
-            [MIG, "243_a_refund_finds_its_purchase_by_one_index.sql"], marked)
+            [MIG, "243_a_refund_finds_its_purchase_by_one_index.sql",
+             "250_the_bills_list_reads_categories_by_index.sql",
+             "257_a_households_sign_ins_are_found_by_index.sql"], marked)
 
     def test_schema_sql_never_builds_an_index_a_migration_builds_concurrently(self):
         # schema.sql runs on every start, before the migrations: an index
@@ -164,6 +166,20 @@ class ConcurrentIndexBuildTests(unittest.TestCase):
             for name in INDEXES:
                 self.assertTrue(self._valid(conn, name),
                                 f"{name} is missing or INVALID after migrate")
+
+    def test_a_households_sign_in_rows_are_found_by_index(self):
+        # erasing a household follows its foreign key into each of these,
+        # and many reads ask for one household's people
+        with self._conn() as conn:
+            for table in ("users", "sessions", "device_tokens",
+                          "widget_tokens"):
+                self.assertIsNotNone(conn.execute(
+                    "SELECT 1 FROM pg_index i "
+                    "JOIN pg_attribute a ON a.attrelid = i.indrelid "
+                    "AND a.attnum = i.indkey[0] "
+                    "WHERE i.indrelid = %s::regclass AND i.indisvalid "
+                    "AND a.attname = 'tenant_id'", (table,)).fetchone(),
+                    f"{table} has no index led by tenant_id")
 
     def test_an_instance_that_already_ran_it_has_nothing_to_do(self):
         # the whole safety of rewriting a shipped migration: the recorded

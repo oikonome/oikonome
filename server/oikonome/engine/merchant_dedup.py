@@ -86,9 +86,9 @@ def strip_lead_in(line: str) -> str:
 
 # Street address / locality tail. Aggregators sometimes send NO merchant
 # name at all, and the raw descriptor then carries the store's full address:
-#   'ACME AUTO SPA 100 MAIN ST SPRINGFIELD, IL, USA'
-# Kept, those tokens split one payee into 'Acme Auto Spa' and
-# 'Acme Auto Spa Main Springfield'.
+#   'ACME AUTO TRIM 100 MAIN ST SPRINGFIELD, IL, USA'
+# Kept, those tokens split one payee into 'Acme Auto Trim' and
+# 'Acme Auto Trim Main Springfield'.
 # Two conservative cuts, in order:
 #   _GEO  — a trailing ', ST, US' / ', ST US' country-state tail.
 #   _ADDR — from a house number (2-6 digits, optional letter) onward, but
@@ -314,8 +314,8 @@ def _keepable(name: str) -> bool:
 
 
 def _strip_cities(s: str, cities) -> str:
-    """Drop a trailing configured city, repeatedly ('Acme Auto Spa Lac Sable
-    Springfie' -> 'Acme Auto Spa'), while what survives is still a real
+    """Drop a trailing configured city, repeatedly ('Acme Auto Trim Lac Sable
+    Springfie' -> 'Acme Auto Trim'), while what survives is still a real
     name: 'Quillo Springfie' -> 'Quillo', but 'Bank Of Springfield' is left
     alone rather than collapsing to the shared word 'Bank'."""
     if not cities or not s:
@@ -603,6 +603,36 @@ def _other_words(s: str) -> bool:
                for i, t in enumerate(toks) if i != at)
 
 
+# Filler words a bank prints that are also ordinary words of a business's
+# name ("Auto Trim", "For Quillo", "Future Quillo"). In front of a name's one
+# remaining word they are name; anywhere else they are dropped as before.
+_BRAND_FILLER = frozenset({"auto", "for", "future", "bill"})
+
+
+def _with_brand_words(out: str, words: list[str]) -> str:
+    """`out` with the brand-filler words that stood directly in front of it
+    put back, when the scrub left a lone word. Cutting them reduces the name
+    to one word another business shares ("AUTO TRIM" and "THE TRIM"
+    both "Trim"). A run next to a bank's own word ("AUTO PAY", "WEB BILL") is a
+    payment phrase, not a name, and stays dropped; a leading "the" is the
+    article and stays dropped too, so "THE TRIM" is still "Trim"."""
+    if not out or " " in out:
+        return out
+    at = next((i for i, w in enumerate(words)
+               if w.lower() == out.lower()), None)
+    if at is None:
+        return out
+    start = at
+    while start > 0 and words[start - 1].lower() in _BRAND_FILLER:
+        start -= 1
+    if start == at:
+        return out
+    before = words[start - 1].lower() if start > 0 else ""
+    if before in _STOP and before not in _BRAND_FILLER and before != "the":
+        return out
+    return " ".join([w.title() for w in words[start:at]] + [out])
+
+
 def _clean(s: str) -> str:
     """The name the scrub and the letter split leave of a prepared line —
     before the last-resort fallbacks of canonical_merchant."""
@@ -666,6 +696,7 @@ def _clean(s: str) -> str:
         else:
             printed.append(t.title())
     out = " ".join(printed).strip()
+    out = _with_brand_words(out, words)
     # A lone word with one letter or a short number beside it in the line is
     # that word plus the token, on either edge ("Q DEPOT", "HOOPLA Q",
     # "88 GAS 0123", "MOTEL 9"): cut to the word alone, every business of
@@ -1034,7 +1065,7 @@ def _copy_rules_on_split(conn, old: str, old_id, intos: list[str],
 # question about the rest of the ledger, not about what to write. Keeping
 # them one function is what stops them drifting into two behaviours.
 
-def raw_strings_for(conn, display: str) -> list[str]:
+def raw_strings_for(conn, display: str, into: str | None = None) -> list[str]:
     """Every raw merchant string currently displaying under this name.
 
     Deliberately GLOBAL — no personal/business scoping. A merchant's identity
@@ -1042,13 +1073,49 @@ def raw_strings_for(conn, display: str) -> list[str]:
     its name, including rows assigned to a business entity. Scoping this to
     the personal ledger would leave business rows stranded under the old name
     and split one payee in two. What must not cross the personal/business
-    line is MONEY, and that is scoped where money is computed (`listing`)."""
-    rows = conn.execute(
+    line is MONEY, and that is scoped where money is computed (`listing`).
+
+    A row a feed corrected and nothing has resolved yet still stands under
+    this name with another payee's string, which is not one of this
+    merchant's: resolving a row maps its string, so one mapped to another
+    merchant, or mapped to none while this merchant has strings mapped to
+    it, is left out and the resolver places it. A string that is already `into`'s
+    counts: a twin whose rows carry their real payee's string is merged by
+    renaming it to that payee."""
+    rows = [r for r in conn.execute(
+        f"WITH shown AS MATERIALIZED ("
+        f"  SELECT DISTINCT {merchant_sql.RAW_KEY} AS raw, mm.name AS stands, "
+        f"         mc.merchant_id AS mapped, "
+        f"         t.merchant_id IS NULL OR mc.merchant_id IS NOT NULL AS known "
+        f"    FROM transactions t {MC_JOIN} "
+        f"   WHERE t.removed = 0 AND {DISPLAY_MERCHANT} = %s) "
+        f"SELECT DISTINCT raw, known FROM shown "
+        f" WHERE {merchant_sql.key_is_its_own('shown.raw', 'shown.stands')} "
+        f"    OR lower(%s) = ("
+        f"       SELECT lower(name) FROM merchants WHERE id = shown.mapped)",
+        (display, into)
+    ).fetchall() if r["raw"]]
+    known = {r["raw"] for r in rows if r["known"]}
+    if known or not rows or mapped_strings(conn, display):
+        return sorted(known)
+    # nothing was ever mapped to it: another merchant's rows may still say
+    raws = {r["raw"] for r in rows}
+    return sorted(raws - {r["raw"] for r in conn.execute(
         f"SELECT DISTINCT {merchant_sql.RAW_KEY} AS raw "
-        f"  FROM transactions t {MC_JOIN} "
-        f" WHERE t.removed = 0 AND {DISPLAY_MERCHANT} = %s", (display,)
-    ).fetchall()
-    return [r["raw"] for r in rows if r["raw"]]
+        f"  FROM transactions t JOIN merchants mm ON mm.id = t.merchant_id "
+        f" WHERE t.removed = 0 AND mm.name <> %s "
+        f"   AND {merchant_sql.RAW_KEY} = ANY(%s)",
+        (display, sorted(raws))).fetchall()})
+
+
+def mapped_strings(conn, display: str) -> list[str]:
+    """Every bank string mapped to the merchant of this name, whether or not
+    a charge carries it today: a stored fact, which no feed changes."""
+    return [r["raw"] for r in conn.execute(
+        "SELECT a.raw_merchant AS raw FROM merchant_canonical a "
+        "  JOIN merchants m ON m.id = a.merchant_id "
+        " WHERE m.name = %s AND m.merged_into IS NULL "
+        " ORDER BY 1", (display,)).fetchall()]
 
 
 def display_in_use(conn, display: str) -> bool:
@@ -1093,10 +1160,9 @@ def rename(conn, display: str, to: str) -> dict:
     to = (to or "").strip()
     if not to:
         raise ValueError("the new name cannot be empty")
-    raws = raw_strings_for(conn, display)
-    if not raws:
-        return {"raws": 0, "rows": 0}
-    # The household identity lock comes BEFORE the row locks below. The
+    # The household identity lock comes BEFORE the row locks below, and
+    # before the strings are read: a sync it waits for may be filing one of
+    # them with another payee, whose history would come along. The
     # nightly split repair holds it while it calls this function, and
     # reconcile_raws takes it after the rows are locked; a rename from the
     # API that locked its rows first and then waited for the household
@@ -1111,6 +1177,15 @@ def rename(conn, display: str, to: str) -> dict:
     # took it bounded before calling, so this costs it nothing.
     from . import people as _people
     _people._lock(conn)
+    # The strings mapped to the merchant are its own whatever its charges
+    # read today: when a feed has corrected them and nothing resolved them
+    # yet, the name on the page is still renamed, and no payee is taken for
+    # another. A name nothing shows under any more is not (`why_not`).
+    raws = raw_strings_for(conn, display, to)
+    if raws or display_in_use(conn, display):
+        raws = sorted({*raws, *mapped_strings(conn, display)})
+    if not raws:
+        return {"raws": 0, "rows": 0}
     # Rename and merge being one act means the target must be matched the
     # way a person means it: typing "northwind" when "Northwind" exists is a merge
     # into that bucket, not a second bucket differing only in case. Reuse
@@ -1143,15 +1218,24 @@ def rename(conn, display: str, to: str) -> dict:
         prior = {r["raw_merchant"]: r["canonical"] for r in conn.execute(
             "SELECT raw_merchant, canonical FROM merchant_canonical "
             "WHERE raw_merchant = ANY(%s) FOR UPDATE", (raws,)).fetchall()}
-        joined = [r for r in raw_strings_for(conn, display) if r not in raws]
+        joined = [r for r in raw_strings_for(conn, display, to)
+                  if r not in raws]
         if not joined:
             break
         raws = raws + joined
+    # A string that was the target's before this keeps standing for it: a
+    # charge of `display` that carries one is filed with the target below,
+    # but the string was never `display`'s, so it is no part of what an undo
+    # puts back, nor of what bills, marks and rules record of the merge.
+    moved = [r for r in raws if to == display or prior.get(r) != to]
     # the journal rows' ids, so the rule note below lands on exactly these
     journal_ids = [r["id"] for r in conn.execute(
         "INSERT INTO merchant_renames (raw_merchant, from_canonical, to_canonical) "
         "SELECT r, p, %s FROM unnest(%s::text[], %s::text[]) AS j(r, p) "
-        "RETURNING id", (to, raws, [prior.get(raw) for raw in raws])).fetchall()]
+        "RETURNING id", (to, moved, [prior.get(raw) for raw in moved])
+        # a merchant given the name it has moves nothing an undo could put
+        # back: undoing that would take an earlier rename's bills with it
+        ).fetchall()] if to != display else []
     with conn.cursor() as cur:
         cur.executemany(
             "INSERT INTO merchant_canonical (raw_merchant, canonical, method, "
@@ -1173,9 +1257,15 @@ def rename(conn, display: str, to: str) -> dict:
     # the merchants that displayed the name, read before the rows move:
     # what a bill holding them pays
     old_ids = [r["mid"] for r in conn.execute(
-        f"SELECT DISTINCT t.merchant_id::text AS mid FROM transactions t "
-        f" WHERE t.removed = 0 AND t.merchant_id IS NOT NULL "
-        f"   AND {merchant_sql.RAW_KEY} = ANY(%s)", (raws,)).fetchall()]
+        f"SELECT t.merchant_id::text AS mid FROM transactions t "
+        f"  JOIN merchants mm ON mm.id = t.merchant_id "
+        f" WHERE t.removed = 0 AND mm.name = %s "
+        f"   AND {merchant_sql.RAW_KEY} = ANY(%s) "
+        f"UNION SELECT a.merchant_id::text FROM merchant_canonical a "
+        f"  JOIN merchants mm ON mm.id = a.merchant_id "
+        f" WHERE mm.name = %s AND mm.merged_into IS NULL "
+        f"   AND a.raw_merchant = ANY(%s)",
+        (display, raws, display, raws)).fetchall()]
     # the offers and bills the rename rewrites are locked before any row
     # moves: an approval holds the same pair while it stamps those rows,
     # and reaching for them after the rows would close a cycle with it
@@ -1185,16 +1275,46 @@ def rename(conn, display: str, to: str) -> dict:
     merchant_identity.reconcile_raws(conn, raws)
     # a bill paying the old name pays the new one from this transaction on,
     # not from whenever the nightly next reads its refs
-    bills.follow_merchant_rename(conn, display, old_ids, raws)
+    survivor = bills._merchant_of_raw(conn, raws[0])
+    if to != display and survivor is not None:
+        bills.follow_merchant_rename(conn, display, old_ids, moved, survivor)
     # and a 1099 vendor mark: the year-end list must not drop a contractor
     # because their payee was renamed or merged
     from . import selfemploy
-    selfemploy.follow_merchant_rename(conn, display, old_ids, raws)
+    if survivor is not None:
+        selfemploy.follow_merchant_rename(conn, display, old_ids, moved,
+                                          survivor)
     # and so does the category the household taught the old name
-    note = follow_rules(conn, display, to, raws, old_ids)
+    note = follow_rules(conn, display, to, moved or raws, old_ids)
     if note is not None:
         _journal_note(conn, note, journal_ids)
     return {"raws": len(raws), "rows": rows}
+
+
+def why_not(conn, display: str) -> str | None:
+    """Why `rename` found nothing to rename under a name the page showed, in
+    words for the person; None when no merchant ever had it."""
+    m = conn.execute(
+        "SELECT id, merged_into FROM merchants WHERE name = %s "
+        "ORDER BY (merged_into IS NOT NULL), updated_at DESC LIMIT 1",
+        (display,)).fetchone()
+    if m is None:
+        r = conn.execute(
+            "SELECT to_canonical AS now FROM merchant_renames "
+            "WHERE from_canonical = %s ORDER BY id DESC LIMIT 1",
+            (display,)).fetchone()
+        return (f"“{display}” is now “{r['now']}”. Reload the page."
+                if r else None)
+    if m["merged_into"] is not None:
+        from . import merchant_identity
+        home = conn.execute(
+            "SELECT name FROM merchants WHERE id = %s",
+            (merchant_identity._survivor(conn, m["id"]),)).fetchone()
+        if home is not None and home["name"] != display:
+            return (f"“{display}” is now part of “{home['name']}”. "
+                    "Reload the page.")
+    return (f"The bank now gives the charges of “{display}” another name. "
+            "Reload the page to see it.")
 
 
 def _journal_note(conn, note: dict, ids: list, *,
@@ -1618,8 +1738,22 @@ def undo(conn, change_id: int) -> dict:
     # created, never a later one. FOR UPDATE pins the mapping between check
     # and write; effective because the API wraps this in conn.transaction().
     cur = conn.execute(
-        "SELECT canonical FROM merchant_canonical WHERE raw_merchant=%s "
-        "FOR UPDATE", (row["raw_merchant"],)).fetchone()
+        "SELECT canonical, merchant_id FROM merchant_canonical "
+        "WHERE raw_merchant=%s FOR UPDATE", (row["raw_merchant"],)).fetchone()
+    # Two renames of one string can have given it the same name, so the name
+    # alone does not say which of them stands: the newest does. (A row whose
+    # two names are one, which older releases wrote, moved nothing.)
+    later = conn.execute(
+        "SELECT from_canonical, to_canonical FROM merchant_renames "
+        "WHERE raw_merchant = %s AND id > %s "
+        "  AND from_canonical IS DISTINCT FROM to_canonical "
+        "ORDER BY id DESC LIMIT 1",
+        (row["raw_merchant"], change_id)).fetchone()
+    if cur and later and cur["canonical"] == later["to_canonical"]:
+        raise LookupError(
+            f"A newer change moved this merchant again. Undo "
+            f"“{later['from_canonical'] or row['raw_merchant']}” → "
+            f"“{later['to_canonical']}” first.")
     if not cur or cur["canonical"] != row["to_canonical"]:
         raise LookupError("this change was superseded by a later rename")
     if row["from_canonical"] is None:
@@ -1638,38 +1772,50 @@ def undo(conn, change_id: int) -> dict:
             "ON CONFLICT (tenant_id, raw_merchant) DO UPDATE "
             "SET canonical=EXCLUDED.canonical, method='manual', as_of=now()",
             (row["raw_merchant"], row["from_canonical"]))
-    conn.execute("DELETE FROM merchant_renames WHERE id=%s", (change_id,))
     # The bills the rename re-pointed are locked before any row moves
     # back, in id order, as rename() locks them: an approval holds its bill
     # while it stamps that bill's charges, and an undo that moved a charge
     # first and reached for the bill after would close a cycle with it.
     # These are the bills unfollow_merchant_rename below rewrites; taking
     # them again there costs nothing.
-    conn.execute("SELECT 1 FROM bills WHERE raw ? 'merchant_merges' "
-                 "ORDER BY id FOR UPDATE")
-    from . import merchant_identity
-    # the merchant the string leaves, read before it moves
-    left = conn.execute(
-        f"SELECT t.merchant_id FROM transactions t WHERE t.removed = 0 "
-        f"AND {merchant_sql.RAW_KEY} = %s AND t.merchant_id IS NOT NULL "
-        "LIMIT 1", (row["raw_merchant"],)).fetchone()
+    from . import bills
+    ask = bills.settle_merge_notes(conn, row["raw_merchant"])
+    from . import merchant_identity, selfemploy
+    holders = selfemploy.number_holders(conn)
+    conn.execute("DELETE FROM merchant_renames WHERE id=%s", (change_id,))
+    # the merchant the string leaves, read before it moves: afterwards an
+    # emptied one already points at where the string went
+    left = (merchant_identity._survivor(conn, cur["merchant_id"])
+            if cur["merchant_id"] else None)
     merchant_identity.reconcile_raws_back(conn, [row["raw_merchant"]])
     # and the person rule that store has today goes with it as a copy
-    _rule_follows_undo(conn, row["raw_merchant"],
-                       left["merchant_id"] if left else None)
+    _rule_follows_undo(conn, row["raw_merchant"], left)
     # and the bills the rename re-pointed go back with the string
-    from . import bills
-    bills.unfollow_merchant_rename(conn, row["raw_merchant"],
-                                   row["to_canonical"])
-    from . import selfemploy
+    bills.unfollow_merchant_rename(conn, row["raw_merchant"])
+    marks: list = []
     selfemploy.unfollow_merchant_rename(conn, row["raw_merchant"],
-                                        row["to_canonical"])
+                                        row["to_canonical"], left,
+                                        holders, marks)
     # and the category rules it carried or set aside
     from .compat import as_dict
     unfollow_rules(conn, as_dict(row["rules"]) if row["rules"] else None,
                    row["raw_merchant"])
     return {"raw_merchant": row["raw_merchant"],
-            "restored": row["from_canonical"]}
+            "restored": row["from_canonical"],
+            "note": _to_check(ask, marks)}
+
+
+def _to_check(ask: list, marks: list) -> str | None:
+    """What an undo could not prove right, in words for the person."""
+    said = []
+    if ask:
+        said.append(f"Check which merchants {', '.join(ask)} "
+                    f"{'pay' if ask[1:] else 'pays'}: the record of this "
+                    "change is incomplete.")
+    if marks:
+        said.append(f"Check the 1099 mark and tax number of "
+                    f"{', '.join(sorted(set(marks)))}.")
+    return " ".join(said) or None
 
 
 # One place however the feed spells it: a town written with and without

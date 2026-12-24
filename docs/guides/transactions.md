@@ -172,8 +172,8 @@ spending among the listed rows.
   two-letter mark in a colour that stays the same for that merchant),
   then its name, linking to the merchant's history page (every charge, over
   the This month … All picker, All by default; lifetime and monthly
-  totals; the add-as-bill form). Logos can be switched off in Settings → Merchants ("Show
-  merchant logos") for a plainer ledger; the choice applies to the
+  totals; the add-as-bill form). Logos can be switched off in Settings → App & display ("Show
+  store logos") for a plainer ledger; the choice applies to the
   merchants, spending and accounts pages too (the daily email never
   carries images).
   A row whose charge has been matched to an imported store order or
@@ -224,6 +224,44 @@ order", "matched to a Costco receipt", "the merchant's registered line
 of business (MCC)". Rows from file imports show what they have (the
 bank text and the why) and skip the rest.
 
+## Which payee is this?
+
+A bank sometimes files a charge under one payee when it was paid to
+another: a payment that was pending under a seller's own name settles
+under the marketplace or payment company it went through. Nothing on the
+ledger can prove which name is right, so the app asks you.
+
+- A charge that is asked about carries a **Which payee?** chip beside its
+  payee. Open the row's detail (⋯), or tap the charge on the phone, and it
+  reads "Which payee is this?" with a line saying where the bank filed it
+  and what says otherwise, and one button per payee.
+- Choose the other payee and the charge is filed under it: it shows that
+  payee's name, joins its history, counts toward its bill, and takes its
+  category rule unless you set the category on the charge yourself.
+  Choose the bank's payee and nothing moves.
+- Either way the charge is not asked about again, and its detail shows
+  what you said ("You said this is …" or "You said the bank is right: …")
+  with a **Change** link that offers the two payees again.
+- Once you have corrected a charge, a later charge with the same bank
+  description on the same account is asked about too, even if it was
+  never pending: "You said an earlier charge like it was …". Say twice
+  that the bank is right about the same two payees on an account and the
+  app stops asking about them there.
+- The three newest open questions also appear as alerts on Today, on the
+  Alerts page and at the end of the daily email, each with a **Review**
+  link that opens Transactions on that charge.
+- Only settled purchases are asked about. A pending charge, a refund and
+  a transfer never are.
+- Your answer is about what the bank said when you gave it. If the bank
+  later sends the charge again with a different description or name, the
+  answer ends and the charge may be asked about again, offering the payee
+  you chose.
+- "This charge changed since you opened it." means someone else answered
+  first, or the bank restated the charge, after your page loaded. Nothing
+  was written; the charge shows what is true now.
+
+A view-only login reads the question and the answer and cannot give one.
+
 ## Recategorizing
 
 The category cell is a select. Picking one asks how far it should reach
@@ -235,8 +273,8 @@ looking rather than at the top of the page.
 Either way the row gets a **permanent per-transaction override** — sync
 never touches it again. **All** additionally teaches a merchant-wide
 rule: every past row of that merchant updates immediately, future rows
-land pre-categorized, and the rule shows up under Settings →
-Categorization. **Just this one** creates no rule.
+land pre-categorized, and the rule shows up under Settings → App &
+display → Categories & merchants. **Just this one** creates no rule.
 
 **All** never touches a row that carries its own override — that was
 somebody's hand-made decision — and it says how many it is leaving
@@ -248,10 +286,19 @@ budget math, the panel names the count and asks a second time before
 writing. Choosing a flow category yourself — transfers, income, loan
 payments — teaches no merchant rule at all.
 
+A **credit card payment** is the exception: it takes the category you
+pick and still stays out of your spending, because the purchases on the
+card already count. The panel says so before you choose, for the one row
+and for a whole merchant.
+
 The same select also offers:
 
 - **✎ custom category…** — a free-form name; it behaves like any other
   category, propagates merchant-wide, and joins the filter dropdowns.
+  A name that means food (Groceries, Coffee, Dinner, …) offers **Food
+  and Drink** first — on the phone it is listed above "Create", on the
+  web the app asks — because a new category of that name would take the
+  purchase out of your Food budget. You can still create the name.
   To **rename** a custom name later (everywhere it appears — overrides,
   merchant rules, and budget carve-outs), use **Rename a custom
   category** at the foot of the Rules page (the owner or a member).
@@ -285,7 +332,8 @@ to recategorize, flag or unflag them in one go. Because you picked those
 rows one by one, it recategorizes every one of them — bank-labelled
 transfers and income included — and teaches no merchant rule. It then
 reports how many it changed and, honestly, how many of those were
-transfers or income that now count as spending.
+transfers or income that now count as spending, and how many are card
+payments, which do not.
 
 ## Splitting one charge across categories
 
@@ -307,6 +355,15 @@ offered there.
 A split row shows its parts where the category select was, with a
 **✂ split** pill; tap the parts to edit. **Remove split** hands the row
 back whole. Both the web and the app mark a split row in the ledger.
+
+When you change a split whose lines say whose they are (see
+[people.md](people.md)) and a line would lose that, the editor says so
+first — "Saving drops who these lines belong to: …" — and the button
+reads **Save anyway**. That saves exactly the split it checked: if the
+lines changed meanwhile (another device saved first), the save is
+refused with "this charge's split changed since it was checked — check
+it again", and the list of lines that would lose their people is
+refreshed for you to look at again.
 
 What a split changes: **every per-category figure counts the parts**
 instead of the row — the Today verdict's food / everything-else buckets

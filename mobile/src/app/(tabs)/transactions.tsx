@@ -3,7 +3,8 @@
 // hazard, and a month of ledger rows is exactly the shape it's for.
 import { FlashList, FlashListRef } from "@shopify/flash-list";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useLocalSearchParams, useRouter, useScrollToTop } from "expo-router";
+import { useLocalSearchParams, useNavigation, useRouter, useScrollToTop }
+  from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput,
          View } from "react-native";
@@ -21,13 +22,14 @@ import { SnapReceiptButton, WaitingBadge }
 import { errText, setHandedOffTxn, Txn, TxnPage, TxnQuery }
   from "../../lib/api";
 import { patchQueries } from "../../lib/cache";
-import { catKey, DayHead, dayHeadCount, RANGE_LABEL, TREND_RANGES, withDayHeads, catLabel,
+import { cardPaymentsNote, catKey, DayHead, dayHeadCount, RANGE_LABEL, TREND_RANGES, withDayHeads, catLabel,
          filterCategories, householdDay, routeYm,
          BULK_CHUNK, BULK_MAX, flattenPile, goneTxnIds, mergePilePages,
          EMPTY_LINES, failLine, figureGreyed, listedSpendWord, runChunked,
          spendDrillState }
   from "../../lib/pure";
 import { useRefetchWhenShown } from "../../lib/focus";
+import { ledgerLinkKey, takenLedgerLink } from "../../lib/ledger-link";
 
 const TXNS_KEY = ["transactions"];
 import { useSession } from "../../lib/session";
@@ -73,7 +75,7 @@ export default function Transactions() {
                                    date_to?: string; as_of?: string;
                                    counted?: string; q?: string;
                                    spend?: string; merchant?: string;
-                                   side?: string }>();
+                                   side?: string; taken?: string }>();
   const str = (v: string | string[] | undefined) => v ? String(v) : "";
   // read through routeYm: a deep link can carry any month at all
   const [ym, setYm] = useState(() => routeYm(sp.y, sp.m, now));
@@ -116,10 +118,12 @@ export default function Transactions() {
   // the previous label's filter survive the next tap — Food then
   // "Everything else" asked for Food again, and a month link after a
   // year link kept the year's date range.
-  const linkKey = [sp.acct, sp.cat, sp.bucket, sp.y, sp.m, sp.date_from,
-                   sp.date_to, sp.as_of, sp.counted, sp.q, sp.spend,
-                   sp.merchant, sp.side].map(str).join("|");
+  // Once copied, the route is marked taken, so the same link followed
+  // again after the filters were changed here is a new question too.
+  const linkKey = ledgerLinkKey(sp);
+  const navigation = useNavigation();
   useEffect(() => {
+    if (linkKey === null) return;
     setQ(str(sp.q));
     setAcct(str(sp.acct));
     setCat(str(sp.cat));
@@ -136,6 +140,8 @@ export default function Transactions() {
     setMonthScope(!!((sp.bucket && sp.m) || (sp.cat && sp.y && sp.m)));
     setYearScope(!!(sp.bucket && sp.y && !sp.m));
     setPage(1);
+    if (/[^|]/.test(linkKey))
+      navigation.setParams(takenLedgerLink() as never);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [linkKey]);
   // which date field's calendar is open
@@ -377,6 +383,8 @@ export default function Transactions() {
       if (r.flow > 0)
         bits.push(`${r.flow} of them were transfers or income and now `
           + `count as spending`);
+      const cards = cardPaymentsNote(r.card_payments);
+      if (cards) bits.push(cards);
       if ((r.missing ?? 0) > 0)
         bits.push(`${r.missing} no longer exist`);
       Alert.alert("Bulk result", bits.join("\n"));
@@ -589,8 +597,8 @@ export default function Transactions() {
     setMonthScope(false); setYearScope(false);
     setSpend(""); setMerchant(""); setSide("");
     setReimbF(false); setQ(""); setSearch("");
-    setDateFrom(""); setDateTo(""); setOwner(""); setScope("");
-    setChannel(""); setChecksF(false); setPage(1);
+    setDateFrom(""); setDateTo(""); setOwner(""); setPerson("");
+    setScope(""); setChannel(""); setChecksF(false); setPage(1);
   };
   const summary = !d0 ? (query.isError
                            ? failLine(query.error, "transactions", "phone").text

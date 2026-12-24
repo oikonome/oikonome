@@ -286,6 +286,28 @@ def _rows(z: zipfile.ZipFile, name: str):
             raise _not_an_export(name, "it is not UTF-8 text") from None
 
 
+# A row short of its header is filled out to every column, so what a row
+# costs once held is its header's width, not its bytes: a few hundred bytes
+# of one-character rows under a 200-column header are gigabytes. A reader
+# that streams holds one row; one that keeps a member whole reads it
+# through _held_rows, which refuses it past this many cells in all, each
+# row counted as its cells and the fixed cost of a row beside them. The
+# room is a few hundred MB at the very worst and far more rows than any
+# household has in those members.
+MAX_HELD_CELLS = 2_000_000
+_HELD_ROW_CELLS = 8
+
+
+def _held_rows(z: zipfile.ZipFile, name: str):
+    """_rows, for a reader that keeps the member's rows in memory."""
+    left = MAX_HELD_CELLS
+    for row in _rows(z, name):
+        left -= len(row) + _HELD_ROW_CELLS
+        if left < 0:
+            raise _not_an_export(name, "too many rows for its columns")
+        yield row
+
+
 # Per member, the cells of the row last read from it whose text spells a
 # NUL escape, by text: column, so a value _j drops can be named. A lander
 # lands each row before the next is read, so the row _j is handed is the
@@ -640,10 +662,25 @@ def _b(v):
     return str(v).strip().lower() in ("true", "t", "1")
 
 
+def _readable(t) -> bool:
+    """Whether a moment falls in the years the app reads a date in, judged
+    in UTC, the way the database keeps it. One past them can be stored and
+    never read back: every SELECT that returns the row fails in the
+    driver, on its page and in the export alike."""
+    try:
+        if t.tzinfo is not None:
+            t = t.astimezone(_dt.timezone.utc)
+        as_date(t.date())
+    except (ValueError, OverflowError):
+        return False
+    return True
+
+
 def _ts(v):
     """CSV cell → datetime or None. Accepts sqlite datetime('now') form
     ('YYYY-MM-DD HH:MM:SS'), ISO-T, and bare dates. psycopg dumps str as
-    text (which won't coerce to timestamptz) — so parse here."""
+    text (which won't coerce to timestamptz) — so parse here. A moment no
+    read could hand back (_readable) is None, as an unreadable one is."""
     if not v:
         return None
     if isinstance(v, str):
@@ -651,7 +688,8 @@ def _ts(v):
         if v is None:
             return None
     try:
-        return _dt.datetime.fromisoformat(str(v))
+        t = _dt.datetime.fromisoformat(str(v))
+        return t if _readable(t) else None
     except ValueError:
         try:
             return _dt.datetime.combine(as_date(v), _dt.time())
@@ -702,10 +740,16 @@ _SECRET_SUBSTR = ("secret", "token", "password", "client_id",
 # the nightly pass. The list of cities the pass has seen is its own
 # bookkeeping, rewritten by the pass.
 _POLICY_KEYS = ("demo_mode", "demo_login", "smtp_starttls",
-                "taxdocs_allow_remote_llm", "notify_phone",
+                "taxdocs_allow_remote_llm", "taxdocs_consent_env",
+                "notify_phone",
                 "notify_phone_pending", "plaid_enrich_used",
                 "outbound_paused", "merchant_strip_cities",
-                "merchant_cities_seen")
+                "merchant_cities_seen",
+                # whether this instance asks its households which payee a
+                # doubted charge belongs to (specs/payee-answers.md): an
+                # operator's choice for the household HERE, never part of
+                # the household's data
+                "payee_questions")
 
 # Settings that describe a CREDENTIAL rather than the household: which
 # aggregator environment a set of keys belongs to, and the user those keys
@@ -1213,8 +1257,9 @@ def _same_destination(dest: dict, incoming: dict, secret: str) -> bool:
 _DROPPED_KIND = {"api_key": "ai_key", "extra_body": "ai_key",
                  "llm_api_key": "ai_key", "llm_extra_body": "ai_key",
                  "smtp_password": "mail_password",
-                 "smtp_user": "mail_password"}
-_DROPPED_ORDER = ("ai_key", "mail_password")
+                 "smtp_user": "mail_password",
+                 "taxdocs_allow_remote_llm": "document_consent"}
+_DROPPED_ORDER = ("ai_key", "document_consent", "mail_password")
 
 
 def dropped_kinds(secrets) -> list[str]:
@@ -1237,6 +1282,41 @@ def _drop_moved_credentials(dest: dict, archive: dict,
             merged.pop(secret)
             dropped.append(secret)
     return dropped
+
+
+def _document_destinations(cfg: dict) -> tuple:
+    """Where a tax document's or a check's image goes, and a check's payee
+    and memo: the endpoint each of the two tasks reads through. A pause
+    sends every task to the operator's endpoint until it is lifted, so it
+    is read as lifted."""
+    from ..engine.llm_categorize import resolve_role
+    cfg = {k: v for k, v in cfg.items() if k != "outbound_paused"}
+    out = []
+    for role in ("vision", "categorize"):
+        layer, b = resolve_role(cfg, role)
+        out.append(_destination(b.get("url")) if layer == "backend"
+                   else _destination(cfg.get("llm_url"))
+                   if layer == "legacy" else None)
+    return tuple(out)
+
+
+def documents_moved(before: dict, after: dict) -> bool:
+    """Whether the change from `before` to `after` sends tax documents or
+    checks to another endpoint."""
+    return _document_destinations(before) != _document_destinations(after)
+
+
+def drop_moved_consent(before: dict, after: dict) -> bool:
+    """The consent to send tax documents and checks to a remote model is a
+    yes to the endpoint in use when it was given. Taken out of `after` when
+    what an import or a save brought sends them somewhere else, so the owner is asked
+    again; answers whether it was."""
+    if (not after.get("taxdocs_allow_remote_llm")
+            or not documents_moved(before, after)):
+        return False
+    del after["taxdocs_allow_remote_llm"]
+    after.pop("taxdocs_consent_env", None)
+    return True
 
 
 def _backend_credentials_left_behind(dest: dict, merged: dict) -> list[str]:
@@ -1321,7 +1401,7 @@ def _carry_at(dest, incoming, path: tuple):
 # `bills` is read under a variable (older archives call it recurring.csv,
 # and their bill offers recurring_proposals.csv),
 # so a source test that only scans literal `_rows(z, "…")` calls misses it.
-RESTORED_MEMBERS: frozenset[str] = frozenset(['account_adoptions', 'alerts_log', 'account_links', 'account_sources', 'accounts', 'amazon_matches', 'amazon_orders', 'amazon_summaries', 'bill_proposals', 'bills', 'budget_snapshots', 'business_entity', 'business_flags', 'business_txn_class', 'compliance_obligation', 'costco_matches', 'costco_receipts', 'crypto_holdings', 'entity_membership', 'equity_movement', 'forecast_nights', 'holdings', 'household_members', 'member_roles', 'person_rules', 'card_users', 'import_batches', 'income_annual', 'income_documents', 'income_upload_values', 'income_uploads', 'items', 'liabilities', 'manual_categories', 'merchant_canonical', 'merchant_categories', 'merchant_merge_proposals', 'merchant_renames', 'merchants', 'mileage_log', 'networth_recorded', 'networth_snapshot', 'receipt_items', 'receipts', 'recipient_invites', 'recurring', 'recurring_proposals', 'reimburse_flags', 'reimbursements', 'tenant_settings', 'transaction_notes', 'transaction_splits', 'transactions', 'vendor_1099', 'activity_log'])
+RESTORED_MEMBERS: frozenset[str] = frozenset(['account_adoptions', 'alerts_log', 'account_links', 'account_sources', 'accounts', 'amazon_matches', 'amazon_orders', 'amazon_summaries', 'bill_proposals', 'bills', 'budget_snapshots', 'business_entity', 'business_flags', 'business_txn_class', 'compliance_obligation', 'costco_matches', 'costco_receipts', 'crypto_holdings', 'entity_membership', 'equity_movement', 'forecast_nights', 'holdings', 'household_members', 'member_roles', 'person_rules', 'card_users', 'import_batches', 'income_annual', 'income_documents', 'income_upload_values', 'income_uploads', 'items', 'liabilities', 'manual_categories', 'merchant_canonical', 'merchant_categories', 'merchant_merge_proposals', 'merchant_renames', 'merchants', 'mileage_log', 'networth_recorded', 'networth_snapshot', 'payee_answers', 'receipt_items', 'receipts', 'recipient_invites', 'recurring', 'recurring_proposals', 'reimburse_flags', 'reimbursements', 'tenant_settings', 'transaction_notes', 'transaction_splits', 'transactions', 'vendor_1099', 'activity_log'])
 
 
 # A restored activity-log row is held to the size of one the app writes. The
@@ -1444,8 +1524,24 @@ _RECEIPT_TOTAL_MAX = 1e12
 _RECEIPT_YEAR_MIN = 1900
 
 
+# what a reading holds as text, for a receipt and a check alike
+# (receipts._clean_receipt_meta, _clean_check_meta)
+_RECEIPT_TEXT = ("merchant", "date", "payee", "memo", "bank", "check_number")
+
+
 def _receipt_parsed(v) -> dict:
+    """A receipt's reading in the shape the live parse writes: the clients
+    print its texts and a check's amount as they come."""
     parsed = _raw_dict(v)
+    for k in _RECEIPT_TEXT:
+        t = parsed.get(k)
+        if isinstance(t, (int, float)) and not isinstance(t, bool):
+            parsed = {**parsed, k: str(t)}
+        elif t is not None and not isinstance(t, str):
+            parsed = {**parsed, k: None}
+    if "amount" in parsed and _finite_number(
+            parsed["amount"], -_RECEIPT_TOTAL_MAX, _RECEIPT_TOTAL_MAX) is None:
+        parsed = {**parsed, "amount": None}
     if "total" in parsed:
         t = parsed["total"]
         try:
@@ -1527,7 +1623,9 @@ def _raw_dict(v) -> dict:
 # pull, the Plaid liabilities pull, the CSV and OFX importers), but an
 # archive taken before those rules carries them, so a restore applies the
 # same cuts on the way in. Migration 146 applied them once to rows already
-# stored. Keep the three in step.
+# stored. Keep the three in step. What MX sent is cut to a list instead
+# (mx.stored_kept, which the landers apply first; `oikonome migrate` cuts
+# stored rows).
 # the identifiers a Plaid object carries (sync/plaid.PLAID_RAW_IDENTIFIERS,
 # the one list every write and the export cut), plus a routing number
 from .plaid import PLAID_RAW_IDENTIFIERS as _PLAID_RAW_IDS
@@ -2172,6 +2270,19 @@ def _flag(v):
     return bool(v), 0
 
 
+def _iso_day(v):
+    """A stored calendar day (YYYY-MM-DD), any day; anything else is
+    dropped."""
+    try:
+        d = (_dt.date.fromisoformat(v)
+             if isinstance(v, str) and not _too_long(v) else None)
+    except ValueError:
+        d = None
+    if d is None:
+        return _DROP, 0
+    return d.isoformat(), 0
+
+
 def _past_date(v):
     try:
         d = (_dt.date.fromisoformat(v)
@@ -2389,13 +2500,14 @@ def _removed_digests(v):
 
 def _email_prefs(v):
     """{kind: [addresses that turned it off]}, the kinds the mail knows,
-    each list of addresses bounded as the mute list is."""
-    from ..notify.email_prefs import KINDS
+    plus the addresses that chose plain-text mail, each list of addresses
+    bounded as the mute list is."""
+    from ..notify.email_prefs import SWITCHES
     if not isinstance(v, dict):
         return _DROP, 0
     kept, lost = {}, 0
     for kind, addrs in v.items():
-        if kind not in KINDS or not isinstance(addrs, list):
+        if kind not in SWITCHES or not isinstance(addrs, list):
             lost += 1
             continue
         good = sorted({a.strip().lower() for a in addrs[:_SHAPE_ENTRY_CAP]
@@ -2501,6 +2613,8 @@ _CONFIG_SHAPES = {
     "ret_wizard_answers": _ret_answers,
     "wizard_done": _flag,
     "budgets_saved_by_user": _flag,
+    # the day the first-run seed was stored: a real calendar day or gone
+    "budget_seeded_on": _iso_day,
     "retirement_saving": _flag,
     "dynamic_variable_budget": _flag,
     "birthdate": _past_date,
@@ -2530,6 +2644,8 @@ _CONFIG_SHAPES = {
     "plaid_recurring": _flag,
     "feedback_enabled": _flag,
     "timezone": _text(64, check=_valid_zone),
+    # the owner chose the instance's zone by hand: no device adopts its own
+    "timezone_declined": _flag,
     # mail: who asked for what, who left, and the relay (its user and
     # password never ride an archive)
     "email_prefs": _email_prefs,
@@ -3272,6 +3388,10 @@ def clean_bill_raw(v) -> dict:
     list. The normal write path validates these; a restore bypassed it,
     and one malformed anchor crashed every Today load for the household."""
     raw = dict(_raw_dict(v))
+    # the clients print the kind; both are words save_bill chose
+    for key in ("bill_type", "source"):
+        if key in raw and not isinstance(raw[key], str):
+            del raw[key]
     # scheduled_since dropped here is supplied again by the nightly fill
     # (bills.fill_scheduled_since)
     for key in ("lastDueOn", "dueOn", "scheduled_since"):
@@ -3746,16 +3866,17 @@ def _takes(col: dict, v) -> bool:
             return True
         except ValueError:
             return False
-    if udt in ("timestamptz", "timestamp") and isinstance(v, str):
-        try:
-            _dt.datetime.fromisoformat(v.strip())
-            return True
-        except ValueError:
+    if udt in ("timestamptz", "timestamp"):
+        if isinstance(v, str):
             try:
-                _dt.date.fromisoformat(v.strip()[:10])
-                return True
+                v = _dt.datetime.fromisoformat(v.strip())
             except ValueError:
-                return False
+                try:
+                    as_date(v.strip())
+                    return True
+                except ValueError:
+                    return False
+        return not isinstance(v, _dt.datetime) or _readable(v)
     return True
 
 
@@ -5112,7 +5233,7 @@ def _nul_key_notes() -> list[str]:
 
 PORTABILITY_REFUSAL = (
     "This is a data-portability archive, not a backup to restore; restore "
-    "the export ZIP from Settings → Data (“Download export ZIP”) instead. "
+    "the ZIP from Settings → Banks & data (“Download all my data”) instead. "
     "Nothing was imported.")
 # the portability archive's manifest names its format; it carries the
 # household's users and control rows, so it is read under a cap of its own
@@ -5205,6 +5326,7 @@ _EXPORT_MEMBERS = frozenset({
     "mileage_log.csv",
     "networth_recorded.csv",
     "networth_snapshot.csv",
+    "payee_answers.csv",
     "receipt_items.csv",
     "receipts.csv",
     "recipient_invites.csv",
@@ -5298,11 +5420,11 @@ def _restore_zip(conn, data, out: _Outcomes) -> dict:
     # Validate the incoming config FIRST — the connection is autocommit,
     # so a rejection after the row loops would still leave the ZIP's
     # transactions behind. Reject at the door, before anything lands.
-    # tenant_settings is a single tiny row and we index it — materialize just
-    # this one member (the big tables below stay streamed via the generator)
-    settings = list(_rows(z, "tenant_settings.csv"))
-    cfg_in = (_j(settings[0]["config"])
-              if settings and settings[0].get("config") else None)
+    # A household has one settings row: only the first is read, whatever
+    # else the member holds.
+    settings = next(_rows(z, "tenant_settings.csv"), None)
+    cfg_in = (_j(settings["config"])
+              if settings and settings.get("config") else None)
     notes: list[str] = []
     if isinstance(cfg_in, dict):
         # The parsed cell can hold a NUL its CSV text spelled as an escape.
@@ -5449,6 +5571,8 @@ def _settle_settings(conn, ctx, out) -> None:
                          if k in dest else v)
         ctx.left_behind = (_drop_moved_credentials(dest, cfg, merged)
                            + _backend_credentials_left_behind(dest, merged))
+        if drop_moved_consent(dest, merged):
+            ctx.left_behind.append("taxdocs_allow_remote_llm")
         # an archived config without today_view chose the summary face
         # (the settings door stores that choice as no key); the face a
         # new account was seeded with is provisioning, not a choice
@@ -5457,6 +5581,25 @@ def _settle_settings(conn, ctx, out) -> None:
         # is not the archive's, and the restored household reads as it did
         if "budget_mode" not in cfg:
             merged.pop("budget_mode", None)
+        # ...and the seed's mark belongs to the figures it was stored
+        # with: an archive without one carries figures a person set (or
+        # ones older than the mark), never the destination's own guess
+        if _budget.SEEDED_ON_KEY not in cfg:
+            merged.pop(_budget.SEEDED_ON_KEY, None)
+        # ...and the other way round: an archive that carries the seed's
+        # mark without a saved one holds the app's guess, so a plan the
+        # destination saved meanwhile must not label those figures as
+        # the household's own. The pair always comes from the archive.
+        elif _budget.SAVED_BY_USER_KEY not in cfg:
+            merged.pop(_budget.SAVED_BY_USER_KEY, None)
+        # ...and the household's zone is one choice in two keys (a zone,
+        # or "follow the instance"): whichever the archive made wins whole,
+        # so a destination's hand-picked zone never outlives an archive
+        # that followed the instance, nor its mark an archive with a zone
+        if "timezone" in cfg:
+            merged.pop("timezone_declined", None)
+        elif "timezone_declined" in cfg:
+            merged.pop("timezone", None)
         if "today_view" not in cfg:
             merged.pop("today_view", None)
             # ...unless the archive is older than the choice itself:
@@ -5468,6 +5611,13 @@ def _settle_settings(conn, ctx, out) -> None:
             if _age is not None and _upgrades.older_than(_age,
                                                          _TODAY_FACES):
                 merged["today_view"] = "detail"
+        # an account here that this restore booked to a business is no
+        # longer the household's primary checking, as when a person
+        # assigns one (entities.assign_account): a pin left on it makes
+        # both account editors refuse every later change to it
+        if (merged.get("checking_account_id") in (ctx.joined_accounts or ())
+                and not merged.get("combine_entities")):
+            merged.pop("checking_account_id")
         # the destination's pause record is kept as it was (the ZIP's
         # never reaches here — scrub_config drops it), and while it is
         # armed it also covers whatever outbound setting this restore
@@ -5621,7 +5771,7 @@ def after_commit(conn, ctx, out) -> dict:
         log.exception("recipient invites could not be restored")
         inv = dict(_NO_INVITES)
         notes.append("the daily email's recipients could not be restored — "
-                     "check Settings → Email, anyone listed there may need "
+                     "check Settings → Notifications, anyone listed there may need "
                      "to be invited again")
     if inv["rows"]:
         out.wrote("recipient_invites", inv["rows"])
@@ -5639,10 +5789,19 @@ def after_commit(conn, ctx, out) -> dict:
                     f"before any mail reaches them")
         notes.append(f"daily email — the archive listed {inv['total']} "
                      f"recipient(s): " + "; ".join(bits)
-                     + ". Settings → Email is where you invite them")
+                     + ". Settings → Notifications is where you invite them")
     # Rows from an archive without merchant_id get their merchant here — the
     # ledger shows names and logos on the first load after a restore, not
     # after the next nightly
+    # A person's answers about which payee a charge is, first: a row the
+    # archive carried pinned with no answer behind it gets the feed's name
+    # back, and an answered row that landed unpinned is pinned, before the
+    # resolver reads either (specs/payee-answers.md)
+    try:
+        from ..engine import payee_check
+        payee_check.apply(conn)
+    except Exception:                                    # noqa: BLE001
+        log.warning("post-restore payee answers not applied", exc_info=True)
     try:
         from ..engine import merchant_identity
         merchant_identity.resolve(conn)
@@ -5654,14 +5813,20 @@ def after_commit(conn, ctx, out) -> dict:
     # written is under the one outcome that says why (REFUSALS).
     counts = RestoreCounts(out.counts())
     counts.credentials_dropped = dropped_kinds(ctx.left_behind)
-    if counts.credentials_dropped:
-        # said now, not found out when the AI or the mail later fails
-        what = {"ai_key": "the AI service's key",
-                "mail_password": "the mail relay's password and login"}
+    # said now, not found out when the AI or the mail later fails
+    what = {"ai_key": "the AI service's key",
+            "mail_password": "the mail relay's password and login"}
+    keys = [what[k] for k in counts.credentials_dropped if k in what]
+    if "document_consent" in counts.credentials_dropped:
+        notes.append(
+            "the archive moved the AI service's address, so sending tax "
+            "documents and checks to a remote model was switched off — "
+            "allow it again in Settings if you want them sent to the new "
+            "address")
+    if keys:
         notes.append(
             "the archive points somewhere other than this instance's "
-            "settings, so " + " and ".join(
-                what[k] for k in counts.credentials_dropped)
+            "settings, so " + " and ".join(keys)
             + " saved here were not carried over — enter them again in "
               "Settings for the new address")
     notes.extend(_outcome_notes(out))

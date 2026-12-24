@@ -18,6 +18,10 @@ struct Glance: Codable {
   let date: String
   let budgets_set: Bool
   let verdict: String?
+  // the verdict in the server's words and their tone; absent from a
+  // server before the fields
+  let verdict_label: String?
+  let verdict_tone: String?
   let left_today: Double?
   let day_spent: Double?
   let day_allow: Double?
@@ -332,7 +336,11 @@ struct GlanceView: View {
     let fill = over ? 1.0 : allow > 0 ? min(1.0, spent / allow) : 0.0
     let sub = over ? "\(dollars(spent - allow)) over · \(g.days_left ?? 0) days left"
                    : "\(dollars(spent)) of \(dollars(allow)) spent"
-    let tone = stale ? p.mut : g.verdict == "OVER BUDGET" ? p.bad : p.good
+    // the server's tone when it sends one; a starting budget is muted
+    let worded = g.verdict_label != nil && g.verdict_tone != nil
+    let overPlan = worded ? g.verdict_tone == "over" : g.verdict == "OVER BUDGET"
+    let plain = worded && g.verdict_tone == "neutral"
+    let tone = stale || plain ? p.mut : overPlan ? p.bad : p.good
     let chips = (g.chips ?? []).prefix(4)
     return HStack(alignment: .top, spacing: 14) {
       VStack(alignment: .leading, spacing: 2) {
@@ -343,7 +351,7 @@ struct GlanceView: View {
           .foregroundStyle(stale ? p.mut : p.text)
           .minimumScaleFactor(0.6).lineLimit(1)
           .padding(.top, 4)
-        Text(stale ? "as of \(clockLabel(fetched))" : heroLabel(g.verdict))
+        Text(stale ? "as of \(clockLabel(fetched))" : (g.verdict_label ?? heroLabel(g.verdict)))
           .font(.system(size: 14, weight: .heavy)).foregroundStyle(tone).lineLimit(1)
         GeometryReader { geo in
           ZStack(alignment: .leading) {
@@ -376,6 +384,7 @@ extension Glance {
   /// The widget gallery's preview: invented, whole-dollar, on plan.
   static let sample = Glance(
     date: "2026-01-15", budgets_set: true, verdict: "ON BUDGET",
+    verdict_label: "On plan", verdict_tone: "on",
     left_today: 47, day_spent: 29, day_allow: 76, days_left: 16,
     pace_line: "$12/day ahead",
     chips: [Chip(text: "Groceries $22 today", tone: ""),

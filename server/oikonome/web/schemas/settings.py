@@ -171,6 +171,9 @@ class RecipientPrefs(Shape):
     monthly: bool = True
     yearly: bool = True
     alerts: bool = True
+    plain: bool = False
+    """This address gets its mail as plain text. A format, not a kind:
+    it never decides whether a message is sent."""
 
 
 class RecipientStatus(Shape):

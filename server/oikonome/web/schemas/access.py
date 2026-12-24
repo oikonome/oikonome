@@ -53,10 +53,12 @@ class ApiTokenRevoke(StepUp):
 
 
 class SupportAccess(Shape):
-    """GET /api/support-access: the live grant, if any."""
+    """GET /api/support-access: the live grant, if any, and whether the
+    caller is the one who may end it."""
     granted: bool
     expires_at: str | None
     reason: str | None
+    can_revoke: bool
 
 
 class SupportAccessGrant(StepUp):

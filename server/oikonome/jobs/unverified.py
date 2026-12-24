@@ -300,9 +300,8 @@ def _skip(admin, tid: str) -> bool:
     from ..web import demoguard
     if demoguard.is_demo(tid):
         return True
-    # a subscription is the one thing only the household's owner could
-    # have attached; also every comped or paying household, whose mail
-    # being unread is nobody's business
+    # what the gate reports as attached is something only the household's
+    # owner could have attached, so this is no abandoned signup
     return bool(ext.gate.money_attached(admin, tid))
 
 
@@ -328,8 +327,8 @@ def _remind(admin, tid: str, now: dt.datetime,
         word = "unreachable"
         if _reachable(p["email"]):
             token = email_verify.create(admin, uid)
-            plain, html = _reminder_body(_link(token), p["created_at"],
-                                         frozen_on)
+            plain, html = _render(_reminder_message(
+                _link(token), p["created_at"], frozen_on))
             word = "sent" if account_mail.send(
                 p["email"], "Confirm your email to keep your Oikonome "
                 "account", plain, html, kind="verify-reminder") else "failed"
@@ -364,7 +363,7 @@ def _freeze(admin, tid: str, now: dt.datetime) -> str | None:
         if row is None:
             return None
         token = email_verify.create(admin, str(row["id"]))
-        plain, html = _final_body(_link(token), delete_after)
+        plain, html = _render(_final_message(_link(token), delete_after))
         word = "sent" if account_mail.send(
             owner, f"Your Oikonome account will be deleted on "
             f"{notice_date(delete_after)}", plain, html,
@@ -440,50 +439,49 @@ def notice_date(d: dt.datetime) -> str:
     return f"{d:%B} {d.day}, {d.year}"
 
 
-def _reminder_body(url: str, since: dt.datetime,
-                   frozen_on: dt.datetime) -> tuple[str, str]:
+def _reminder_message(url: str, since: dt.datetime,
+                      frozen_on: dt.datetime):
     """Written for someone who may not remember signing up: what this is,
     what happens if they do nothing, and that doing nothing is fine."""
-    plain = (
-        f"An Oikonome account was opened with this address on "
-        f"{notice_date(since)}, and the address has not been confirmed.\n\n"
-        f"To keep the account, confirm it here (link valid 7 days, one "
-        f"use):\n\n{url}\n\n"
-        f"Unconfirmed accounts are frozen on {notice_date(frozen_on)} and "
-        f"deleted {GRACE_DAYS} days later, with everything in them. If you "
-        f"did not sign up, do nothing — the account will be removed on its "
-        f"own and nobody will write again.\n")
-    html = (
-        f"<p>An Oikonome account was opened with this address on "
-        f"{notice_date(since)}, and the address has not been confirmed.</p>"
-        f"<p>To keep the account, <a href=\"{url}\">confirm your email "
-        f"address</a> (link valid 7 days, one use).</p>"
-        f"<p>Unconfirmed accounts are frozen on {notice_date(frozen_on)} and "
-        f"deleted {GRACE_DAYS} days later, with everything in them. If you "
-        f"did not sign up, do nothing — the account will be removed on its "
-        f"own and nobody will write again.</p>")
-    return plain, html
+    from ..notify import mailkit
+    return mailkit.Message(
+        heading="Confirm your email to keep your account",
+        paragraphs=[
+            f"An Oikonome account was opened with this address on "
+            f"{notice_date(since)}, and the address has not been confirmed.",
+            "To keep the account, confirm your email address."],
+        action=("Confirm your email address", url),
+        after=["The link is valid for 7 days and works once.",
+               f"Unconfirmed accounts are frozen on "
+               f"{notice_date(frozen_on)} and deleted {GRACE_DAYS} days "
+               f"later, with everything in them."],
+        not_you="If you did not sign up, do nothing — the account will be "
+                "removed on its own and nobody will write again.")
 
 
-def _final_body(url: str, delete_after: dt.datetime) -> tuple[str, str]:
+def _final_message(url: str, delete_after: dt.datetime):
     """Two steps, said as two steps: the link confirms the address, and
     the page it opens has the button that brings the account back. A mail
     promising the account reopens "the moment you click" would leave
     whoever stops reading at the confirmation thinking they were done."""
-    plain = (
-        f"This address was never confirmed, so the Oikonome account opened "
-        f"with it is now frozen and will be deleted on "
-        f"{notice_date(delete_after)}, with everything in it.\n\n"
-        f"To keep it, open this link and press “Reopen this account” on "
-        f"the page it takes you to (link valid 7 days, one use):"
-        f"\n\n{url}\n\n"
-        f"If you did not sign up, nothing is needed.\n")
-    html = (
-        f"<p>This address was never confirmed, so the Oikonome account "
-        f"opened with it is now frozen and will be deleted on "
-        f"<b>{notice_date(delete_after)}</b>, with everything in it.</p>"
-        f"<p>To keep it, <a href=\"{url}\">confirm your email address</a> "
-        f"and press <b>Reopen this account</b> on the page that opens "
-        f"(link valid 7 days, one use).</p>"
-        f"<p>If you did not sign up, nothing is needed.</p>")
-    return plain, html
+    from ..notify import mailkit
+    return mailkit.Message(
+        heading="Your account is frozen and will be deleted",
+        paragraphs=[
+            ["This address was never confirmed, so the Oikonome account "
+             "opened with it is now frozen and will be deleted on ",
+             mailkit.bold(notice_date(delete_after)),
+             ", with everything in it."],
+            ["To keep it, confirm your email address and press ",
+             mailkit.bold("Reopen this account"),
+             " on the page that opens."]],
+        action=("Confirm your email address", url),
+        after=["The link is valid for 7 days and works once."],
+        not_you="If you did not sign up, nothing is needed.")
+
+
+def _render(message) -> tuple[str, str | None]:
+    """Both bodies in the default face: a household nobody has confirmed
+    has made no choices worth opening a connection to read."""
+    from ..notify import mailkit
+    return mailkit.render(message, "dark")

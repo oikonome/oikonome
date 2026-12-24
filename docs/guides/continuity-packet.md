@@ -1,6 +1,6 @@
 # Continuity packet
 
-Settings → Data → Continuity packet answers one question: **if something
+Settings → Banks & data → Continuity packet answers one question: **if something
 happens to you, can the person left running the household find the
 money?** It prints one PDF from what Oikonome already knows — a map they
 can read cold, without your logins and without your memory.
@@ -60,7 +60,8 @@ household's money, so a signed-in tab alone is not enough, exactly like
 the full export. Print a fresh copy whenever the accounts change; the
 footer carries the date it was printed.
 
-On the phone the same card is under More → Settings; the PDF goes to the
+On the phone the same card is under Settings → Banks & data; the PDF
+goes to the
 share sheet, so it can be saved, printed, or sent from there.
 
 ## Emailing it
@@ -88,7 +89,7 @@ copy left the instance and where it went.
   and drift from there. The institutions, bills and logins are what to
   act on; the reader gets today's balances by signing in.
 - **A survivor still needs a login.** Give them a viewer account now
-  (Settings → Household → invite) so "Who can sign in" lists them; the packet
+  (Settings → Household → People who can sign in) so "Who can sign in" lists them; the packet
   points at Oikonome but does not open it.
 - **Email is not configured** on every self-hosted instance. When it is
   not, the card says so and the download is the way.

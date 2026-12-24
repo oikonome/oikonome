@@ -6,6 +6,7 @@ import base64
 import datetime as dt
 import json
 import unittest
+from unittest import mock
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
@@ -204,22 +205,65 @@ class CoinbaseSyncTests(unittest.TestCase):
             "SELECT status FROM items WHERE id=%s",
             (self.iid,)).fetchone()["status"], "ok")
 
-    def test_missing_spot_price_keeps_previous_holdings(self):
-        """Partial-total guard: one failed price lookup must not overwrite
-        the balance with a partial sum — a whole holding would vanish from
-        net worth. 404 = non-retryable → spot() returns None → abort."""
+    def _balance(self):
+        return self.conn.execute(
+            "SELECT balance_current FROM accounts WHERE id='coinbase-main'"
+        ).fetchone()["balance_current"]
+
+    def _btc(self):
+        return self.conn.execute(
+            "SELECT quantity, native_usd FROM crypto_holdings WHERE "
+            "account_id='coinbase-main' AND currency='BTC'").fetchone()
+
+    def _rows(self):
+        return self.conn.execute(
+            "SELECT COUNT(*) n FROM transactions WHERE removed=0 "
+            "AND id LIKE 'coinbase:%'").fetchone()["n"]
+
+    def test_a_price_that_did_not_arrive_keeps_the_previous_holdings(self):
+        """Partial-total guard: a price lookup that failed must not
+        overwrite the balance with a partial sum — a whole holding would
+        vanish from net worth. The transactions need no price and land."""
         self._sync()                                 # good pass first
-        with self.assertRaises(RuntimeError) as cm:
-            self._sync(spot_status=404)
+        self.conn.execute("DELETE FROM transactions")
+        with mock.patch.object(coinbase.time, "sleep"), \
+                self.assertRaises(RuntimeError) as cm:
+            self._sync(spot_status=503)
         self.assertIn("no spot price", str(cm.exception))
         # previous holdings + balance intact
-        self.assertEqual(self.conn.execute(
-            "SELECT native_usd FROM crypto_holdings WHERE account_id="
-            "'coinbase-main' AND currency='BTC'").fetchone()["native_usd"],
-            20000.0)
-        self.assertEqual(self.conn.execute(
-            "SELECT balance_current FROM accounts WHERE id='coinbase-main'"
-        ).fetchone()["balance_current"], 20100.0)
+        self.assertEqual(self._btc()["native_usd"], 20000.0)
+        self.assertEqual(self._balance(), 20100.0)
+        self.assertEqual(self._rows(), 4)
+        # and the connection still says its last pull was not whole
+        self.assertTrue(self.conn.execute(
+            "SELECT status FROM items WHERE id=%s",
+            (self.iid,)).fetchone()["status"].startswith("error:"))
+        self.assertIn("BTC", self.conn.execute(
+            "SELECT error FROM sync_log ORDER BY id DESC LIMIT 1"
+        ).fetchone()["error"])
+
+    def test_a_coin_coinbase_does_not_price_does_not_stop_the_sync(self):
+        """A delisted token has no USD price today or tomorrow. It is kept
+        without a value; everything else is counted."""
+        for status in (400, 404):
+            with self.subTest(status=status):
+                res = self._sync(spot_status=status)
+                self.assertEqual(res["unpriced"], ["BTC"])
+                self.assertEqual(self._balance(), 100.0)   # the USD wallet
+                self.assertEqual(dict(self._btc()),
+                                 {"quantity": 0.5, "native_usd": None})
+                self.assertEqual(self._rows(), 4)
+                self.assertEqual(self.conn.execute(
+                    "SELECT status FROM items WHERE id=%s",
+                    (self.iid,)).fetchone()["status"], "ok")
+
+    def test_a_coin_no_longer_priced_keeps_its_last_price(self):
+        self._sync()
+        for _ in range(2):
+            res = self._sync(spot_status=404)
+            self.assertEqual(res["unpriced"], ["BTC"])
+            self.assertEqual(self._balance(), 20100.0)
+            self.assertEqual(self._btc()["native_usd"], 20000.0)
 
     def test_api_error_marks_item_and_logs(self):
         with self.assertRaises(RuntimeError):
@@ -256,6 +300,230 @@ class CoinbaseSyncTests(unittest.TestCase):
             "WHERE id='coinbase-main'").fetchone()
         self.assertEqual(row["display_name"], "My Coinbase")
         self.assertEqual(row["balance_current"], 20100.0)  # balance still updates
+
+
+
+def _wallet(wid, code, amount, kind="crypto"):
+    return {"id": wid, "balance": {"amount": amount, "currency": code},
+            "currency": {"type": kind, "code": code}}
+
+
+def _record(rid, status="completed"):
+    return {"id": rid, "type": "fiat_deposit", "status": status,
+            "created_at": "2024-01-05T12:00:00Z",
+            "amount": {"amount": "20.00", "currency": "USD"},
+            "native_amount": {"amount": "20.00", "currency": "USD"}}
+
+
+class CoinbaseAnswersTests(unittest.TestCase):
+    """What a pull does with each kind of answer the exchange can give."""
+
+    def setUp(self):
+        self.conn = make_db()
+        self.addCleanup(self.conn.close)
+        self.iid = coinbase.link(self.conn, "main", KEY_NAME, _PEM)
+        self.accounts = {"data": [_wallet("w1", "USD", "100.00", "fiat")]}
+        self.txns = {"data": [_record("t1"), _record("t2")]}
+        self.prices = {}
+        self.asked = []
+
+    def _handler(self, request):
+        p = request.url.path
+        self.asked.append(p)
+        if p == "/v2/accounts":
+            return httpx.Response(200, json=self.accounts)
+        if p.endswith("/transactions"):
+            return httpx.Response(200, json=self.txns)
+        price = self.prices.get(p.split("/")[3])
+        if isinstance(price, int):
+            return httpx.Response(price, text="no price")
+        return httpx.Response(200, json={"data": {"amount": price}})
+
+    def _sync(self):
+        return coinbase.sync(self.conn, self.iid,
+                             transport=httpx.MockTransport(self._handler))
+
+    def _stored(self):
+        return (self.conn.execute(
+                    "SELECT balance_current b FROM accounts WHERE id=%s",
+                    (self.iid,)).fetchone()["b"],
+                {r["currency"]: r["native_usd"] for r in self.conn.execute(
+                    "SELECT currency, native_usd FROM crypto_holdings"
+                    ).fetchall()},
+                {r["id"]: r["pending"] for r in self.conn.execute(
+                    "SELECT id, pending FROM transactions WHERE removed=0"
+                    " AND id LIKE 'coinbase:%'").fetchall()})
+
+    def test_cash_in_another_currency_is_converted(self):
+        self.accounts["data"].append(_wallet("w2", "EUR", "200.00", "fiat"))
+        self.prices["EUR-USD"] = "1.25"
+        self._sync()
+        self.assertEqual(self._stored()[:2],
+                         (350.0, {"USD": 100.0, "EUR": 250.0}))
+
+    def test_cash_with_no_rate_has_no_value_rather_than_a_dollar_each(self):
+        # as an earlier pull stored it: one dollar a unit
+        self._sync()
+        self.conn.execute(
+            "INSERT INTO crypto_holdings (account_id, currency, quantity,"
+            " native_usd, as_of) VALUES (%s,'JPY',9000,9000,now())",
+            (self.iid,))
+        self.accounts["data"].append(_wallet("w2", "JPY", "9000", "fiat"))
+        self.prices["JPY-USD"] = 404
+        self._sync()
+        self.assertEqual(self._stored()[:2],
+                         (100.0, {"USD": 100.0, "JPY": None}))
+
+    def test_an_identical_pull_rewrites_no_row(self):
+        def versions():
+            return {r["id"]: r["v"] for r in self.conn.execute(
+                "SELECT id, xmin::text AS v FROM transactions"
+                " WHERE id LIKE 'coinbase:%'").fetchall()}
+        self._sync()
+        first = versions()
+        self.assertEqual(len(first), 2)
+        self._sync()
+        self.assertEqual(versions(), first)
+        self.txns["data"][0]["amount"]["amount"] = "21.00"
+        self._sync()
+        now = versions()
+        self.assertNotEqual(now["coinbase:t1"], first["coinbase:t1"])
+        self.assertEqual(now["coinbase:t2"], first["coinbase:t2"])
+
+    def test_a_price_outage_is_waited_out_once_not_once_per_coin(self):
+        self.accounts["data"] += [
+            _wallet(f"c{i}", f"C{i}", "1") for i in range(30)]
+        self.prices.update({f"C{i}-USD": 503 for i in range(30)})
+        with mock.patch.object(coinbase.time, "sleep") as sleep, \
+                self.assertRaises(RuntimeError):
+            self._sync()
+        self.assertLessEqual(
+            sum(c.args[0] for c in sleep.call_args_list), 10)
+        self.assertEqual(
+            len({p for p in self.asked if "/prices/" in p}), 1)
+        self.assertEqual(len(self._stored()[2]), 2)  # the ledger landed
+
+    def test_profit_holds_through_a_price_outage(self):
+        """New money and the value it bought are stored together: a buy, or
+        a coin bought for the first time, is no loss while no price comes."""
+        def buy(rid, code, coins, usd, day):
+            return dict(_record(rid), type="buy",
+                        created_at=f"2024-02-{day}T12:00:00Z",
+                        amount={"amount": coins, "currency": code},
+                        native_amount={"amount": usd, "currency": "USD"})
+        self.txns = {"data": []}
+        self.accounts = {"data": [_wallet("w1", "BTC", "0.5")]}
+        self.prices["BTC-USD"] = "3000.00"
+        self.txns["data"] = [buy("b1", "BTC", "0.5", "1000.00", "01")]
+        self._sync()
+        self.assertEqual(reporting._coinbase_pl(self.conn)[0]["pl"], 500.0)
+        for prices in ({"BTC-USD": 503, "NEW-USD": "10.00"},
+                       {"BTC-USD": "3000.00", "NEW-USD": 503}):
+            with self.subTest(prices=prices):
+                self.prices = prices
+                self.accounts = {"data": [_wallet("w1", "BTC", "0.7"),
+                                          _wallet("w2", "NEW", "20")]}
+                self.txns["data"] = [
+                    buy("b1", "BTC", "0.5", "1000.00", "01"),
+                    buy("b2", "BTC", "0.2", "600.00", "02"),
+                    buy("b3", "NEW", "20", "200.00", "03")]
+                with mock.patch.object(coinbase.time, "sleep"), \
+                        self.assertRaisesRegex(RuntimeError, "no spot price"):
+                    self._sync()
+                pl = reporting._coinbase_pl(self.conn)[0]
+                self.assertEqual(pl["cash_in"], 1800.0)
+                self.assertAlmostEqual(pl["pl"], 500.0, places=2)
+
+    def test_dust_left_by_a_sale_prices_no_later_buy(self):
+        """What is left is worth less than a cent as stored, which says
+        nothing about the coin's price; the buy's own record does."""
+        def trade(rid, coins, usd, day):
+            return dict(_record(rid), type="trade",
+                        created_at=f"2024-02-{day}T12:00:00Z",
+                        amount={"amount": coins, "currency": "BTC"},
+                        native_amount={"amount": usd, "currency": "USD"})
+        for dust in ("0.00000004", "0.00000070"):
+            with self.subTest(dust=dust):
+                self.prices = {"BTC-USD": "50000.00"}
+                self.accounts = {"data": [_wallet("w1", "BTC", dust)]}
+                self.txns = {"data": [trade("b1", "0.02", "1000.00", "01"),
+                                      trade("s1", "-0.02", "-1000.00", "02")]}
+                self._sync()
+                self.prices = {"BTC-USD": 503}
+                self.accounts = {"data": [_wallet("w1", "BTC", "0.04")]}
+                self.txns["data"] += [
+                    trade("b2", "0.04", "2000.00", "05"),
+                    # a newer one too small to say
+                    trade("r1", "0.00000010", "0.01", "06")]
+                with mock.patch.object(coinbase.time, "sleep"), \
+                        self.assertRaisesRegex(RuntimeError, "no spot price"):
+                    self._sync()
+                self.assertEqual(self.conn.execute(
+                    "SELECT native_usd FROM crypto_holdings"
+                    " WHERE currency = 'BTC'").fetchone()["native_usd"], 2000.0)
+
+    def test_a_coin_with_no_price_anywhere_keeps_the_previous_holdings(self):
+        self._sync()
+        before = self._stored()
+        self.accounts["data"].append(_wallet("w2", "NEW", "20"))
+        self.prices["NEW-USD"] = 503
+        with mock.patch.object(coinbase.time, "sleep"), \
+                self.assertRaises(RuntimeError):
+            self._sync()
+        self.assertEqual(self._stored(), before)
+
+    def test_the_waits_of_one_pull_are_bounded(self):
+        client = coinbase.CoinbaseClient(KEY_NAME, _PEM, httpx.MockTransport(
+            lambda request: httpx.Response(429, text="slow down")))
+        with mock.patch.object(coinbase.time, "sleep") as sleep:
+            for _ in range(30):
+                with self.assertRaises(RuntimeError):
+                    client.get("/v2/accounts")
+        self.assertLessEqual(sum(c.args[0] for c in sleep.call_args_list),
+                             coinbase.RETRY_WAIT_SECONDS)
+
+    def test_an_answer_that_lists_no_wallets_takes_nothing_away(self):
+        self._sync()
+        before = self._stored()
+        self.assertEqual(len(before[2]), 2)
+        for answer in ({"data": []}, {}, {"data": None}):
+            with self.subTest(answer=answer):
+                self.accounts = answer
+                with self.assertRaises(RuntimeError):
+                    self._sync()
+                self.assertEqual(self._stored(), before)
+                self.assertTrue(self.conn.execute(
+                    "SELECT status FROM items WHERE id=%s", (self.iid,)
+                    ).fetchone()["status"].startswith("error:"))
+
+    def test_a_ledger_answer_with_no_list_retires_nothing(self):
+        self._sync()
+        before = self._stored()
+        self.txns = {}
+        with self.assertRaises(RuntimeError):
+            self._sync()
+        self.assertEqual(self._stored(), before)
+
+    def test_a_new_link_with_no_wallets_yet_is_no_error(self):
+        self.accounts = {"data": []}
+        self.assertEqual(self._sync()["wallets"], 0)
+
+    def test_a_record_that_turns_void_stops_being_pending(self):
+        self.txns = {"data": [_record("t1"), _record("t2", "pending")]}
+        self._sync()
+        self.assertEqual(self._stored()[2],
+                         {"coinbase:t1": 0, "coinbase:t2": 1})
+        for status in ("failed", "canceled", "expired"):
+            with self.subTest(status=status):
+                self.txns = {"data": [_record("t1"), _record("t2", status),
+                                      _record("t3", status)]}
+                self._sync()
+                self.assertEqual(self._stored()[2], {"coinbase:t1": 0})
+        # and one that went through after all is back
+        self.txns = {"data": [_record("t1"), _record("t2")]}
+        self._sync()
+        self.assertEqual(self._stored()[2],
+                         {"coinbase:t1": 0, "coinbase:t2": 0})
 
 
 if __name__ == "__main__":

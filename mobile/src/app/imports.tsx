@@ -24,6 +24,10 @@ import { BulkJob, BulkJobStatus, bulkJobHeadline, bulkJobLive, bulkJobPoll,
          connectionStateWords }
   from "../lib/pure";
 import { invalidateAfterRestore, patchQuery, removeFromList } from "../lib/cache";
+import { analyzeFailed, analyzeSucceeded, handOffs, nextId, patchRow,
+         photoRows, planKey, pressRead, readable, restoreAlone, routeDrop,
+         runCapture, runFailed, runSettled, runStarted, startDrop, PHOTO_NAME_RE, type Drop,
+         type Planned, type RunCapture } from "../lib/importDrop";
 import { useSession } from "../lib/session";
 import { useOwner, useSharedLock, useViewer } from "../lib/viewer";
 import { C, mmddyy } from "../lib/theme";
@@ -229,18 +233,14 @@ function BulkJobCard({ onSettled }: { onSettled: (j: BulkJob) => void }) {
 const TAXDOC_RE =
   /(?:^|[^a-z0-9])(w-?2|1040|ssa|earnings|transcript|tax[-_ ]?return)(?=[^a-z0-9]|$)/i;
 // A photo never goes by its name: a camera file such as "IMG_1040.JPG"
-// is not a tax form. Photos reach the plan and wait for their button.
-const PHOTO_NAME_RE = /\.(jpe?g|png|webp|gif|heic)$/i;
+// is not a tax form. Photos get a row of their own and wait for their
+// button (PHOTO_NAME_RE, lib/importDrop).
 const isTaxDoc = (f: PickedFile) => !PHOTO_NAME_RE.test(f.name)
   && (TAXDOC_RE.test(f.name) || /\.xml$/i.test(f.name) || /\bxml\b/i.test(f.mime ?? ""));
 // A single export ZIP goes straight to the restore door, which streams it
 // to disk under the restore cap; the plan's analyze step reads each file
 // into memory under the much smaller statement cap.
 const isArchive = (f: PickedFile) => /\.zip$/i.test(f.name);
-// A photo in the plan (the server's kind "photo"): never imported, and
-// never read on its own. "Read as tax document" on its row hands that one
-// file to the tax card, and only that press does — the web's isPlanPhoto.
-const isPlanPhoto = (f: { kind: string }) => f.kind === "photo";
 // an export ZIP the analyze step could not read in full (the server then
 // names the restore door on its row)
 const isRestoreRow = (f: PlanFile) => f.kind === "Oikonome export ZIP"
@@ -254,6 +254,12 @@ const undoNote = (r: { warning: string | null; note?: string | null }) => {
   if (r.note && !(r.warning ?? "").includes(r.note)) parts.push(r.note);
   return parts.length ? parts.join(" ") : null;
 };
+
+// an import leaves out rows older than the STORED history window, so one
+// pressed while a new choice is still saving would drop the very rows the
+// person just asked for: every button that sends rows waits (the web's
+// useHistorySaving, in its words)
+const HISTORY_SAVING = "saving your history choice…";
 
 // amount-convention choices, the web's exact labels
 const SIGNS: [string, string][] = [
@@ -409,10 +415,13 @@ export default function Imports() {
   });
 
   // ---- the one intake door ----
-  const [staged, setStaged] = useState<PickedFile[]>([]);
-  const [taxFiles, setTaxFiles] = useState<PickedFile[]>([]);
+  const [drop, setDrop] = useState<Drop<PickedFile> | null>(null);
+  // each tax card under a hand-off id of its own
+  const [taxFiles, setTaxFiles] =
+    useState<{ id: number; file: PickedFile }[]>([]);
   const [outcome, setOutcome] = useState<ImportOutcome | null>(null);
   const [mapping, setMapping] = useState<MappingNeeded | null>(null);
+  const [historyBusy, setHistoryBusy] = useState(false);
   const pick = async () => {
     const res = await DocumentPicker.getDocumentAsync(
       { multiple: true, copyToCacheDirectory: true });
@@ -420,16 +429,25 @@ export default function Imports() {
     const files = res.assets.map((a) => (
       { uri: a.uri, name: a.name, mime: a.mimeType ?? undefined }));
     // the files this pick replaces (statements, a tax form) leave the
-    // picker's cache folder now rather than at sign-out
-    for (const f of [...staged, ...taxFiles])
-      void discardPicked(f.uri);
+    // picker's cache folder now rather than at sign-out — but not those of
+    // an import still running, which may come back to be mapped
+    // (bulkSettled lets go of them)
+    // — read now, after the picker closed: an import can start or settle
+    // while it is open
+    const running = new Set([...(submitted.current?.files ?? []),
+                             ...inUse.current].map((f) => f.uri));
+    for (const f of [...(drop?.uploaded ?? []), ...(drop?.photos ?? []),
+                     ...taxFiles.map((t) => t.file),
+                     ...(escalate.variables ? [escalate.variables.f] : [])])
+      if (!running.has(f.uri)) void discardPicked(f.uri);
     setOutcome(null); setMapping(null);
     if (files.length === 1 && isArchive(files[0]) && mayRestore) {
-      setTaxFiles([]); setStaged([]); restore.mutate(files[0]);
+      setTaxFiles([]); setDrop(null); restore.mutate(files[0]);
       return;
     }
-    setTaxFiles(files.filter(isTaxDoc));
-    setStaged(files.filter((f) => !isTaxDoc(f)));
+    const d = routeDrop(nextId(), files, isTaxDoc);
+    setTaxFiles(handOffs(d.nameTax));
+    setDrop(d);
   };
   const restore = useMutation({
     mutationFn: (f: PickedFile) => client!.restoreArchive(f),
@@ -459,7 +477,13 @@ export default function Imports() {
     // a failed re-submit must land in the red note, not vanish
     onError: (e) => setOutcome(
       { result: { error: errText(e) }, mapping_needed: null }),
+    onSettled: () => { inUse.current = []; },
   });
+
+  // Files on their way to the server now: the folder whose import is
+  // starting (from the press until the server names its job), or the one
+  // being sent alone for its mapping.
+  const inUse = useRef<PickedFile[]>([]);
 
   // The folder this screen submitted, kept until its job settles: a CSV
   // whose columns the detector could not read comes back "import it alone
@@ -480,10 +504,17 @@ export default function Imports() {
     const decided = stuck
       ? mine?.decided.find((f) => f.index === stuck.index) : undefined;
     const file = stuck ? mine?.files[stuck.index] : undefined;
-    if (decided && file)
+    if (decided && file) {
+      inUse.current = [file];
       escalate.mutate({ f: file, accountId: decided.account_id ?? "",
                         sign: decided.amount_sign,
                         newName: decided.new_account_name ?? "" });
+    }
+    // files a later pick replaced while this ran, now read for good
+    const shown = new Set([...(drop?.uploaded ?? []),
+                           ...taxFiles.map((t) => t.file)].map((f) => f.uri));
+    for (const f of mine?.files ?? [])
+      if (f !== file && !shown.has(f.uri)) void discardPicked(f.uri);
     // the ledger keys, and what an import can really have changed — a
     // background restore to watch, the wizard's progress, bills detected
     // from the new rows (and so the calendar's next-due dates), and the
@@ -573,13 +604,15 @@ export default function Imports() {
           <Card>
             <H>Import files</H>
             <Pressable accessibilityRole="button" style={[s.btn, { alignSelf: "flex-start" },
-                         (demo || escalate.isPending || restore.isPending)
-                           && { opacity: 0.5 }]}
-                       disabled={demo || escalate.isPending || restore.isPending}
+                         (demo || historyBusy || escalate.isPending
+                          || restore.isPending) && { opacity: 0.5 }]}
+                       disabled={demo || historyBusy || escalate.isPending
+                                 || restore.isPending}
                        onPress={pick}>
               <Text style={s.btnText}>
                 {escalate.isPending || restore.isPending
-                  ? "Reading…" : "Choose files"}
+                  ? "Reading…"
+                  : historyBusy ? HISTORY_SAVING : "Choose files"}
               </Text>
             </Pressable>
             <Text style={[s.mut, { marginTop: 8 }]}>
@@ -606,7 +639,7 @@ export default function Imports() {
               left out, and this is where the older-rows note sends people
               to widen it */}
           <Card>
-            <HistoryChoice footnote={false}
+            <HistoryChoice footnote={false} onBusy={setHistoryBusy}
                            style={{ marginTop: 0, paddingTop: 0,
                                     borderTopWidth: 0 }} />
           </Card>
@@ -622,7 +655,7 @@ export default function Imports() {
                       on its own row */}
                   {!!res.choices?.length && !mapping && escalate.variables && (
                     <AccountChoices choices={res.choices}
-                      busy={escalate.isPending}
+                      busy={escalate.isPending || historyBusy}
                       onPick={(id) => escalate.mutate(
                         { ...escalate.variables!, accountId: id })} />
                   )}
@@ -676,6 +709,7 @@ export default function Imports() {
 
           {mapping && mapping.kind === "ynab_accounts" && (
             <YnabAccountsCard key={mapping.token} need={mapping}
+              saving={historyBusy}
               onDone={(r) => {
                 // the same refusal contract as the column card below
                 if (!r.error || r.expired) setMapping(null);
@@ -684,6 +718,7 @@ export default function Imports() {
           )}
           {mapping && mapping.kind !== "ynab_accounts" && (
             <MappingCard key={mapping.token} need={mapping}
+              saving={historyBusy}
               onDone={(r) => {
                 // A refusal normally keeps the card up so the person can
                 // fix the one column that was wrong instead of re-uploading
@@ -708,25 +743,34 @@ export default function Imports() {
 
           <BulkJobCard onSettled={bulkSettled} />
 
-          {staged.length > 0 && (
-            <PlanReview files={staged}
-              onSubmitted={(job, decided) => {
-                submitted.current = { jobId: job.job_id, decided,
-                                      files: staged };
+          {drop && (drop.uploaded.length > 0 || drop.photos.length > 0) && (
+            <PlanReview drop={drop} saving={historyBusy}
+              onStarting={(files) => { inUse.current = files; }}
+              onRefused={(files) => {
+                inUse.current = [];
+                // files a later pick replaced meanwhile
+                const shown = new Set([...drop.uploaded,
+                  ...taxFiles.map((t) => t.file)].map((f) => f.uri));
+                for (const f of files)
+                  if (!shown.has(f.uri)) void discardPicked(f.uri);
+              }}
+              onSubmitted={(job, decided, files) => {
+                inUse.current = [];
+                submitted.current = { jobId: job.job_id, decided, files };
                 if (job.restore_started)
                   qc.invalidateQueries({ queryKey: ["restore-progress"] });
                 // a plan with nothing left to run (an archive alone) is
                 // settled in the submit's own answer
                 if (!bulkJobLive(job)) bulkSettled(job);
               }}
-              onTaxDocs={(fs) => setTaxFiles((t) => [...t, ...fs])}
+              onTaxDocs={(fs) => setTaxFiles((t) => [...t, ...handOffs(fs)])}
               onRestore={mayRestore ? (f) => {
-                setStaged([]); restore.mutate(f);
+                setDrop(null); restore.mutate(f);
               } : undefined} />
           )}
 
-          {taxFiles.map((f, i) => (
-            <TaxDocsCard key={`${i}:${f.uri}`} file={f} />
+          {taxFiles.map((t) => (
+            <TaxDocsCard key={t.id} file={t.file} />
           ))}
           <StoredDocuments readOnly={viewer || demo} />
         </>
@@ -786,95 +830,127 @@ export default function Imports() {
 }
 
 // ---- bulk analyze → review → run ----
-function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
-  files: PickedFile[];
-  // the plan as it was submitted, with the job the server made of it
-  onSubmitted: (job: BulkJob, decided: PlanFile[]) => void;
-  // rows the server recognised as a tax document, or an archive it says
-  // belongs on the restore door, are handed back to their own pipelines
+function PlanReview({ drop, saving, onStarting, onRefused, onSubmitted,
+                      onTaxDocs, onRestore }: {
+  // the latest pick: its plan rows index into drop.uploaded, its photo
+  // rows into drop.photos (lib/importDrop, the web's twin)
+  drop: Drop<PickedFile>;
+  // a history choice is still being saved (HISTORY_SAVING)
+  saving: boolean;
+  // Import was pressed: the files the server is about to be asked for...
+  onStarting: (files: PickedFile[]) => void;
+  // ...and the server would not start it
+  onRefused: (files: PickedFile[]) => void;
+  // the plan as it was submitted, with the job the server made of it and
+  // the files its rows index into
+  onSubmitted: (job: BulkJob, decided: PlanFile[], files: PickedFile[]) => void;
+  // a row pressed "Read as tax document" goes to the tax card; an archive
+  // the server says belongs on the restore door goes there
   onTaxDocs: (fs: PickedFile[]) => void;
   onRestore?: (f: PickedFile) => void;
 }) {
   const { client } = useSession();
   const qc = useQueryClient();
-  const [plan, setPlan] =
-    useState<{ token: string; files: PlanFile[] } | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  type Plan = { token: string; files: PlanFile[]; restore_door?: string | null };
+  // Every answer and press below acts only for the pick it was made for,
+  // and only while that pick is the latest (specs/tax-documents.md).
+  const latest = useRef(0);
+  latest.current = drop.id;
+  const [planned, setPlannedState] = useState<Planned<Plan> | null>(null);
+  // presses read the state as it is now, not as the last render saw it,
+  // so a double press is one read
+  const plannedRef = useRef(planned);
+  const setPlanned = (p: Planned<Plan> | null) => {
+    plannedRef.current = p; setPlannedState(p);
+  };
+  const [err, setErr] = useState<{ dropId: number; text: string } | null>(null);
   const [signFor, setSignFor] = useState<number | null>(null);
   const [destFor, setDestFor] = useState<number | null>(null);
-  // the photo rows already handed to the tax card, so one press is one read
-  const [photosRead, setPhotosRead] = useState<number[]>([]);
-  // the files the plan on screen was analysed from: its rows index into
-  // these, never into a later drop's files. A row acts on its file only
-  // while the plan is the current drop's (`current`).
-  const [analysed, setAnalysed] = useState<PickedFile[]>([]);
-  const current = analysed === files;
-  const readPhoto = (i: number) => {
-    if (!current || photosRead.includes(i) || !analysed[i]) return;
-    setPhotosRead([...photosRead, i]);
-    onTaxDocs([analysed[i]]);
+  const readAsTax = (rowDropId: number, key: string) => {
+    const r = pressRead(plannedRef.current, latest.current, rowDropId,
+                        drop, key);
+    if (!r.file) return;
+    setPlanned(r.planned);
+    onTaxDocs([r.file]);
   };
   const accounts = useQuery({ queryKey: ["accounts"],
     queryFn: () => client!.accounts(), enabled: !!client });
   const analyze = useMutation({
-    mutationFn: (files: PickedFile[]) => client!.bulkAnalyze(files),
-    onSuccess: (p, files) => {
-      setPhotosRead([]);
-      setAnalysed(files);
-      const tax = p.files.filter((f) => f.kind === "tax document"
-                                        && files[f.index]);
-      if (tax.length) onTaxDocs(tax.map((f) => files[f.index]));
-      const rest = p.files.filter((f) => !tax.includes(f));
-      // a batch that is one export ZIP and nothing else carries the
-      // restore door at the top: that door takes it, whatever its size
-      const big = rest.length === 1 && files[rest[0].index]
-        && (!!p.restore_door || isRestoreRow(rest[0]))
-        ? files[rest[0].index] : null;
-      if (big && onRestore) { setPlan(null); onRestore(big); return; }
-      // the run takes the whole plan back, so a handed-off row stays in
-      // it as a skip rather than being dropped
-      setPlan(rest.length ? { ...p, files: p.files.map((f) => (
-        tax.includes(f) ? { ...f, action: "skip" as const } : f)) } : null);
+    mutationFn: (d: Drop<PickedFile>) => client!.bulkAnalyze(d.uploaded),
+    onSuccess: (p, d) => {
+      if (d.id !== latest.current) return;
+      setErr(null);
+      // one export ZIP and nothing else: the restore door takes it,
+      // whatever its size (p.restore_door at the top, or its row's)
+      const big = restoreAlone(d, p, isRestoreRow);
+      if (big && onRestore) { setPlanned(null); onRestore(big); return; }
+      setPlanned(analyzeSucceeded(plannedRef.current, latest.current, d, p));
     },
-    onError: (e, files) => {
-      setPhotosRead([]);
+    onError: (e, d) => {
+      if (!analyzeFailed(d, latest.current)) return;
       // one archive too large for this door: the refusal names the
       // restore door, which streams it to disk under a far larger cap
       const body = (e as { body?: { restore_door?: string } }).body;
-      if (body?.restore_door && files.length === 1 && onRestore) {
-        setPlan(null); onRestore(files[0]); return;
+      if (body?.restore_door && d.uploaded.length === 1 && !d.photos.length
+          && onRestore) {
+        setPlanned(null); onRestore(d.uploaded[0]); return;
       }
-      setErr(errText(e));
+      setErr({ dropId: d.id, text: errText(e) });
     },
   });
   const analyzeRef = useRef(analyze.mutate);
   analyzeRef.current = analyze.mutate;
-  // file-array identity IS the trigger
+  // a new pick starts with its own rows; only its non-photo files go to
+  // the plan door, and nothing goes when it holds none. Drop identity IS
+  // the trigger.
   useEffect(() => {
-    if (!files.length) return;
     setErr(null);
-    analyzeRef.current(files);
-  }, [files]);
+    const st = startDrop<PickedFile, Plan>(drop);
+    setPlanned(st.planned);
+    if (st.analyze) analyzeRef.current(drop);
+  }, [drop]);
+  const view = planned && planned.dropId === drop.id ? planned : null;
+  const plan = view?.plan ?? null;
+  const viewId = view?.dropId ?? 0;
+  const photos = view ? photoRows(drop) : [];
+  const shownErr = err && err.dropId === drop.id ? err.text : null;
+  const reading = analyze.isPending && analyze.variables?.id === drop.id;
   const patch = (i: number, p: Partial<PlanFile>) =>
-    setPlan((pl) => pl && ({ ...pl,
-      files: pl.files.map((f) => (f.index === i ? { ...f, ...p } : f)) }));
+    setPlanned(patchRow(plannedRef.current, viewId, i, p));
   const run = useMutation({
     // the WHOLE edited plan array is posted back — skip is expressed by
     // action, not by omission
-    mutationFn: () => client!.bulkRun(plan!.token, plan!.files),
-    onSuccess: (job) => {
+    mutationFn: (c: RunCapture<PickedFile, Plan>) =>
+      client!.bulkRun(c.token, c.files),
+    onMutate: (c) => onStarting(c.uploaded),
+    onSuccess: (job, c) => {
       // the files import in the background from here: the job card takes
       // over, and the plan's decisions go with it for the mapping step
       qc.setQueryData(["bulk-import-job"], job);
-      onSubmitted(job, plan?.files ?? []);
-      setPlan(null);
+      onSubmitted(job, c.files, c.uploaded);
+      setPlanned(runSettled(plannedRef.current, c));
     },
-    onError: (e) => setErr(errText(e)),
+    onError: (e, c) => {
+      onRefused(c.uploaded);
+      setPlanned(runFailed(plannedRef.current, c));
+      if (c.dropId === latest.current)
+        setErr({ dropId: c.dropId, text: errText(e) });
+    },
   });
 
   // once submitted, the job card shows the outcome; this one has only an
   // analyze in flight, a plan to review, or an error to say
-  if (!plan && !analyze.isPending && !err) return null;
+  if (!view && !reading && !shownErr) return null;
+  // the button, or where the file went: one press is one read
+  const readLine = (key: string) => view!.read.has(key) ? (
+    <Text style={s.mut}>Opened under Tax & income document below.</Text>
+  ) : (
+    <Text accessibilityRole="button"
+          style={{ color: C.accent, fontSize: 12 }}
+          onPress={() => readAsTax(viewId, key)}>
+      Read as tax document
+    </Text>
+  );
   const importable = (plan?.files ?? []).filter(
     (f) => f.action === "import");
   // a row the server could not place (cards sharing their last four)
@@ -891,24 +967,24 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
   const destRow = plan?.files.find((f) => f.index === destFor);
   return (
     <Card>
-      {analyze.isPending && (
+      {reading && (
         <Text style={s.mut}>
-          reading {files.length} file{files.length === 1 ? "" : "s"}…
+          reading {drop.uploaded.length} file{drop.uploaded.length === 1 ? "" : "s"}…
         </Text>
       )}
       {/* an analyze failure has no plan to hang the error on — say it
           here or the card renders empty */}
-      {err && !plan ? (
-        <Text style={{ color: C.bad, fontSize: 12 }}>{err}</Text>
+      {shownErr && !plan ? (
+        <Text style={{ color: C.bad, fontSize: 12 }}>{shownErr}</Text>
       ) : null}
-      {plan && (
+      {view && (
         <>
           <H>What we found</H>
           <Text style={s.mut}>
             Nothing is imported until you press the button — change any
             destination or convention first.
           </Text>
-          {plan.files.map((f) => (
+          {(plan?.files ?? []).map((f) => (
             <View key={f.index}
                   style={[s.planRow,
                           f.action === "skip" && { opacity: 0.45 }]}>
@@ -919,7 +995,8 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
                       {...checkbox(f.action === "import", `Import ${f.name}`)}
                       onPress={() => {
                         if (f.kind === "unsupported" || f.oversized
-                            || isPlanPhoto(f)) return;
+                            || f.kind === "photo"
+                            || view.read.has(planKey(f.index))) return;
                         patch(f.index, { action: f.action === "import"
                                            ? "skip" : "import" });
                       }}>
@@ -960,44 +1037,61 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
                 {!f.sign_certain ? "  ⚠ unsure — verify" : ""}
               </Text>
               {f.note ? <Text style={s.mut}>{f.note}</Text> : null}
-              {isPlanPhoto(f) && current && analysed[f.index] ? (
-                photosRead.includes(f.index) ? (
-                  <Text style={s.mut}>
-                    Opened under Tax & income document below.
-                  </Text>
-                ) : (
-                  <Text accessibilityRole="button"
-                        style={{ color: C.accent, fontSize: 12 }}
-                        onPress={() => readPhoto(f.index)}>
-                    Read as tax document
-                  </Text>
-                )
-              ) : null}
-              {isRestoreRow(f) && onRestore && current
-                && analysed[f.index] ? (
+              {readable(f) && drop.uploaded[f.index]
+                ? readLine(planKey(f.index)) : null}
+              {isRestoreRow(f) && onRestore && drop.uploaded[f.index] ? (
                 <Text style={{ color: C.accent, fontSize: 12 }}
-                      onPress={() => onRestore(analysed[f.index])}>
+                      onPress={() => onRestore(drop.uploaded[f.index])}>
                   restore it on its own
                 </Text>
               ) : null}
             </View>
           ))}
-          {err ? (
-            <Note bad style={{ color: C.bad, fontSize: 12 }}>{err}</Note>
+          {/* a photo is never sent for the plan: its row is drawn here,
+              greyed and unticked, and read only on a press */}
+          {photos.map((r) => (
+            <View key={r.key} style={[s.planRow, { opacity: 0.45 }]}>
+              <View style={{ flexDirection: "row", alignItems: "center",
+                             gap: 8 }}>
+                <Text style={{ color: C.mut, fontSize: 18 }}
+                      {...checkbox(false, `Import ${r.name}`)}>☐</Text>
+                <Text style={{ color: C.text, fontSize: 13, flex: 1,
+                               fontWeight: "600" }} numberOfLines={1}>
+                  {r.name}
+                </Text>
+                <Pill text={r.kind} />
+              </View>
+              <Text style={s.mut}>{r.note}</Text>
+              {readLine(r.key)}
+            </View>
+          ))}
+          {shownErr && plan ? (
+            <Note bad style={{ color: C.bad, fontSize: 12 }}>{shownErr}</Note>
           ) : null}
+          {/* photos alone have no plan to run: their rows are all */}
+          {plan ? (
           <Pressable accessibilityRole="button" style={[s.btn, { alignSelf: "flex-start",
                        marginTop: 8 },
-                       (run.isPending || !importable.length || unplaced)
-                         && { opacity: 0.5 }]}
-                     disabled={run.isPending || !importable.length
+                       (saving || run.isPending || !importable.length
+                        || unplaced) && { opacity: 0.5 }]}
+                     disabled={saving || run.isPending || !importable.length
                                || unplaced}
-                     onPress={() => run.mutate()}>
+                     onPress={() => {
+                       // the plan as it stands at the press, for the pick it is
+                       const c = runCapture(plannedRef.current,
+                                            latest.current, drop);
+                       if (c) {
+                         setPlanned(runStarted(plannedRef.current, c));
+                         run.mutate(c);
+                       }
+                     }}>
             <Text style={s.btnText}>
-              {run.isPending ? "starting…"
+              {run.isPending ? "starting…" : saving ? HISTORY_SAVING
                 : `Import ${importable.length} file${
                     importable.length === 1 ? "" : "s"}`}
             </Text>
           </Pressable>
+          ) : null}
         </>
       )}
       <OptionSheet title="Amount convention" open={signFor !== null}
@@ -1027,8 +1121,9 @@ function PlanReview({ files, onSubmitted, onTaxDocs, onRestore }: {
 // says — an account here, a new one, or nowhere. Nothing is matched by
 // name, because a card's lines put on checking count twice. Same card as
 // the web Import page.
-function YnabAccountsCard({ need, onDone }: {
+function YnabAccountsCard({ need, saving, onDone }: {
   need: YnabAccountsNeeded;
+  saving: boolean;
   onDone: (r: ImportResult) => void;
 }) {
   const { client } = useSession();
@@ -1149,11 +1244,13 @@ function YnabAccountsCard({ need, onDone }: {
       )}
       <Pressable accessibilityRole="button"
                  style={[s.btn, { alignSelf: "flex-start", marginTop: 8 },
-                   (!ready || finish.isPending) && { opacity: 0.5 }]}
-                 disabled={!ready || finish.isPending}
+                   (saving || !ready || finish.isPending)
+                     && { opacity: 0.5 }]}
+                 disabled={saving || !ready || finish.isPending}
                  onPress={() => finish.mutate()}>
         <Text style={s.btnText}>
-          {finish.isPending ? "importing…" : "Import these accounts"}
+          {finish.isPending ? "importing…" : saving ? HISTORY_SAVING
+            : "Import these accounts"}
         </Text>
       </Pressable>
       <OptionSheet title="Into which account" open={destFor !== null}
@@ -1171,8 +1268,9 @@ function YnabAccountsCard({ need, onDone }: {
 }
 
 // ---- CSV column mapping with live preview ----
-function MappingCard({ need, onDone }: {
+function MappingCard({ need, saving, onDone }: {
   need: ColumnMappingNeeded;
+  saving: boolean;
   onDone: (r: ImportResult) => void;
 }) {
   const { client } = useSession();
@@ -1277,10 +1375,12 @@ function MappingCard({ need, onDone }: {
       )}
       <Pressable accessibilityRole="button"
                  style={[s.btn, { alignSelf: "flex-start", marginTop: 8 },
-                   (!ready || finish.isPending) && { opacity: 0.5 }]}
-                 disabled={!ready || finish.isPending}
+                   (saving || !ready || finish.isPending)
+                     && { opacity: 0.5 }]}
+                 disabled={saving || !ready || finish.isPending}
                  onPress={() => finish.mutate()}>
-        <Text style={s.btnText}>Import with this mapping</Text>
+        <Text style={s.btnText}>
+          {saving ? HISTORY_SAVING : "Import with this mapping"}</Text>
       </Pressable>
       <OptionSheet title="Which column?" open={pickFor !== null}
         options={[["", pickFor === "debit_col" || pickFor === "credit_col"
@@ -1571,7 +1671,7 @@ function TaxDocsCard({ file }: { file: PickedFile | null }) {
   // where a document goes is the server's answer for the vision task —
   // the reader of every tax document — never assumed while it loads, and
   // asked afresh on every visit: a cached "stays here" from before a
-  // Settings → AI change is exactly the claim this line must not make
+  // Settings → Advanced → AI change is exactly the claim this line must not make
   const status = useQuery({ queryKey: ["assistant-status"],
     queryFn: () => client!.assistantStatus(), enabled: !!client,
     staleTime: 0 });
@@ -1619,6 +1719,10 @@ function TaxDocsCard({ file }: { file: PickedFile | null }) {
       qc.invalidateQueries({ queryKey: ["report", "cashflow"] });
       qc.invalidateQueries({ queryKey: ["retirement"] });
       if (r.kind === "w2") qc.invalidateQueries({ queryKey: ["taxdoc-w2s"] });
+      // the list of stored documents on this screen, and the business tax
+      // estimate a W-2's wages count in
+      qc.invalidateQueries({ queryKey: ["taxdoc-stored"] });
+      qc.invalidateQueries({ queryKey: ["esttax"] });
       setMsg({ bad: false,
         text: r.kind === "w2"
           ? (r.documents === 1 && r.replaced === 1

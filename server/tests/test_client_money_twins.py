@@ -102,7 +102,7 @@ def _save_settings_calls(src: str):
 
 _WHOLE_LIST_KEYS = ("savings_goals", "custom_buckets", "income_scenarios",
                     "email_schedule", "llm_backends", "llm_roles",
-                    "manual_assets")
+                    "manual_assets", "ss_estimates")
 
 
 def _unbased_saves(src: str, body_at: int):

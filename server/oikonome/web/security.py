@@ -46,7 +46,9 @@ from urllib.parse import urlsplit
 import anyio
 from fastapi import HTTPException, Request
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
 from starlette.routing import compile_path
 
 _WRITE = {"POST", "PUT", "PATCH", "DELETE"}
@@ -310,7 +312,7 @@ def _accepts_upload(scope) -> bool:
         # capping every real upload at a megabyte: a broken derivation must
         # fail open in both budgets, not half open.
         return True
-    path = scope.get("path") or ""
+    path = _route_path(scope)
     return any(rx.match(path) for rx in matchers)
 
 
@@ -356,10 +358,24 @@ UPLOAD_INGEST_PER_IP = 3         # …of which one client may hold this many
 #    about 1.7 Mbit/s, and a 5 MB receipt has the whole five minutes to
 #    itself.
 #
+# A whole-export restore may be eight times larger, so on RESTORE_PATHS the
+# deadline moves with the bytes: past the five minutes a body keeps its slot
+# only while each RESTORE_RATE_WINDOW brings its share at RESTORE_MIN_RATE,
+# up to RESTORE_INGEST_DEADLINE (the time the step-up credits an upload for).
+# Recent bytes and not the average: a fast start followed by a byte now and
+# then would otherwise have paid for half an hour. The full 500 MB fits into
+# it from about 2.3 Mbit/s.
+#
 # Both answer 408 and both give the slot back; without them, a handful of
 # idle sockets could hold every slot and refuse every upload on the instance.
 UPLOAD_STALL_TIMEOUT = 20.0
 UPLOAD_INGEST_DEADLINE = 300.0
+RESTORE_INGEST_DEADLINE = 1800.0
+RESTORE_MIN_RATE = 100_000             # bytes a second…
+RESTORE_RATE_WINDOW = 120.0            # …over each stretch this long
+
+UPLOAD_TOO_SLOW = ("upload timed out — the file was still arriving when its "
+                   "time ran out. Try again on a faster connection")
 
 _ingest_lock = threading.Lock()
 _ingest_inflight = 0
@@ -430,7 +446,8 @@ class BodySizeLimitMiddleware:
         # the ingest capacity.
         upload = _is_upload(ctype) and _accepts_upload(scope)
         limit = _body_limit_for(ctype, upload_route=upload)
-        if upload and scope.get("path") in RESTORE_PATHS:
+        restore = upload and _route_path(scope) in RESTORE_PATHS
+        if restore:
             limit = RESTORE_BODY_LIMIT
         if declared is not None and declared > limit:
             return await self._too_large(scope, send, limit)
@@ -459,9 +476,18 @@ class BodySizeLimitMiddleware:
         seen = 0
         over = False
         held = upload
-        deadline = time.monotonic() + UPLOAD_INGEST_DEADLINE
+        began = time.monotonic()
+        paid_at, paid_seen = None, 0     # a restore's last full share
         answered = False      # we answered ourselves; drop the app's late reply
         started = False       # …unless the app got a response out first
+
+        def _time_left() -> float:
+            allowed = UPLOAD_INGEST_DEADLINE
+            if restore and paid_at is not None:
+                allowed = max(allowed, min(
+                    RESTORE_INGEST_DEADLINE,
+                    paid_at - began + RESTORE_RATE_WINDOW))
+            return max(0.0, began + allowed - time.monotonic())
 
         def _release():
             nonlocal held
@@ -478,13 +504,13 @@ class BodySizeLimitMiddleware:
             await send(msg)
 
         async def counting_receive():
-            nonlocal seen, over, answered
+            nonlocal seen, over, answered, paid_at, paid_seen
             if held:
                 # Only a HELD slot runs a clock. Once the body is in, the
                 # slot is already back and the app may wait on receive() for
                 # as long as its own work takes.
-                budget = min(UPLOAD_STALL_TIMEOUT,
-                             max(0.0, deadline - time.monotonic()))
+                left = _time_left()
+                budget = min(UPLOAD_STALL_TIMEOUT, left)
                 try:
                     with anyio.fail_after(budget):
                         msg = await receive()
@@ -494,7 +520,9 @@ class BodySizeLimitMiddleware:
                         answered = True
                         await self._refuse(
                             scope, send, 408,
-                            "upload timed out — the body stopped arriving",
+                            UPLOAD_TOO_SLOW if left < UPLOAD_STALL_TIMEOUT
+                            else "upload timed out — the body stopped "
+                                 "arriving",
                             ip=ip, event="upload_ingest_timeout")
                     # starve the app so it unwinds rather than waiting on a
                     # client we have already answered
@@ -503,6 +531,8 @@ class BodySizeLimitMiddleware:
                 msg = await receive()
             if msg["type"] == "http.request":
                 seen += len(msg.get("body") or b"")
+                if seen - paid_seen >= RESTORE_MIN_RATE * RESTORE_RATE_WINDOW:
+                    paid_at, paid_seen = time.monotonic(), seen
                 if seen > limit:
                     over = True
                     # starve the app rather than hand it more bytes
@@ -546,7 +576,7 @@ class BodySizeLimitMiddleware:
     async def _too_large(self, scope, send, limit):
         _sec_event("body_too_large", "-", path=scope.get("path"), limit=limit)
         body = b'{"detail":"request body too large"}'
-        if scope.get("path") == BULK_ANALYZE_PATH:
+        if _route_path(scope) == BULK_ANALYZE_PATH:
             # A folder is one body, so its size is the batch's: say what to
             # do about it rather than the generic refusal.
             # The edge cannot see the file names, so it names the restore
@@ -559,6 +589,64 @@ class BodySizeLimitMiddleware:
                                 (b"content-length",
                                  str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
+
+
+def _upload_refused(request, signed_in, cookie: str) -> str | None:
+    """Why an upload's caller is nobody the server knows, or None.
+
+    The credential is picked as the sign-in check picks it: a bearer value
+    of a kind this instance issues is judged alone, never by the cookie
+    beside it, and any other Authorization value is no credential, so the
+    cookie decides. What a known caller may do stays the route's to say."""
+    from ..auth import api_tokens, device_tokens
+    auth = request.headers.get("authorization", "")
+    for scheme, lookup, said in (
+            ("Bearer " + api_tokens.PREFIX, api_tokens.lookup,
+             "invalid or revoked token"),
+            ("Bearer " + device_tokens.PREFIX, device_tokens.lookup,
+             "invalid or revoked device token")):
+        if auth.startswith(scheme):
+            from ..db import tenancy
+            with tenancy.control_connect() as conn:
+                known = lookup(conn, auth[len("Bearer "):]) is not None
+            return None if known else said
+    if request.cookies.get(cookie) and signed_in(request):
+        return None
+    return "not signed in"
+
+
+class SignedOutUploadMiddleware:
+    """Turn a signed-out upload away before its body is read.
+
+    The framework parses a multipart body before any dependency runs, so the
+    route's own sign-in check comes after the whole file has arrived, and
+    until then a stranger holds an upload slot and disk for it. Every upload
+    route needs a signed-in caller; `signed_in(request)` answers for a
+    request's session cookie, and a token is looked up here. A header that
+    merely claims one is worth nothing until it is."""
+
+    def __init__(self, app, signed_in, cookie: str):
+        self.app, self.signed_in, self.cookie = app, signed_in, cookie
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] == "http" and scope["method"] not in ("GET", "HEAD")
+                and scope.get("app") is not None):
+            request = Request(scope)
+            if (_is_upload(request.headers.get("content-type", ""))
+                    and _accepts_upload(scope)):
+                refused = None
+                try:
+                    refused = await run_in_threadpool(
+                        _upload_refused, request, self.signed_in, self.cookie)
+                except Exception:              # noqa: BLE001
+                    # the database could not be asked: the route's own check
+                    # answers, as it does for every other request
+                    logging.getLogger("oikonome.security").warning(
+                        "upload: caller not checked at the edge")
+                if refused:
+                    return await JSONResponse(
+                        {"detail": refused}, 401)(scope, receive, send)
+        return await self.app(scope, receive, send)
 
 
 def claim_netloc(claim: str) -> str | None:
@@ -625,13 +713,46 @@ def cross_origin_write(request) -> bool:
     return claim_netloc(claim) != request.headers.get("host", "")
 
 
+def route_path(request) -> str:
+    """The path the router matches for this request: any root_path the app
+    is mounted under taken off exactly as the router takes it off. The one
+    reading of the path for the Origin check's exemptions and for the
+    script-token door check, so behind a prefix the two can never name
+    different routes."""
+    return _route_path(request.scope)
+
+
+# The one door a browser extension may push to (the store-orders import). Its
+# request carries the extension's own Origin, which is never this host.
+# specs/store-orders-by-order.md, "The Origin rule".
+SCRIPT_TOKEN_ORIGIN_EXEMPT = ("POST", "/api/import/amazon")
+
+
+def script_token_push_from_anywhere(request) -> bool:
+    """A push to the store-orders door that claims a script token.
+
+    The Origin check protects the session cookie, which a browser attaches
+    by itself to a foreign page's request. A bearer token is never attached
+    by the browser, and a request that claims one is judged by the token
+    alone: a bad one is refused, never read as the cookie beside it. So
+    there is nothing here for the Origin check to protect, and the token
+    check that follows decides everything else (validity, scope, the rate
+    limit). No CORS header is sent, so a web page's own preflight for this
+    request still fails; only an extension granted the host can send it."""
+    from ..auth import api_tokens
+    return ((request.method, route_path(request)) == SCRIPT_TOKEN_ORIGIN_EXEMPT
+            and api_tokens.carries_script_token(
+                request.headers.get("authorization", "")))
+
+
 class OriginCheckMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         # the path the router matches, with any root_path the app is
         # mounted under taken off exactly as the router takes it off, so
         # the exemption names the same route behind a prefix as without one
-        if (_route_path(request.scope) not in ORIGIN_CHECKED_IN_ROUTE
-                and cross_origin_write(request)):
+        if (route_path(request) not in ORIGIN_CHECKED_IN_ROUTE
+                and cross_origin_write(request)
+                and not script_token_push_from_anywhere(request)):
             from starlette.responses import JSONResponse
             return JSONResponse({"detail": "cross-origin write blocked"},
                                 status_code=403)
@@ -1022,6 +1143,14 @@ def _peer_is_proxy(request: Request, nets: list) -> bool:
         or _is_own_forwarder(request, peer)
 
 
+def _forwarded(request: Request, name: str) -> list[str]:
+    """The entries of a forwarding header, left to right, over EVERY line
+    of that name. A proxy that adds its own line after the client's, rather
+    than extending it, leaves two; `headers.get` answers only the first,
+    which is the one the client wrote."""
+    return ",".join(request.headers.getlist(name)).split(",")
+
+
 def client_ip(request: Request) -> str:
     """The real client address. Socket peer unless that peer is a trusted
     proxy (a listed one, or the forwarder of a loopback-only port) — then
@@ -1032,8 +1161,7 @@ def client_ip(request: Request) -> str:
     nets = _trusted_proxies()
     if not _peer_is_proxy(request, nets):
         return peer
-    hops = [h.strip() for h in
-            request.headers.get("x-forwarded-for", "").split(",")
+    hops = [h.strip() for h in _forwarded(request, "x-forwarded-for")
             if h.strip()]
     for hop in reversed(hops):
         if not _is_trusted(hop, nets):
@@ -1079,8 +1207,7 @@ def request_scheme(request: Request) -> str:
         # appended instead, the RIGHTMOST entry is the nearest trusted
         # hop's word — the left of a chain is client-forgeable, same
         # reasoning as client_ip's rightmost-untrusted walk
-        fwd = request.headers.get("x-forwarded-proto", "")
-        fwd = fwd.split(",")[-1].strip().lower()
+        fwd = _forwarded(request, "x-forwarded-proto")[-1].strip().lower()
         if fwd:
             return fwd
     return request.url.scheme
@@ -1095,8 +1222,7 @@ def forwarded_host(request: Request) -> str:
     can't bind credentials to someone else's origin any more than it
     could by editing Host."""
     if _peer_is_proxy(request, _trusted_proxies()):
-        fwd = request.headers.get("x-forwarded-host", "")
-        fwd = fwd.split(",")[-1].strip()
+        fwd = _forwarded(request, "x-forwarded-host")[-1].strip()
         if fwd:
             return fwd
     return request.headers.get("host") or request.url.netloc
@@ -1247,7 +1373,8 @@ _redis_limiter: RedisRateLimiter | None | bool = None   # None = not tried
 def _shared_store() -> RedisRateLimiter | None:
     global _redis_limiter
     if _redis_limiter is None:
-        url = os.environ.get("REDIS_URL", "")
+        from ..envurls import redis_url
+        url = redis_url("")
         _redis_limiter = RedisRateLimiter(url) if url else False
     return _redis_limiter or None
 
@@ -1510,6 +1637,27 @@ def note_first_client(request: Request, ip: str) -> None:
         "X-Forwarded-For: on a loopback-only port the app trusts the "
         "forwarder's address by itself, and OIKONOME_TRUSTED_PROXIES is "
         "not needed for it.", _sec_field(ip))
+
+
+class TrailingNewlineMiddleware:
+    """Answer 404 to a path that ends in a newline ("/settings/email%0A").
+
+    The router matches a route with a pattern ending in "$", which in
+    Python also matches before a final newline: it would serve such a path
+    as the route without it, while every gate that names the route compares
+    the path as sent and finds nothing. No route's address ends in one, so
+    the request stops here, before anything reads its path."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] == "http"
+                and str(scope.get("path") or "").endswith("\n")):
+            from starlette.responses import JSONResponse
+            return await JSONResponse({"detail": "Not Found"}, 404)(
+                scope, receive, send)
+        return await self.app(scope, receive, send)
 
 
 class AutoBanMiddleware(BaseHTTPMiddleware):

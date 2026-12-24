@@ -7,8 +7,9 @@
 // only the keys the write could really have moved. These are the shared
 // one-liners for that; mirrors webapp/src/api/cache.ts.
 import { useMutation, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { Client, SettingsView } from "./api";
-import { saveWholeLists, SettingsMovedError, smsPauseSentence } from "./pure";
+import type { Client, Me, SettingsView } from "./api";
+import { emailWithdrawnSentence, saveWholeLists, SettingsMovedError,
+         smsPauseSentence } from "./pure";
 
 /** Shallow-merge `partial` into a cached object (no-op if nothing cached). */
 export function patchQuery<T extends object>(
@@ -186,6 +187,14 @@ export const bizKeys = (id: string): QueryKey[] => [
   ["biztxns", id], ["pnl", id], ["balancesheet", id], ["esttax", id],
   ["biz-suggestions", id], ["vendors", id]];
 
+/** Every figure a cost's bucket, line or interest part is in, beside the
+ *  transactions list itself: the profit and loss, the review queue, the
+ *  estimate, and the capital account with the two places that print it.
+ *  The web's costFiguresMoved is the same list. */
+export const costFigureKeys = (id: string): QueryKey[] => [
+  ["pnl", id], ["biz-suggestions", id], ["esttax", id],
+  ["balancesheet", id], ["equity", id], ["entity", id]];
+
 /** The personal side of the same move: business money leaving (or
  *  rejoining) the personal budget changes the verdict, the ledger, the
  *  reports and the month/year lenses — and top holdings, which leaves a
@@ -209,11 +218,18 @@ export const invalidateAll = (qc: QueryClient, keys: QueryKey[]): Promise<void> 
  *  status so the SMS card shows the pause rather than a stale "verified".
  *  Mirrors smsPauseNote in webapp/src/api/cache.ts. */
 export function smsPauseNote(
-  qc: QueryClient, r: { sms_number_needs_verify?: boolean } | null | undefined,
+  qc: QueryClient, r: {
+    sms_number_needs_verify?: boolean;
+    email_change_withdrawn?: string | null } | null | undefined,
 ): string {
   const note = smsPauseSentence(r);
   if (note) qc.invalidateQueries({ queryKey: ["notify-status"] });
-  return note;
+  // and a waiting sign-in email change ended with it: the email card drops
+  // its pending line, and the message says the mailed link is dead
+  const ended = emailWithdrawnSentence(r);
+  if (ended) patchQuery<Me>(qc, ["me"], { pending_email: null,
+                                          pending_email_expires_at: null });
+  return note + ended;
 }
 
 /** A credential rotation (password, login address, a first second factor)

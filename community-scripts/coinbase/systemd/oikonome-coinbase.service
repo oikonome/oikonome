@@ -14,11 +14,13 @@ Description=Oikonome community script: Coinbase pull + push
 
 [Service]
 Type=oneshot
+# The payload file is your whole transaction history: yours alone to read.
+UMask=0077
 # Adjust to wherever you keep the script:
 ExecStart=%h/oikonome/community-scripts/coinbase/coinbase_sync.py pull
 ExecStartPost=-%h/oikonome/community-scripts/coinbase/coinbase_sync.py push
 
 # Credentials/config via environment (defaults shown; see README.md):
 #Environment=OIKONOME_COINBASE_KEYS=%h/.config/oikonome-scripts/coinbase
-#Environment=OIKONOME_APP_CONTAINER=oikonome-app-1
+#Environment=OIKONOME_APP_CONTAINER=oikonome-8042_app_1
 #Environment=OIKONOME_CONTAINER_ENGINE=podman

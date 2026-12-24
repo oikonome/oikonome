@@ -503,8 +503,13 @@ has no card.
 figures, the Savings row and the excess, with a ledger path for each
 label. Today's `_plan_rows` is that function over the month's state;
 `todayview.sent_plan_rows` rounds each row and adds its `row_status`, and
-`todayview.plan_total` sums the judged rows, as Today sends them. The
-lenses call the same three:
+`todayview.plan_total` sums the judged rows, as Today sends them: each of
+its `actual`, `expected` and `budget` is the sum of the rows' figures as
+sent, to the cent, never a rounding of the unrounded sum (a month paced
+from a day inside it has rows with fractions of a cent, and their sum
+rounds a cent away from the rows printed). Its status is judged on the
+unrounded sums, so its words are the verdict's. The lenses call the same
+three:
 
 - **Month** (`lenses.month_summary`): `map_rows` over the reply's own
   `buckets` (already at the month's paced share), Bills from `bills`
@@ -647,7 +652,16 @@ years, beside a chart whose axis reads month/year.
   vs_earned_ytd}` for the tiles: this year's cost and the interest earned
   in whole dollars, and "vs interest earned" as the one printed figure
   less the other (`change`'s rule: the difference of the two numbers
-  beside it).
+  beside it). `year` is the year the tiles are for: with nothing charged
+  in it `ytd` is null and the newest row of `by_year` is an older year.
+- **Which rows, and how much of each**: as Spending counts them. A charge
+  assigned to a business is that business's cost and is in its books, not
+  here (`budget.PERSONAL_ONLY_SQL`; the combined view brings it back), and
+  a charge a linked reimbursement partly repaid counts what was not repaid
+  (`reporting.NET_SIGNED`). The investment-fee table (`compute_fees`)
+  reads its rows the same way. Only the one-day notice of a new charge
+  states what the bank took, so a repayment linked later does not tell it
+  again.
 - **Clients**: both print `shown` and `biggest_text` as sent: no cell is
   rounded on the client, and neither formats the charge's date.
 - **Older phone**: reads the cent fields and rounds each cell itself, as

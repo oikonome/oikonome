@@ -8,6 +8,7 @@ address and regenerates its bounce row for a household that no longer
 exists.
 """
 
+import smtplib
 import unittest
 import uuid
 from unittest import mock
@@ -65,7 +66,9 @@ class PurgeReceiptTests(unittest.TestCase):
     def test_a_bounced_owner_is_not_mailed_after_erasure(self):
         tid, owner = _seed(owner_first=True)
         delivery.record_send_failure(
-            owner, "550 5.1.1 recipient rejected: unknown user")
+            owner, smtplib.SMTPRecipientsRefused(
+                {"x@y.com": (
+                    550, b"5.1.1 recipient rejected: unknown user")}))
         deliver = self._purge()
         self.assertEqual([c for c in deliver.call_args_list
                           if c.args[0] == owner], [])

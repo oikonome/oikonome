@@ -1,6 +1,6 @@
 """Pools and unpaid bills are listed in one order, whatever order their
 rows were written in (specs/today-figures.md, "Lists print in one
-order"): the daily email's "Pinned:" line, the monthly email's
+order"): the daily email's "Pinned bills:" line, the monthly email's
 "without …", a closed month's "not paid:" notes and the pool list, by
 the name shown, then the stable id. Two builds of the same household,
 with the bills and pools written in opposite orders, print the same
@@ -52,7 +52,7 @@ def _printed(conn) -> dict:
     env = next((r for r in june["plan_rows"] if r["label"] == "Envelopes"),
                None)
     return {"pinned": [ln for ln in plain.splitlines()
-                       if ln.startswith("Pinned:")],
+                       if ln.startswith("Pinned bills:")],
             "notes": june["bills"]["notes"],
             "mail": [(r["label"], r["note"]) for r in mail["rows"]],
             "pools": [r["label"] for r in

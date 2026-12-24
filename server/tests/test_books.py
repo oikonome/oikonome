@@ -25,6 +25,22 @@ class StartupDeductionTests(unittest.TestCase):
         self.assertEqual(d["amortizable"], 15000.0)
         self.assertEqual(d["monthly_amortization"], round(15000 / 180, 2))
 
+    def test_amortization_adds_up_to_the_amortizable_amount(self):
+        # The yearly shares over the 180 months must sum to exactly the
+        # amount amortized: a monthly figure rounded first and multiplied
+        # deducts more (or less) than the business spent. Starts mid-year,
+        # so the schedule runs into a sixteenth calendar year.
+        begins = dt.date(2021, 7, 1)
+        for total in (6000, 9000, 7777.77):
+            d = books.startup_deduction(total)
+            shares = [books.deduction_for_year(d, y, begins)
+                      ["amortization_this_year"] for y in range(2021, 2038)]
+            self.assertEqual(round(sum(shares), 2), d["amortizable"], total)
+            # no year strays more than a cent from its exact share
+            exact = d["amortizable"] / 180 * 12
+            for share in shares[1:15]:
+                self.assertLessEqual(abs(share - exact), 0.01, total)
+
     def test_phaseout_above_50k(self):
         # $53,000 total → immediate = 5000 - (53000-50000) = 2000
         d = books.startup_deduction(53000)

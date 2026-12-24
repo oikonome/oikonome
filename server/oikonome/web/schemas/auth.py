@@ -25,6 +25,9 @@ class RotationReport(Shape):
     sms_number_needs_verify: bool
     passkeys_removed: int
     passkeys_kept: int
+    email_change_withdrawn: str | None
+    """The address a sign-in email change was waiting on, when the
+    rotation ended it: the link mailed there no longer works."""
     recovery_codes: list[str] | None
     """The sheet that now stands, when the rotation reissued it."""
 
@@ -35,6 +38,14 @@ class SignedIn(Shape):
     trades the one-shot ticket for its device token."""
     ok: Literal[True]
     mint_ticket: str
+
+
+class AccountDeleted(Shape):
+    """POST /api/account/delete. `pending`: the deletion is recorded and
+    the household locked, but it could not be carried out this minute; the
+    nightly run finishes it with nothing more to do."""
+    ok: Literal[True]
+    pending: bool = False
 
 
 class LogoutBody(Shape):
@@ -148,6 +159,7 @@ class TotpDisabled(Shape):
     support_access_revoked: int = 0
     passkeys_removed: int = 0
     passkeys_kept: int = 0
+    email_change_withdrawn: str | None = None
     recovery_codes: list[str] | None = None
 
 
@@ -256,6 +268,7 @@ class PasskeyAdded(Shape):
     sms_number_needs_verify: bool = False
     passkeys_removed: int = 0
     passkeys_kept: int = 0
+    email_change_withdrawn: str | None = None
     recovery_codes: list[str] | None = None
 
 

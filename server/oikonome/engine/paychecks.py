@@ -1165,7 +1165,8 @@ def received(conn, person: str, year: int, today: dt.date, *,
     answer covers (`deposit_answers`): its regular checks (`_one_series`), posted, dated
     January 1 to `today` — never projected forward — less what was paid
     back to the same payer into the same account in that window (a
-    reversed paycheck), floored at 0. A series answered "no", not asked,
+    reversed paycheck: a transfer or payment back, never a purchase at
+    the employer — `reporting.payer_flows_between`), floored at 0. A series answered "no", not asked,
     or with a problem counts for nobody.
 
     Returns {total, series (how many counted), problems: [{key, name,

@@ -65,19 +65,33 @@ ADDRESS_REQUIRED = ("enter the email address this invite is for — we send "
                     "the link there, and only that address can use it")
 
 
+# An address is never shortened to fit: a cut one belongs to somebody else.
+ADDRESS_NOT_MAILABLE = ("that is not an email address we can send to — "
+                        "check it and type it in full (254 characters at "
+                        "most)")
+NAME_MAX = 80
+
+
 def create(conn, tenant_id, created_by,
            role: str = permissions.DEFAULT_ROLE,
            label: str = "") -> dict:
     if role not in ROLES:
         raise ValueError(f"unsupported role '{role}'")
-    label = label.strip()[:80]
+    label = label.strip()
     # Store the address normalized so the claim's comparison is stable —
     # mail addresses are typed with whatever capitals the owner likes.
     bound = bound_address(label)
+    from ..web.mailguard import valid_address
     if bound:
+        if not valid_address(bound):
+            raise ValueError(ADDRESS_NOT_MAILABLE)
         label = bound
     elif env_flag("OIKONOME_HOSTED"):
         raise ValueError(ADDRESS_REQUIRED)
+    else:
+        label = label[:NAME_MAX]
+        if bound_address(label):      # a name that, cut, reads as an address
+            raise ValueError(ADDRESS_NOT_MAILABLE)
     token = secrets.token_urlsafe(24)
     expires = dt.datetime.now(dt.timezone.utc) + INVITE_TTL
     conn.execute(

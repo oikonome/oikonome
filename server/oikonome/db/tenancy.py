@@ -24,13 +24,17 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from ..envnum import env_float, env_int
+from ..envurls import postgres_dsn
 
 log = logging.getLogger(__name__)
 
-APP_DSN = os.environ.get(
+# compose passes these without a password and the password beside them
+# (OIKONOME_APP_PASSWORD / OIKONOME_ADMIN_PASSWORD); envurls puts it in
+# encoded, so it may hold any character
+APP_DSN = postgres_dsn(
     "OIKONOME_DSN",
     "postgresql://oikonome_app:apppass@127.0.0.1:5433/oikonome")
-ADMIN_DSN = os.environ.get(
+ADMIN_DSN = postgres_dsn(
     "OIKONOME_ADMIN_DSN",
     "postgresql://postgres:devpass@127.0.0.1:5433/oikonome")
 
@@ -250,7 +254,7 @@ CONTROL_POOL_TIMEOUT = env_float("OIKONOME_CONTROL_POOL_TIMEOUT", 5.0,
 # connection the whole time it waits, so a few waiters on one account
 # would otherwise take the session lookup away from every other household
 # for as long as the holder runs. With a lock wait capped, the waiter gives
-# up (LockNotAvailable, answered 409 "busy" by the web layer) and its
+# up (LockNotAvailable, answered 503 "busy" by the web layer) and its
 # connection goes back to the pool. The idle-in-transaction cap ends a
 # transaction whose Python side wandered off into slow work while holding
 # locks, and the statement cap stops one runaway query; neither is reached

@@ -26,6 +26,11 @@ without anything here knowing: the name is MOVED to
 transactions.merchant_name_set_aside and merchant_name left NULL, so the
 row reads as one the aggregator never named. The reasoning is in
 specs/merchant-identity.md.
+
+One shape carries a name beside a set-aside one: a row a person pinned to
+another payee (PINNED). It answers to the chosen payee's key like any row
+of that payee; the few writers and evidence readers that must tell it
+apart use PINNED / NOT_PINNED, spelled here and nowhere else.
 """
 
 
@@ -41,9 +46,59 @@ def raw_key(alias: str = "t") -> str:
 RAW_KEY = raw_key()
 RAW_KEY_UNALIASED = raw_key("")
 
+
+def pinned(alias: str = "t") -> str:
+    """A row a person pinned to another payee than the feed names
+    (specs/payee-answers.md): the feed's name moved to the set-aside
+    column AND the chosen payee's key standing in merchant_name. The
+    resolver's own set-aside leaves merchant_name NULL, so no other writer
+    produces this shape."""
+    p = f"{alias}." if alias else ""
+    return (f"({p}merchant_name_set_aside IS NOT NULL"
+            f" AND {p}merchant_name IS NOT NULL)")
+
+
+def not_pinned(alias: str = "t") -> str:
+    """`pinned` negated, for every reader that must not take one charge's
+    exception as evidence about its bank line or its key."""
+    p = f"{alias}." if alias else ""
+    return (f"({p}merchant_name_set_aside IS NULL"
+            f" OR {p}merchant_name IS NULL)")
+
+
+def feed_name(alias: str = "t") -> str:
+    """The name the feed gave a row, wherever it now stands: set aside (by
+    the resolver, or by a person's pin) or still in merchant_name."""
+    p = f"{alias}." if alias else ""
+    return f"COALESCE({p}merchant_name_set_aside, {p}merchant_name)"
+
+
+PINNED = pinned()
+NOT_PINNED = not_pinned()
+FEED_NAME = feed_name()
+
 MC_JOIN = (f"LEFT JOIN merchant_canonical mc ON mc.raw_merchant = {RAW_KEY} "
            "LEFT JOIN merchants mm ON mm.id = t.merchant_id")
 DISPLAY_MERCHANT = f"COALESCE(mm.name, mc.canonical, {RAW_KEY})"
+
+
+def key_is_its_own(key: str, name: str) -> str:
+    """The key is not another merchant's. A feed writes a corrected charge
+    before it is resolved, and in between (longer, when the resolver failed)
+    the row stands under its old merchant with a key that is mapped to
+    another one. Whoever reads a merchant's strings, or a string's merchant,
+    off the rows needs this beside MC_JOIN, or takes one payee for the other.
+
+    `key` and `name` (the merchant the row stands under) are the columns of a
+    DISTINCT list the caller drew from the rows first, never the rows
+    themselves: the database looks the key up once per line it is asked
+    about, and a merchant has a handful of keys but a ledger of charges."""
+    return f"""NOT EXISTS (
+    SELECT 1 FROM merchant_canonical ka JOIN merchants km
+           ON km.id = ka.merchant_id AND km.merged_into IS NULL
+     WHERE ka.raw_merchant = {key} AND km.name <> {name})"""
+
+
 MERCHANT_LOGO = "mm.logo_url"
 MERCHANT_ID = "mm.id"
 

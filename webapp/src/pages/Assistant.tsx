@@ -17,23 +17,22 @@
 // an answer the log does not carry (a server that predates it, or a turn
 // it could not keep) live in this tab alone.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useSearchParams } from "react-router";
 import { api, assistant, errText, type AssistantCursor, type AssistantTurn } from "../api/client";
 import { FailedLine } from "../components/Loaded";
 import EmptyState from "../components/EmptyState";
 import { EMPTY_LINES } from "../moneymath";
 import AssistantBlocks, { type AnswerBlock, RichText } from "../components/AssistantBlocks";
+import { fellOffPage } from "../assistantlog";
 import { plainText } from "../richtext";
 import { useSingleFlight } from "../useSingleFlight";
 import { canEdit, isViewer } from "../role";
 import PageSkeleton from "../components/PageSkeleton";
 import Note from "../components/Note";
+import { ANSWER_POLL_MS, answerFor, type Ask, askerOf, asksNow, asksOf,
+         endWatches, missedRead, onAsks, setAsks, STILL_WORKING, tooLong, watchFor } from "../assistantask";
 
-/** a question in flight (or one that failed); `thread` is the
- *  conversation it continues, null for a new one; `note` says why it
- *  is no longer the follow-up it was asked as */
-interface Pending { key: number; q: string; thread: string | null; err?: string; note?: string }
 /** the conversation that is open; `last_at` is its latest turn when it
  *  was opened, which tells a removed thread from one that has merely
  *  slid past the first page */
@@ -320,7 +319,7 @@ export default function Assistant() {
   const [sp, setSp] = useSearchParams();
   const openKey = sp.get("c");
   // asked afresh on every visit: a cached "nothing leaves the box" from
-  // before a Settings → AI change is exactly the claim the page must not make
+  // before a Settings → Advanced → AI change is exactly the claim the page must not make
   const status = useQuery({ queryKey: ["assistant-status"], queryFn: assistant.status,
                             staleTime: 0 });
   // a status read that failed is not "no assistant": the page stays, with
@@ -334,7 +333,11 @@ export default function Assistant() {
                              queryFn: () => assistant.history(),
                              enabled: !!status.data?.available || statusFailed });
   const [q, setQ] = useState("");
-  const [pending, setPending] = useState<Pending[]>([]);
+  const asks = useSyncExternalStore(onAsks, asksNow);
+  const who = askerOf(me.data);
+  const whoRef = useRef(who);
+  whoRef.current = who;
+  const pending = useMemo(() => asksOf(asks, who), [asks, who]);
   const [older, setOlder] = useState<AssistantTurn[]>([]);
   const [mine, setMine] = useState<LocalTurn[]>([]);
   const [notes, setNotes] = useState<TurnNotes>({});
@@ -345,6 +348,10 @@ export default function Assistant() {
   // conversation changes
   const [pageFailed, setPageFailed] = useState(false);
   const paging = useRef(false);
+  // conversations removed here, and how often the log was started over: a
+  // page asked for before that is not part of it
+  const dropped = useRef<Set<string>>(new Set());
+  const logRead = useRef(0);
   const [err, setErr] = useState<string | null>(null);
   const msgsRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLTextAreaElement>(null);
@@ -361,7 +368,12 @@ export default function Assistant() {
   // not a view a landing answer must respect
   const threadsRef = useRef<Set<string>>(new Set());
 
+  // an ask outlives the page: its answer must not pull back someone who
+  // has gone to another one
+  const here = useRef(false);
+  useEffect(() => { here.current = true; return () => { here.current = false; }; }, []);
   const show = (key: string | null) => {
+    if (!here.current) return;
     setSp((prev) => {
       const next = new URLSearchParams(prev);
       if (key === null) next.delete("c"); else next.set("c", key);
@@ -380,6 +392,17 @@ export default function Assistant() {
   // the local turn hands over only its note, so it cannot come back as a
   // live conversation when its row later leaves the log
   const page = history.data;
+  // page 1 moved: what fell off its end joins the older pages, in the same
+  // render, so an open conversation never leaves the list for a moment
+  const [seenPage, setSeenPage] = useState(page);
+  if (page && page !== seenPage) {
+    const off = fellOffPage(seenPage, page, dropped.current);
+    setSeenPage(page);
+    if (off === null) {
+      logRead.current += 1;
+      setOlder([]); setLastOlder(null); setNoMore(false);
+    } else if (off.length) setOlder((o) => [...off, ...o]);
+  }
   useEffect(() => {
     if (!page) return;
     setNotes((n) => keepNotes(n, mine, page.turns));
@@ -411,6 +434,7 @@ export default function Assistant() {
   // a conversation the server no longer has: its rows leave the page and
   // it closes if it was the open one
   const dropThread = (threadId: string) => {
+    dropped.current.add(threadId);
     setOlder((o) => o.filter((t) => (t.thread_id ?? t.id) !== threadId));
     setMine((m) => m.filter((t) => t.thread_id !== threadId));
     if (openKey === threadId) show(null);
@@ -420,27 +444,27 @@ export default function Assistant() {
     // a follow-up to a conversation removed elsewhere answers 404: the
     // question is asked once more as a new conversation, and the card
     // says so — retrying the dead thread could only fail the same way
-    mutationFn: async ({ key, q: question, thread }: Pending) => {
+    mutationFn: async ({ key, q: question, thread }: Ask) => {
       try {
         return { reply: await assistant.ask(question, thread), thread,
                  note: undefined as string | undefined };
       } catch (e) {
         if (!thread || !conversationGone(e)) throw e;
         dropThread(thread);
-        setPending((p) => p.map((t) => t.key === key
+        setAsks((p) => p.map((t) => t.key === key
           ? { ...t, thread: null, note: RESTARTED_NOTE } : t));
         return { reply: await assistant.ask(question, null), thread: null,
                  note: RESTARTED_NOTE };
       }
     },
-    onMutate: (p) => { setPending((x) => [...x, p]); setQ(""); },
+    onMutate: (p) => { setAsks((x) => [...x, p]); setQ(""); },
     // the reply itself is shown at once and the log re-read: the log may
     // not have it (an older server, or a turn it could not keep), and an
     // answer must never vanish because the log is missing it
     // the restart note rides on the answer's card, not the pending one,
     // so it is still there once the answer lands
     onSuccess: ({ reply, thread, note }, { key, q: question }) => {
-      setPending((p) => p.filter((t) => t.key !== key));
+      setAsks((p) => p.filter((t) => t.key !== key));
       const turn = localTurn(`local-${key}`, question, reply, new Date(), thread, note);
       setMine((m) => [...m, turn]);
       // the thread went away while the answer was being written
@@ -452,15 +476,75 @@ export default function Assistant() {
                       || !threadsRef.current.has(openKeyRef.current))) show(threadKey(turn));
       void qc.invalidateQueries({ queryKey: ["assistant-history"] });
     },
-    onError: (e, { key }) => setPending((p) =>
-      p.map((t) => t.key === key ? { ...t, err: errText(e) } : t)),
+    onError: (e, { key, newest }) => {
+      const watch = watchFor(e, key, Date.now(), newest);
+      setAsks((p) => p.map((t) => t.key === key ? { ...t, err: errText(e), watch } : t));
+    },
   });
   const askOnce = useSingleFlight(ask);
+  // back on the page with a new question still out: it is open, on a
+  // narrow screen too, where the list would hide it
+  useEffect(() => {
+    if (openKey === null && asksOf(asksNow(), who).some((p) => p.thread === null))
+      show(NEW);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [who]);
+  // an answer that outlasted its request lands in the log: read it again
+  // while one is looked for, and give up when none can come any more
+  const watching = pending.some((p) => p.watch);
+  const email = me.data?.email;
+  const emailRef = useRef(email);
+  emailRef.current = email;
+  useEffect(() => {
+    if (!watching) return;
+    let reading = false;
+    const look = async () => {
+      if (document.hidden) return;
+      // the last one never came back
+      if (reading) return setAsks((p) => missedRead(p, null, Date.now()));
+      reading = true;
+      const asker = whoRef.current;
+      const from = Date.now();
+      const r = await history.refetch();
+      reading = false;
+      if (asker !== whoRef.current) return;
+      if (r.isSuccess && r.dataUpdatedAt >= from)
+        setAsks((p) => endWatches(p, r.data.turns, emailRef.current, from));
+      else if (r.status === "error") setAsks((p) => missedRead(p, r.error, Date.now()));
+    };
+    // not while the tab is hidden, but once as it is shown again
+    // and at once: whoever comes back may have an answer waiting
+    void look();
+    const t = setInterval(() => void look(), ANSWER_POLL_MS);
+    const seen = () => void look();
+    document.addEventListener("visibilitychange", seen);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", seen);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watching]);
+  useEffect(() => {
+    if (!page) return;
+    const landed = pending.flatMap((p) => {
+      const turn = answerFor(p, page.turns, email);
+      return turn ? [{ p, turn }] : [];
+    });
+    if (landed.length === 0) return;
+    setAsks((x) => x.filter((p) => !landed.some((l) => l.p.key === p.key)));
+    // it opens as an answer in time would have, unless the box already
+    // holds the next question, which was not meant for this conversation
+    const fresh = landed.find((l) => l.p.thread === null);
+    if (fresh && !q.trim() && (openKeyRef.current === null || openKeyRef.current === NEW))
+      show(threadKey(fresh.turn));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, pending, email]);
   // the box continues the open conversation, or opens a new one when
   // none is (or the open one was never kept); the chips always open one
   const submit = (question: string, thread: string | null = open?.id ?? null) => {
     const v = question.trim();
-    if (v && !ask.isPending) askOnce({ key: Date.now(), q: v, thread });
+    if (v && who && !tooLong(v) && !ask.isPending) askOnce({
+      key: Date.now(), by: who, q: v, thread, newest: page?.turns[0]?.asked_at });
   };
 
   const report = useMutation({
@@ -510,14 +594,18 @@ export default function Assistant() {
   const clear = useMutation({
     mutationFn: () => assistant.clear(),
     onMutate: () => setErr(null),
-    onSuccess: () => { setOlder([]); setMine([]); setNotes({}); setLastOlder(null); setNoMore(true);
+    onSuccess: () => { logRead.current += 1;
+                       setOlder([]); setMine([]); setNotes({}); setLastOlder(null); setNoMore(true);
                        show(null);
                        void qc.invalidateQueries({ queryKey: ["assistant-history"] }); },
     onError: (e) => sharedLogDenied(e) ? setDenied(errText(e)) : setErr(errText(e)),
   });
   const more = useMutation({
     mutationFn: (cursor: AssistantCursor) => assistant.history(cursor),
-    onSuccess: (r) => { setOlder((o) => [...o, ...r.turns]); setLastOlder(r);
+    onMutate: () => ({ read: logRead.current }),
+    onSuccess: (r, _c, ctx) => {
+                        if (ctx.read !== logRead.current) return;
+                        setOlder((o) => [...o, ...r.turns]); setLastOlder(r);
                         if (!r.more) setNoMore(true); },
     onError: (e) => { setPageFailed(true); setErr(errText(e)); },
     onSettled: () => { paging.current = false; },
@@ -552,9 +640,9 @@ export default function Assistant() {
     return (
       <>
         <h1>Assistant</h1>
-        {/* the model endpoint lives under Settings → AI, not with the
+        {/* the model endpoint lives under Settings → Advanced → AI, not with the
             categorization rules */}
-        <EmptyState title={EMPTY_LINES.assistantOff} to="/settings/ai"
+        <EmptyState title={EMPTY_LINES.assistantOff} to="/settings/advanced?card=ai"
                     action={EMPTY_LINES.assistantAction} />
       </>
     );
@@ -571,18 +659,22 @@ export default function Assistant() {
   const pendingFor = (th: Thread) => pending.filter((p) => p.thread === th.id && th.id !== null);
   const pendingNew = pending.filter((p) => p.thread === null
     || !threads.some((th) => th.id === p.thread));
-  const pendingRows = (rows: Pending[]) => rows.map((t) => (
+  // a server that keeps no log has nowhere for a late answer to land
+  const stillWorking = (p: Ask) => !!p.watch?.slow && !noLog;
+  const pendingRows = (rows: Ask[]) => rows.map((t) => (
     <div key={t.key} className="chat-turn">
       <div className="chat-msg me"><div className="b">{t.q}</div></div>
       <div className="chat-msg ai"><div className="b">
         {t.note && <div className="sub" style={{ fontSize: 12, marginBottom: ".3rem" }}>{t.note}</div>}
         {t.err
           ? <>
-              <Note tone="bad">{t.err}</Note>
+              {stillWorking(t) ? <Note>{STILL_WORKING}</Note>
+                               : <Note tone="bad">{t.err}</Note>}
               <div style={{ marginTop: ".5rem", display: "flex", gap: ".5rem" }}>
-                <button style={{ fontSize: 12 }} onClick={() => submit(t.q, t.thread)}>try again</button>
+                {!stillWorking(t) && (
+                  <button style={{ fontSize: 12 }} onClick={() => submit(t.q, t.thread)}>try again</button>)}
                 <button style={{ fontSize: 12 }}
-                        onClick={() => setPending((p) => p.filter((x) => x.key !== t.key))}>
+                        onClick={() => setAsks((p) => p.filter((x) => x.key !== t.key))}>
                   dismiss</button>
               </div>
             </>
@@ -605,6 +697,7 @@ export default function Assistant() {
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(q); }
   };
+  const long = tooLong(q);
   const composer = (placeholder: string) => (
     <div className="chat-compose">
       <div className="box">
@@ -613,9 +706,10 @@ export default function Assistant() {
                                      e.target.style.height = "auto";
                                      e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`; }}
                   onKeyDown={onKey} />
-        <button className="pri" disabled={ask.isPending || !q.trim()} onClick={() => submit(q)}>
+        <button className="pri" disabled={ask.isPending || !who || !q.trim() || !!long} onClick={() => submit(q)}>
           {ask.isPending ? "thinking…" : "Send"}</button>
       </div>
+      {long && <Note tone="warn" style={{ marginTop: ".4rem" }}>{long}</Note>}
       {status.isError && (
         <FailedLine q={status} what="the assistant's status" />
       )}

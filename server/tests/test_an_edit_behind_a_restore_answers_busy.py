@@ -7,7 +7,7 @@ pairing lock first, so it queues behind the restore; unbounded, it would
 hold one of the instance's few pooled connections the whole time, and a
 handful of such edits would take the pool from every other household. A
 request door therefore waits only so long (reanchor.bounded_lock_wait)
-and gives up with LockNotAvailable, which the web layer answers 409.
+and gives up with LockNotAvailable, which the web layer answers 503.
 Workers, syncs and the restore itself keep the unbounded wait.
 """
 
@@ -104,7 +104,7 @@ class AnEditBehindARestoreAnswersBusy(_Household):
             r = self.c.post(f"/api/transactions/{self.row}/note",
                             json={"note": "written behind the restore"})
             took = time.monotonic() - t0
-        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.status_code, 503, r.text)
         self.assertEqual(r.json().get("error"), "busy", r.text)
         self.assertLess(took, DOOR_BOUND_S,
                         f"the door waited {took:.1f}s on the restore")

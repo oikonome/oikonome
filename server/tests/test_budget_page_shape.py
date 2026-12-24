@@ -42,7 +42,9 @@ class BudgetOrderTests(unittest.TestCase):
             self.assertIn(f"> {term}</span>", hero.replace('"', ""),
                           f"the flow line is missing {term!r}")
         # the excess's words are the server's (plan_excess_words)
-        self.assertIn("{d.plan_excess_words.text}</span>", hero,
+        self.assertIn("planSpare(d.plan_excess_words,", hero,
+                      "the flow line is missing its excess words")
+        self.assertIn("money(d.plan_legs.excess)).text}</span>", hero,
                       "the flow line is missing its excess words")
 
     def test_a_plan_only_row_without_words_keeps_its_figure(self):
@@ -76,7 +78,7 @@ class PlannerLegendTests(unittest.TestCase):
                          self.src)
 
     def test_the_two_facts_the_bars_cannot_show_survive(self):
-        self.assertIn("Excess cash", self.src)
+        self.assertIn("Spare", self.src)
         self.assertIn("Plan exceeds income by", self.src)
 
 
@@ -88,7 +90,8 @@ class BucketRulesTests(unittest.TestCase):
             self.skipTest("webapp/ not present")
 
     def test_it_is_a_full_card_named_for_what_it_is(self):
-        self.assertIn("<h2 style={{ marginTop: 0 }}>Bucket rules", self.src)
+        self.assertIn("<h2 style={{ marginTop: 0 }}>{BUDGET_COUNTS_TITLE}",
+                      self.src)
         self.assertNotIn("<details className=\"card\">", self.src,
                          "the rules card is not a collapsed detail")
 

@@ -74,8 +74,8 @@ die()  { printf "\033[1;31m✗ %s\033[0m\n" "$*"; exit 1; }
 maint_lock() {
   command -v flock >/dev/null 2>&1 || return 0   # no flock: as before
   . "$SCRIPT_HOME/scripts/maint-lock.sh"
-  exec 9>"$ROOT/.maintenance.lock"
-  flock -w "${OIKONOME_MAINT_LOCK_WAIT:-600}" 9 || die \
+  maint_engine_wrappers
+  maint_acquire "$ROOT" "${OIKONOME_MAINT_LOCK_WAIT:-600}" || die \
     "another backup/restore/reset is still running on this instance — wait for it, or set OIKONOME_MAINT_LOCK_WAIT"
   maint_holder_write "$ROOT" "${1:-maintenance}"
   # the shell that took the lock is the one that gives it back: the menu's
@@ -114,6 +114,8 @@ lan_ip() {
 find_compose() {
   . "$SCRIPT_HOME/scripts/check-prereqs.sh"
   require_prereqs
+  # under the lock, an engine installed just now must not inherit it either
+  if declare -F maint_engine_wrappers >/dev/null; then maint_engine_wrappers; fi
 }
 
 # KEY from docker/.env read the way compose reads it: the last assignment
@@ -186,17 +188,11 @@ env_flag() {
   esac
 }
 
-# set/clear KEY=VALUE in docker/.env without sed (values may contain anything).
-# Every spelling of KEY is replaced (`export KEY=`, `KEY = …`), not only
-# `KEY=`: a left-over line that compose reads after ours would win.
-# chmod every time: mv replaces .env with a umask-mode temp file, and the
-# file holds the database passwords + master key — keep it owner-only
+# set KEY=VALUE in docker/.env, or clear KEY when VALUE is empty
+# (env_file_set in scripts/env-file.sh: whole, or not at all)
 set_env() {
-  local envf="$ROOT/docker/.env"
-  grep -Ev "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$envf" > "$envf.tmp" 2>/dev/null || true
-  [ -n "${2:-}" ] && printf '%s=%s\n' "$1" "$2" >> "$envf.tmp"
-  mv "$envf.tmp" "$envf"
-  chmod 600 "$envf"
+  env_file_set "$ROOT/docker/.env" "$1" ${2:+"$2"} \
+    || die "Couldn't write $1 to docker/.env — is the disk full? The file is unchanged."
 }
 
 # COMPOSE_PROFILES is a comma list (tls, llm, …) — add/remove without
@@ -223,6 +219,20 @@ svc_container() {
     --format '{{.Names}}' 2>/dev/null | head -1
 }
 
+# instance_running [SERVICE] — true when a container of this instance (of
+# SERVICE alone, when named) is up; one in a restart loop is not. An engine
+# that cannot be asked counts as up, so a caller never mistakes silence for
+# "nothing there".
+instance_running() {
+  local proj up
+  proj=$(env_get COMPOSE_PROJECT_NAME); proj=${proj:-oikonome}
+  up=$($ENGINE ps --filter status=running \
+    --filter "label=com.docker.compose.project=$proj" \
+    ${1:+--filter "label=com.docker.compose.service=$1"} \
+    --format '{{.Names}}' 2>/dev/null) || return 0
+  [ -n "$up" ]
+}
+
 app_port() {
   # environment first, then .env — the same precedence compose applies,
   # so we always probe the port the container actually published
@@ -238,12 +248,20 @@ app_host() {
   probe_host "${OIKONOME_BIND_ADDRESS:-$(env_get OIKONOME_BIND_ADDRESS)}"
 }
 
+# lan_link_ip HOST — the LAN address to print beside a link on HOST: this
+# machine's first one when the port answers on every interface, nothing when
+# it is published on HOST alone (a link anywhere else would be refused).
+lan_link_ip() {
+  [ "$1" = localhost ] || return 0
+  lan_ip
+}
+
 # Rootless Podman hides client addresses: every published-port connection
 # reaches the app through a user-space forwarder, so the app sees its own
 # pod-network address as the peer of every client. Auto-ban, the per-IP
 # limits and OIKONOME_ADMIN_IPS then act on that one address, and with TLS
-# on the app port stays open to the LAN from inside the trusted-proxy range,
-# so a direct client can forge X-Forwarded-*. Networking is left as it is —
+# on, an app port still open to the LAN is reached from inside the
+# trusted-proxy range, so a direct client can forge X-Forwarded-*. Networking is left as it is —
 # changing it silently would break working installs — but the operator is
 # told, with the two remedies. Needs ENGINE (find_compose) set.
 engine_is_rootless_podman() {
@@ -256,7 +274,7 @@ warn_rootless_podman() {
   echo "  Every client reaches the app from the pod network, so auto-ban,"
   echo "  per-IP rate limits and OIKONOME_ADMIN_IPS all act on the pod's"
   echo "  address — bans never fire and a LAN-range ADMIN_IPS locks everyone out."
-  if [ -n "$(env_get OIKONOME_DOMAIN)" ]; then
+  if [ -n "$(env_get OIKONOME_DOMAIN)" ] && plain_port_open; then
     echo "  With HTTPS on, port $(app_port) is still reachable from the LAN and"
     echo "  its clients arrive from inside the trusted-proxy range, so they can"
     echo "  forge X-Forwarded-For / X-Forwarded-Proto."
@@ -378,14 +396,40 @@ wait_ready() { # wait_ready [tries] — poll /readyz until the app answers
 # renamed), and the image is rebuilt in place under the same tag, so
 # without this dump there is no earlier state to go back to. Held to the
 # rule the pre-restore snapshot keeps: a database with accounts on it is
-# never migrated without one. Only a database that is already up is
-# dumped: starting postgres here could start the NEW release's server
-# image on a folder an older major wrote.
+# never migrated without one, and one that cannot be asked counts as having
+# them. Only a database that is already up is dumped: starting postgres
+# here could start the NEW release's server image on a folder an older
+# major wrote.
 pre_upgrade_snapshot() {
   [ -f "$ROOT/docker/.env" ] || return 0      # first install: nothing to keep
   find_compose
-  local snap part users
-  if ! ( cd "$ROOT/docker" && pg_ready ); then
+  local snap part users i why
+  if ( cd "$ROOT/docker" && pg_ready ); then
+    :
+  elif db_external \
+      && ! why=$( cd "$ROOT/docker" && $COMPOSE config 2>&1 >/dev/null ); then
+    # Compose refuses docker/.env as it stands, so nothing was asked of the
+    # server. On a first install that is normal: install.sh has yet to mint
+    # the secrets compose requires. (Only its complaint is kept: `config`
+    # prints every password on stdout.)
+    why=$(printf '%s\n' "$why" | tail -1)
+    if instance_running; then
+      die "Compose cannot read docker/.env, so no snapshot could be taken before upgrading — nothing was changed. It said: $why. Correct docker/.env, then retry. To upgrade without a way back, run ./install.sh."
+    fi
+    warn "docker/.env is not complete yet, so no pre-upgrade snapshot was taken (normal on a first install)."
+    return 0
+  elif db_external || instance_running postgres; then
+    # "Did not answer" is only "not running" when no database container
+    # runs. One that does run (just started, out of disk, refusing exec), or
+    # an external server, still holds the household's data: wait a little for
+    # it, then stop, since the migrations would reach it a moment later.
+    say "Waiting for the database to answer…"
+    for i in $(seq 1 10); do
+      sleep 2
+      if ( cd "$ROOT/docker" && pg_ready ); then break; fi
+      [ "$i" -lt 10 ] || die "The database does not answer, so no snapshot could be taken before upgrading — nothing was changed. Check ./oikonome.sh logs and free disk space, then retry. To upgrade without a way back, run ./install.sh."
+    done
+  else
     warn "The database isn't running, so no pre-upgrade snapshot was taken."
     local last; last=$(newest_backup)
     if [ -n "$last" ]; then
@@ -397,8 +441,7 @@ pre_upgrade_snapshot() {
     fi
     return 0
   fi
-  users=$( cd "$ROOT/docker" && pg_app_sql -tA -c "SELECT count(*) FROM users;" 2>/dev/null | tr -dc '0-9' ) || true
-  users=${users:-0}
+  users=$( cd "$ROOT/docker" && live_accounts ) || users="an unknown number of"
   snap="$(backup_dir)/oikonome-pre-upgrade-$(date +%Y%m%d-%H%M%S).sql.gz"
   # written under a dotted .partial name and moved into place only once it
   # checks out (as backup.sh does), so an interrupted dump is never listed
@@ -415,10 +458,31 @@ pre_upgrade_snapshot() {
     return 0
   fi
   rm -f "$part"
-  if [ "$users" -gt 0 ]; then
-    die "Couldn't snapshot the database before upgrading, and it holds $users account(s) — nothing was changed. Free disk space or take a backup (./oikonome.sh backup), then retry."
+  if [ "$users" != 0 ]; then
+    die "Couldn't snapshot the database before upgrading, and it may NOT be empty ($users account(s)) — nothing was changed. Free disk space or take a backup (./oikonome.sh backup), then retry."
   fi
   warn "Couldn't snapshot the database (empty instance?) — upgrading without one."
+}
+
+# prune_snapshots [KEEP_FILE] — thin the snapshots this script takes before
+# an upgrade and before a restore. Each is a whole copy of the database, so
+# they cannot pile up for ever, but each is also a way back: one is deleted
+# only when it is beyond the newest five of its kind AND older than 30 days,
+# and never KEEP_FILE. The stamp in the name sorts by time.
+prune_snapshots() {
+  local keep=${1:-} kind f n gone=0 d='[0-9][0-9]'
+  for kind in pre-upgrade pre-restore; do
+    n=0
+    while IFS= read -r f; do
+      n=$((n + 1))
+      [ "$n" -gt 5 ] || continue
+      if [ -n "$keep" ] && [ "$f" -ef "$keep" ]; then continue; fi
+      [ -n "$(find "$f" -mtime +30 2>/dev/null)" ] || continue
+      if rm -f -- "$f"; then gone=$((gone + 1)); fi
+    done < <(find "$(backup_dir)/" -maxdepth 1 -type f \
+               -name "oikonome-$kind-$d$d$d$d-$d$d$d.sql.gz" 2>/dev/null | sort -r)
+  done
+  [ "$gone" -eq 0 ] || echo "  Deleted $gone old snapshot(s): beyond the newest five of their kind and older than 30 days."
 }
 
 # non_interactive — true when nobody is at a terminal to read a warning
@@ -435,6 +499,8 @@ cmd_install() {
   # pg-major-migrate, run by install.sh, sees OIKONOME_MAINT_LOCK_HELD and
   # does not wait on it. The menu runs this in in_lock_scope.
   maint_lock upgrade
+  # before the code moves: install.sh refuses this too, but after the pull
+  [ ! -f "$ROOT/docker/.env" ] || db_must_not_switch
   PRE_UPGRADE_SNAPSHOT=""
   # Upgrade means UPGRADE: pull the latest code first when this install
   # is a git checkout with an upstream (a plain download just installs
@@ -499,10 +565,12 @@ cmd_install() {
     echo "  then ./oikonome.sh restore $(basename "$PRE_UPGRADE_SNAPSHOT")  (docs/quickstart.md → Upgrades)"
   fi
   [ "$rc" -eq 0 ] || return "$rc"
+  prune_snapshots
   # install.sh has already passed the prereq check, so this resolves the
   # engine without prompting
   find_compose
   warn_rootless_podman
+  warn_plain_port_open
 }
 
 
@@ -649,7 +717,8 @@ pick_instance() {
   # default row carries the ❯ marker.
   def=n
   i=1
-  for r in "${rows[@]}"; do
+  # ${rows[@]+…}: bash 3.2 (macOS) stops on an empty list under set -u
+  for r in ${rows[@]+"${rows[@]}"}; do
     [ "${r%%|*}" = "$SCRIPT_HOME" ] && def=$i
     i=$((i + 1))
   done
@@ -657,7 +726,7 @@ pick_instance() {
   echo
   echo "  Oikonome instances on this machine:"
   i=1
-  for r in "${rows[@]}"; do
+  for r in ${rows[@]+"${rows[@]}"}; do
     IFS='|' read -r dir proj port state <<<"$r"
     # running = green, anything else = yellow; ❯ marks the Enter-default
     case $state in
@@ -770,6 +839,11 @@ cmd_status() {
     echo "  Backup:   none yet  (run: ./oikonome.sh backup)"
   fi
 
+  # written by scripts/backup.sh; the next backup that succeeds removes it
+  if [ -s "$ROOT/.backup-skipped" ]; then
+    warn "Backup:   the last backup was skipped — $(head -1 "$ROOT/.backup-skipped")"
+  fi
+
   if curl -sf "http://${host}:${port}/readyz" >/dev/null 2>&1; then
     ok "Health:   /readyz answers — app is up."
   else
@@ -799,12 +873,15 @@ cmd_status() {
     else
       warn "Setup:    no account yet — create it with this one-time link:"
       echo "            http://${host}:${port}/setup?token=${tok}"
-      host_ip=$(lan_ip)
+      host_ip=$(lan_link_ip "$host")
       [ -n "$host_ip" ] && \
         echo "            http://${host_ip}:${port}/setup?token=${tok}  (from another machine)"
     fi
   fi
   warn_rootless_podman
+  warn_plain_port_open
+  db_state_load
+  db_state_notice
   echo
   list_instances
 }
@@ -870,35 +947,83 @@ cmd_backup() {
 
 # ---- database client plumbing (external-db aware) -------------------
 # When docker/.env routes compose through compose.external-db.yaml
-# (COMPOSE_FILE=…external-db…) there is no postgres container — every
+# (COMPOSE_FILE=…external-db…, and compose really uses it: db_state in
+# scripts/env-file.sh) there is no postgres container — every
 # maintenance psql/pg_dump/pg_isready runs the app image's client tools in
 # a one-off `migrate` container, whose env carries the provider-admin DSNs
 # (OIKONOME_ADMIN_DSN → the app db, OIKONOME_MAINT_DSN → the maintenance
 # db for DROP/CREATE DATABASE). Local installs keep the exec-in-postgres
 # path byte-for-byte.
+DB_STATE="" DB_STATE_FOR=""
+# db_state_load — ask afresh which database this instance uses. Every
+# command that acts on the database calls it first; the answer is kept for
+# the rest of that command.
+db_state_load() {
+  DB_STATE=bundled DB_STATE_FOR=$ROOT
+  db_named_external "$ROOT/docker" || return 0
+  [ -n "${COMPOSE:-}" ] || find_compose
+  DB_STATE=$(db_state "$ROOT/docker" "$COMPOSE" "$ENGINE")
+}
 db_external() {
-  case $(env_value COMPOSE_FILE) in *external-db*) return 0;; esac
+  [ "$DB_STATE_FOR" = "$ROOT" ] || db_state_load
+  case $DB_STATE in external|mismatch) return 0;; esac
   return 1
+}
+db_state_text() {
+  db_state_say "$DB_STATE" "$(data_dir_resolve "$ROOT/docker" ../data/postgres)"
+}
+# db_state_notice — say it when docker/.env and the database in use differ
+db_state_notice() {
+  local said; said=$(db_state_text)
+  [ -z "$said" ] || warn "Note: $said. See docs/quickstart.md → External database."
+}
+# db_must_not_switch — for commands that start the app: never bring an
+# instance that runs on the external database up on the bundled one.
+db_must_not_switch() {
+  db_state_load
+  [ "$DB_STATE" != mismatch ] || die "Stopped, nothing was changed: $(db_state_text). Run this the way the instance was started, with COMPOSE_FILE set in the environment (docs/quickstart.md → External database)."
+}
+# db_must_agree WHAT — for commands that drop or delete the database: the one
+# they would reach has to be the one the app uses.
+db_must_agree() {
+  db_must_not_switch
+  [ "$DB_STATE" != pending ] || die "Stopped, nothing was changed: $(db_state_text). $1 would act on the other one. Apply the setting first (./oikonome.sh install), or take the COMPOSE_FILE line out of docker/.env."
 }
 db_run() {  # db_run '<shell snippet using $OIKONOME_*_DSN>'
   $COMPOSE run --rm --no-deps -T migrate sh -c "$1"
 }
+pg_exec() {  # a client tool inside the bundled postgres container
+  if [ "$DB_STATE" = pending ]; then
+    # compose already renders the overlay, which has no postgres service to
+    # exec into; the container the app still uses is reached by its label
+    local proj; proj=$(env_get COMPOSE_PROJECT_NAME)
+    $ENGINE exec -i "$(svc_container "${proj:-oikonome}" postgres)" "$@"
+  else
+    $COMPOSE exec -T postgres "$@"
+  fi
+}
 pg_ready() {
   if db_external; then db_run 'exec pg_isready -q -d "$OIKONOME_ADMIN_DSN"' >/dev/null 2>&1
-  else $COMPOSE exec -T postgres pg_isready -U postgres >/dev/null 2>&1; fi
+  else pg_exec pg_isready -U postgres >/dev/null 2>&1; fi
 }
 pg_dump_db() {  # plain-SQL dump of the app database to stdout (portable:
                 # --no-owner so a dump restores under any admin user)
   if db_external; then db_run 'exec pg_dump --no-owner "$OIKONOME_ADMIN_DSN"'
-  else $COMPOSE exec -T postgres pg_dump --no-owner -U postgres oikonome; fi
+  else pg_exec pg_dump --no-owner -U postgres oikonome; fi
 }
 pg_app_sql() {  # psql flags/statements against the app database
   if db_external; then db_run "exec psql \"\$OIKONOME_ADMIN_DSN\" $(printf '%q ' "$@")"
-  else $COMPOSE exec -T postgres psql -U postgres -d oikonome "$@"; fi
+  else pg_exec psql -U postgres -d oikonome "$@"; fi
 }
 pg_maint_sql() {  # psql against the MAINTENANCE db (DROP/CREATE DATABASE)
   if db_external; then db_run "exec psql \"\$OIKONOME_MAINT_DSN\" $(printf '%q ' "$@")"
-  else $COMPOSE exec -T postgres psql -U postgres -d postgres "$@"; fi
+  else pg_exec psql -U postgres -d postgres "$@"; fi
+}
+# drop_would_work — asks an external server, changing nothing, whether this
+# instance's role may drop the database and create it again
+drop_would_work() {
+  local db; db=$(db_name) || return 1
+  [ "$(pg_maint_sql -tA -c "SELECT r.rolsuper OR (r.rolcreatedb AND NOT EXISTS (SELECT 1 FROM pg_database d WHERE d.datname = '$db' AND NOT pg_has_role(d.datdba, 'USAGE'))) FROM pg_roles r WHERE r.rolname = current_user;" 2>/dev/null | tr -d '\r ')" = t ]
 }
 drop_recreate_db() {
   # The name is spliced into SQL, so it is checked and then quoted as an
@@ -910,6 +1035,35 @@ drop_recreate_db() {
   pg_maint_sql -q \
     -c "DROP DATABASE IF EXISTS \"$db\" WITH (FORCE);" \
     -c "CREATE DATABASE \"$db\";"
+}
+# make_dump_roles — the two roles a dump grants to, when the server has
+# neither yet. Only migrate creates them, a dump keeps its grants, and the
+# load stops on the first grant to a role that is not there: a restore onto
+# a new server (its data folder lost or replaced) would fail on every try.
+# They cannot log in until the migrate that follows the load gives them
+# their password. One line, since db_run hands it to a plain sh.
+make_dump_roles() {
+  local r
+  for r in oikonome_app oikonome_admin; do
+    pg_maint_sql -q -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '$r') THEN CREATE ROLE $r NOLOGIN; END IF; END \$\$;" \
+      || return 1
+  done
+}
+# live_accounts — how many accounts the app database holds. 0 only when
+# that is known: the database or its users table does not exist. Fails when
+# the question could not be answered, which is not the same as "none".
+live_accounts() {
+  local db there n
+  db=$(db_name) || return 1
+  there=$(pg_maint_sql -tA -c "SELECT count(*) FROM pg_database WHERE datname='$db';" \
+            2>/dev/null | tr -dc '0-9') || return 1
+  [ "$there" != 0 ] || { echo 0; return 0; }
+  there=$(pg_app_sql -tA -c "SELECT to_regclass('public.users') IS NOT NULL;" \
+            2>/dev/null | tr -dc 'tf') || return 1
+  [ "$there" != f ] || { echo 0; return 0; }
+  n=$(pg_app_sql -tA -c "SELECT count(*) FROM users;" 2>/dev/null | tr -dc '0-9') || return 1
+  [ -n "$n" ] || return 1
+  echo "$n"
 }
 db_name() {
   # OIKONOME_DB_NAME names the database only in external-db mode: the
@@ -990,8 +1144,10 @@ restore_rollback() {
   # Reload the pre-restore snapshot ($1) after a failed drop/recreate or
   # dump load. Returns 0 when the database is back exactly as it was.
   say "Rolling back to the snapshot taken a moment ago…"
+  restore_mind_interrupts
   drop_recreate_db >/dev/null 2>&1 || true
   if dump_statements "$1" | pg_app_sql -q -v ON_ERROR_STOP=1 >/dev/null 2>&1; then
+    trap - INT TERM HUP
     $COMPOSE up -d >/dev/null 2>&1 || true
     ok "Database rolled back — everything is as it was before this restore."
     return 0
@@ -999,9 +1155,94 @@ restore_rollback() {
   return 1
 }
 
+# restore_stop_app / restore_abandoned — between stopping the app and the
+# drop, nothing of the database has changed, so however a restore ends there
+# (a refusal, an error, Ctrl-C) the app and worker come back and a
+# half-written snapshot goes. `start`, not `up`: the same containers, with no
+# migrate run over a database this restore may be here to replace.
+restore_stop_app() {
+  [ -z "$RESTORE_STOPPED" ] || return 0
+  RESTORE_STOPPED=1
+  say "Stopping app + worker (they hold database connections)…"
+  $COMPOSE stop app worker >/dev/null 2>&1 || true   # FORCE below covers stragglers
+}
+restore_abandoned() {
+  trap '' INT TERM HUP   # a second Ctrl-C must not cut this short: the app would stay stopped
+  exec >&5 2>&6          # fired inside a silenced command, this must still be read
+  [ -z "$RESTORE_PART" ] || rm -f "$RESTORE_PART"
+  if [ -n "$RESTORE_STOPPED" ]; then
+    $COMPOSE start app worker >/dev/null 2>&1 \
+      || warn "The app and worker are stopped — start them: cd docker && $COMPOSE up -d"
+  fi
+  restore_lock_clear
+}
+# the maintenance lock's own way out (maint_lock); without flock there is none
+restore_lock_clear() {
+  if command -v maint_holder_clear >/dev/null 2>&1; then maint_holder_clear "$ROOT"; fi
+}
+
+# From a drop until the load after it is done; `trap - INT TERM HUP` ends it.
+restore_mind_interrupts() {
+  trap 'restore_interrupted 130' INT; trap 'restore_interrupted 143' TERM
+  trap 'restore_interrupted 129' HUP
+}
+# restore_interrupted STATUS — Ctrl-C or a kill between the drop and the end of
+# the load. The client is gone, but its session in the database container may
+# still be finishing; dropping the database again ends it, so that what is
+# said here is true.
+restore_interrupted() {
+  trap '' INT TERM HUP
+  exec >&5 2>&6          # fired inside a silenced command, this must still be read
+  local again=$file
+  if [ "$(backup_dir)/$(basename "$file")" -ef "$file" ]; then again=$(basename "$file"); fi
+  echo
+  if drop_recreate_db >/dev/null 2>&1; then
+    warn "Restore interrupted: the database is EMPTY and the app is stopped."
+  else
+    warn "Restore interrupted: the app is stopped, and the database is EMPTY or missing."
+  fi
+  echo "  Run it again:           ./oikonome.sh restore $again"
+  [ -z "${pre:-}" ] || echo "  Or go back to before:   ./oikonome.sh restore $(basename "$pre")"
+  exit "$1"
+}
+
+# restore_sign_out_sql — ends every sign-in a dump brings back: one revoked
+# since the dump was taken (a stolen phone, a changed password) must not work
+# again. An open reset link, a pending second-factor removal, support access
+# and an unused invite go too: the owner may have ended any of them. A link that undoes a
+# login-email change stays: after a hijack it is the owner's only way back,
+# and it runs out by itself. Tables an older dump lacks are passed over.
+# It runs as the last statement of the load, so no kill can come between the
+# two; names are qualified because a dump empties the search path.
+restore_sign_out_sql() {
+  local q="" t
+  for t in "sessions:DELETE FROM public.sessions" "admin_sessions:DELETE FROM public.admin_sessions" \
+      "device_tokens:UPDATE public.device_tokens SET revoked_at = now() WHERE revoked_at IS NULL" \
+      "widget_tokens:UPDATE public.widget_tokens SET revoked_at = now() WHERE revoked_at IS NULL" \
+      "password_resets:UPDATE public.password_resets SET used_at = now() WHERE used_at IS NULL" \
+      "factor_resets:DELETE FROM public.factor_resets WHERE cancelled_at IS NULL AND consumed_at IS NULL" \
+      "support_consents:UPDATE public.support_consents SET revoked_at = now() WHERE revoked_at IS NULL" \
+      "invites:DELETE FROM public.invites WHERE used_at IS NULL"; do
+    q="$q IF to_regclass('public.${t%%:*}') IS NOT NULL THEN ${t#*:}; END IF;"
+  done
+  printf '\nDO $do$ BEGIN%s END $do$;\n' "$q"
+}
+
+# restore_load_errors — psql's messages from a dump load, as they may be
+# shown. Postgres quotes the row it stopped at, and when the admin console
+# started the restore this output lands in a file any local account can read:
+# anywhere but a terminal only the error itself is kept, its quotes emptied.
+restore_load_errors() {
+  if [ -t 2 ] && [ -z "${OIKONOME_ASSUME_YES:-}" ]; then cat >&2; return 0; fi
+  sed -nE '/^(psql:[^ ]* )?(ERROR|FATAL|PANIC):/{s/"[^"]*"/"…"/g;s/"[^"…]*$/"…/;p;}' >&2
+  echo "  (Row contents are left out here: run the restore in a terminal to see them.)" >&2
+}
+
 cmd_restore() {
   local file=${1:-} dest choice n i f
   maint_lock restore
+  db_must_agree "A restore"
+  db_state_notice
   dest=$(backup_dir)
 
   if [ -z "$file" ]; then
@@ -1060,22 +1301,41 @@ cmd_restore() {
   echo
   echo "  This REPLACES the current database with:"
   echo "    $file"
-  echo "  Everything added since that dump will be LOST."
+  echo "  Everything added since that dump will be LOST. Everyone is signed out on"
+  echo "  every device, and passwords, second factors and household members go back"
+  echo "  to what they were then."
   confirm_word restore "Type 'restore' to confirm: " || return 1
 
   find_compose
   cd "$ROOT/docker"
 
-  say "Making sure the stack is up…"
-  $COMPOSE up -d
+  say "Making sure the database is up…"
+  # The database alone, never the whole stack: that would run `migrate`
+  # against the current database, and one its migration fails on is exactly
+  # what a restore is asked to replace. An external database has no
+  # container to start. Whether it answers is the loop's to say.
+  db_external || $COMPOSE up -d postgres \
+    || warn "Starting the database reported an error — checking whether it answers…"
   for i in $(seq 1 30); do
     pg_ready && break
     [ "$i" = 30 ] && die "postgres never became ready"
     sleep 2
   done
 
-  say "Stopping app + worker (they hold database connections)…"
-  $COMPOSE stop app worker >/dev/null 2>&1 || true   # FORCE below covers stragglers
+  RESTORE_STOPPED="" RESTORE_PART=""
+  exec 5>&1 6>&2   # for restore_abandoned; the engine never inherits them
+  trap restore_abandoned EXIT
+  # an explicit exit: a compose that handles Ctrl-C itself returns like any
+  # failed command, and the restore would carry on
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+
+  # The roles come first, while the app still runs: making them only adds
+  # what is missing. A server with no connection left to give refuses while
+  # the app holds its own, so it is asked once more with the app stopped.
+  if ! make_dump_roles; then
+    restore_stop_app
+    make_dump_roles || die "Couldn't prepare the database roles the backup grants to — nothing was dropped. Check ./oikonome.sh logs, then retry."
+  fi
 
   # Snapshot the CURRENT database BEFORE the drop — without it a
   # truncated/wrong dump leaves the database empty with nothing to fall back
@@ -1084,6 +1344,7 @@ cmd_restore() {
   # lands next to the other dumps, so it's restorable like any backup.
   local pre had_users
   pre="$dest/oikonome-pre-restore-$(date +%Y%m%d-%H%M%S).sql.gz"
+  RESTORE_PART="$dest/.$(basename "$pre").partial"
   # The backups DIRECTORY deliberately keeps the conventional mode: it is
   # bind-mounted read-only into the app container (../backups:/state/backups) so the admin
   # console's backup card can list it, and uid 10001 cannot traverse an
@@ -1091,31 +1352,40 @@ cmd_restore() {
   # on the dumps themselves, which are 0600 whoever can open the folder.
   shared_umask mkdir -p "$dest"
   backup_dir_open
+  restore_stop_app
+
   # How much this restore is risking, measured BEFORE the drop: an
-  # instance with accounts on it must never end up with none. Any error
-  # (fresh database, no schema yet) reads as zero.
-  had_users=$(pg_app_sql -tA -c "SELECT count(*) FROM users;" 2>/dev/null | tr -dc '0-9')
-  had_users=${had_users:-0}
+  # instance with accounts on it must never end up with none. A database
+  # with no schema yet reads as zero; one that could not be asked is held
+  # to the same rule as one with accounts.
+  had_users=$(live_accounts) || had_users="an unknown number of"
   say "Snapshotting the current database first…"
   # The snapshot lands under the same oikonome-*.sql.gz name the picker
   # lists, so it is held to the same standard as any other backup: a
   # snapshot that isn't a real dump is not a rollback point, and keeping
-  # it would only offer the operator a second way to wipe themselves.
-  if pg_dump_db 2>/dev/null | gzip > "$pre" && dump_looks_real "$pre"; then
+  # it would only offer the operator a second way to wipe themselves. It
+  # takes that name only once it is whole, as backup.sh does.
+  if pg_dump_db 2>/dev/null | gzip > "$RESTORE_PART" \
+      && dump_looks_real "$RESTORE_PART" && mv -f "$RESTORE_PART" "$pre"; then
     chmod 600 "$pre" 2>/dev/null || true   # a dump is the whole DB in plaintext
     ok "Rollback point saved: $pre"
   else
-    rm -f "$pre"; pre=""
+    rm -f "$RESTORE_PART"; pre=""
     # proceed snapshot-less ONLY when there is genuinely nothing
     # to lose. A snapshot can fail on a full disk or a pg_dump hiccup with
     # the database very much alive — dropping it then would destroy the
     # only copy. A non-zero account count means the schema exists AND
     # someone has signed up.
-    if [ "$had_users" -gt 0 ]; then
-      die "Couldn't snapshot the current database, and it is NOT empty ($had_users account(s)) — refusing to drop it. Free disk space or take a backup (./oikonome.sh backup), then retry."
+    if [ "$had_users" != 0 ]; then
+      die "Couldn't snapshot the current database, and it may NOT be empty ($had_users account(s)) — refusing to drop it. Free disk space or take a backup (./oikonome.sh backup), then retry."
     fi
     warn "Couldn't snapshot the current database (new/empty instance?) — continuing without a rollback point."
   fi
+
+  # from here the database itself changes: the steps below say what state
+  # they leave it in, and starting the app on a half-loaded one helps nobody
+  trap restore_lock_clear EXIT
+  restore_mind_interrupts
 
   # explicit || die on the critical steps: when the menu calls this function
   # with `cmd_restore || warn`, bash suppresses errexit inside it — a failed
@@ -1133,23 +1403,33 @@ cmd_restore() {
   fi
 
   say "Loading dump (this can take a minute)…"
-  if ! dump_statements "$file" | pg_app_sql -q -v ON_ERROR_STOP=1 >/dev/null; then
+  # One transaction, with the sign-out at its end: cut short anywhere, by a
+  # kill or a dump that breaks off, it leaves nothing. The COMMIT is in the
+  # stream (not psql's -1, which commits at any end of its input). The rollback
+  # signs nobody out, since it goes back to the state of a moment ago, and is
+  # loaded plainly: it must work where a whole transaction may not.
+  local load_err
+  if ! load_err=$({ echo 'BEGIN;' && dump_statements "$file" && restore_sign_out_sql \
+        && echo 'COMMIT;'; } | pg_app_sql -q -v ON_ERROR_STOP=1 2>&1 >/dev/null); then
+    printf '%s\n' "$load_err" | restore_load_errors
     restore_failed "Dump load FAILED — the file may be truncated or not an Oikonome backup."
   fi
+
+  trap - INT TERM HUP
 
   # psql's exit code says "no statement errored", not "the data is there" —
   # a dump with nothing in it errors on nothing. Ask the database itself
   # what it now holds before we call this a restore.
   say "Verifying the restored database…"
   local ntab missing nusers
-  ntab=$(pg_app_sql -tA -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';" 2>/dev/null | tr -dc '0-9')
-  missing=$(pg_app_sql -tA -c "SELECT coalesce(string_agg(t, ', '), '') FROM unnest(ARRAY['tenants','users','accounts','transactions']) AS t WHERE to_regclass('public.' || t) IS NULL;" 2>/dev/null | tr -d '\r ')
+  ntab=$(pg_app_sql -tA -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE';" 2>/dev/null | tr -dc '0-9') || ntab=0
+  missing=$(pg_app_sql -tA -c "SELECT coalesce(string_agg(t, ', '), '') FROM unnest(ARRAY['tenants','users','accounts','transactions']) AS t WHERE to_regclass('public.' || t) IS NULL;" 2>/dev/null | tr -d '\r ') || missing="could not be checked"
   if [ "${ntab:-0}" -lt 1 ] || [ -n "$missing" ]; then
     restore_failed "The load reported success but the database is EMPTY or incomplete (${ntab:-0} tables${missing:+, missing: $missing}) — that dump was not a real backup."
   fi
-  nusers=$(pg_app_sql -tA -c "SELECT count(*) FROM users;" 2>/dev/null | tr -dc '0-9')
+  nusers=$(pg_app_sql -tA -c "SELECT count(*) FROM users;" 2>/dev/null | tr -dc '0-9') || nusers=0
   nusers=${nusers:-0}
-  if [ "$nusers" -lt 1 ] && [ "$had_users" -gt 0 ]; then
+  if [ "$nusers" -lt 1 ] && [ "$had_users" != 0 ]; then
     # A dump truncated after the schema but before the data loads without
     # a single psql error and leaves the instance with its tables and none
     # of its rows. Trading $had_users accounts for zero is not a restore.
@@ -1207,6 +1487,30 @@ cmd_restore() {
     fi
   fi
   ok "Restore complete: $(basename "$file")"
+  echo "  Everyone has to sign in again, with the password and second factor of the"
+  echo "  dump's date. Anything else you revoked since then is back as well: check"
+  echo "  Settings for script tokens, invites and members you had removed."
+  prune_snapshots "$file"
+}
+
+# Delete a database folder, or a file beside one, whoever owns its files.
+delete_data() {
+  rm -rf "$1" 2>/dev/null && return 0
+  # rootless podman: postgres's files belong to a subuid, so plain rm gets
+  # EPERM; deleting inside the user namespace is the fix
+  if command -v podman >/dev/null 2>&1; then
+    podman unshare rm -rf "$1" 2>/dev/null || true
+  fi
+  # rootful docker: postgres's files belong to the container uid (e.g. 999),
+  # so a host rm gets EPERM. A throwaway ROOT container removes them without
+  # needing host sudo: the fix for headless/non-root callers like the
+  # admin-console host-agent.
+  if [ -e "$1" ] && command -v docker >/dev/null 2>&1; then
+    docker run --rm -v "$1":/d busybox \
+      find /d -mindepth 1 -delete >/dev/null 2>&1 || true
+    rmdir "$1" 2>/dev/null || true
+  fi
+  rm -rf "$1" 2>/dev/null || true
 }
 
 cmd_reset() {
@@ -1218,6 +1522,11 @@ cmd_reset() {
     *) die "Usage: ./oikonome.sh reset [--new-key]" ;;
   esac
   maint_lock reset
+  db_must_agree "A reset"
+  local bundled_at
+  if [ "$DB_STATE" = ignored ] && bundled_at=$(bundled_db_present "$ROOT/docker"); then
+    die "Stopped, nothing was changed: $(db_state_text). A reset would delete the only copy of your data, in $bundled_at. If that is what you want, take the COMPOSE_FILE line out of docker/.env (the app stays on the same database), then re-run reset."
+  fi
   # --new-key: mint a fresh master key too (e.g. the old one may have
   # leaked). Without it the reinstall keeps the old key, because every
   # backup in ./backups was encrypted under it: its two-factor seeds,
@@ -1293,6 +1602,13 @@ cmd_reset() {
   find_compose
   cd "$ROOT/docker"
 
+  # Before the banks are released, which cannot be taken back: a server that
+  # does not answer, or a role it will not let drop the database, would leave
+  # the ledger in place with every bank connection in it dead.
+  if [ -n "$external" ] && ! drop_would_work; then
+    die "Stopped, nothing was changed: ${db_host:-the external server} did not answer, or its role for this instance may not drop and create the database $(db_name). Check the connection (./oikonome.sh status) and the role, then re-run reset."
+  fi
+
   # remember the port before .env is deleted: a reset regenerates
   # secrets, but the instance should not silently move ports
   keep_port=$(app_port)
@@ -1327,31 +1643,32 @@ cmd_reset() {
     # The app and admin roles stay; the reinstall's migrate gives them the
     # new passwords.
     say "Dropping the database $(db_name) on ${db_host:-the external server} …"
-    drop_recreate_db || die "Couldn't drop the database on the external server — docker/.env and the database are untouched. Check the connection (./oikonome.sh status), then re-run reset."
+    drop_recreate_db || die "Couldn't drop the database on the external server — docker/.env and the database are still there, but the stack is stopped and the linked banks are disconnected. Check the connection, then re-run reset."
   else
     say "Deleting the database at $data_dir …"
-    if ! rm -rf "$data_dir" 2>/dev/null; then
-      # rootless podman: postgres's files belong to a subuid, so plain rm
-      # gets EPERM — deleting inside the user namespace is the fix
-      if command -v podman >/dev/null 2>&1; then
-        podman unshare rm -rf "$data_dir" 2>/dev/null || true
+    # With it goes what an interrupted Postgres upgrade left beside it: the
+    # upgrade takes up where it stopped, and would bring the erased ledger
+    # back out of its copy.
+    local doomed
+    for doomed in "$data_dir" "$data_dir".pg*-reading "$data_dir".pg*-loading \
+                  "$data_dir".pg*-verified "$data_dir".pg*-verified.ids; do
+      [ -e "$doomed" ] || [ -L "$doomed" ] || continue
+      delete_data "$doomed"
+      if [ -e "$doomed" ] && { [ ! -d "$doomed" ] || [ -n "$(ls -A "$doomed" 2>/dev/null)" ]; }; then
+        die "Couldn't delete $doomed (files owned by the container uid). Run: sudo rm -rf '$doomed'  then re-run reset."
       fi
-      # rootful docker: postgres's files belong to the container uid (e.g.
-      # 999), so a host rm gets EPERM. A throwaway ROOT container removes them
-      # without needing host sudo — the fix for headless/non-root callers like
-      # the admin-console host-agent.
-      if [ -e "$data_dir" ] && command -v docker >/dev/null 2>&1; then
-        docker run --rm -v "$data_dir":/d busybox \
-          find /d -mindepth 1 -delete >/dev/null 2>&1 || true
-        rmdir "$data_dir" 2>/dev/null || rm -rf "$data_dir" 2>/dev/null || true
-      fi
-    fi
-    if [ -e "$data_dir" ] && [ -n "$(ls -A "$data_dir" 2>/dev/null)" ]; then
-      die "Couldn't delete $data_dir (files owned by the container uid). Run: sudo rm -rf '$data_dir'  then re-run reset."
-    fi
-    rm -rf "$data_dir" 2>/dev/null || true
+    done
+    for doomed in "$data_dir".pg*-[0-9]* "$data_dir".set-aside-*; do
+      [ -e "$doomed" ] || continue
+      warn "Kept, and it still holds the old ledger: $doomed (an earlier Postgres upgrade's copy). Delete it yourself if that should go too."
+    done
   fi
-  rm -f "$ROOT/docker/.env" "$ROOT/docker/compose.override.yaml"
+  # docker/compose.override.yaml is left to install.sh, which rewrites or
+  # removes the one it generated and keeps one the operator wrote
+  # set aside, not deleted: until the reinstall has written a new one it is
+  # the only place the kept settings are
+  local old_env="$ROOT/docker/.env.before-reset"
+  mv -f "$ROOT/docker/.env" "$old_env"
   ok "Database and generated passwords removed; settings carried over."
 
   # The kept settings and key travel in the environment, never on a
@@ -1367,21 +1684,101 @@ cmd_reset() {
       export OIKONOME_KEEP_MASTER_KEY="$old_key"
     fi
     shared_umask "$ROOT/install.sh"
-  )
+  ) || {
+    [ ! -f "$old_env" ] || warn "The reinstall did not finish. Your previous settings are in $old_env (it holds passwords and the old master key)."
+    return 1
+  }
+  rm -f "$old_env"
 }
 
 # The proxy trust `https <domain>` writes when the operator set none: the
 # engines' container NAT ranges (podman netavark 10.88/15, docker 172.16/12).
 HTTPS_PROXY_TRUST="10.88.0.0/15,172.16.0.0/12"
 
+# proxy_trust_is_ours — true while OIKONOME_TRUSTED_PROXIES holds what
+# `https <domain>` wrote: the ranges above, or the longer list recorded
+# beside it when the compose network lies outside them.
+proxy_trust_is_ours() {
+  local cur; cur=$(env_get OIKONOME_TRUSTED_PROXIES)
+  [ "$cur" = "$HTTPS_PROXY_TRUST" ] \
+    || { [ -n "$cur" ] && [ "$cur" = "$(env_get OIKONOME_HTTPS_TRUST_WRITTEN)" ]; }
+}
+
+# plain_port_open — true while the app port answers beyond this machine
+# (the environment wins over docker/.env, as it does for compose)
+plain_port_open() {
+  case ${OIKONOME_BIND_ADDRESS:-$(env_get OIKONOME_BIND_ADDRESS)} in
+    127.*|::1|"[::1]"|localhost) return 1 ;;
+  esac
+}
+
+# With HTTPS on, the app believes the forwarded address of anything on the
+# container network, and a client of the plain port can arrive from there:
+# Docker relays every IPv6 connection through the network's gateway. Only
+# said, never changed here: someone may be using that port by its LAN
+# address. (warn_rootless_podman says it for rootless Podman.)
+warn_plain_port_open() {
+  [ -n "$(env_get OIKONOME_DOMAIN)" ] && plain_port_open || return 0
+  engine_is_rootless_podman && return 0
+  warn "HTTPS is on, but the plain port $(app_port) is still open to the network."
+  echo "  A client that uses it can fake its address and so get around the"
+  echo "  sign-in rate limit and bans. If nobody needs http://<this machine>:$(app_port),"
+  echo "  set OIKONOME_BIND_ADDRESS=127.0.0.1 in docker/.env, then ./oikonome.sh install."
+}
+
+# proxy_net_outside_trust PROJECT — the address ranges of the project's
+# compose network that the ranges above leave out, comma-separated (usually
+# none). The engine picks that network: once its 172.x pool is used up
+# Docker hands out 192.168.x, which is a common LAN range too, so only the
+# network's own range is ever trusted. Fails when it cannot be read.
+proxy_net_outside_trust() {
+  local nets n out=""
+  # docker's shape of the answer, then podman's; each refuses the other's
+  nets=$($ENGINE network inspect "$1_default" \
+           -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null) \
+    || nets=$($ENGINE network inspect "$1_default" \
+           -f '{{range .Subnets}}{{.Subnet}} {{end}}' 2>/dev/null) || return 1
+  [ -n "${nets//[[:space:]]/}" ] || return 1
+  for n in $nets; do
+    case $n in
+      10.88.*|10.89.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) : ;;
+      *[!0-9a-fA-F.:/]*) return 1 ;;
+      *) out="${out:+$out,}$n" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# bare_hostname TEXT — the hostname in TEXT, which may be an address pasted
+# from a browser (http(s)://name/). Fails on anything else — a path, a port,
+# a wildcard: the name goes into the proxy's config and every emailed link.
+bare_hostname() {
+  local h=$1
+  case $h in [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*) h=${h#*://} ;; esac
+  h=${h%/}
+  case $h in
+    *[!A-Za-z0-9.-]*|.*|-*|*.|*-|*..*) return 1 ;;
+    *.*) printf '%s\n' "$h" ;;
+    *) return 1 ;;
+  esac
+}
 cmd_https() {
   # /oikonome.sh https <domain>   → front the app with a TLS reverse proxy
   # /oikonome.sh https off        → turn it back off (plain http)
   local domain=${1:-} port envf="$ROOT/docker/.env"
   [ -f "$envf" ] || die "No install here yet — run ./oikonome.sh install first."
+  [ -n "$domain" ] || die "Usage: ./oikonome.sh https <domain>   (or: https off)"
+  if [ "$domain" != off ] && [ "$domain" != disable ]; then
+    domain=$(bare_hostname "$domain") \
+      || die "Give a real hostname (e.g. oiko.example.com), not '${1:-}'."
+  fi
+  # held until the reinstall below is done: it starts the whole stack and its
+  # migrations, which must not land in a restore, a backup or a host reboot
+  maint_lock https
   find_compose
+  db_must_not_switch
   if [ "$domain" = off ] || [ "$domain" = disable ]; then
-    local was; was=$(env_get OIKONOME_DOMAIN)
+    local was reopen=""; was=$(env_get OIKONOME_DOMAIN)
     remove_profile tls
     set_env OIKONOME_DOMAIN ""
     # Undo what `https <domain>` pinned, and only that: a base URL left at
@@ -1393,29 +1790,40 @@ cmd_https() {
     if [ -n "$was" ] && [ "$(env_get OIKONOME_BASE_URL)" = "https://$was" ]; then
       set_env OIKONOME_BASE_URL ""
     fi
-    if [ "$(env_get OIKONOME_TRUSTED_PROXIES)" = "$HTTPS_PROXY_TRUST" ]; then
+    if proxy_trust_is_ours; then
       set_env OIKONOME_TRUSTED_PROXIES ""
+    fi
+    set_env OIKONOME_HTTPS_TRUST_WRITTEN ""
+    if [ -n "$(env_get OIKONOME_HTTPS_BIND_WRITTEN)" ]; then
+      [ "$(env_get OIKONOME_BIND_ADDRESS)" != 127.0.0.1 ] \
+        || { set_env OIKONOME_BIND_ADDRESS ""; reopen=1; }
+      set_env OIKONOME_HTTPS_BIND_WRITTEN ""
     fi
     say "Stopping the TLS proxy…"
     ( cd "$ROOT/docker" && COMPOSE_PROFILES=tls $COMPOSE down caddy \
         >/dev/null 2>&1 || true )
-    ok "HTTPS off — the app serves plain http on :$(app_port) again."
-    echo "  Re-run install to apply: ./oikonome.sh install"
+    if [ -n "$reopen" ]; then
+      ok "HTTPS off."
+      warn "The plain port $(app_port) answers on this machine only until you run: ./oikonome.sh install"
+    else
+      ok "HTTPS off — the app serves plain http on :$(app_port) again."
+      echo "  Re-run install to apply: ./oikonome.sh install"
+    fi
     return 0
   fi
-  [ -n "$domain" ] || die "Usage: ./oikonome.sh https <domain>   (or: https off)"
-  case $domain in *.*) : ;; *) die "Give a real hostname (e.g. oiko.example.com), not '$domain'.";; esac
 
   # Caddy binds host 80/443 (or OIKONOME_HTTP_PORT/OIKONOME_HTTPS_PORT from
   # env) — say so up front when something else already holds them (another
   # proxy, a second instance's Caddy) instead of letting compose fail late.
   # Skipped when THIS instance's Caddy is the listener (re-run of https).
-  local http_port https_port p busy=""
+  local http_port https_port p busy="" caddy_was_up=""
   http_port=$(env_get OIKONOME_HTTP_PORT);   http_port=${http_port:-80}
   https_port=$(env_get OIKONOME_HTTPS_PORT); https_port=${https_port:-443}
   local proj
   proj=$(env_get COMPOSE_PROJECT_NAME); proj=${proj:-oikonome}
-  if [ -z "$(svc_container "$proj" caddy)" ]; then
+  if [ -n "$(svc_container "$proj" caddy)" ]; then
+    caddy_was_up=1
+  else
     for p in "$http_port" "$https_port"; do
       if port_busy "$p"; then busy="$busy $p"; fi
     done
@@ -1559,13 +1967,27 @@ ${back_tail}
 	}
 }
 CADDY
+  # Turning HTTPS on moves the plain port to this machine only (Caddy does
+  # not use it; see warn_plain_port_open for what it would let in). An
+  # instance already on HTTPS, or an address the operator set, is left alone.
+  if [ -z "$(env_get OIKONOME_DOMAIN)" ] && [ -z "${OIKONOME_BIND_ADDRESS:-}" ] \
+      && [ -z "$(env_get OIKONOME_BIND_ADDRESS)" ]; then
+    set_env OIKONOME_BIND_ADDRESS 127.0.0.1
+    set_env OIKONOME_HTTPS_BIND_WRITTEN 1
+    warn "The plain port $(app_port) now answers on this machine only: use https://$domain."
+    echo "  To keep http://<this machine>:$(app_port) open to your network as well, set"
+    echo "  OIKONOME_BIND_ADDRESS=0.0.0.0 in docker/.env, then ./oikonome.sh install."
+    echo "  ('./oikonome.sh https off' opens it again.)"
+  fi
   set_env OIKONOME_DOMAIN "$domain"
   set_env OIKONOME_BASE_URL "https://$domain"
   # Secure cookies/HSTS honor X-Forwarded-Proto only from peers in
   # OIKONOME_TRUSTED_PROXIES. Caddy connects from the engine's container
-  # network — host-internal NAT ranges (podman netavark 10.88/15, docker
-  # 172.16/12) a LAN client can never source from — so trusting them
-  # enables the proxy without trusting the LAN. Operator overrides kept.
+  # network (podman netavark 10.88/15, docker 172.16/12), so those ranges
+  # are trusted. That is safe only while clients cannot reach the app from
+  # inside them, which is why the plain port is closed above. A network
+  # outside them is added below, once it exists to be read. Operator
+  # overrides kept.
   [ -n "$(env_get OIKONOME_TRUSTED_PROXIES)" ] \
     || set_env OIKONOME_TRUSTED_PROXIES "$HTTPS_PROXY_TRUST"
   add_profile tls
@@ -1578,12 +2000,39 @@ CADDY
   echo "    • LAN-only: point $domain at this box in your LAN DNS and either"
   echo "      forward 80/443, or use a DNS-01 provider (custom Caddy build)."
   echo "    • Easiest LAN option with NO certs to manage: Tailscale —"
-  echo "      'tailscale serve https / http://localhost:$(app_port)' gives a"
+  echo "      'tailscale serve https / http://$(app_host):$(app_port)' gives a"
   echo "      trusted https URL with zero cert management."
   warn_rootless_podman
+  warn_plain_port_open
   echo
   say "Bringing the stack up with the TLS proxy…"
   shared_umask "$ROOT/install.sh"
+  if proxy_trust_is_ours; then
+    local extra want
+    if extra=$(proxy_net_outside_trust "$proj"); then
+      want="$HTTPS_PROXY_TRUST${extra:+,$extra}"
+      if [ "$(env_get OIKONOME_TRUSTED_PROXIES)" != "$want" ]; then
+        say "Trusting the proxy's own network${extra:+ ($extra)}…"
+        set_env OIKONOME_TRUSTED_PROXIES "$want"
+        set_env OIKONOME_HTTPS_TRUST_WRITTEN "${extra:+$want}"
+        ( cd "$ROOT/docker" && $COMPOSE up -d ) >/dev/null 2>&1 \
+          || warn "Couldn't apply it — run: cd docker && $COMPOSE up -d"
+        wait_ready 60 || true
+      fi
+    else
+      warn "Couldn't read the container network's address range. If sign-in cookies are not Secure, add that range to OIKONOME_TRUSTED_PROXIES in docker/.env (docs/reverse-proxy.md)."
+    fi
+  fi
+  # A proxy that was already running still holds the config it started with:
+  # the Caddyfile is a bind mount, so to compose nothing about the service
+  # changed and it is left alone. One this run started has the new file.
+  if [ -n "$caddy_was_up" ]; then
+    say "Loading the new proxy config…"
+    ( cd "$ROOT/docker" \
+        && { $COMPOSE exec -T caddy caddy reload --config /etc/caddy/Caddyfile \
+               || $COMPOSE restart caddy; } ) >/dev/null 2>&1 \
+      || warn "The running proxy did not take the new config — restart it: cd docker && $COMPOSE restart caddy"
+  fi
   echo
   ok "Open https://$domain — cookies are Secure, base URL pinned."
 }
@@ -1603,44 +2052,71 @@ pick_llm_model() {
   fi
 }
 
-# the ollama container's memory cap must fit the LARGEST model wired up.
-# Measured: qwen2.5vl:7b peaks ~8 GB parsing one receipt photo — under a
-# 3600m cap the runner is memcg-OOM-killed mid-parse and every receipt
-# upload 500s. Vision models carry image-token buffers on top of
-# weights, so they rank above the same-size chat tier.
-llm_mem_limit() {
-  case $1 in
-    *vl:7b*|*vl:14b*|*:14b*) printf 10g;;
-    *:7b*|*vl:3b*)           printf 6g;;
-    *)                       printf 3600m;;
-  esac
-}
-mem_to_mb() {  # "10g" / "3600m" → MB, for only-raise comparison
-  case $1 in
-    *g) printf '%s' "$(( ${1%g} * 1024 ))";;
-    *m) printf '%s' "${1%m}";;
-    *)  printf 0;;
-  esac
-}
-# raise (never lower) OLLAMA_MEM_LIMIT for this model, so enabling vision
+# raise (never lower) OLLAMA_MEM_LIMIT for this model (llm_mem_limit and
+# mem_to_mb are in scripts/env-file.sh, shared with install.sh), so enabling vision
 # doesn't shrink a cap already sized for a bigger chat model
 llm_bump_mem() {
-  local want cur; want=$(llm_mem_limit "$1"); cur=$(env_get OLLAMA_MEM_LIMIT)
-  if [ -z "$cur" ] || [ "$(mem_to_mb "$want")" -gt "$(mem_to_mb "$cur")" ]; then
+  local want have cur; cur=$(env_get OLLAMA_MEM_LIMIT)
+  if ! want=$(llm_mem_limit "$1"); then
+    warn "Can't tell how much memory $1 needs from its name, so the model server's cap stays at ${cur:-3600m}. If the model is killed while it loads, set OLLAMA_MEM_LIMIT in docker/.env (its size on disk plus about 3 GB), then turn it on again."
+    return 0
+  fi
+  if [ -z "$cur" ]; then set_env OLLAMA_MEM_LIMIT "$want"; return 0; fi
+  if ! have=$(mem_to_mb "$cur"); then
+    warn "OLLAMA_MEM_LIMIT in docker/.env ('$cur') is not a size this script can read, so it was left as it is. $1 needs about $want."
+    return 0
+  fi
+  # 0 is compose's "no limit", which nothing raises
+  if [ "$have" -gt 0 ] && [ "$(mem_to_mb "$want")" -gt "$have" ]; then
     set_env OLLAMA_MEM_LIMIT "$want"
   fi
 }
 
 # pull the model into the running ollama container + wire the app to it.
-# used by both `llm on` and the installer's opt-in prompt.
-llm_enable() {
-  local model=${1:-$(pick_llm_model)} cname
+# (install.sh has its own steps: it writes the settings before the stack
+# starts and pulls the model once it is healthy.)
+# The three steps below that write docker/.env or start containers take the
+# maintenance lock, each for itself (call them through in_lock_scope):
+# started under a restore, the stack would migrate a half-loaded database.
+# The model download between them can take an hour and holds nothing up.
+llm_wire() {
+  local model=$1
+  maint_lock llm
   add_profile llm
   set_env OIKONOME_LLM_URL "http://ollama:11434"
   set_env OIKONOME_LLM_MODEL "$model"
   llm_bump_mem "$model"
   say "Starting the local model server (Ollama)…"
-  ( cd "$ROOT/docker" && $COMPOSE up -d ollama ) || return 1
+  ( cd "$ROOT/docker" && $COMPOSE up -d ollama )
+}
+llm_wire_vision() {
+  maint_lock llm
+  llm_bump_mem "$1"
+  ( cd "$ROOT/docker" && COMPOSE_PROFILES=llm $COMPOSE up -d ollama ) \
+    >/dev/null 2>&1 || true
+}
+llm_apply() {
+  maint_lock llm
+  ( cd "$ROOT/docker" && $COMPOSE up -d ) >/dev/null 2>&1 || true
+}
+llm_unwire() {
+  maint_lock llm
+  remove_profile llm
+  set_env OIKONOME_LLM_URL ""
+  set_env OIKONOME_LLM_MODEL ""
+  say "Stopping the local model server…"
+  # `stop <service>` (not `down <service>`): podman-compose and older
+  # docker compose don't take service args on `down` — the error is
+  # swallowed and the container keeps running, unmanaged once the
+  # profile is off
+  ( cd "$ROOT/docker" && COMPOSE_PROFILES=llm $COMPOSE stop ollama \
+      >/dev/null 2>&1 || true )
+  say "Restarting the app…"
+  ( cd "$ROOT/docker" && $COMPOSE up -d >/dev/null 2>&1 || true )
+}
+llm_enable() {
+  local model=${1:-$(pick_llm_model)} cname
+  in_lock_scope llm_wire "$model" || return 1
   # scope to THIS install's compose project — filtering on the service
   # label alone matches every oikonome instance on the host, and the model
   # then gets pulled into some OTHER instance's ollama container
@@ -1664,27 +2140,17 @@ cmd_llm() {
   local action=${1:-} model=${2:-}
   [ -f "$ROOT/docker/.env" ] || die "No install here yet — run ./oikonome.sh install first."
   find_compose
+  db_must_not_switch
   case $action in
     off|disable)
-      remove_profile llm
-      set_env OIKONOME_LLM_URL ""
-      set_env OIKONOME_LLM_MODEL ""
-      say "Stopping the local model server…"
-      # `stop <service>` (not `down <service>`): podman-compose and older
-      # docker compose don't take service args on `down` — the error is
-      # swallowed and the container keeps running, unmanaged once the
-      # profile is off
-      ( cd "$ROOT/docker" && COMPOSE_PROFILES=llm $COMPOSE stop ollama \
-          >/dev/null 2>&1 || true )
-      say "Restarting the app…"
-      ( cd "$ROOT/docker" && $COMPOSE up -d >/dev/null 2>&1 || true )
+      in_lock_scope llm_unwire || return 1
       ok "Local LLM off — categorization is the aggregator's + manual overrides."
       echo "  (The downloaded model volume is kept; 'llm on' reuses it.)"
       return 0;;
     on)
       llm_enable "$model" || return 1
       say "Restarting the app to use the model…"
-      ( cd "$ROOT/docker" && $COMPOSE up -d ) >/dev/null 2>&1 || true
+      in_lock_scope llm_apply || return 1
       echo
       ok "Local LLM ON. Runs on THIS host (CPU works; a GPU is much faster)."
       echo "  Categorizes vague/opaque merchants (e.g. SimpleFIN) + parses"
@@ -1699,9 +2165,7 @@ cmd_llm() {
       local proj cname
       # vision models need more headroom than the chat tiers — resize the
       # container's memory cap (and recreate it) BEFORE pulling
-      llm_bump_mem "$model"
-      ( cd "$ROOT/docker" && COMPOSE_PROFILES=llm $COMPOSE up -d ollama ) \
-        >/dev/null 2>&1 || true
+      in_lock_scope llm_wire_vision "$model" || return 1
       proj=$(env_get COMPOSE_PROJECT_NAME); proj=${proj:-oikonome}
       cname=$(svc_container "$proj" ollama)
       [ -n "$cname" ] || die "ollama container not running — ./oikonome.sh llm on"
@@ -1709,7 +2173,7 @@ cmd_llm() {
       $ENGINE exec "$cname" ollama pull "$model" \
         || die "model download failed — retry: ./oikonome.sh llm vision"
       ok "Vision model $model ready."
-      echo "  Finish in the web UI: Settings → AI →"
+      echo "  Finish in the web UI: Settings → Advanced → AI →"
       echo "  Vision model = $model   (receipts then parse automatically)"
       return 0;;
     *) die "Usage: ./oikonome.sh llm <on|off|vision> [model]";;
@@ -1788,7 +2252,7 @@ cmd_clear_2fa() {
   # (--expect-members): if someone joined while the prompt waited, it
   # refuses rather than remove a login the operator never saw named.
   local members expect
-  members=$($ENGINE exec "$cname" oikonome clear-2fa --preview "$email") || {
+  members=$($ENGINE exec "$cname" oikonome clear-2fa --preview -- "$email") || {
     warn "No account with the email '$email' on this instance, or it could not be read."
     return 1
   }
@@ -1802,9 +2266,10 @@ cmd_clear_2fa() {
   printf "  Type the email again to confirm: "
   local again; tty_read again
   [ "$again" = "$email" ] || { warn "Emails differ — nothing done."; return 1; }
-  # the address leads each preview line
+  # the address leads each preview line; `=` and `--` below because one may
+  # begin with a dash, which the CLI would read as an option
   expect=$(printf '%s\n' "$members" | awk 'NF { print $1 }' | paste -sd, -)
-  if ! $ENGINE exec "$cname" oikonome clear-2fa --expect-members "$expect" "$email"; then
+  if ! $ENGINE exec "$cname" oikonome clear-2fa --expect-members="$expect" -- "$email"; then
     warn "Nothing was cleared for '$email' (see above) — no such account, the clear failed, or the household changed since the list was shown."
     return 1
   fi
@@ -1833,22 +2298,23 @@ cmd_reset_password() {
   local path
   # the CLI exits 1 for an unknown email — report that gently instead of
   # dying (this runs from the menu too); its stderr notes are ours to print
-  if ! path=$($ENGINE exec "$cname" oikonome reset-password "$email" 2>/dev/null); then
+  if ! path=$($ENGINE exec "$cname" oikonome reset-password -- "$email" 2>/dev/null); then
     warn "No account with the email '$email' on this instance."
     return 1
   fi
   # prefer the pinned base URL (https installs); otherwise offer both the
   # local and the LAN address, since the browser may be on another machine
-  local base port host_ip
+  local base port host host_ip
   base=$(env_get OIKONOME_BASE_URL)
   port=$(app_port)
+  host=$(app_host)
   echo
   say "One-time password-reset link (valid 1 hour, single use):"
   if [ -n "$base" ]; then
     echo "    ${base%/}${path}"
   else
-    echo "    http://localhost:${port}${path}"
-    host_ip=$(lan_ip)
+    echo "    http://${host}:${port}${path}"
+    host_ip=$(lan_link_ip "$host")
     if [ -n "$host_ip" ]; then
       echo "    http://${host_ip}:${port}${path}  (from another machine)"
     fi
@@ -1899,6 +2365,13 @@ cmd_start_at_boot() {
   fi
   command -v systemctl >/dev/null 2>&1 || die \
     "systemd isn't available here — start the stack at boot with this host's init system: cd '$ROOT/docker' && $COMPOSE up -d"
+  db_must_not_switch
+  # the unit starts compose without this shell's environment
+  if [ "$DB_STATE" = external ] && [ -n "${COMPOSE_FILE:-}" ] \
+      && [ "$(unset COMPOSE_FILE; db_rendered "$ROOT/docker" "$COMPOSE")" = bundled ]; then
+    die "Nothing was set up: at boot the stack would start on the bundled database, not the external one. This host's compose reads COMPOSE_FILE only from the environment, which a boot unit does not have (docs/quickstart.md → External database)."
+  fi
+  db_state_notice
   first=${COMPOSE%% *}
   [ "$first" = "$COMPOSE" ] || rest=" ${COMPOSE#* }"
   run="$(command -v "$first")$rest"
@@ -1986,8 +2459,8 @@ cmd_script() {
       # OIKONOME_CREDENTIALS, which the unit below pins to this file); the
       # user pastes a script token + adds source creds per the README
       if [ ! -f "$dst/credentials.json" ]; then
-        printf '{\n  "url": "http://localhost:%s",\n  "api_token": "PASTE FROM Settings -> Connections -> Script tokens"\n}\n' \
-          "$(app_port)" > "$dst/credentials.json"
+        printf '{\n  "url": "http://%s:%s",\n  "api_token": "PASTE FROM Settings -> Advanced -> Script tokens"\n}\n' \
+          "$(app_host)" "$(app_port)" > "$dst/credentials.json"
         chmod 600 "$dst/credentials.json"
       fi
       ok "Installed to $dst"
@@ -2005,7 +2478,7 @@ cmd_script() {
         systemctl --user daemon-reload 2>/dev/null || true
       fi
       say "Next steps:"
-      echo "    1. Mint a token in the web UI: Settings → Connections →"
+      echo "    1. Mint a token in the web UI: Settings → Advanced →"
       echo "       Script tokens (name it '$name') and paste it into"
       echo "       $dst/credentials.json"
       echo "    2. Read $dst/README.md — wire up the collect half /"
@@ -2029,7 +2502,7 @@ cmd_script() {
       if [ -d "$SCRIPTS_DIR/$name" ]; then
         warn "Kept $SCRIPTS_DIR/$name (it may hold your credentials) — delete it yourself when ready."
       fi
-      echo "  Also revoke its token: Settings → Connections → Script tokens."
+      echo "  Also revoke its token: Settings → Advanced → Script tokens."
       ;;
     *) die "usage: ./oikonome.sh script [list|add <name>|remove <name>]";;
   esac
@@ -2152,12 +2625,13 @@ cmd_demo() {
   # fixed-width frame would go ragged — no right border, nothing overflows
   # both addresses, like the install banner — the browser is often on
   # another machine than the box that ran the seed
-  local host_ip
-  host_ip=$(lan_ip)
+  local host host_ip
+  host=$(probe_host "${OIKONOME_BIND_ADDRESS:-$(env_get_in "$dest" OIKONOME_BIND_ADDRESS)}")
+  host_ip=$(lan_link_ip "$host")
   echo "  ┌──────────────────────────────────────────────────────────"
   echo "  │  Demo instance ready — ${ntx:-?} transactions, 10 years"
   echo "  │"
-  printf "  │  URL:       http://localhost:%s/app/\n" "$port"
+  printf "  │  URL:       http://%s:%s/app/\n" "$host" "$port"
   if [ -n "$host_ip" ]; then
     printf "  │             http://%s:%s/app/   (from another machine)\n" \
       "$host_ip" "$port"

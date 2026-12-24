@@ -413,7 +413,11 @@ now times them so, and the page shows three ways of paying side by side.
   (the bill's own matcher: its merchant identity, else its words; inside
   its amount bands for an occurrence bill) in the last
   `PAYING_ACCOUNT_LOOKBACK_DAYS` = 400 days (a yearly bill's one payment
-  counts); a tie goes to the most recent. No payment, or an account the
+  counts); a tie goes to the most recent. A card linked through two
+  connections has every payment twice: only the copy that serves the
+  account is read (`links.shadow_ids`, which also names hidden accounts),
+  here, in the seasonal estimate and in the one-off's habit test. No
+  payment, or an account the
   walk does not pay (checking or another depository account, an excluded,
   business, shadow or closed card): the bill is walked from checking, as
   before. An envelope is read the same way over the rows the month's own
@@ -807,8 +811,69 @@ this order:
    statements were each paid in full (within 1 %) by their due dates: the household carries the
    balance. The usual walk pays what it has been paying — the median of
    its last 6 calendar months' payments, at least the issuer's minimum
-   payment when the liabilities report one — monthly on its usual day (the
-   median day of month of those payments), while the balance lasts. The
+   payment when the liabilities report one — on its usual days of the
+   month, while the balance lasts. A month
+   before the card's first ledger row is no data, not a month it paid
+   nothing: only whole months since that row count (`carried_payment`). All
+   six months are read from their first day, whatever the day today is. The
+   day is read around the month's turn (`usual_day`): payments on the 30th,
+   the 31st and the 1st are paid at the turn, never mid-month; it is read
+   over the same whole months as the amount, so a payment made this month
+   does not move it by itself. A card paid once a month whose last two
+   payments, in different months, came within 3 days of each other and at
+   least 8 days from the old day has moved to their day
+   (`forecast._moved_day`); after the first one alone it may be a late
+   payment, and both the old day and the overdue payment stay expected.
+
+   **Each usual payment has its own day** (`forecast.carried_days`,
+   `payment_days`): as many as the median month has payments. $200 on the
+   5th and $200 on the 20th are two payments, not $400 around the 12th,
+   which any thirty days would hold whole, twice or not at all. A day that
+   at least three months in four were paid within 2 days of is one of them,
+   the steadiest first, so an autopay keeps its day beside hand payments
+   that wander; the payments left are taken in their order in the month. A
+   payment made in fewer than half of the months is not expected.
+
+   **One rule settles each usual day** (`forecast.carried_to_come`), so a
+   payment is neither taken twice nor skipped:
+   - A payment is for the usual day it is nearest to, never one 15 days or
+     more ahead (`CARRIED_AHEAD_DAYS`), so the month's turn is no edge.
+   - A usual day takes the usual amount less what was paid for it, never
+     below $0. Usually $600 on the 14th: $600 paid on the 11th leaves
+     nothing until next month, $250 paid leaves $350 on the 14th. What is
+     paid beyond the usual amount is extra and leaves the next usual day
+     whole.
+   - A usual day that is today or has passed without its payment is still
+     expected, tomorrow, for as long as a payment made tomorrow would be
+     for it (about two weeks for a monthly payment); then it counts as
+     skipped, and only the next one is expected, on the day before it too.
+     A skipped payment cannot be told from a late one while it could still
+     come, so the walk keeps it, which errs toward showing less in
+     checking. One payment settles its usual day, whatever its size.
+   - A month paid its whole usual amount settles all its usual days: $400
+     on the 5th leaves nothing for the 20th. So does a payment that cleared
+     the balance.
+   - An early payment is an extra when the card has shown it is
+     (`forecast.carried_early_extra`): in the last six whole months or this
+     one, its one usual day had both a payment more than 2 days early and
+     one on the day. An autopay of $600 on the 15th takes its $600 after
+     $1,200 by hand on the 3rd. Then an early payment settles nothing
+     unless it cleared the balance. The first time it happens nothing tells
+     it from the usual payment made early.
+   - Weekends and bank holidays move the landing, never the rule: a payment
+     due on a Saturday or expected on a Sunday leaves checking on Monday.
+   - A payment is made (`forecast.carried_payments_made`, read live, today
+     included) when the card shows it posted — its debit, if checking does
+     not show it yet, is walked on its own ("A card payment on its way
+     leaves checking") — or when the money has already left the walked
+     balance: a checking-side payment leg no posted credit pairs with,
+     which pairs with the card's pending credit or is marked a card payment
+     and names this card alone. A pending credit with no such leg has not
+     left checking and is still taken.
+   - Pay all cards today clears the balance today, which settles the usual
+     day today belongs to.
+
+   `FORECAST_MODEL` "w18". The
    rest **stays on the card** (`stays`, `stays_on_card`): it is no exit
    from checking and not "after the chart", and the notes say so ("Summit
    card carries a balance: the forecast pays $120 a month, as you have
@@ -880,7 +945,8 @@ fallback.
   rest wait for their due dates and are offered again at the next payday
   ("when I can afford to I pay off all cards on payday; when cash is
   tight I wait"). The walk's checking counts every card payment it has
-  placed (the other cards' statements and lags, the pay-today payoff).
+  placed (the other cards' statements and lags, a carried card's usual
+  payments, the pay-today payoff).
   Each projected payday's decision is in `card_habit_debug` (`day`,
   `eligible`, `waiting_gap`, `paid`, `refused`: floor | trough), for
   tests and read-only probes; no client is sent it. Charges past the chart's end are counted in
@@ -1374,8 +1440,13 @@ late.
   the payday carrying the check and a bonus together. Each regular check
   the series' own matcher took is measured, in date order, against the
   median of the (up to) three checks before it that carried nothing
-  beyond — at least two, else it is not judged — so a quarter's big check
-  never raises the size the next quarter is measured against. A check
+  beyond — at least two, each within `BONUS_STEADY_SHARE` = 10 % of
+  their median or above the line below (an earlier quarter's check read
+  too early to be judged), else it is not judged: a check that moves with
+  the month (commission, hours) has no size for a bonus to sit on, so a
+  varying check with strong months a quarter apart is not read as a
+  bonus — and a quarter's big check never raises the size the next
+  quarter is measured against. A check
   more than `BONUS_APART_FROM_CHECK` = 25 % above that size, by at least
   `BONUS_MIN`, carries the difference beyond the paycheck (that part, to
   the cent, is the arrival; the rest stays the check), unless:
@@ -1571,7 +1642,13 @@ built it.
   write dated before today, which moves the stamp. The stamp is re-read
   before a row is stored: a write that landed while the facts were being
   learned (from another connection) means they are not stored under the
-  old stamp. A row carries the code that learned it
+  old stamp. The Today page and the daily mail read the bills and the
+  month before they build, so they take the stamps before their first read
+  (`forecast.hold_stamps`): a bill edited in between is never missing from
+  facts kept under the edited schedule's stamp. The request's ledger rows are
+  held to the ledger probe read before them: a closed month computed from rows
+  older than the last dated write answers that build and is not kept. A row
+  carries the code that learned it
   (`forecast.code_identity`: the release the app reports when it names one
   exact release; otherwise — "dev", "unknown", a "-dirty" deploy, none —
   that word with a digest of the engine's source), so any deploy learns

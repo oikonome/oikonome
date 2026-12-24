@@ -449,11 +449,14 @@ class VendorMarkFollowsTheMerchantTests(_Biz):
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0]["note"], "paid by check")
         notes = kept[0]["merged_from"]
-        self.assertIn(older, notes)
+        self.assertIn(("Joe P", ["JOE P SVC"], older["mark"]["tin_last4"]),
+                      [(n["from"], n["raws"], n["mark"]["tin_last4"])
+                       for n in notes if "from" in n])
         folded = [n for n in notes if n.get("from") == "Joe Plumbing"]
         self.assertEqual(len(folded), 1)
         self.assertEqual(folded[0]["mark"],
-                         {"reportable": True, "tin_last4": "1234"})
+                         {"reportable": True, "tin_last4": "1234",
+                          "note": "paid by check"})
         self.assertTrue(folded[0]["raws"])
 
     def test_the_nightly_string_clean_folds_the_marks_it_merges(self):

@@ -52,7 +52,8 @@ _ORDER = ["faq", "quickstart", "importing", "troubleshooting",
 # then the pages, then the trust/admin topics.
 # Same order as the app's navigation: Debt sits under Cash Flow, Business
 # just above Accounts.
-_GUIDE_ORDER = ["today", "forecast-record", "lenses", "concepts", "budget", "bills",
+_GUIDE_ORDER = ["today", "words", "forecast-record", "lenses", "concepts",
+                "budget", "bills",
                 "money-map", "cash-flow", "debt", "transactions", "merchants",
                 "rules", "net-worth", "retirement", "business", "accounts",
                 "people", "owners", "reimbursements", "receipts", "alerts",

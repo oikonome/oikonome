@@ -110,6 +110,31 @@ class OwnTransferTests(unittest.TestCase):
         self.assertEqual(0, llm_categorize.own_transfer_classify(self.conn))
         self.assertEqual("LOAN_PAYMENTS", self._cat("p1"))
 
+    def test_the_banks_own_fee_and_interest_are_not_transfers(self):
+        """One institution with the checking and a brokerage account names
+        itself on the overdraft fee it charges and the interest it pays.
+        Neither is the owner's money moving: the fee is spending and the
+        interest is income, whatever a merchant rule has filed them under
+        since."""
+        rows = (("fee", 35, "OVERDRAFT FEE", "BANK_FEES",
+                 "BANK_FEES_OVERDRAFT_FEES"),
+                ("int", -12, "INTEREST PAID", "INCOME",
+                 "INCOME_INTEREST_EARNED"))
+        for tid, amount, name, primary, detailed in rows:
+            for ruled in (False, True):
+                self._txn(f"{tid}{ruled}", amount, name,
+                          counterparty("Northwind Brokerage"),
+                          primary="GENERAL_SERVICES" if ruled else primary)
+                self.conn.execute(
+                    "UPDATE transactions SET category_detailed=%s, "
+                    "category_plaid=%s, category_plaid_detailed=%s "
+                    "WHERE id=%s", (None if ruled else detailed, primary,
+                                    detailed, f"{tid}{ruled}"))
+        self.assertEqual(0, llm_categorize.own_transfer_classify(self.conn))
+        self.assertEqual(["BANK_FEES", "INCOME", "GENERAL_SERVICES"],
+                         [self._cat(t) for t in ("feeFalse", "intFalse",
+                                                 "feeTrue")])
+
     def test_depository_only_institution_does_not_match(self):
         """A bonus from your own BANK is real income — the fixture's "Test
         Bank" holds depository + credit but no investment account, so it must
@@ -158,6 +183,66 @@ class OwnTransferTests(unittest.TestCase):
                   counterparty("Northwind Brokerage"))
         self.assertEqual(1, llm_categorize.own_transfer_classify(self.conn))
         self.assertEqual(0, llm_categorize.own_transfer_classify(self.conn))
+
+    def _labelled(self, tid, amount, label, detailed, *, stamped=False):
+        """A row the bank labels a fee or interest, naming the brokerage;
+        `stamped`: filed as a transfer all the same, as it once was."""
+        self._txn(tid, amount, "NORTHWIND BRKRG 0000",
+                  {**counterparty("Northwind Brokerage"),
+                   "personal_finance_category": {"primary": label,
+                                                 "detailed": detailed}},
+                  primary=label)
+        self.conn.execute(
+            "UPDATE transactions SET category_detailed = %s,"
+            " category_plaid = %s, category_plaid_detailed = %s,"
+            " category_source = 'plaid' WHERE id = %s",
+            (detailed, label, detailed, tid))
+        if stamped:
+            self.conn.execute(
+                "UPDATE transactions SET category_primary = CASE WHEN "
+                "amount < 0 THEN 'TRANSFER_IN' ELSE 'TRANSFER_OUT' END, "
+                "category_detailed = NULL, category_source = 'flow' "
+                "WHERE id = %s", (tid,))
+
+    def test_a_fee_and_interest_filed_as_transfers_are_filed_again(self):
+        self._labelled("fee", 35, "BANK_FEES", "BANK_FEES_OVERDRAFT_FEES",
+                       stamped=True)
+        self._labelled("int", -4.1, "INCOME", "INCOME_INTEREST_EARNED",
+                       stamped=True)
+        self._labelled("hand", 12, "BANK_FEES", "BANK_FEES_ATM_FEES",
+                       stamped=True)
+        self.conn.execute("UPDATE transactions SET category_override = "
+                          "'TRANSFER_OUT' WHERE id = 'hand'")
+        self._txn("w1", -2000, "NORTHWIND BRKRG ACH-XFER-0000",
+                  counterparty("Northwind Brokerage"))
+        for _ in range(2):
+            llm_categorize.categorize_new(self.conn)
+            self.assertEqual("BANK_FEES", self._cat("fee"))
+            self.assertEqual("INCOME", self._cat("int"))
+            self.assertEqual("TRANSFER_OUT", self._cat("hand"))
+            self.assertEqual("TRANSFER_IN", self._cat("w1"))
+        self.assertEqual("INCOME_INTEREST_EARNED", self.conn.execute(
+            "SELECT category_detailed AS d FROM transactions WHERE id='int'"
+        ).fetchone()["d"])
+
+    def test_a_label_gives_way_to_the_other_half_of_the_transfer(self):
+        """A withdrawal the bank calls interest is a transfer when the
+        brokerage's own ledger shows the same money leaving."""
+        self._labelled("wd", -2000, "INCOME", "INCOME_INTEREST_EARNED")
+        self._labelled("int", -4.1, "INCOME", "INCOME_INTEREST_EARNED")
+        self._txn("leg", 2000, "WITHDRAWAL TO CHECKING", {},
+                  primary="TRANSFER_OUT", account="inv")
+        for _ in range(2):
+            llm_categorize.own_transfer_classify(self.conn)
+            self.assertEqual("TRANSFER_IN", self._cat("wd"))
+            self.assertEqual("INCOME", self._cat("int"))
+
+    def test_a_dividend_of_the_same_size_is_no_other_half(self):
+        self._labelled("fee", 35, "BANK_FEES", "BANK_FEES_OVERDRAFT_FEES")
+        self._txn("div", -35, "DIVIDEND", {}, primary="INCOME",
+                  account="inv")
+        llm_categorize.own_transfer_classify(self.conn)
+        self.assertEqual("BANK_FEES", self._cat("fee"))
 
     def test_runs_inside_the_sync_pass(self):
         self._txn("w1", -2000, "NORTHWIND BRKRG ACH-XFER-0000",

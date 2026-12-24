@@ -9,7 +9,12 @@ already requires). Menu:
 4) Backup now — scripts/backup.sh into ./backups inside the install
    folder (the install-local backups directory, not a shared one, so
    every artifact belongs to its install; external schedulers pass
-   their own destination to scripts/backup.sh)
+   their own destination to scripts/backup.sh). Retention prunes only the
+   script's own dated dumps in that folder, never a pre-upgrade or
+   pre-restore snapshot, and always leaves the newest three. The manager
+   thins those snapshots itself, after a successful install and at the end
+   of a restore: one goes only when it is beyond the newest five of its kind
+   and older than 30 days, and never the file just restored
 5) Restore from backup — list dumps (date+size), pick one, CONFIRM-GATED
    (type 'restore'): stack up if needed, drop+recreate db from dump,
    migrate, health-check

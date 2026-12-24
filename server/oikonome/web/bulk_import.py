@@ -18,6 +18,7 @@ import io
 import itertools
 import logging
 import re
+import time
 
 import psycopg
 
@@ -101,15 +102,22 @@ def _digits(name: str) -> list[str]:
     return non_years + years
 
 
-def _guess_account_name(filename: str) -> str:
+def _guess_account_name(filename: str, tax_ids: bool = False) -> str:
+    """Words from the file's name. `tax_ids` keeps what an earlier build
+    left of an SSN or EIN ("12 Checking"), only to find the account it made
+    under that name."""
     base = filename.rsplit("/", 1)[-1]
     base = re.sub(r"\.[A-Za-z]+$", "", base)
     # a long digit run is an account or card number wherever it sits —
     # "Checking1234567890123" has no word boundary to catch it below; the
     # numbers a file name spells are added back whole by _new_account_name,
     # which the stored name cuts
-    from ..sync.card_number import LONG_RUN_RE
+    from ..sync.card_number import LONG_RUN_RE, TAX_ID_RE
     base = LONG_RUN_RE.sub(" ", base)
+    # a tax id goes whole, before its dashes become blanks: the batch keeps
+    # its last four, and the first groups beside them would spell it out
+    if not tax_ids:
+        base = TAX_ID_RE.sub(" ", base)
     base = re.sub(r"[_\-.]+", " ", base)
     base = re.sub(r"\b(19|20)\d{2}\b|\b\d{4,}\b", "", base)  # years/numbers
     base = re.sub(r"\b(export|statement|transactions|download|history)\b",
@@ -228,10 +236,13 @@ def analyze(conn, files: list[tuple[str, bytes]]) -> dict:
     # Hidden accounts are never a destination: upsert_transactions refuses
     # their rows, so a file routed there would import nothing.
     accounts = conn.execute(
-        """SELECT a.id, COALESCE(a.display_name, a.name) AS name, a.mask
+        """SELECT a.id, COALESCE(a.display_name, a.name) AS name,
+                  a.name AS stored, a.mask
            FROM accounts a WHERE a.user_removed_at IS NULL""").fetchall()
     from ..sync import account_sources as srcs
     plan = []
+    names = _TaxFileNames(conn, accounts, [n for n, _ in files])
+    stop, unread, covered = None, [], {}
     for i, (name, data) in enumerate(files):
         ext = _ext(name)
         kind = KINDS.get(ext)
@@ -253,7 +264,8 @@ def analyze(conn, files: list[tuple[str, bytes]]) -> dict:
         # card, however alike the names
         other_cards = (set() if match or choices else
                        srcs.claimed_accounts(conn, srcs.DOOR_MANUAL,
-                                             _stem(name)))
+                                             _stem(name))
+                       | _other_tax_ids(conn, name))
         open_ = [] if match or choices else [
             a for a in accounts if a["id"] not in other_cards]
         for d in _digits(name) if open_ else []:
@@ -292,6 +304,14 @@ def analyze(conn, files: list[tuple[str, bytes]]) -> dict:
                                          "needed")
             if refusal:
                 entry.update(kind="unsupported", action="skip")
+        elif choices and _tax_source(name):
+            # (the name stays empty: a client takes a row holding one for
+            # placed, and imports it unasked)
+            entry.update(account_id=None, new_account_name="",
+                         choices=[*choices, _new_choice(names.offer(name))],
+                         note=(SHARED_TAX_ID_NOTE if {c["id"] for c in choices}
+                               & _other_tax_ids(conn, name)
+                               else UNREAD_TAX_ID_NOTE))
         elif choices:
             # the person picks one before running: the job has nobody to ask
             entry.update(account_id=None, new_account_name="",
@@ -304,9 +324,32 @@ def analyze(conn, files: list[tuple[str, bytes]]) -> dict:
                               + (f" (…{match['mask']})" if match["mask"]
                                  else ""))
         else:
-            entry.update(account_id=None,
-                         new_account_name=_new_account_name(name),
-                         note="no existing account matched — creates a new one")
+            offered, holding = names.offer(name), []
+            type_ = _new_account_type(offered, sign)[0]
+            if type_ not in covered:
+                covered[type_] = _covered(conn, type_)
+            if covered[type_]:
+                # the first is always read; the rest while the person can
+                # be kept waiting, and past that as the job runs them
+                rows = None
+                if stop is None or time.monotonic() < stop:
+                    stop = stop or time.monotonic() + COMPARE_SECONDS
+                    rows = _rows_of(conn, name, data, sign)
+                if rows is None:
+                    unread.append(i)
+                else:
+                    holding = accounts_holding(conn, rows, covered[type_])
+            if holding:
+                choices = _describe(conn, holding)
+                entry.update(account_id=None, new_account_name="",
+                             choices=[*choices,
+                                      _new_choice(names.unused(offered))],
+                             note=_already_in(choices)
+                             + ": the same account, or another?")
+            else:
+                entry.update(account_id=None, new_account_name=offered,
+                             note="no existing account matched — creates a "
+                                  "new one")
         if ext == ".csv":
             n = _ynab_accounts(data)
             if n > 1:
@@ -316,8 +359,157 @@ def analyze(conn, files: list[tuple[str, bytes]]) -> dict:
                 entry["note"] = (f"covers {n} YNAB accounts; import it on "
                                  f"its own to choose where each goes")
         plan.append(entry)
-    token = staging.put(conn, "bulk", files=files)
+    token = staging.put(conn, "bulk", files=files,
+                        meta={"unread": unread} if unread else None)
     return {"token": token, "files": plan}
+
+
+# How long one plan spends reading files to compare them with the accounts
+# already there. A slow statement takes seconds to read, and a folder of
+# them would outlast the request.
+COMPARE_SECONDS = 15.0
+# How many lines of a file are compared, spread over the whole of it, and
+# how many ledger rows may answer for them: the cost does not grow with
+# either.
+COMPARE_LINES = 200
+COMPARE_ROWS = 20_000
+# A file is already in an account that holds this share of its lines on the
+# days both cover; fewer lines than this say nothing.
+HELD_SHARE = 0.8
+HELD_LEAST = 5
+# and those lines are at least this share of the account's rows there (an
+# account may hold two files' rows).
+HELD_OF_ACCOUNT = 0.25
+
+
+def _rows_of(conn, filename: str, data: bytes, sign: str) -> list | None:
+    """The rows the importer reads in a file, written nowhere; None when it
+    could not read them. A file it splits over accounts of its own, or asks
+    about first, has none here: it fills no account named after it."""
+    from ..sync.base import reading_file
+    from .pages import _dispatch_import_unlocked
+    nowhere = "manual:unmade"
+    with conn.transaction() as trial, reading_file(keep=False) as reading:
+        result, asks = _dispatch_import_unlocked(
+            conn, nowhere, sign, filename, data)
+        raise psycopg.Rollback(trial)
+    if asks is None and result.get("error"):
+        return None
+    return [t for t in reading.rows if t.account_id == nowhere]
+
+
+def _covered(conn, type_: str) -> dict[str, list[tuple]]:
+    """For each live account of one type, the stretches its rows cover:
+    (first day, last day) of every run of months that all hold one. Reads
+    only."""
+    out: dict[str, list[tuple]] = {}
+    before: dict = {}
+    for r in conn.execute(
+            """SELECT t.account_id AS aid,
+                      (extract(year FROM t.date) * 12
+                       + extract(month FROM t.date))::int AS month,
+                      min(t.date) AS first, max(t.date) AS last
+                 FROM transactions t JOIN accounts a ON a.id = t.account_id
+                WHERE t.removed = 0 AND a.type = %s
+                  AND a.user_removed_at IS NULL
+                GROUP BY 1, 2 ORDER BY 1, 2""", (type_,)).fetchall():
+        runs = out.setdefault(r["aid"], [])
+        if before.get(r["aid"]) == r["month"] - 1:
+            runs[-1] = (runs[-1][0], r["last"])
+        else:
+            runs.append((r["first"], r["last"]))
+        before[r["aid"]] = r["month"]
+    return out
+
+
+def accounts_holding(conn, rows: list, covered: dict[str, list[tuple]]
+                     ) -> list[str]:
+    """The accounts of `covered` (_covered), best first, that already hold
+    most of a file's rows on the days both cover, so an old export grown by
+    newer months still counts as the account's. A row is held by one of the
+    same day and amount whose name says the same. An amount stored with the
+    other sign counts only under the very same name (the file was once
+    imported with its sign read the other way; the two ends of a transfer
+    are named differently). Reads only."""
+    from ..sync.base import line_shape
+    from ..sync.dedup import _tokens
+    shapes = [(s, _tokens(t.name, t.merchant_name)) for t in rows
+              if (s := line_shape(t.date, t.amount, t.name))]
+    if len(shapes) < HELD_LEAST:
+        return []
+    share = {}
+    for aid, runs in covered.items():
+        both = [x for x in shapes if any(a <= x[0][0] <= b for a, b in runs)]
+        if len(both) < HELD_LEAST:
+            continue
+        n = min(len(both), COMPARE_LINES)
+        lines = [both[i * len(both) // n] for i in range(n)]
+        held = _held_lines(conn, aid, lines) / n
+        # A few rows two accounts share are not one account's history: what
+        # the file holds is also a fair part of the account's own rows there.
+        if held >= HELD_SHARE and held * len(both) >= HELD_OF_ACCOUNT * \
+                conn.execute(
+                    "SELECT count(*) AS n FROM transactions"
+                    " WHERE account_id = %s AND removed = 0"
+                    "   AND date BETWEEN %s AND %s",
+                    (aid, min(x[0][0] for x in both),
+                     max(x[0][0] for x in both))).fetchone()["n"]:
+            share[aid] = held * len(both)
+    return sorted(share, key=lambda a: (-share[a], a))
+
+
+def _held_lines(conn, account_id: str, lines: list) -> int:
+    """How many of a file's lines one account holds (accounts_holding)."""
+    from ..sync.base import line_shape
+    from ..sync.dedup import _tokens
+    cells = sorted({(d, abs(c)) for (d, c, _), _ in lines})
+    by_cell: dict[tuple, list] = {}
+    for r in conn.execute(
+            """SELECT t.date, t.amount, t.name, t.merchant_name
+                 FROM unnest(%s::date[], %s::bigint[]) AS w(day, cents)
+                 JOIN transactions t ON t.date = w.day
+                  AND round(abs(t.amount) * 100) = w.cents
+                WHERE t.removed = 0 AND t.account_id = %s
+                LIMIT %s""",
+            ([d for d, _ in cells], [c for _, c in cells], account_id,
+             COMPARE_ROWS)).fetchall():
+        shape = line_shape(r["date"], r["amount"], r["name"])
+        if shape:
+            by_cell.setdefault(shape[:2], []).append(
+                (shape[2], _tokens(r["name"], r["merchant_name"])))
+    same = flipped = 0
+    for (day, cents, name), words in lines:
+        stored = by_cell.get((day, cents), [])
+        # each stored row answers for one line, its own name's first
+        hit = next((x for x in stored if x[0] == name), None) \
+            or next((x for x in stored if x[1] & words), None)
+        if hit:
+            stored.remove(hit)
+            same += 1
+        elif any(x[0] == name for x in by_cell.get((day, -cents), [])):
+            flipped += 1
+    return max(same, flipped)
+
+
+def _already_in(accounts: list[dict]) -> str:
+    return ("these transactions are already in "
+            + " and ".join(f"“{a['name']}”" for a in accounts))
+
+
+def refuse_if_held(conn, rows: list, account_id: str) -> None:
+    """For a file its plan had no time to compare, once its rows are in an
+    account made for it: refuse them (ValueError, for the caller's
+    transaction to take back) when another account already holds them."""
+    row = conn.execute("SELECT type FROM accounts WHERE id = %s",
+                       (account_id,)).fetchone()
+    covered = _covered(conn, row["type"]) if row else {}
+    covered.pop(account_id, None)
+    held = accounts_holding(
+        conn, [t for t in rows if t.account_id == account_id], covered)
+    if held:
+        raise ValueError(_already_in(_describe(conn, held))
+                         + " — add this file again on its own to choose "
+                           "that account or a new one")
 
 
 def _stem(filename: str) -> str:
@@ -336,10 +528,45 @@ def _source_match(conn, filename: str) -> tuple[dict | None, list[dict]]:
     full = _stem(filename)[:NEW_ACCOUNT_NAME_MAX]
     if not full:
         return None, []
-    for typed in dict.fromkeys((full, _new_account_name(filename))):
+    # (the name offered for a file named after a tax id says nothing about
+    # whose file it is)
+    for typed in dict.fromkeys(
+            (full,) if card_number.tax_ids(full)
+            else (full, _new_account_name(filename))):
         found = srcs.lookup(conn, srcs.DOOR_MANUAL, typed)
         if found:
             return (_describe(conn, [found]) or [None])[0], []
+    source = _tax_source(filename)
+    if source:
+        # An account's own last four says more than the id, which several
+        # accounts of one person or business share.
+        for d in _account_endings(filename):
+            ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM accounts WHERE mask = %s"
+                "   AND user_removed_at IS NULL ORDER BY id", (d,)).fetchall()]
+            if ids:
+                known = srcs.lookup(conn, DOOR_TAX_ID, source)
+                return _describe(
+                    conn, [known if known in ids else ids[0]])[0], []
+        # then the id itself, then the name an earlier build gave its
+        # account, unless that one has since taken another id's files
+        found = srcs.lookup(conn, DOOR_TAX_ID, source)
+        if not found:
+            other = _other_tax_ids(conn, filename)
+            named = _new_account_name(filename, tax_ids=True)
+            found = srcs.lookup(conn, srcs.DOOR_MANUAL, named)
+            led = [found] if found else _candidates(
+                conn, named, stored_name(named))[0]
+            found = next((a for a in led if a not in other), None)
+            if led and not found:
+                # that build filed every id cut to the same name in one
+                # account, so this file's rows may be there too
+                return None, _describe(conn, led)
+        if found:
+            return (_describe(conn, [found]) or [None])[0], []
+        # Accounts that took the files of ids recorded under a key this
+        # household no longer has: this file's may be one of them.
+        return None, _describe(conn, srcs.unread_claims(conn, DOOR_TAX_ID))
     if not card_number.holds_number(full):
         return None, []
     ids, shared, _ = _candidates(conn, full, stored_name(full))
@@ -348,14 +575,134 @@ def _source_match(conn, filename: str) -> tuple[dict | None, list[dict]]:
     return None, (_describe(conn, ids) if ids else [])
 
 
-def _new_account_name(filename: str) -> str:
+# account_sources' door for files named after an SSN or EIN. Like a card's,
+# the row is a keyed fingerprint: no part of the id is kept or shown.
+DOOR_TAX_ID = "tax-id"
+
+SHARED_TAX_ID_NOTE = ("this file is named after a tax id, and an earlier "
+                      "version may have filed it in an account that takes "
+                      "another id's files — the same account, or another?")
+
+UNREAD_TAX_ID_NOTE = ("this file is named after a tax id, and since the data "
+                      "was restored the account its files belong to is not "
+                      "known — choose one")
+
+# What a choice's id starts with when it is a new account, named by the rest.
+NEW_CHOICE = "new-account:"
+
+
+def _new_choice(name: str) -> dict:
+    """The choice of none of the accounts offered, shaped as they are
+    (_describe) so every client can show it."""
+    return {"id": NEW_CHOICE + name, "name": f"{name} (a new account)",
+            "mask": None, "rows": 0, "first_date": None, "last_date": None,
+            "balance_cents": None}
+
+
+def picked(account_id: str | None, new_name: str) -> tuple[str | None, str]:
+    """(account id, new-account name) a client's pick means: a new
+    account's choice is its name, and no account's id."""
+    if (account_id or "").startswith(NEW_CHOICE):
+        return None, account_id.removeprefix(NEW_CHOICE)
+    return account_id, new_name
+
+
+def _account_endings(filename: str) -> list[str]:
+    """The groups of four digits beside a tax id in a file's name that may be
+    an account's last four: not the id's own, and not a year."""
+    from ..sync.card_number import TAX_ID_RE
+    return [d for d in _digits(TAX_ID_RE.sub(" ", _stem(filename)))
+            if not 1900 <= int(d) <= 2099]
+
+
+def _tax_source(filename: str) -> str | None:
+    """What a file named after a tax id is remembered by: the words of its
+    name, the id's digits and the account's last four beside them (a group
+    that may be a month and day is not taken for one: it changes with every
+    statement). None for any other file."""
+    from ..sync import card_number
+    ids = card_number.tax_ids(_stem(filename))
+    if not ids:
+        return None
+    ends = [d for d in _account_endings(filename)
+            if not re.fullmatch(r"(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])", d)]
+    return " ".join([_guess_account_name(filename), ids, *ends])
+
+
+def _other_tax_ids(conn, filename: str) -> set[str]:
+    """The accounts that take the files of a different tax id than the one
+    this file is named after; empty for a file named after none."""
+    from ..sync import account_sources as srcs
+    source = _tax_source(filename)
+    return srcs.claimed_accounts(conn, DOOR_TAX_ID, source) \
+        if source else set()
+
+
+def remember_tax_file(conn, filename: str, account_id: str) -> None:
+    """Record the account a file named after a tax id landed in, so the
+    next one named after it is matched there and one named after another id
+    is not."""
+    from ..sync import account_sources as srcs
+    source = _tax_source(filename)
+    if source:
+        srcs.remember(conn, DOOR_TAX_ID, source, account_id, corrects=True)
+
+
+class _TaxFileNames:
+    """The new-account names one plan offers. Files that differ only in the
+    tax id they are named after are different accounts, and the id cannot be
+    what tells them apart on screen: they are numbered in order ("Checking
+    1", "Checking 2"), past every name an account or a file of the plan
+    already has."""
+
+    def __init__(self, conn, accounts, filenames):
+        self.conn = conn
+        # the stored names too: a renamed account's own name still leads to it
+        self.taken = {(a[k] or "").strip().lower() for a in accounts
+                      for k in ("name", "stored")}
+        self.taken |= {_new_account_name(n).lower() for n in filenames
+                       if _tax_source(n) is None}
+        self.given: dict[str, str] = {}
+
+    def offer(self, filename: str) -> str:
+        from ..sync import account_sources as srcs
+        source, name = _tax_source(filename), _new_account_name(filename)
+        if source is None:
+            return name
+        n = 0
+        while source not in self.given:
+            n += 1
+            tried = f"{name} {n}"
+            if tried.lower() not in self.taken and not srcs.lookup(
+                    self.conn, srcs.DOOR_MANUAL, tried):
+                self.taken.add(tried.lower())
+                self.given[source] = tried
+        return self.given[source]
+
+
+    def unused(self, name: str) -> str:
+        """`name`, or it numbered, such that no account answers to it: a
+        renamed account still does to the name it was made with, and a new
+        account offered under that one would be the old account."""
+        from ..sync import account_sources as srcs
+        tried, n = name, 1
+        while n < 100 and (
+                srcs.lookup(self.conn, srcs.DOOR_MANUAL, tried)
+                or any(_candidates(self.conn, tried, stored_name(tried)))
+                or (n > 1 and tried.lower() in self.taken)):
+            n += 1
+            tried = f"{name[:NEW_ACCOUNT_NAME_MAX - 4]} {n}"
+        return tried
+
+
+def _new_account_name(filename: str, tax_ids: bool = False) -> str:
     """The name a new account is offered for a file: words from the file
     name, and every full number it spells, which the stored name cuts to
     its last four and account_sources keys the account by — so two cards
     sharing their last four are two accounts, not one called "Visa"."""
     from ..sync import card_number
     nums = card_number.find(_stem(filename))
-    guess = _guess_account_name(filename)
+    guess = _guess_account_name(filename, tax_ids)
     return (" ".join([guess, *nums]) if nums else guess
             )[:NEW_ACCOUNT_NAME_MAX]
 
@@ -438,6 +785,9 @@ def importer_waits_unbounded():
 def hold_importer_ledger_locks(conn) -> None:
     """The ledger locks, taken by an importer before its first row: the
     wait its caller chose (bounded unless the caller is the worker)."""
+    from ..sync.base import only_reading
+    if only_reading():
+        return
     if _IMPORTER_UNBOUNDED.get():
         hold_ledger_write_locks(conn)
     else:
@@ -658,6 +1008,19 @@ def create_manual_account(conn, name: str, type_: str,
                               claim=False)
 
 
+def _new_account_type(shown: str, amount_sign: str) -> tuple:
+    """(type, subtype) of an account an import makes. From the name (shared
+    inference): always depository/checking would type card-named imports as
+    cash and break the credit sign/exclusion rules. The user can still
+    reclassify."""
+    from ..sync.base import infer_account_type
+    if amount_sign == "investment":
+        return "investment", "brokerage"
+    if amount_sign == "card":
+        return "credit", "credit card"
+    return infer_account_type(shown)
+
+
 def _ensure_account(conn, name: str, amount_sign: str = "bank") -> str:
     """The hand-made account a new-account name fills: the one its source
     row names (account_sources), else the one account made before that
@@ -689,16 +1052,7 @@ def _ensure_account(conn, name: str, amount_sign: str = "bank") -> str:
         if cands:
             srcs.remember(conn, srcs.DOOR_MANUAL, typed, cands[0])
             return cands[0]
-        # Type from the name (shared inference): always depository/checking
-        # would type card-named imports as cash and break the credit
-        # sign/exclusion rules. The user can still reclassify.
-        from ..sync.base import infer_account_type
-        if amount_sign == "investment":
-            type_, subtype = "investment", "brokerage"
-        elif amount_sign == "card":
-            type_, subtype = "credit", "credit card"
-        else:
-            type_, subtype = infer_account_type(shown)
+        type_, subtype = _new_account_type(shown, amount_sign)
         return _insert_manual(conn, typed, type_, subtype, claim=True)
 
 
@@ -909,7 +1263,8 @@ def _staged(conn, token: str) -> dict[int, dict]:
     stage with any row missing shifts every later file down one, and a
     decision naming the archive then reads as naming nothing."""
     return {r["idx"]: r for r in conn.execute(
-        """SELECT idx, filename, octet_length(data) AS n FROM import_staging
+        """SELECT idx, filename, octet_length(data) AS n, meta
+             FROM import_staging
             WHERE token = %s AND kind = 'bulk'""", (token,)).fetchall()}
 
 
@@ -959,7 +1314,10 @@ def _frozen(decisions: list, staged: dict[int, dict]
     import, in upload order; the archives the plan imports). Each staged
     file at most once — a repeated index is dropped, as is anything that
     is not an import of a staged file. Only the four fields the import
-    reads survive, each coerced to its type."""
+    reads survive, each coerced to its type, and `compare` on a file the
+    plan had no time to read (refuse_if_held)."""
+    unread = next((r["meta"].get("unread") for r in staged.values()
+                   if r.get("meta")), None) or []
     chosen: dict[int, dict] = {}
     for d in decisions:
         i = _index(d)
@@ -968,6 +1326,8 @@ def _frozen(decisions: list, staged: dict[int, dict]
             continue
         acct = d.get("account_id")
         new = d.get("new_account_name")
+        if isinstance(acct, str):
+            acct, new = picked(acct, new)
         sign = d.get("amount_sign")
         chosen[i] = {
             "file_id": i,
@@ -975,7 +1335,8 @@ def _frozen(decisions: list, staged: dict[int, dict]
             "new_account_name": (new.strip()[:120]
                                  if isinstance(new, str) else ""),
             "amount_sign": (sign[:32] if isinstance(sign, str) and sign
-                            else "bank")}
+                            else "bank"),
+            **({"compare": True} if i in unread else {})}
     files = [chosen[i] for i in sorted(chosen)
              if not _is_archive(staged[i])]
     archives = [i for i in sorted(chosen) if _is_archive(staged[i])]

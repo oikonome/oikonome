@@ -14,11 +14,14 @@ The footer of every page (and the More tab on the phone) shows the
 version. It links to the release notes on GitHub, one entry per release,
 so the two questions have one answer.
 
-**Today says OVER BUDGET but my bills are all paid — why?**
-The verdict watches **variable spending only** — your Food and
+**Today says I'm over plan (or over budget) but my bills are all paid — why?**
+The verdict watches **everyday spending only** — your Food and
 Everything-else budgets, prorated to the day of the month. Bills never
 push it OVER or UNDER; they live in the plan and the cash forecast
-instead. OVER means variable spending is more than planned by today, nothing else.
+instead. "Over plan so far" means everyday spending is more than planned by
+today, with money still left for the month; "Over budget" is said only
+once the month's everyday budgets are used up. See
+[What the words mean](guides/words.md).
 
 **My checking balance reads $0 (or is just wrong).**
 File imports don't carry balances, so a file-only account starts at $0.
@@ -35,17 +38,17 @@ the account the forecast already uses (the largest balance) overnight. Connected
 the provider on every sync.
 
 **Can I get the summaries as a text message or a notification instead
-of email?** Yes — the **Scheduled summaries** matrix in Settings →
-Email & Push → Daily email card is per-cadence: each of daily / monthly /
-yearly can go out by email,
-SMS (a short form; verify your phone number first), push notification
-(enable it per browser), or any combination. If you use the mobile app
+of email?** Yes — **Settings → Notifications → Household schedule** is per-email:
+each of the daily email, the monthly report and the yearly report can
+go out by email, text message (a short form; add your phone number
+under **Text messages** first), push notification (turn it on per
+browser), or any combination. If you use the mobile app
 and your server opts in to mobile push (`OIKONOME_PUSH_RELAY_URL`),
 signed-in phones are tickled on the same push preference. Each person
-can turn the household's push off for their own devices (the **Push**
-card under Email & Push; the owner sets it per person on the Household
-roster) — notices about their own login still arrive. The daily email itself has
-two shapes, chosen on the daily row's **email face** picker: **summary**
+can turn the household's push off for their own devices (**My email
+and push** under Settings → Notifications; the owner sets it per person
+under **Who gets household email and push**) — notices about their own login still arrive. The daily email itself has
+two shapes, chosen on the daily row's **Email style** picker: **short**
 sends just the verdict pane — the one number, its category chips, and
 any pinned bills — while **detail** sends the full report with the
 per-category rows. This is the email's own setting, independent of the
@@ -69,12 +72,14 @@ instead.
 It's **off by default** on self-host (set `OIKONOME_PUSH_RELAY_URL` to
 opt in, plus the `OIKONOME_PUSH_RELAY_KEY` the relay's operator gives you
 — a relay whose operator has configured instance keys refuses pushes
-without one; a relay run with no keys stays open). What your server
+without one; a relay run with no keys stays open; if you run a relay
+yourself, `OIKONOME_RELAY_KEYS_FILE` lets it read its keys from a mounted
+file, and a file it cannot read refuses every sender). What your server
 sends the relay per push is the device's opaque push routing token,
 which platform it belongs to (Apple or Google), an event kind from a
 fixed list (`daily`, `monthly`, …), an optional badge number and — for
 the daily push only — the one line the lock screen shows: the verdict
-("OVER budget by $120"), the top driver and today's allowance, exactly
+("Over plan so far by $120"), the top driver and today's allowance, exactly
 what the SMS says. Never a merchant, a name, a balance or an email, and
 nothing at all on the other pushes — the app wakes and fetches the
 actual content from *your* server over its own authenticated
@@ -87,7 +92,7 @@ tokens get which kind of tickle, from which server address.
 **Why can't I take a screenshot in the mobile app?** By default every
 signed-in screen refuses screenshots and screen recording (money and
 recovery codes), and the app switcher shows a blank card. Turn it off
-per device under **Settings → Security → Block screenshots and screen
+per device under **Settings → Your account → Block screenshots and screen
 recording** — to record a walkthrough, share your screen with support,
 or because it's your phone. Off releases both.
 
@@ -171,11 +176,11 @@ your charges filed under a new merchant name, it offers to add it to the
 bill as a proposal on the Bills page; nothing is added silently. A bill
 with no merchants listed matches by the words of its name instead.
 
-**What's the difference between a monthly and an annual envelope?**
-A monthly envelope caps a bill at $X per month; an annual envelope gives
+**What's the difference between a monthly and a yearly envelope?**
+A monthly envelope caps a bill at $X per month; a yearly envelope gives
 it one pool for the whole calendar year (for lumpy bills — insurance,
 vet, car repairs). Either way, spending past the cap counts as regular
-variable spending. Pick the cadence when editing the bill on the
+everyday spending. Pick the cadence when editing the bill on the
 Bills page.
 
 **I recategorized one transaction and the whole merchant changed — why?**
@@ -230,8 +235,8 @@ day), and serves it from
 itself — your browser never talks to the provider, so a ledger full of
 logos discloses nothing about you. Imported rows share the logo when
 their merchant matches one the aggregator already identified, and a
-chain outlet inherits its brand's. Untick **Show merchant logos** under
-Settings → Merchants for a plainer look everywhere (the daily email
+chain outlet inherits its brand's. Untick **Show store logos** under
+Settings → App & display for a plainer look everywhere (the daily email
 never carries images either way).
 
 **What are the little chips on a transaction row — `#4417`, `via
@@ -295,13 +300,13 @@ a change made by a script token or an operator's maintenance pass is listed
 as that script.
 
 **Can I get my numbers into Home Assistant, Grafana or an AI assistant?**
-Yes — Settings → Integrations. Webhooks push events out, `/metrics` and
+Yes — Settings → Advanced. Webhooks push events out, `/metrics` and
 `/api/integrations/summary` answer a scraper or a sensor, and a one-file
 MCP server in `integrations/mcp/` lets an assistant read the books. All on
 a read-only token. See [integrations.md](integrations.md).
 
 **What does my family do with this if something happens to me?**
-Print the **continuity packet** (Settings → Data): one PDF of the
+Print the **continuity packet** (Settings → Banks & data): one PDF of the
 accounts, debts, bills, income and businesses, with a note in your words
 about where the rest is. No passwords go in it. See the continuity packet
 guide.
@@ -363,12 +368,12 @@ wrong sign-in codes. If it was not you, reset your password from the
 sign-in page straight away.
 
 **The daily email isn't arriving.**
-Check **Settings → Email & Push** first: each recipient is listed with whether
+Check **Settings → Notifications** first: each recipient is listed with whether
 the instance's mail is reaching them. An address the mail server refused is
 marked *not arriving* — with the reason it gave — and its scheduled emails
 are paused until it's fixed, because retrying a dead address every morning
 gets the rest of the instance's mail treated as spam too. Fix the address
-(Settings → Security → Email / username) and press the button in the mail
+(Settings → Your account → Email address / username) and press the button in the mail
 sent to the new address; delivery restarts from there, and nothing you
 missed is lost — the app always has the full picture. On a hosted instance
 the sign-in address does not change until that button is pressed: the card
@@ -376,18 +381,19 @@ shows the new address as waiting for confirmation, and **Withdraw** calls
 the change off.
 
 If nothing is flagged, delivery itself may not be set up: the schedule
-in Settings → Email & Push then reads **nobody receiving it** beside the
+in Settings → Notifications then reads **nobody receiving it** beside the
 hour, and System health's daily email row names the reason (for example,
 no mail relay configured) (see Troubleshooting, "the schedule says nobody receiving
-it"). **Self-hosted:** delivery (SMTP) lives under Settings
-→ Email & Push (the mail relay card) or in `docker/.env`. **On an instance an operator runs for other
+it"). **Self-hosted:** delivery (SMTP) lives under Settings → Advanced → Email server (SMTP) or in `docker/.env`. **On an instance an operator runs for other
 people:** the operator's own mail server sends it — there is nothing for
 you to configure, and the SMTP fields are not shown. Either
-way the send hour is in Settings → Email & Push — until you pick one, the daily
+way the send hour is in Settings → Notifications — until you pick one, the daily
 email goes out at 7am — kept in your household's time
 zone (shown beside the hour; the first time the owner opens the web app
 or the phone somewhere other than the instance's zone, that device's
-zone is adopted silently, once — and you can change it there).
+zone is adopted silently, once — and you can change it under
+**Household time zone** in Settings. Picking the server's zone there is a
+choice too: it is kept, and no device's zone is adopted over it later).
 The same zone decides what "today" and "this month" are on Transactions,
 Bills, the Month and Year lenses and Business, whatever the clock of the
 server or device says.
@@ -396,8 +402,7 @@ server or device says.
 Adding an address invites it — it doesn't sign anyone up. When you save,
 that person is emailed once, explaining what the daily summary is, who
 added them, and when it arrives; nothing else is sent to them until they
-open that link and accept. Until they do, their row in **Settings →
-Email & Push** says *invite sent*. Once they accept it says *invite accepted*
+open that link and accept. Until they do, their row in **Settings → Notifications** says *invite sent*. Once they accept it says *invite accepted*
 and the summary starts the next morning.
 
 This is on purpose: the daily email carries your real balances and
@@ -426,9 +431,8 @@ when the operator's add-on has one. A self-hosted instance has no cap.
 
 **I never clicked the confirmation email — what happens?**
 On a hosted instance the account keeps working, but no household email
-goes out until the address is confirmed. **Settings → Email & Push** and
-**Settings → Security** (Security & household and Email & Push in the phone
-app) carry a **Resend** button from the first day, and after three days a
+goes out until the address is confirmed. **Settings → Notifications**
+(web and phone) carries a **Resend** button from the first day, and after three days a
 banner with the same button appears on every page.
 After a week you get one reminder with a fresh link. After 30 days the
 account is frozen for a week — a last email names the date and carries a
@@ -443,7 +447,8 @@ accounts already confirmed. Operators set the window with
 
 **What do the other recipient badges mean?**
 *invite expired* — the link timed out after 14 days; **Resend** sends a
-fresh one. *declined* — they said no, and re-adding them will not ask
+fresh one (a person who signs in has **Resend** and **Take off the
+list** on their own row, under *People who sign in*). *declined* — they said no, and re-adding them will not ask
 again. *not invited* — the address is saved but has never been asked;
 **Invite** sends one. After a **restore**, answers carry across but links
 don't: a *declined* stays declined, an *accepted* stays accepted for
@@ -463,11 +468,31 @@ the year in review and the alerts — ends with an
 pressing the button is the same as the owner unticking your row: every
 one of those emails stops for that address, immediately. Sign-in and
 security emails are not affected, and the owner can turn you back on
-under Settings → Email & Push. Most mail apps also show their own Unsubscribe
+under Settings → Notifications. Most mail apps also show their own Unsubscribe
 button for these messages; it does the same thing.
 
+**Can I get my email as plain text?**
+Yes. Tick **Plain-text email** beside your own email boxes under
+**Daily email**, and the email Oikonome sends to your address — the
+reports, alerts, and most sign-in and security mail — arrives as text
+only, with no formatting and no images. A few messages are always sent
+in the designed form because they go out before your choice can be read:
+confirming an email address, invitations, and the notices about an
+unconfirmed account. It is your own choice: other people
+in the household keep the designed email unless they tick it too. The
+owner can tick it for anyone under **Who gets household email and
+push**, including a recipient who has no account. Your own box is on
+**My email and push**; both are under Settings → Notifications, on the
+web and the phone.
+Otherwise every email follows the
+household's theme — the daily, monthly and yearly reports with their
+charts, and sign-in, security, invitation and alert email: a household on
+the Light theme gets light email, and every other setting (Dark, Auto, or
+never chosen) gets dark. Email cannot follow the device the way Auto does
+in the app, so Auto reads as dark.
+
 **Can my partner get the monthly report but not the daily email?**
-Yes. Under the recipient list in **Settings → Email & Push**, *Who gets
+Yes. Under the recipient list in **Settings → Notifications**, *Who gets
 which email* has a row for each person and a box for each kind: Daily,
 Monthly, Yearly and Alerts (bank connections, savings goals and
 collector alerts). Untick a box and that person stops getting that kind
@@ -475,6 +500,8 @@ only. The owner sets anyone's row; everyone else sets their own under
 **Daily email**. A column is dimmed while the household doesn't send that
 kind at all, and an address that has unsubscribed gets nothing whatever
 its boxes say. Sign-in and security emails always go to the account.
+The last box on each row, **Plain-text email**, is not a kind: it sends
+that address everything as text only (see the entry above).
 Two people changing the email schedule at once on two devices both keep
 their change: the second save is laid over the first. Only if the
 schedule moves again during that does the card say *"Changed on another
@@ -487,7 +514,8 @@ name, and it breaks anyway for a mail client behind an image proxy or a
 self-hosted instance on a private network. The cash chart and the brand
 mark are the two pictures the email does carry, and they travel inside the
 message itself (as inline parts referenced by the HTML, not as downloads),
-so opening the mail contacts no one. Merchant logos stay on the pages.
+so opening the mail contacts no one (a plain-text copy carries neither).
+Merchant logos stay on the pages.
 
 **Where do I change budgets now?**
 The Budget page owns the whole plan — income, food/other budgets,
@@ -551,7 +579,7 @@ keeps syncing until the new one is in, and nothing already imported is
 lost. The relink does not count against an institution limit.
 
 **Bills I entered myself — why doesn't the app propose new ones?**
-Choosing **I'll enter them myself** in the setup wizard turns off the
+Choosing **I'll enter them myself — bills and budget start blank** in the setup wizard turns off the
 nightly search for new bills and paychecks. The bills you have are still
 kept up (due dates, price drift, change and stopped offers). **Find bills
 & income** on the Bills page runs a scan whenever you ask, and the
@@ -562,9 +590,11 @@ and phone).
 **How do I switch between light and dark?**
 By default the app follows your phone or computer's setting (**Auto**).
 Pin **Light** or **Dark** in the setup wizard's first step, from the
-account menu's **Theme** button in the browser, or Settings → Appearance in
-the phone app. The choice is saved for the household; a viewer login and
-the demo keep their own choice on each device instead.
+account menu's **Theme** button in the browser, or under Settings → App
+& display on the web and the phone. The owner's choice is the
+household's: every device and the emails follow it. Anyone else picks
+for the device in hand only, which then keeps its own choice; the demo
+always keeps its own.
 
 **Why did deleting my account ask for a recovery code?**
 An account that signs in with **only a passkey** (no authenticator
@@ -613,18 +643,20 @@ budget: (month budget − spent so far) ÷ days left. It's the "left
 today / daily rate" tiles on Today and the heart of the daily email.
 The Today guide has the full math.
 
-**What is "Excess cash"?**
-The plan's leftover: income − average bills − budgets − every fixed savings goal's monthly plan.
+**What is "Spare"?**
+Money your plan does not assign: income − average bills − budgets −
+every every-month savings goal's monthly plan. A plan that assigns more
+than comes in reads "short" instead.
 It stays in checking (the forecast shows it piling up) and is not extra
 spending headroom in the verdict. Setting Savings to an explicit $0 is
 remembered — the field won't refill itself.
 
-**What does the striped part of a money-map bar mean?**
+**What does the striped part of a Monthly budget bar mean?**
 Overspend. Each bar is a gauge of its own budget; spending past the
 budget shows as a striped segment past a solid divider (solid darker
 red in the email). Filled = spent, light = still to come, amber = a
 bill awaiting its due date, and the small vertical tick through the
-bar = today's pace.
+bar = where the plan puts spending by today.
 
 **Only part of a charge was reimbursed — how do I record that?**
 Link the deposit as a partial reimbursement: the charge keeps its
@@ -718,7 +750,7 @@ are estimates (and shaded as such). Today's number is always exact.
 
 **Does the Assistant send my finances to a cloud AI?**
 No — not unless you pointed it at one. The Assistant runs on the
-backend the Assistant task is routed to (Settings → AI): the bundled
+backend the Assistant task is routed to (Settings → Advanced → AI): the bundled
 local model by default, so your data never leaves the box. Categorization
 can stay on a local model even when the Assistant uses a cloud one. It can only call a fixed set of
 read-only summaries (no free-form database access, no writes) and
@@ -730,6 +762,22 @@ chose. No backend configured → the Assistant hides entirely.
 No. Self-hosted instances talk only to the aggregators you configure
 and (if set) your SMTP and LLM endpoints. The Doctor page lists every
 outbound dependency.
+
+## What is the "restarting" pop-up?
+
+The server is about to restart — the operator is applying an update or
+rebooting the machine it runs on. Everyone signed in, on the web and the
+phone, gets a pop-up in the middle of the screen counting down the last
+seconds, with a line on why. **OK** (or Escape on
+the web) folds it into a small red pill that keeps counting. While the
+server is away, a full-screen page says when it should be back, shows the
+operator's words and a short read to pass the minute. It refreshes by
+itself: when the server answers you are back where you were, still signed
+in. A screen showing new recovery codes is never reloaded under you.
+
+A plain notice from the operator, with no restart in it, is a banner at
+the top of every page instead. Dismissed, it stays away for the rest of
+that visit; a different message shows again at once.
 
 ## Does the phone app update itself?
 

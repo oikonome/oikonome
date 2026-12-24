@@ -82,11 +82,15 @@ export default function PeoplePanel({ t, viewer, onDone }:
            (e) => setErr(errText(e)))
       .finally(() => setBusy(false));
   };
-  const save = () => run(api.txnPeopleSet(t.id, mode === "one"
-    ? { member: who(one), ...(line ? { line } : {}) }
-    : { people: parts.map((p) => ({ member: who(p.member),
-                                    pct: Number(p.pct) })),
-        ...(line ? { line } : {}) }));
+  const save = () => {
+    // said here in the rule form's words; an unreadable percent is never
+    // sent as nothing
+    const problem = mode === "split" ? splitProblem(parts) : null;
+    if (problem) { setErr(problem); return; }
+    run(api.txnPeopleSet(t.id, mode === "one"
+      ? { member: who(one), ...(line ? { line } : {}) }
+      : { people: partsForServer(parts), ...(line ? { line } : {}) }));
+  };
   const pick = (value: string, onChange: (v: string) => void,
                 label: string) => (
     <select aria-label={label} value={value}
@@ -132,8 +136,7 @@ export default function PeoplePanel({ t, viewer, onDone }:
                 <span key={i} style={{ whiteSpace: "nowrap" }}>
                   {pick(p.member, (v) => setParts(parts.map((x, j) =>
                     j === i ? { ...x, member: v } : x)), `person ${i + 1}`)}
-                  <input type="number" inputMode="decimal" min={0} max={100}
-                         step="0.01" aria-label={`percent ${i + 1}`}
+                  <input inputMode="decimal" aria-label={`percent ${i + 1}`}
                          value={p.pct} style={{ width: "5rem" }}
                          onChange={(e) => setParts(parts.map((x, j) =>
                            j === i ? { ...x, pct: e.target.value } : x))} /> %

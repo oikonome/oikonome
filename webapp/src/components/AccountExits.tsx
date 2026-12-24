@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { patchQuery } from "../api/cache";
 import { api, errText } from "../api/client";
 import Note from "./Note";
 
@@ -24,21 +25,21 @@ export function LeaveHouseholdCard() {
   });
   return (
     <div className="card" style={{ borderColor: "rgba(224,105,93,.45)" }}>
-      <h2 style={{ color: "var(--red)" }}>Delete my login</h2>
+      <h2 style={{ color: "var(--red)" }}>Leave household</h2>
       <p className="mut">Removes <b>your</b> login from this household and
         signs you out. The household's data and the owner's account are not
         affected — the owner can invite you again any time.</p>
       {err && <Note tone="bad" onDismiss={() => setErr(null)}>{err}</Note>}
       <div className="field-grid" style={{ maxWidth: "26rem" }}>
-        <label>Type <b>delete my login</b> to confirm
-          <input value={confirm} placeholder="delete my login"
+        <label>Type <b>leave household</b> to confirm
+          <input value={confirm} placeholder="leave household"
                  onChange={(e) => setConfirm(e.target.value)} /></label>
       </div>
       <button className="pri" disabled={leave.isPending
-                || confirm !== "delete my login"}
+                || confirm.trim().toLowerCase() !== "leave household"}
               style={{ marginTop: ".8rem", background: "var(--danger)" }}
               onClick={() => leave.mutate()}>
-        {leave.isPending ? "deleting…" : "Delete my login"}
+        {leave.isPending ? "leaving…" : "Leave household"}
       </button>
     </div>
   );
@@ -47,7 +48,7 @@ export function LeaveHouseholdCard() {
 // Delete-account GUI over the existing /api/account/delete (full
 // tenant erasure, FRESH elevation — the sheet asks again even inside an
 // open window — rate-limited). Hosted CCPA duty and self-host courtesy
-// alike; owner-only (viewers leave from Settings → Household, they don't
+// alike; owner-only (anyone else leaves from Settings → Your account, they don't
 // erase it). `exportHint` says where the copy is taken from on the screen
 // showing the card — Settings has a Data section, a lockout does not.
 export function DeleteAccountCard({ owner, exportHint }: {
@@ -59,7 +60,10 @@ export function DeleteAccountCard({ owner, exportHint }: {
     // the typed phrase is the are-you-sure; identity is the sheet's job
     mutationFn: () => api.accountDelete(),
     // land on the dedicated confirmation page, not a bare login form
-    onSuccess: () => { window.location.href = "/app/account-deleted"; },
+    onSuccess: (r) => {
+      window.location.href = "/app/account-deleted"
+        + (r.pending ? "?pending=1" : "");
+    },
     onError: (e) => {
       const m = String(e instanceof Error ? e.message : e);
       setErr(m.includes("too many requests") ? "Too many attempts - try later."
@@ -87,6 +91,38 @@ export function DeleteAccountCard({ owner, exportHint }: {
         {del.isPending ? "deleting…" : "Delete my account forever"}
       </button>
     </div>
+  );
+}
+
+/** Support access still running behind a lockout: the grant outlives the
+ *  screen that stands in front of Settings, so that screen says so and lets
+ *  whoever the server says may end it do so (the screen may not know the
+ *  caller's role). Nothing when no grant is live, and no way to make one
+ *  here. */
+export function SupportAccessExit() {
+  const qc = useQueryClient();
+  const q = useQuery({ queryKey: ["support-access"],
+                       queryFn: api.supportAccess });
+  const revoke = useMutation({
+    mutationFn: () => api.supportAccessRevoke(),
+    onSuccess: () => patchQuery(qc, ["support-access"],
+      { granted: false, expires_at: null, reason: null }),
+  });
+  if (!q.data?.granted || !q.data.can_revoke) return null;
+  return (
+    <>
+      <Note tone="good" style={{ display: "block", marginTop: ".8rem" }}>
+        Support access is <b>on</b>{q.data.expires_at &&
+          <> until {new Date(q.data.expires_at).toLocaleString()}</>}.
+        {q.data.reason && <div className="sub">Reason: {q.data.reason}</div>}
+        <button style={{ marginTop: ".5rem" }} disabled={revoke.isPending}
+                onClick={() => revoke.mutate()}>revoke now</button>
+      </Note>
+      {revoke.error && (
+        <Note tone="bad" onDismiss={() => revoke.reset()}>
+          {errText(revoke.error)}</Note>
+      )}
+    </>
   );
 }
 

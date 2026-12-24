@@ -102,8 +102,16 @@ a proxy in another container arrives from that container's address.
 
 The built-in proxy (`./oikonome.sh https <domain>`) sets this for you:
 it trusts the container-network ranges (`10.88.0.0/15,172.16.0.0/12`)
-Caddy connects from — addresses a LAN client can never source from —
-and never overwrites a value you've set yourself.
+Caddy connects from, and never overwrites a value you've set yourself. A
+client that connects to the plain app port can arrive from those ranges
+too (Docker relays IPv6 connections through the network's gateway) and
+could then forge its address, so turning HTTPS on also binds that port to
+this machine (`OIKONOME_BIND_ADDRESS=127.0.0.1`), unless you set an
+address yourself. An instance that was already on HTTPS keeps its port
+open and `status` says so. When the engine put the
+compose network somewhere else (Docker moves on to 192.168.x.x once its
+172.x ranges are used up), it adds that network's own range. If the
+network is later recreated on another range, run the command again.
 
 (With a containerized proxy like `./oikonome.sh https`, use the compose
 network's subnet — `podman network inspect` shows it.)
@@ -151,10 +159,12 @@ through a user-space forwarder, so the app sees its own pod-network address
 (`10.88.x.x` / `10.89.x.x`, or the container's own address) as the client of
 every request. Auto-ban, per-address rate limits and `OIKONOME_ADMIN_IPS` then
 all act on that one address: bans never fire, and an `OIKONOME_ADMIN_IPS` set
-to a LAN range locks everyone out of the console. With `./oikonome.sh https`
-on, the app port (8042) also stays reachable from the LAN, and its clients
-arrive from inside the trusted container range — so a client that skips Caddy
-can forge `X-Forwarded-For` / `X-Forwarded-Proto`.
+to a LAN range locks everyone out of the console. `./oikonome.sh https`
+binds the app port (8042) to this machine only. Where that port is still open
+to the LAN with HTTPS on (an instance that was on HTTPS before `https` did
+this, or an address you set yourself), its clients arrive from inside the
+trusted container range, so a client that skips Caddy can forge
+`X-Forwarded-For` / `X-Forwarded-Proto`.
 
 `./oikonome.sh install`, `https` and `status` print a warning when they detect
 rootless Podman, and the app logs `event=client_address_hidden` once when auto-ban
@@ -186,8 +196,11 @@ Either remedy fixes it:
   override's `ports` list into the base one instead of replacing it, so
   `ports: ["127.0.0.1:8042:8080"]` there keeps the every-interface binding
   and the stack then fails to start with the port already in use. Under
-  rootless Podman the installer also rewrites `docker/compose.override.yaml`
-  on every run.
+  rootless Podman the installer writes a `docker/compose.override.yaml` of
+  its own and refreshes it on each run; a file you wrote is kept as it is.
+  Yours then has to give the `postgres` service the line the installer's
+  would, `userns_mode: keep-id:uid=999,gid=999`, or the database files are
+  no longer owned by you. The installer warns when it is missing.
 
 ## Abuse defense: auto-ban + fail2ban
 
@@ -218,6 +231,7 @@ external jail:
 oikonome-security event=auth_fail ip=203.0.113.7 route=login
 oikonome-security event=ratelimited ip=203.0.113.7 route=signup
 oikonome-security event=autoban ip=203.0.113.7 ban_seconds=900 prior_bans=1
+oikonome-security event=passkey_refused ip=203.0.113.7 route=login_passkey kind=ValueError why=unknown_passkey
 ```
 
 `ip=` is the **resolved** client (past the proxy / Cloudflare), so a host-side
@@ -225,6 +239,15 @@ oikonome-security event=autoban ip=203.0.113.7 ban_seconds=900 prior_bans=1
 actual offender at your firewall, not the proxy. (Filter on `event=autoban` — the
 `auth_fail` lines are the individual strikes leading up to it; `ratelimited`
 lines are logged for visibility and are not strikes.)
+
+A `passkey_refused` line says why a passkey was turned away — the person is
+only told it did not work. `why=unknown_passkey` is a key this server has
+never stored. A `why=` that begins `Unexpected_client_data_origin` followed
+by `android:apk-key-hash:…` is an Android build signed with a certificate
+that is not in `OIKONOME_ANDROID_CERT_SHA256`: every person on that build is
+refused until its fingerprint is added. An app store can sign with more than
+one key over an app's life, and newer Android versions present the newest,
+so list every key in the app's signing history, not only the first.
 Point the jail at the app container's logs (`docker logs`/journald).
 
 ## Optional: Cloudflare Turnstile on the login page
@@ -298,8 +321,9 @@ Nothing else on the instance is affected — this covers the console only.
 Unlike Turnstile, this **fails closed**: if the assertion is missing, forged or
 its signing keys cannot be fetched, the console is shut. That is the right trade
 for a door onto host operations, but it means a Cloudflare problem locks *you*
-out too. The way back in is to unset the two variables and restart the app; keep
-that in mind before enabling it on a box you can only reach through the console.
+out too. The way back in is to unset the two variables and apply it
+(`cd docker && docker compose up -d` — a plain `restart` keeps the old
+values); keep that in mind before enabling it on a box you can only reach through the console.
 
 ## Built-in proxy on busy ports (second instance, another proxy)
 
@@ -353,3 +377,9 @@ used. That version waits for `/readyz` and then goes back to the form, so the
 person presses the button again. If you run your own proxy, copy the whole
 `handle_errors 502 503 504` block, both `handle` branches, from a generated
 Caddyfile.
+
+A restart announced ahead of time (the admin console's reboot, or
+`OIKONOME_AUTO_REBOOT`) is covered inside the app as well: a page already
+open counts down, then shows its own restart page until the server answers,
+whatever proxy is in front. The proxy's page is what a fresh load, or an
+unannounced restart, sees.

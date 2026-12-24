@@ -95,6 +95,20 @@ class BackendFailureTests(unittest.TestCase):
         built = alerts.build({"llm_failing": a})
         self.assertEqual([x["kind"] for x in built], ["llm-backend"])
 
+    def test_on_a_hosted_instance_the_alert_opens_the_ai_card(self):
+        # a hosted household has no health checks to open: the page the
+        # alert named sent it to the front of Settings
+        self._run(status_transport(404))
+        with patch.dict(os.environ, {"OIKONOME_HOSTED": "1"}):
+            a = alerts.llm_failing(self.conn)
+            self.assertEqual(a["link"], "/settings/advanced?card=ai")
+            self.assertNotIn("Doctor", a["message"])
+            # a line already in the history follows the same rule
+            self.assertEqual(alerts.link_for("llm-backend", a["message"]),
+                             "/settings/advanced?card=ai")
+        self.assertEqual(alerts.link_for("llm-backend", a["message"]),
+                         "/doctor")
+
     def test_the_doctor_shows_the_failed_run_as_a_red_row(self):
         self._run(status_transport(404))
 

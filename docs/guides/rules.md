@@ -24,8 +24,8 @@ Four provenance groups, each labeled on its rows:
   from the server, an endpoint that has gone away — this group simply
   stops growing, so the nightly run's failure is announced instead: an
   alert on Today and in the daily email, and a **last run** row under
-  Smart categorization on the System health page (Doctor in the app's
-  More list; see the Alerts guide).
+  Smart categorization on the System health page (in the app's More
+  list under the same name; see the Alerts guide).
 - **Your trained model** — a small classifier trained on your household's
   own corrections. Once
   it has seen enough of them, it fills vague buckets for merchants that
@@ -83,7 +83,9 @@ has.
   Casey → Child care") moves those rows into spending too, now and for
   every future payment. The confirmation tells you how many
   bank-labelled transfers the rule will move, because that changes the
-  budget math. Correcting a transaction *to* transfers, income, or loan
+  budget math, and how many rows are credit card payments, which stay out
+  of spending whatever their category: the purchases on the card already
+  count. Correcting a transaction *to* transfers, income, or loan
   payments doesn't create a rule — it sets only the per-transaction
   override — and a merchant-wide set to any of these is rejected
   outright.

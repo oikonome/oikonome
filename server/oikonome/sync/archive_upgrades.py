@@ -541,6 +541,12 @@ UPGRADES: tuple[Upgrade, ...] = (
             "it lands the records the archive holds, and the record this "
             "writes counts in no figure (linked to a row off the ledger, "
             "or stopped)"),
+    Upgrade("254_a_stored_w2_keeps_no_ssn_or_ein_box.sql", "inline",
+            "the income pass, on every archive: a W-2's boxes land without "
+            "the SSN and the EIN (taxdocs.w2_without_ids, in "
+            "landers._documents before the document is told apart from one "
+            "held), and a removed upload's held forms the same way "
+            "(taxdocs._held_form)"),
 )
 
 
@@ -695,6 +701,23 @@ SCHEMA_ONLY: dict[str, str] = {
            # a column whose default is every older archive's truth: no
            # older row was marked as standing alone
            "247_a_hand_record_can_stand_alone.sql",
+           # an index only
+           "250_the_bills_list_reads_categories_by_index.sql",
+           # a column NULL on every older row: no older record was told
+           # its transfer was deleted, and it pairs as it did there
+           "251_a_record_whose_transfer_was_deleted_waits_for_it.sql",
+           # a new table; an older archive has no payee answers to land,
+           # and its charges are filed as the feed named them
+           "252_a_person_says_which_payee_a_charge_is.sql",
+           # a column NULL on every older row: no older build was told a
+           # loan payment's interest, and it counts whole as it did there
+           "253_a_loan_payment_says_how_much_was_interest.sql",
+           # a column on users, which no archive restores
+           "256_an_address_confirmed_without_the_add_on_is_judged_later.sql",
+           # indexes only, on sign-in tables no archive carries
+           "257_a_households_sign_ins_are_found_by_index.sql",
+           # a retry's id on the receipts, left out of an archive
+           "259_a_receipt_remembers_the_send_that_stored_it.sql",
        )},
     "060_spam_defense.sql":
         "writes only blocklist_meta (the instance's spam blocklist), which no archive restores",

@@ -45,7 +45,7 @@ class SummaryRenderTests(unittest.TestCase):
         self.assertIn("Left to spend today", html)
         self.assertIn("Pinned", html)
         self.assertIn("LEFT TO SPEND TODAY", plain)
-        self.assertIn("Pinned:", plain)
+        self.assertIn("Pinned bills:", plain)
         # and nothing of the report survives, in either render
         for mark in EXTENSIVE_MARKS:
             self.assertNotIn(mark, html, mark)

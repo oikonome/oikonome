@@ -90,8 +90,10 @@ class ChartsSayTheirFigures(unittest.TestCase):
 
     def test_every_web_area_chart_names_what_it_draws(self):
         n = 0
-        for page in ("Today", "NetWorth", "CashFlow", "Retirement", "Spending", "Debt"):
-            p = WEB / "pages" / f"{page}.tsx"
+        pages = [WEB / "pages" / f"{page}.tsx" for page in (
+            "NetWorth", "CashFlow", "Retirement", "Spending", "Debt")]
+        # Today's cash chart is on the Cash timeline page's card
+        for p in [WEB / "components" / "TodayCards.tsx", *pages]:
             for e in elements(p, ("AreaChart",)):
                 n += 1
                 self.assertIn("subject=", e.attrs, e.where())

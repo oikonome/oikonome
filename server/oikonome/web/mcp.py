@@ -173,7 +173,7 @@ async def mcp_post(request: Request):
     if user.get("token_scope") != "read":
         return _err(SERVER_ERROR,
                     "the MCP endpoint takes a read-scoped API token "
-                    "(Settings → Integrations), not a sign-in", status=403)
+                    "(Settings → Advanced → Integration tokens), not a sign-in", status=403)
     token_id = str(user.get("token_id") or "-")
     try:
         security.account_limit_or_429(("mcp", token_id), *RATE)

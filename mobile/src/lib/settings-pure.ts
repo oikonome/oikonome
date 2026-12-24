@@ -1,7 +1,7 @@
 // Settings-screen rules that read the settings view, pure so the logic
 // tests can hold them.
 
-import { parseMoneyDraft } from "./pure.ts";
+import { parseMoneyDraft, percentDraft } from "./pure.ts";
 
 export type LlmBackendSeed = {
   id: string; name: string; url: string; model: string;
@@ -24,6 +24,86 @@ export function llmBackendsSeed(d: Record<string, unknown>): LlmBackendSeed[] {
             vision_model: String(d.llm_vision_model ?? ""),
             extra_body: "", extra_body_set: !!d.llm_extra_body_set,
             api_key_set: !!d.llm_api_key_set }];
+}
+
+/** Where the AI card's draft sends tax documents and checks: the web's
+ *  webapp/src/airoutes.ts, which the logic tests hold this copy to. */
+export function documentRoute(
+  llmUrl: string | null | undefined,
+  backends: { id: string; url: string }[],
+  roles: Record<string, string>,
+  // the custom endpoint is drawn as a row of this list, so a list without
+  // the row has removed it
+  drawn = false,
+): string {
+  const url = (id: string) => {
+    const b = backends.find((x) => x.id === id);
+    return b && aiPlace(b.url);
+  };
+  // the vision model reads the image; a check's payee and memo then go to
+  // the model that categorizes
+  return JSON.stringify(["vision", "categorize"].map((task) => {
+    const id = roles[task] ?? "";
+    if (id === "bundled") return "";
+    // unrouted, a task reads through the single custom endpoint when there
+    // is one, else through the install's own
+    return url(id) ?? (llmUrl
+      ? url("legacy") ?? (drawn ? "" : aiPlace(llmUrl)) : "");
+  }));
+}
+
+/** An endpoint as the server compares two (sync/restore._destination):
+ *  the scheme and host case-blind, the scheme's own port written out or
+ *  left off alike, and no slash at the end. */
+function aiPlace(url: string): string {
+  const s = url.trim();
+  const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]+)([^?#]*)(\?[^#]*)?/i.exec(s);
+  if (!m) return s.toLowerCase();
+  const scheme = m[1].toLowerCase();
+  const at = m[2].lastIndexOf("@");
+  const user = at < 0 ? "" : m[2].slice(0, at).split(":")[0];
+  const host = m[2].slice(at + 1).toLowerCase()
+    .replace(scheme === "https" ? /:443$/ : scheme === "http" ? /:80$/
+      : /:$/, "");
+  return JSON.stringify([scheme, user, host, m[3].replace(/\/+$/, ""),
+                         m[4] ?? ""]);
+}
+
+/** Whether a save of these rows takes the single custom endpoint out: the
+ *  card drew it as a row (the stored list had none) and the row is gone.
+ *  Said with a blank address beside the list, since a list without the row
+ *  is also what a card opened before the endpoint was added sends. */
+export function removesCustomEndpoint(
+  basis: { llm_url?: unknown; llm_backends?: unknown } | null | undefined,
+  rows: { id: string }[],
+): boolean {
+  const stored = basis?.llm_backends;
+  return !!basis?.llm_url && !(Array.isArray(stored) && stored.length)
+    && !rows.some((r) => r.id === "legacy");
+}
+
+/** What the install's own backend is called: only one on this machine or
+ *  network is the bundled Ollama, whatever the environment points at. */
+export function bundledName(b: { local: boolean }): string {
+  return b.local ? "Bundled Ollama" : "Server default";
+}
+
+/** What an open AI card does when the stored settings it was built from have
+ *  changed under it (an imported connections file, another device). With
+ *  nothing edited it shows the stored ones. A draft is kept, but the consent
+ *  follows what is stored: a box still ticked after an import withdrew it
+ *  would be saved as no change, and the consent would stay off. */
+export function aiCardFollows(edited: boolean,
+                              was: Record<string, unknown>,
+                              now: Record<string, unknown>,
+): "all" | "consent" | null {
+  const ai = (v: Record<string, unknown>) => JSON.stringify([
+    v.llm_url, v.llm_model, v.llm_backends, v.llm_roles,
+    v.llm_vision_model, !!v.taxdocs_allow_remote_llm]);
+  if (ai(was) === ai(now)) return null;
+  if (!edited) return "all";
+  return !!was.taxdocs_allow_remote_llm !== !!now.taxdocs_allow_remote_llm
+    ? "consent" : null;
 }
 
 /** The Enrich cap a save stored. The server clamps the typed number to
@@ -85,13 +165,13 @@ export function investBody(f: InvestForm,
   const advisory_fees: Record<string, number> = {};
   for (const r of f.fees) {
     const inst = r.inst.trim().toLowerCase();
-    const pct = r.pct.trim().replace(/%$/, "").trim();
+    const pct = r.pct.trim();
     if (!inst && !pct) continue;
     // a blank name would match every institution and charge the fee on
     // the whole portfolio
     if (!inst) return { ok: false, error: "Each fee needs an institution name." };
-    const n = Number(pct);
-    if (pct === "" || !Number.isFinite(n) || n < 0 || n > 100)
+    const n = percentDraft(pct) ?? NaN;
+    if (!Number.isFinite(n) || n < 0 || n > 100)
       return { ok: false,
                error: `The fee for ${inst} must be a percentage from 0 to 100.` };
     advisory_fees[inst] = Math.round(n * 1e6) / 1e8;
@@ -179,3 +259,45 @@ export function investChanges(base: InvestForm, f: InvestForm,
 /** The server's answer when another device changed an edited section
  *  since this form loaded it. */
 export const INVEST_STALE_STATUS = 409;
+
+// ---- opening a Settings screen at a card ----
+
+/** How long after opening a screen at a card the scroll keeps following
+ *  that card while the cards above it finish loading. */
+export const FOLLOW_MS = 2500;
+
+/** Whether an opening scroll should still be made: there is a card to
+ *  land on, the person has not started scrolling themselves, and the
+ *  screen opened recently enough that a late layout is still its own. */
+export function stillFollowing(want: string, touched: boolean,
+                               openedAt: number, now: number): boolean {
+  return !!want && !touched && now - openedAt <= FOLLOW_MS;
+}
+
+/** The card a screen was opened at, looked up among the cards the screen
+ *  has registered — its own entries only. The name comes from the link, and
+ *  a link can say `__proto__` or `constructor`: read as a plain property
+ *  that finds something every object inherits, which is not a card and
+ *  cannot be called. */
+export function cardOf<T>(cards: Record<string, T>, want: string):
+    T | undefined {
+  return want && Object.hasOwn(cards, want) ? cards[want] : undefined;
+}
+
+// ---- a theme pick waiting to be saved ----
+
+/** Whether a pick whose save failed goes back to waiting. Only while it is
+ *  still the latest thing the person chose: nothing newer waits
+ *  (`pendingNow`), and the phone still shows it (`modeNow`). A failure
+ *  that arrives after they picked again must not bring the older choice
+ *  back to be saved over the newer one. */
+export function rearmPendingTheme(failed: string, pendingNow: string | null,
+                                  modeNow: string, refused: boolean,
+                                  triedAgain: boolean): boolean {
+  // a save the server answered and refused (read-only billing, a second
+  // factor still owed, a rate limit) fails the same way next time, and a
+  // pick that already waited twice has had its second chance: waiting
+  // again would post it on every refetch for as long as the app is open
+  if (refused || triedAgain) return false;
+  return pendingNow === null && modeNow === failed;
+}

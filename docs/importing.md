@@ -40,7 +40,8 @@ the older files from Accounts → Import.
   token needed.
 - **Plaid (bring your own)** — create a free Plaid account (Trial plan,
   10 connections), then enter its client ID and secret in the **Plaid**
-  row of Settings → Connections (**set up**; later **replace keys**) and
+  row of Settings → Advanced → Data sources & keys (**set up**; later
+  **replace keys**; a self-hosted instance only) and
   link via the API. Advanced users only; SimpleFIN is easier.
 
 ## Files (Import page)
@@ -54,7 +55,13 @@ the older files from Accounts → Import.
 | YNAB | register export | Outflow/Inflow handled; a register holding several YNAB accounts asks where each one goes (see below) |
 | PDF statement | bank, card or brokerage statement with a text layer (not a scan) | pick the statement kind on the Import page; the cycle is dated from the statement's period line, or from separate **Opening Date** / **Closing Date** lines; the sign of an unsigned line comes from the statement itself: on a bank or brokerage statement that prints a running balance, the one reading of in/out that makes the balances add up exactly (a statement whose balances could add up two ways says nothing); then the column it is printed under, when the statement has a withdrawals/debits and a deposits/credits column (a figure under Deposits is money in whatever the words say); then the section heading it sits under (*Withdrawals*, *Checks paid*, *Deposits and additions*, …). A printed minus, parentheses or CR/DR marker always wins. Only a line none of these covers is read by its words (deposit, withdrawal, dividend, …), where an unsigned line with no such word reads as money out — cash back taken with a purchase is money out, a cash-back *reward* is money in, and a retirement account's own distribution (IRA, RMD, Roth …) is money out while a fund's dividend or capital-gain distribution is money in; the import's warnings say how many lines were read by their words, so you can check them |
 | Monarch / Copilot / Simplifi | each app's CSV export | auto-detected |
-| Oikonome export ZIP | Settings → Data & maintenance on another instance | runs in the background with progress on the page (a big archive takes minutes; leaving the page doesn't stop it) — full restore: transactions, bills, your answers to recurring-bill and merchant-merge offers (something you declined is not offered again), the import history (so a file import that came along can still be undone under Recent imports), overrides, settings, and business-entity data (entities, equity, mileage, 1099 vendors, compliance, classifications). **Note:** a business entity's full EIN is never included in the export for security — after restoring, re-enter it (only the last 4 digits carry over). A business whose type is not one the Business page offers (an older spelling, or a blank) comes back as a **sole proprietorship**, and the restore summary names it so you can set the real type on the Business page. The daily email's recipient answers travel, with one narrowing: a **decline** always carries over, so somebody who said no stays off the list; an **acceptance** carries over only for an address that already has its own login on the destination household (in hosted mode, one whose email is confirmed). Everyone else — and anybody who had not answered yet — lands as *not invited* with an **Invite** button, because the invite *link* itself never travels. The restore summary tells you how many people have to accept a fresh invite before their mail resumes; Settings → Email & Push is where you send it. |
+| Oikonome export ZIP | Settings → Banks & data on another instance | runs in the background with progress on the page (a big archive takes minutes; leaving the page doesn't stop it) — full restore: transactions, bills, your answers to recurring-bill and merchant-merge offers (something you declined is not offered again), the import history (so a file import that came along can still be undone under Recent imports), overrides, settings, and business-entity data (entities, equity, mileage, 1099 vendors, compliance, classifications). **Note:** a business entity's full EIN is never included in the export for security — after restoring, re-enter it (only the last 4 digits carry over). A business whose type is not one the Business page offers (an older spelling, or a blank) comes back as a **sole proprietorship**, and the restore summary names it so you can set the real type on the Business page. The daily email's recipient answers travel, with one narrowing: a **decline** always carries over, so somebody who said no stays off the list; an **acceptance** carries over only for an address that already has its own login on the destination household (in hosted mode, one whose email is confirmed). Everyone else — and anybody who had not answered yet — lands as *not invited* with an **Invite** button, because the invite *link* itself never travels. The restore summary tells you how many people have to accept a fresh invite before their mail resumes; Settings → Notifications is where you send it. |
+
+**Income tax in a Mint file.** Money out under Mint's Taxes, Federal
+Tax, State Tax or Local Tax is stored as a tax payment, as a linked
+bank's is, so on a business account it counts as tax already paid and not
+as a cost of the business. Property and sales tax are not. Importing the
+same file again labels the rows already there.
 
 **Income labels.** When a CSV, Mint or other-app import files a deposit under an income label of its own — "Income",
 "Paycheck", "Salary", "Payroll", "Direct Deposit", "Income:Interest" and
@@ -103,11 +110,25 @@ export from before daily-email invites keeps sending the daily email to the
 recipients who have their own login on this household; anyone else on the
 list has to accept an invite here first.
 
+**Restoring into a household you kept using.** What you have now wins. If
+you have since matched a charge to another deposit, had a receipt read
+again, sold a position, unlinked two accounts, linked them another way, or
+re-added a business member, the backup's older version is left out, and the
+summary says what was (*"left out of the backup: 1 holding …"*). Anything
+the backup has where you now have nothing comes back, which is what a
+restore after a mistake is for: a deleted note, match, receipt line or
+holding. A backup cannot tell a mistake from something you removed on
+purpose, so the summary lists what it put back on things that were already
+here (*"put back on accounts, transactions, receipts and businesses that
+were already here: 2 notes …"*): remove those again if you meant to. The
+exception is two accounts you unlinked while both stayed connected: only
+**Unlink** does that, so they stay apart.
+
 **A data-portability archive is not a backup.** The JSON archive the
 admin console exports for a data-portability request is for a person to
 read, not for restoring: the restore refuses it before anything is written, with
 *"This is a data-portability archive, not a backup to restore; restore the
-export ZIP from Settings → Data ("Download export ZIP") instead. Nothing
+ZIP from Settings → Banks & data (“Download all my data”) instead. Nothing
 was imported."*
 
 **A ZIP that is not an Oikonome export** is refused the same way, before
@@ -253,12 +274,15 @@ disk rather than held in memory, which is why it may be that much larger
 Its step-up is judged from when the upload started arriving (up to
 thirty minutes of credit), so an upload that takes minutes to send does
 not run out the ten-minute window.
+The upload itself may take up to thirty minutes, as long as it keeps
+moving at about 1 Mbit/s or better.
 Drop the export ZIP **on its own** to use that limit: mixed in with other
 files it is read with the folder.
 Some formats carry a tighter limit of their own, because of how much
 work each one is to read: an OFX/QFX file is capped at **10 MB**, a
 register exported from YNAB, Mint, Monarch, Copilot or Simplifi at **40
-columns**, and any other CSV at **200 columns**, and no single row of
+columns**, and any other CSV at **200 columns** and **2 million cells**
+(rows times columns), and no single row of
 any CSV may run past **128 KB**. A file past one of these
 is refused with a message saying which, before anything is imported.
 Receipts travel inside the export as the photos themselves, so they are
@@ -286,6 +310,30 @@ single-file import **60 times an hour**, and an instance takes only a few
 uploads at once — see
 [troubleshooting](troubleshooting.md#an-upload-is-refused-or-times-out)
 for what the refusals look like.
+
+**Tax ids in file names.** No part of a Social Security number or EIN
+(`123-45-6789`, `12-3456789`) in a file's name reaches the name of the
+account a folder import makes for it: such accounts are numbered in order
+("Checking 1", "Checking 2"), and the next file named after the same id is
+matched to the same account. An account's last four beside the id
+(`12-3456789 1234`) decides first, since one person's or business's
+accounts share the id. After a restore onto another server the ids are no
+longer known, so the plan asks once which account each such file belongs
+to, or whether it is a new one. It asks the same when an earlier version
+may have filed two ids in one account, and an answer you correct later is
+forgotten. Recent imports keeps the id's last four. A
+name in which a month and year stand there instead (`123_01_2024`) is left
+as it is.
+
+**Transactions already in an account.** Before a folder import makes a new
+account for a file, it compares the file's transactions with the accounts of
+the same kind, on the days both cover. When at least five of them, and four
+in five, are already in one (same day, same amount, a name that says the
+same), the plan asks whether the file belongs to that account or to another,
+so an old export with newer months added is asked about too. In a folder too slow to read
+while you wait, the files left over are compared as they are imported: one
+that is already in an account is not imported, and its result says which
+account to choose when you add it again.
 
 **Account numbers in file names.** A folder import names a new account
 after its file, and banks often name an export after the full account
@@ -396,7 +444,9 @@ Income history from **tax documents** (SSA earnings record, IRS
 transcripts, W-2s, 1040 PDFs) has its own card on the Import page — see
 [tax-documents.md](tax-documents.md). Photos in a folder are listed in
 the plan and skipped; one that is a W-2 is read only when you press
-**Read as tax document** on its row.
+**Read as tax document** on its row. Every PDF row in the plan carries
+the same button: pressing it sends that PDF to the tax-document reader
+instead of importing it (its row is then skipped by **Import**).
 
 ## After importing
 
